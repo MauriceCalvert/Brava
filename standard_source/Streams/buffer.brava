@@ -1,0 +1,145 @@
+package Streams is
+    use Collections
+    use Information
+    use Memory
+
+public
+    # The buffers own byte values. The caller owns the endpoint and
+    # lends it for the duration of each operation.
+    class ReadBuffer is
+    public
+        function read_buffer(capacity: ReadLimit) return ReadBuffer
+            require none ensure none is
+            bytes: List(Byte) = List()
+            return ReadBuffer(capacity, bytes, FALSE)
+        end read_buffer
+
+        function read_buffered(mutable buffer: ReadBuffer, mutable source: T: ByteReader,
+                               limit: ReadLimit) return Result(ReadStep, StreamError)
+            require none ensure none is
+            pending: List(Byte) = buffer.pending
+            capacity: ReadLimit = buffer.capacity
+            if count(pending) == 0
+                if buffer.ended
+                    return Ok(value = EndOfStream)
+                end if
+                fetched: Result(ReadStep, StreamError) = read_bytes(mutable source, capacity)
+                case fetched is
+                    when Err
+                        return Err(error = fetched.error)
+                    when Ok
+                        step: ReadStep = fetched.value
+                        case step is
+                            when EndOfStream
+                                buffer = ReadBuffer(capacity, pending, TRUE)
+                                return Ok(value = EndOfStream)
+                            when Data
+                                pending = step.bytes
+                        end case
+                end case
+                if (count(pending) == 0) or (count(pending) > capacity)
+                    return Err(error = StreamError(kind = InvalidProgress))
+                end if
+            end if
+            if count(pending) <= limit
+                empty: List(Byte) = List()
+                buffer = ReadBuffer(capacity, empty, FALSE)
+                return Ok(value = Data(bytes = pending))
+            end if
+            prefix: List(Byte) = slice(pending, 1..limit / Octet)
+            tail: List(Byte) = slice(pending, limit / Octet + 1..count(pending))
+            buffer = ReadBuffer(capacity, tail, FALSE)
+            return Ok(value = Data(bytes = prefix))
+        end read_buffered
+
+        # Use after repositioning the endpoint. Discards any read-ahead.
+        function reset_read_buffer(mutable buffer: ReadBuffer) require none ensure none is
+            buffer = read_buffer(buffer.capacity)
+        end reset_read_buffer
+    private
+        constructor ReadBuffer(limit: ReadLimit, stored: List(Byte), eof: Boolean)
+            require none
+        is
+            capacity = limit
+            pending = stored
+            ended = eof
+        end ReadBuffer
+
+        capacity: ReadLimit
+        pending: List(Byte)
+        ended: Boolean
+    end ReadBuffer
+
+    class WriteBuffer is
+    public
+        function write_buffer(capacity: ReadLimit) return WriteBuffer
+            require none ensure none is
+            bytes: List(Byte) = List()
+            return WriteBuffer(capacity, bytes)
+        end write_buffer
+
+        # A full buffer is flushed before accepting any of the new input.
+        function write_buffered(mutable buffer: WriteBuffer, mutable target: T: ByteWriter,
+                                bytes: List(Byte)) return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            if count(bytes) == 0
+                return Ok(value = 0)
+            end if
+            capacity: ReadLimit = buffer.capacity
+            if count(buffer.pending) >= capacity
+                progress: Result(ByteOffset, WriteFailure) = flush(mutable buffer, mutable target)
+                case progress is
+                    when Err
+                        return Err(error = progress.error.error)
+                    when Ok
+                        _ = progress.value
+                end case
+            end if
+            stored: List(Byte) = buffer.pending
+            if count(stored) >= capacity
+                return Err(error = StreamError(kind = InvalidProgress))
+            end if
+            room: ReadLimit = ReadLimit(capacity - count(stored))
+            if count(bytes) <= room
+                buffer = WriteBuffer(capacity, stored & bytes)
+                return Ok(value = WriteCount(count(bytes)))
+            end if
+            buffer = WriteBuffer(capacity, stored & slice(bytes, 1..room / Octet))
+            return Ok(value = WriteCount(room))
+        end write_buffered
+
+        # Fallible flush. A short write followed by failure leaves the
+        # unaccepted suffix available for the next flush.
+        function flush(mutable buffer: WriteBuffer, mutable target: T: ByteWriter)
+            return Result(ByteOffset, WriteFailure)
+            require none ensure none is
+            bytes: List(Byte) = buffer.pending
+            capacity: ReadLimit = buffer.capacity
+            progress: Result(ByteOffset, WriteFailure) = write_all(mutable target, bytes)
+            case progress is
+                when Err
+                    accepted: ByteOffset = progress.error.accepted
+                    if accepted < count(bytes)
+                        tail: List(Byte) = slice(bytes, accepted / Octet + 1..count(bytes))
+                        buffer = WriteBuffer(capacity, tail)
+                    else
+                        buffer = write_buffer(capacity)
+                    end if
+                    return Err(error = progress.error)
+                when Ok
+                    buffer = write_buffer(capacity)
+                    return Ok(value = progress.value)
+            end case
+        end flush
+    private
+        constructor WriteBuffer(limit: ReadLimit, stored: List(Byte)) require none is
+            capacity = limit
+            pending = stored
+        end WriteBuffer
+
+        capacity: ReadLimit
+        pending: List(Byte)
+    end WriteBuffer
+end Streams

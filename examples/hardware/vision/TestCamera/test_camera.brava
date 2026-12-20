@@ -1,0 +1,129 @@
+# TestCamera — DummyCamera, the test double.
+#
+# Implements the Camera contract by replaying canned frames
+# from a List. Pure except for the channel send.
+#
+# The dummy knows nothing about RealSense, SDK handles, or
+# filters. It just sends FramePairs through a channel at the
+# configured framerate. Because it implements the same Camera
+# contract, every consumer — obstacle detector, path planner,
+# mapper — works identically with real or recorded data.
+#
+# Usage in tests:
+#
+#   frames: List(FramePair) = load_test_frames("corridor.bin")
+#   cam: DummyCamera = DummyCamera(frames, CORRIDOR_INTRINSICS,
+#                                  CORRIDOR_INTRINSICS, 30)
+#   output: SharedReceiver(FramePair) = start(cam, root, config)
+#
+#   # now test your obstacle detector, path planner, mapper
+#   # with real recorded data, no hardware required.
+
+package TestCamera is
+
+    use Math
+    use Concurrent
+    use Clock
+    use Time
+    use Task
+    use VisionTypes
+    use CameraContract
+
+public
+
+    # The replay loop run as a detached task.
+    function replay_loop(token: CancelToken,
+                         frames: List(FramePair),
+                         delay: Duration,
+                         output: SharedSender(FramePair))
+        require none ensure none
+    is
+        while TRUE
+            for pair in frames
+                exit when is_cancelled(token)
+                send(output, pair)
+                sleep(delay)
+            end for
+            # Loop restarts from the beginning. Exit only on
+            # cancellation. Returning drops this task's end of
+            # the channel, which closes it (§13.8).
+            exit when is_cancelled(token)
+        end while
+    end replay_loop
+
+    class DummyCamera is Camera
+    public
+        # Create a dummy camera from a list of recorded frames.
+        constructor DummyCamera(recorded: List(FramePair),
+                                depth_intr: Intrinsics,
+                                colour_intr: Intrinsics,
+                                framerate: FrameRate)
+            require framerate >= 1
+        is
+            frames = recorded
+            d_intrinsics = depth_intr
+            c_intrinsics = colour_intr
+            frame_delay = milliseconds(Math.quotient(FramePeriod(1_000), FramePeriod(framerate)))
+            token = cancel_token()
+        end DummyCamera
+
+        function start(c: DummyCamera,
+                       parent: TaskScope,
+                       config: CameraConfig)
+            return SharedReceiver(FramePair)
+            require none ensure none
+        is
+            frames_out: SharedSender(FramePair), output: SharedReceiver(FramePair) = channel(capacity = 2)
+
+            # Replay frames at the configured rate.
+            # Same channel, same contract, same consumer code.
+            Task.detach(parent, replay_loop, c.token, c.frames,
+                c.frame_delay, frames_out)
+
+            return output
+        end start
+
+        function stop(c: DummyCamera) require none ensure none is
+            cancel(c.token)
+        end stop
+
+        function fps(c: DummyCamera) return FrameRate
+            require none ensure none
+        is
+            delay_ms: DurationCount = whole_milliseconds(c.frame_delay)
+            if delay_ms == 0
+                return FrameRate(0)
+            end if
+            if delay_ms < 2
+                return FrameRate'last         # 1000 frames a second and more
+            end if
+            return FrameRate(Math.quotient(1_000, delay_ms))
+        end fps
+
+        function depth_intrinsics(c: DummyCamera) return Intrinsics
+            require none ensure none
+        is
+            return c.d_intrinsics
+        end depth_intrinsics
+
+        function colour_intrinsics(c: DummyCamera) return Intrinsics
+            require none ensure none
+        is
+            return c.c_intrinsics
+        end colour_intrinsics
+
+    private
+        frames: List(FramePair)
+        d_intrinsics: Intrinsics
+        c_intrinsics: Intrinsics
+        frame_delay: Duration
+        token: CancelToken
+    end DummyCamera
+
+private
+
+    # Milliseconds per frame, and the divisor that gives it: Math.quotient's
+    # T (§17.4) holds both 1000 and the framerate.
+    type FramePeriod is 0..1_000
+
+end TestCamera

@@ -1,0 +1,153 @@
+# Warehouse package — multi-level barcode lookup chain
+# (see ../iterable_indexing.brava, scenario 4).
+#
+# Problem: a distribution centre receives a container. The scanner
+# reads the container barcode. The system must show how many
+# pallets are inside, the items on each pallet, and full product
+# details for each item.
+#
+# Three levels of indirection, all lazy:
+#   container_id -> List(pallet_id)
+#   pallet_id    -> List(barcode)
+#   barcode      -> Product record
+#
+# Nothing is allocated between levels. The product records for
+# a pallet are fetched only when that pallet is iterated.
+
+package Warehouse is
+
+    use Collections
+    use Query
+    use Io
+    use Memory     # @T values from get (R-08-DEF-1)
+
+public
+
+    type ContainerId is 0..99_999
+    type PalletId    is 0..999_999
+    type Barcode     is 0..9_999_999_999
+
+    # Product weight in grams; also a pallet total.
+    type Grams is 0..100_000_000
+
+    group Product is Equatable, Formattable
+
+        barcode:      Barcode
+        name:         String
+        weight_grams: Grams
+    end Product
+
+    group WarehouseDb is Formattable
+
+        # pallets[container_id] = List of pallet ids
+        pallets:  Map(ContainerId, List(PalletId))
+        # items[pallet_id]      = List of barcode values
+        items:    Map(PalletId, List(Barcode))
+        # products[barcode]     = Product record
+        products: Map(Barcode, Product)
+    end WarehouseDb
+
+    # A pallet's total weight in grams: at most a List's length of
+    # products of at most Grams'last each.
+    type PalletGrams is 0..MAX_LENGTH * 100_000_000
+
+    # Every key is read with `get` (R-07-COLL-3): an id read from the data
+    # is not known to be a key. A container the scanner reads may be
+    # unknown (an ordinary outcome, reported); a pallet listed by a
+    # container without an item list, or a barcode listed by a pallet
+    # without a product record, is a broken database (an explicit panic).
+
+    # Print the manifest for a container arrival.
+    function print_manifest(db: WarehouseDb, container: ContainerId) is
+        found: @List(PalletId) = get(db.pallets, container)
+        if not found?
+            Io.print_line(f"Container {container}: unknown")
+            return
+        end if
+        pallet_ids: List(PalletId) = found
+        Io.print_line(f"Container {container}: {count(pallet_ids)} pallets")
+
+        # For each pallet id: fetch its item barcodes, then the
+        # product records for those barcodes.
+        for pid in pallet_ids
+            item_barcodes: List(Barcode) = pallet_items(db, pid)
+            Io.print_line(f"  Pallet {pid}: {count(item_barcodes)} items")
+
+            # one product record fetched per barcode, in barcode-list order
+            total_weight: PalletGrams = 0
+            for k in 1..count(item_barcodes)
+                product: Product = product_of(db, item_barcodes[k])
+                total_weight = total_weight + product.weight_grams
+            end for
+            Io.print_line(f"    Total weight: {total_weight}g")
+        end for
+    end print_manifest
+
+    # The item barcodes of a pallet a container lists.
+    function pallet_items(db: WarehouseDb, pid: PalletId) return List(Barcode) is
+        found: @List(Barcode) = get(db.items, pid)
+        if found?
+            return found
+        end if
+        panic f"warehouse: pallet {pid} has no item list"
+    end pallet_items
+
+    # The product record of a barcode a pallet lists.
+    function product_of(db: WarehouseDb, code: Barcode) return Product is
+        found: @Product = get(db.products, code)
+        if found?
+            return found
+        end if
+        panic f"warehouse: barcode {code} has no product record"
+    end product_of
+
+    # The pallets of a container; none for an unknown one.
+    function container_pallets(db: WarehouseDb, cid: ContainerId) return List(PalletId) is
+        found: @List(PalletId) = get(db.pallets, cid)
+        if found?
+            return found
+        end if
+        return List()
+    end container_pallets
+
+    # Every barcode in a container: the pallets' item lists, one
+    # lookup per pallet id, concatenated.
+    function container_barcodes(db: WarehouseDb,
+                                cid: ContainerId) yield Barcode is
+        for pid in container_pallets(db, cid)
+            yield from pallet_items(db, pid)
+        end for
+    end container_barcodes
+
+    # The full three-level chain, container -> pallets -> items ->
+    # products, the product records fetched as the barcodes stream.
+    function container_products(db: WarehouseDb,
+                                cid: ContainerId) return List(Product) is
+        found: List(Product) = List()
+        for code in container_barcodes(db, cid)
+            found = append(found, product_of(db, code))
+        end for
+        return found
+    end container_products
+
+    # Does any pallet of the container carry the target barcode?
+    # The chain short-circuits: `any` stops at the first pallet
+    # whose item list contains the target — on average examining
+    # half the pallets before deciding.
+    function container_has_product(db:     WarehouseDb,
+                                   cid:    ContainerId,
+                                   target: Barcode) return Boolean is
+        return container_pallets(db, cid).from(pid)
+            .any(contains(pallet_items(db, pid), target))
+    end container_has_product
+
+    # Find all containers that hold a specific product.
+    function find_containers_with(db:     WarehouseDb,
+                                  target: Barcode) return List(ContainerId) is
+        containers: List(ContainerId) = keys(db.pallets)
+        found: List(ContainerId) = containers.from(cid)
+            .where(container_has_product(db, cid, target))
+        return found
+    end find_containers_with
+
+end Warehouse

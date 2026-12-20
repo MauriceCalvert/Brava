@@ -1,0 +1,1004 @@
+# file.brava
+#
+# File system operations. Built on a gateway.
+#
+# Paths are OsNames (R-17-FILE-6), each also taken as a String
+# (R-17-FILE-7). Operations that can fail on
+# untrusted input return Result(T, FileError). Path operations
+# (join_path, file_name, directory_name, extension) are pure OsName
+# manipulations that require no I/O.
+#
+# All I/O functions are impure. The compiler tracks this
+# automatically through the call graph.
+#
+# Usage:
+#   use File
+#
+#   case read_text("config.txt") is
+#       when Ok =>
+#           process(result.value)
+#       when Err =>
+#           Io.print_error_line(f"Cannot read: {result.error.reason}")
+#   end case
+#
+#   full_path: String = join_path(List("home", "user", "data.txt"))
+
+package File is
+
+    use Collections
+    use Information
+    use Platform
+    use Memory
+    use Utf8
+    use Discrete
+    use Math
+
+public
+
+    # ===================================================================
+    # 1. Error type
+    # ===================================================================
+
+    # Error information for file operations.
+    group FileError is Equatable, Formattable
+
+        path: String
+        reason: String
+    end FileError
+
+    # Byte counts and file sizes (R-02-COUNT-17).
+    MAX_FILE_BYTES = (2 ** 63 - 1) * Octet
+    type ByteCount is 0..MAX_FILE_BYTES unit Octet
+
+    # The most a whole-file reader (read_bytes, read_text, read_lines)
+    # takes (R-00-INPUT-3, R-17-FILE-16): 16 MiB. A larger file is read
+    # through `File.open_reader` in chunks.
+    MAX_READ_BYTES = 16_777_216 * Octet
+
+    # The most entries list_directory returns, and the most bytes of a
+    # path text from_string accepts (R-00-INPUT-3, R-17-FILE-18).
+    MAX_DIRECTORY_ENTRIES = 1_000_000
+    MAX_PATH_TEXT_BYTES = 4096 * Octet
+
+    # ===================================================================
+    # 1a. Operating-system names (§17.11.1, R-17-FILE-6)
+    # ===================================================================
+
+    # A name as the operating system holds it, which need not be text
+    # (R-16-OSNAME-1): on Windows, UTF-16 code units that need not be
+    # well-formed. Equatable and nothing else; a program shows one with
+    # the lossy display_replacing.
+    class OsName is Equatable
+    public
+
+        # The name as text, or NONE if it does not decode.
+        function to_string(n: OsName) return @String
+            require none ensure none is
+            return decode_units(n, FALSE)
+        end to_string
+
+        # The name of the text s, or NONE if the platform cannot hold s
+        # (on Windows, a string holding U+0000).
+        function from_string(s: String) return @OsName
+            require none ensure none is
+            if Utf8.byte_length(s) * Octet > MAX_PATH_TEXT_BYTES
+                return NONE
+            end if
+            return encode_units(s)
+        end from_string
+
+        # The name as text, each undecodable part as U+FFFD.
+        function display_replacing(n: OsName) return String
+            require none ensure none is
+            decoded: @String = decode_units(n, TRUE)
+            if decoded?
+                return decoded
+            end if
+            return ""
+        end display_replacing
+
+        function join_path(parts: List(String)) return OsName require none ensure none is
+            names: List(OsName) = List()
+            for p in parts
+                names = append(names, text_name(p))
+            end for
+            return join_path(names)
+        end join_path
+
+        function join_path(parts: List(OsName)) return OsName require none ensure none is
+            parts_units: List(CodeUnit) = List()
+            separator: CodeUnit = separator_unit()
+            first: Boolean = TRUE
+            for part in parts
+                if not first
+                    parts_units = append(parts_units, separator)
+                end if
+                first = FALSE
+                for unit in part.units
+                    parts_units = append(parts_units, unit)
+                end for
+            end for
+            return OsName(parts_units)
+        end join_path
+
+        function file_name(path: String) return OsName require none ensure none is
+            return file_name(text_name(path))
+        end file_name
+
+        function file_name(path: OsName) return OsName require none ensure none is
+            separator: Count = last_code_unit(path, separator_unit())
+            if separator == 0
+                return path
+            end if
+            return path_component(path, separator, count(path.units))
+        end file_name
+
+        function directory_name(path: String) return OsName require none ensure none is
+            return directory_name(text_name(path))
+        end directory_name
+
+        function directory_name(path: OsName) return OsName require none ensure none is
+            separator: Count = last_code_unit(path, separator_unit())
+            if separator <= 1
+                return path_component(path, 0, separator)
+            end if
+            return path_component(path, 0, separator - 1)
+        end directory_name
+
+        function extension(path: String) return OsName require none ensure none is
+            return extension(text_name(path))
+        end extension
+
+        function extension(path: OsName) return OsName require none ensure none is
+            separator: Count = last_code_unit(path, separator_unit())
+            dot: Count = last_code_unit(path, CodeUnit(46))
+            if dot <= separator
+                return path_component(path, 0, 0)
+            end if
+            return path_component(path, dot, count(path.units))
+        end extension
+
+    private
+
+        constructor OsName(u: List(CodeUnit))
+            require none
+        is
+            units = u
+        end OsName
+
+        function encode_units(s: String) return @OsName require none ensure none is
+            for glyph in s
+                if glyph == Nul
+                    return NONE
+                end if
+            end for
+            units: List(CodeUnit) = List()
+            for glyph in s
+                code: Count = Count(Discrete.code(glyph))
+                if code < 0x10000
+                    units = append(units, CodeUnit(code))
+                else
+                    tail: Count = code - 0x10000
+                    units = append(units, CodeUnit(0xD800 + Math.quotient(tail, 1024)))
+                    units = append(units, CodeUnit(0xDC00 + Math.remainder(tail, 1024)))
+                end if
+            end for
+            return OsName(units)
+        end encode_units
+
+        # A text path with a NUL has no OsName and gives the empty name.
+        function text_name(s: String) return OsName require none ensure none is
+            name: @OsName = encode_units(s)
+            if name?
+                return name
+            end if
+            return OsName(List())
+        end text_name
+
+        function decode_units(n: OsName, lossy: Boolean) return @String require none ensure none is
+            result: String = ""
+            lead: @CodeUnit = NONE
+            for unit in n.units
+                if lead?
+                    if unit >= 0xDC00 and unit <= 0xDFFF
+                        glyph: @CodePoint = CodePoint'code(0x10000 + (lead - 0xD800) * 1024 + (unit - 0xDC00))
+                        if glyph?
+                            result = append(result, glyph)
+                        end if
+                        lead = NONE
+                        next
+                    end if
+                    if not lossy
+                        return NONE
+                    end if
+                    result = append(result, Replacement)
+                    lead = NONE
+                end if
+                case unit is
+                    when 0xD800..0xDBFF
+                        lead = unit
+                    when 0xDC00..0xDFFF
+                        if not lossy
+                            return NONE
+                        end if
+                        result = append(result, Replacement)
+                    when others
+                        glyph: @CodePoint = CodePoint'code(unit)
+                        if glyph?
+                            result = append(result, glyph)
+                        end if
+                end case
+            end for
+            if lead?
+                if not lossy
+                    return NONE
+                end if
+                result = append(result, Replacement)
+            end if
+            return result
+        end decode_units
+
+        function separator_unit() return CodeUnit require none ensure none is
+            if Platform.PATH_SEPARATOR == "\"
+                return CodeUnit(92)
+            end if
+            return CodeUnit(47)
+        end separator_unit
+
+        # The last 1-based position of the unit, or zero if absent.
+        function last_code_unit(path: OsName, marker: CodeUnit) return Count require none ensure none is
+            pos: Count = 0
+            last: Count = 0
+            for unit in path.units
+                pos = pos + 1
+                if unit == marker
+                    last = pos
+                end if
+            end for
+            return last
+        end last_code_unit
+
+        # Keep code units after `skip`, up to and including `stop`.
+        function path_component(path: OsName, skip: Count, stop: Count) return OsName require none ensure none is
+            pos: Count = 0
+            component: List(CodeUnit) = List()
+            for unit in path.units
+                pos = pos + 1
+                if pos > stop
+                    exit
+                end if
+                if pos > skip
+                    component = append(component, unit)
+                end if
+            end for
+            return OsName(component)
+        end path_component
+
+        # Two names are equal when they hold the same code units.
+        function equality_key(n: OsName) return List(CodeUnit)
+            require none ensure none is
+            return n.units
+        end equality_key
+
+        units: List(CodeUnit)
+    end OsName
+
+
+    # ===================================================================
+    # 2. Reading
+    # ===================================================================
+    #
+    # Every operation takes its path as an OsName; the String form
+    # converts with from_string (R-17-FILE-7). Contents are bytes
+    # (R-17-FILE-12): no line-ending or encoding change on write; text is
+    # read as UTF-8, each invalid sequence one U+FFFD.
+
+    function read_bytes(path: String)
+        return Result(List(Byte), FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return read_bytes(name)
+    end read_bytes
+
+    function read_bytes(path: OsName)
+        return Result(List(Byte), FileError)
+        require none ensure none
+    is
+        if FileNative.size(path) > MAX_READ_BYTES
+            return Err(error = over_limit(path))
+        end if
+        data: @List(Byte) = FileNative.read_all(path)
+        if data?
+            if byte_count(data) > MAX_READ_BYTES
+                return Err(error = over_limit(path))
+            end if
+            return Ok(value = data)
+        end if
+        return Err(error = read_failure(path))
+    end read_bytes
+
+    function read_text(path: String)
+        return Result(String, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return read_text(name)
+    end read_text
+
+    function read_text(path: OsName)
+        return Result(String, FileError)
+        require none ensure none
+    is
+        if FileNative.size(path) > MAX_READ_BYTES
+            return Err(error = over_limit(path))
+        end if
+        data: @List(Byte) = FileNative.read_all(path)
+        if data?
+            if byte_count(data) > MAX_READ_BYTES
+                return Err(error = over_limit(path))
+            end if
+            return Ok(value = Utf8.decode_replacing(data))
+        end if
+        return Err(error = read_failure(path))
+    end read_text
+
+    function read_lines(path: String)
+        return Result(List(String), FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return read_lines(name)
+    end read_lines
+
+    # ===================================================================
+    # 3. Writing
+    # ===================================================================
+    #
+    # In place: a missing file is created (default permissions: 0666
+    # less the umask on Linux, the directory's on Windows), an existing
+    # one is truncated, or (append_text) extended (R-17-FILE-8). The
+    # result is the number of bytes written. A directory path is Err.
+
+    # The lines of the file, split at LF with one CR before it dropped; a
+    # final line needs no LF and a file ending in LF has no empty line
+    # after it (R-17-FILE-12).
+    function read_lines(path: OsName)
+        return Result(List(String), FileError)
+        require none ensure none
+    is
+        if FileNative.size(path) > MAX_READ_BYTES
+            return Err(error = over_limit(path))
+        end if
+        data: @List(Byte) = FileNative.read_all(path)
+        if data?
+            if byte_count(data) > MAX_READ_BYTES
+                return Err(error = over_limit(path))
+            end if
+            return Ok(value = lines_of_text(Utf8.decode_replacing(data)))
+        end if
+        return Err(error = read_failure(path))
+    end read_lines
+
+    function write_text(path: String, content: String)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return write_text(name, content)
+    end write_text
+
+    function write_text(path: OsName, content: String)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.write_text(path, content, FALSE)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        return Ok(value = ByteCount(Utf8.byte_length(content) * Octet))
+    end write_text
+
+    function write_bytes(path: String, data: List(Byte))
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return write_bytes(name, data)
+    end write_bytes
+
+    function write_bytes(path: OsName, data: List(Byte))
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.write_bytes(path, data, FALSE)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        return Ok(value = byte_count(data))
+    end write_bytes
+
+    function append_text(path: String, content: String)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return append_text(name, content)
+    end append_text
+
+    # ===================================================================
+    # 4. Queries
+    # ===================================================================
+    #
+    # Symbolic links are followed: a link to a file is a file, a dangling
+    # link does not exist (R-17-FILE-10). Any other entry (a device, a
+    # socket) exists and is neither a file nor a directory.
+
+    function append_text(path: OsName, content: String)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.write_text(path, content, TRUE)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        return Ok(value = ByteCount(Utf8.byte_length(content) * Octet))
+    end append_text
+
+    function exists(path: String) return Boolean
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return FALSE
+        end if
+        return exists(name)
+    end exists
+
+    # TRUE if a file or directory exists at path.
+    function exists(path: OsName) return Boolean
+        require none ensure none
+    is
+        return FileNative.kind(path) <> 0
+    end exists
+
+    function is_file(path: String) return Boolean
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return FALSE
+        end if
+        return is_file(name)
+    end is_file
+
+    # TRUE if path is a regular file.
+    function is_file(path: OsName) return Boolean
+        require none ensure none
+    is
+        return FileNative.kind(path) == 1
+    end is_file
+
+    function is_directory(path: String) return Boolean
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return FALSE
+        end if
+        return is_directory(name)
+    end is_directory
+
+    # TRUE if path is a directory.
+    function is_directory(path: OsName) return Boolean
+        require none ensure none
+    is
+        return FileNative.kind(path) == 2
+    end is_directory
+
+    function file_size(path: String)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return file_size(name)
+    end file_size
+
+    # ===================================================================
+    # 5. Directory operations
+    # ===================================================================
+
+    function file_size(path: OsName)
+        return Result(ByteCount, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.status(path)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        if FileNative.kind(path) == 2
+            return Err(error = failure(path, 5))
+        end if
+        return Ok(value = FileNative.size(path))
+    end file_size
+
+    # The String form shows each name with display_replacing, so a name
+    # that is not text is lossy here; use the OsName form to keep it.
+    function list_directory(path: String)
+        return Result(List(String), FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        listed: Result(List(OsName), FileError) = list_directory(name)
+        case listed is
+            when Err
+                return Err(error = listed.error)
+            when Ok
+                shown: List(String) = List()
+                for entry in listed.value
+                    shown = append(shown, display_replacing(entry))
+                end for
+                return Ok(value = shown)
+        end case
+    end list_directory
+
+    # The entry names of a directory (not paths), sorted by code unit,
+    # without "." and ".."; no recursion (R-17-FILE-4, R-17-FILE-9).
+    function list_directory(path: OsName)
+        return Result(List(OsName), FileError)
+        require none ensure none
+    is
+        empty: List(OsName) = List()
+        names: @List(OsName) = FileNative.list_dir(path, empty)
+        if names?
+            if count(names) > MAX_DIRECTORY_ENTRIES
+                return Err(error = over_limit(path))
+            end if
+            return Ok(value = names)
+        end if
+        return Err(error = failure(path, FileNative.list_status(path)))
+    end list_directory
+
+    function create_directory(path: String)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return create_directory(name)
+    end create_directory
+
+    # ===================================================================
+    # 6. Management
+    # ===================================================================
+
+    # Create the directory and any missing parents. Ok(TRUE) when
+    # something was created, Ok(FALSE) when the directory was already
+    # there; Err when path is an existing non-directory (R-17-FILE-3,
+    # R-17-FILE-11).
+    function create_directory(path: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.make_dir(path)
+        if code == 0
+            return Ok(value = TRUE)
+        end if
+        if code == 1000
+            return Ok(value = FALSE)
+        end if
+        return Err(error = failure(path, code))
+    end create_directory
+
+    function delete_file(path: String)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return delete_file(name)
+    end delete_file
+
+    # Remove an empty directory: Ok(TRUE), or Err when it is missing
+    # (`"not found"`), not a directory (`"not a directory"`) or holds
+    # entries (`"directory not empty"`) (R-17-FILE-19).
+    function delete_directory(path: String)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return delete_directory(name)
+    end delete_directory
+
+    function delete_tree(path: String) return Result(Boolean, FileError)
+        require none ensure none
+    is
+        name: @OsName = from_string(path)
+        if not name?
+            return Err(error = FileError(path = path, reason = NOT_REPRESENTABLE))
+        end if
+        return delete_tree(name)
+    end delete_tree
+
+    function delete_tree(path: OsName) return Result(Boolean, FileError)
+        require none ensure none
+    is
+        empty: List(String) = List()
+        diagnostic: List(String) = os_file_delete_tree(path, empty)
+        if count(diagnostic) == 2
+            return Err(error = FileError(path = diagnostic[1], reason = diagnostic[2]))
+        end if
+        return Ok(value = TRUE)
+    end delete_tree
+
+    function delete_directory(path: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.remove_dir(path)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        return Ok(value = TRUE)
+    end delete_directory
+
+    # Delete the file or symbolic link at path: Ok(TRUE), or Err when it
+    # is missing or a directory (R-17-FILE-10).
+    function delete_file(path: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.remove_file(path)
+        if code <> 0
+            return Err(error = failure(path, code))
+        end if
+        return Ok(value = TRUE)
+    end delete_file
+
+    function rename(old_path: String, new_path: String)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        first: @OsName = from_string(old_path)
+        if not first?
+            return Err(error = FileError(path = old_path, reason = NOT_REPRESENTABLE))
+        end if
+        second: @OsName = from_string(new_path)
+        if not second?
+            return Err(error = FileError(path = new_path, reason = NOT_REPRESENTABLE))
+        end if
+        return rename(first, second)
+    end rename
+
+    # Rename a file or directory (R-17-FILE-13). A directory replaces
+    # an empty directory. Renaming across volumes or
+    # between a file and a directory returns Err.
+    function rename(old_path: OsName, new_path: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.rename_path(old_path, new_path)
+        if code == 12
+            return rename_with_backup(old_path, new_path)
+        end if
+        if code <> 0
+            return Err(error = failure(old_path, code))
+        end if
+        return Ok(value = TRUE)
+    end rename
+
+    function copy(source: String, destination: String)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        first: @OsName = from_string(source)
+        if not first?
+            return Err(error = FileError(path = source, reason = NOT_REPRESENTABLE))
+        end if
+        second: @OsName = from_string(destination)
+        if not second?
+            return Err(error = FileError(path = destination, reason = NOT_REPRESENTABLE))
+        end if
+        return copy(first, second)
+    end copy
+
+    # ===================================================================
+
+    # Copy one file, replacing an existing destination file; a directory
+    # on either side is Err, and a symbolic link source is followed
+    # (R-17-FILE-14).
+    function copy(source: OsName, destination: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        code: Count = FileNative.copy_path(source, destination)
+        if code <> 0
+            return Err(error = failure(source, code))
+        end if
+        return Ok(value = TRUE)
+    end copy
+    # 7. Path operations (pure — no I/O)
+    # ===================================================================
+    #
+    # Path operations are pure manipulations of OsName values
+    # (R-17-FILE-5); each also takes its paths as Strings, converted
+    # with from_string (R-17-FILE-7). The separator is "\" (Windows).
+
+    # Join path components with the platform separator.
+    # The file name portion of a path (after the last separator); the
+    # entire path if no separator is present, empty after a trailing
+    # separator.
+    # The directory portion of a path (before the last separator): the
+    # separator itself for a root, empty if no separator is present.
+    # The file extension (after the last dot in the file name); empty
+    # if there is none.
+    # The platform path separator as an OsName: "\" on Windows, built
+    # from Platform's compile-time constant by the pure join_path
+    # (R-17-FILE-5, R-12-CONST-2).
+    PATH_SEPARATOR: OsName = join_path(List(Platform.PATH_SEPARATOR))
+
+private
+
+    NOT_REPRESENTABLE: String = "name not representable"
+    TOO_LARGE: String = "too large"
+
+    # The error of a file over MAX_READ_BYTES.
+    function over_limit(path: OsName) return FileError require none ensure none is
+        return FileError(path = display_replacing(path), reason = TOO_LARGE)
+    end over_limit
+
+    # Error classes and kinds are the runtime's (Runtime/os.brava):
+    # kinds 1 file, 2 directory; error classes as in reason_of; 1000 is
+    # create_directory's "already there". Literals, since a carried
+    # function cannot read a package constant.
+
+    # The one reason table, the same on every platform (R-17-FILE-15).
+    function reason_of(code: Count) return String require none ensure none is
+        case code is
+            when 1
+                return "not found"
+            when 2
+                return "access denied"
+            when 3
+                return "already exists"
+            when 4
+                return "not a directory"
+            when 5
+                return "is a directory"
+            when 6
+                return "directory not empty"
+            when 7
+                return "cross-device"
+            when 8
+                return "invalid name"
+            when 9
+                return "no space"
+            when 11
+                return "in use"
+            when others
+                return "io error"
+        end case
+    end reason_of
+
+    function failure(path: OsName, code: Count) return FileError require none ensure none is
+        return FileError(path = display_replacing(path), reason = reason_of(code))
+    end failure
+
+    # Why a read failed: the missing or unreadable path.
+    function rename_with_backup(old_path: OsName, new_path: OsName)
+        return Result(Boolean, FileError)
+        require none ensure none
+    is
+        for attempt in 1..16
+            leaf: OsName = join_path(List(f".brava-rename-{attempt}"))
+            backup: OsName = FileNative.backup_path(new_path, leaf)
+            code: Count = FileNative.rename_staged(old_path, new_path, backup)
+            if code == 0
+                return Ok(value = TRUE)
+            end if
+            if code == 14
+                return Err(error = FileError(path = display_replacing(backup), reason = "rename rollback failed"))
+            end if
+            if code == 15
+                return Err(error = FileError(path = display_replacing(backup), reason = "rename cleanup failed"))
+            end if
+            if code <> 13
+                return Err(error = failure(new_path, code))
+            end if
+        end for
+        return Err(error = failure(new_path, 3))
+    end rename_with_backup
+
+    function read_failure(path: OsName) return FileError require none ensure none is
+        code: Count = FileNative.status(path)
+        if code <> 0
+            return failure(path, code)
+        end if
+        if FileNative.kind(path) == 2
+            return failure(path, 5)
+        end if
+        return failure(path, 2)
+    end read_failure
+
+    function byte_count(data: List(Byte)) return ByteCount require none ensure none is
+        return count(data)
+    end byte_count
+
+    # One UTF-16 code unit of an OsName (Windows).
+    type CodeUnit is 0..65_535
+
+    # Split decoded text on LF, dropping one CR only when it precedes LF.
+    function lines_of_text(text: String) return List(String)
+        require none ensure none is
+        mutable lines: List(String) = List()
+        mutable line: String = ""
+        held_cr: Boolean = FALSE
+        pending: Boolean = FALSE
+        for cp in text
+            if cp == CodePoint'code(10)
+                lines = append(lines, line)
+                line = ""
+                held_cr = FALSE
+                pending = FALSE
+            else
+                if held_cr
+                    line = append(line, CodePoint'code(13))
+                end if
+                held_cr = cp == CodePoint'code(13)
+                if not held_cr
+                    line = append(line, cp)
+                end if
+                pending = TRUE
+            end if
+        end for
+        if pending
+            if held_cr
+                line = append(line, CodePoint'code(13))
+            end if
+            lines = append(lines, line)
+        end if
+        return lines
+    end lines_of_text
+
+    function os_file_delete_tree(path: OsName, template: List(String)) return List(String)
+        require none ensure none is external
+
+    gateway FileNative is
+        function kind(path: OsName) return Count require none ensure none is
+            return os_file_kind(path)
+        end kind
+
+        function os_file_kind(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_kind"
+
+        function status(path: OsName) return Count require none ensure none is
+            return os_file_stat_code(path)
+        end status
+
+        function os_file_stat_code(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_stat_code"
+
+        function size(path: OsName) return ByteCount require none ensure none is
+            return os_file_size(path)
+        end size
+
+        function os_file_size(path: OsName) return ByteCount
+            require none ensure none is external "" "brava_rt_os_file_size"
+
+        function read_all(path: OsName) return @List(Byte) require none ensure none is
+            return os_read_all(path)
+        end read_all
+
+        function os_read_all(path: OsName) return @List(Byte)
+            require none ensure none is external "" "brava_rt_os_read_all"
+
+        function write_bytes(path: OsName, data: List(Byte), append: Boolean) return Count require none ensure none is
+            return os_file_write_bytes(path, data, append)
+        end write_bytes
+
+        function os_file_write_bytes(path: OsName, data: List(Byte), append: Boolean) return Count
+            require none ensure none is external "" "brava_rt_os_file_write_bytes"
+
+        function write_text(path: OsName, content: String, append: Boolean) return Count require none ensure none is
+            return os_file_write_text(path, content, append)
+        end write_text
+
+        function os_file_write_text(path: OsName, content: String, append: Boolean) return Count
+            require none ensure none is external "" "brava_rt_os_file_write_text"
+
+        function list_dir(path: OsName, template: List(OsName)) return @List(OsName) require none ensure none is
+            return os_file_list(path, template)
+        end list_dir
+
+        function os_file_list(path: OsName, template: List(OsName)) return @List(OsName)
+            require none ensure none is external "" "brava_rt_os_file_list"
+
+        function list_status(path: OsName) return Count require none ensure none is
+            return os_file_list_code(path)
+        end list_status
+
+        function os_file_list_code(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_list_code"
+
+        function make_dir(path: OsName) return Count require none ensure none is
+            return os_file_mkdir(path)
+        end make_dir
+
+        function os_file_mkdir(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_mkdir"
+
+        function remove_file(path: OsName) return Count require none ensure none is
+            return os_file_delete(path)
+        end remove_file
+
+        function os_file_delete(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_delete"
+
+        function remove_dir(path: OsName) return Count require none ensure none is
+            return os_file_rmdir(path)
+        end remove_dir
+
+        function os_file_rmdir(path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_rmdir"
+
+        function rename_path(old_path: OsName, new_path: OsName) return Count require none ensure none is
+            return os_file_rename(old_path, new_path)
+        end rename_path
+
+        function os_file_rename(old_path: OsName, new_path: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_rename"
+
+        function backup_path(path: OsName, leaf: OsName) return OsName require none ensure none is
+            return os_file_rename_backup(path, leaf)
+        end backup_path
+
+        function os_file_rename_backup(path: OsName, leaf: OsName) return OsName
+            require none ensure none is external "" "brava_rt_os_file_rename_backup"
+
+        function rename_staged(old_path: OsName, new_path: OsName, backup: OsName) return Count require none ensure none is
+            return os_file_staged_rename(old_path, new_path, backup)
+        end rename_staged
+
+        function os_file_staged_rename(old_path: OsName, new_path: OsName, backup: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_staged_rename"
+
+        function copy_path(source: OsName, destination: OsName) return Count require none ensure none is
+            return os_file_copy(source, destination)
+        end copy_path
+
+        function os_file_copy(source: OsName, destination: OsName) return Count
+            require none ensure none is external "" "brava_rt_os_file_copy"
+    end FileNative
+
+end File

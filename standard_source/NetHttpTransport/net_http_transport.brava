@@ -1,0 +1,228 @@
+# HTTP/1.1 exchange over the common TCP and TLS stream.
+package NetHttpTransport is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetHttpBody
+    use NetHttpLimits
+    use NetHttpRequest
+    use NetHttpResponse
+    use NetProtocolStream
+    use NetSystem
+
+public
+    group WireHttpResponse is
+        head: HttpResponseHead
+        body: List(Byte)
+    end WireHttpResponse
+
+    type HttpExchangeFailure is (HttpIoFailure, HttpTimeout, HttpProtocolViolation, HttpResponseLimit, HttpTlsFailure, HttpCertificateRejected)
+
+    function exchange_http(lease: SocketLease, request: HttpRequest, deadline: Instant)
+        return Result(WireHttpResponse, HttpExchangeFailure) require none ensure none is
+        if request.target.scheme == HttpSecure
+            trust: TrustSettings = configured_trust(deadline)
+            if Clock.remaining(deadline) == Time.ZERO_DURATION
+                return Result.Err(error = HttpTimeout)
+            end if
+            return exchange_https(lease, request, trust, deadline)
+        end if
+        return exchange_stream(lease, PlainStream, request, deadline)
+    end exchange_http
+
+    function exchange_https(lease: SocketLease, request: HttpRequest, trust: TrustSettings, deadline: Instant)
+        return Result(WireHttpResponse, HttpExchangeFailure) require none ensure none is
+        prepare_secret_scope()
+        with protected: SecretMemoryScope = new_secret_scope()
+            enter_secret_scope()
+            return exchange_protected(lease, request, trust, deadline)
+        end with
+    end exchange_https
+
+private
+    class SecretMemoryScope is Releasable
+    public
+        function new_secret_scope() return SecretMemoryScope require none ensure none is
+            return SecretMemoryScope(TRUE)
+        end new_secret_scope
+
+        function release(scope: SecretMemoryScope) require none ensure none is
+            if scope.active
+                leave_secret_scope()
+            end if
+        end release
+    private
+        constructor SecretMemoryScope(active_scope: Boolean) require none is
+            active = active_scope
+        end SecretMemoryScope
+        active: Boolean
+    end SecretMemoryScope
+
+    function prepare_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_prepare"
+
+    function enter_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_enter"
+
+    function leave_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_leave"
+
+    function exchange_protected(lease: SocketLease, request: HttpRequest, trust: TrustSettings, deadline: Instant)
+        return Result(WireHttpResponse, HttpExchangeFailure) require none ensure none is
+        secured: Result(ProtocolStream, StreamProblem) = upgrade_stream(lease, request.target.host,
+                                                                        HTTP_ALPN, trust, deadline)
+        case secured is
+            when Err
+                return Result.Err(error = stream_error(secured.error))
+            when Ok
+                return exchange_stream(lease, secured.value, request, deadline)
+        end case
+    end exchange_protected
+
+    HTTP_ALPN: String = "http/1.1"
+    FINAL_STATUS_FIRST: WireHttpStatus = 200
+    type InformationalHeadCount is 0..MAX_HTTP_INFORMATIONAL_HEADS
+    RESET_CONTENT: WireHttpStatus = 205
+
+    function exchange_stream(lease: SocketLease, stream: ProtocolStream, request: HttpRequest, deadline: Instant)
+        return Result(WireHttpResponse, HttpExchangeFailure) require none ensure none is
+        prefix: Result(ProtocolStream, StreamProblem) = send_bytes(lease, stream, request.head, deadline)
+        case prefix is
+            when Err
+                return Result.Err(error = stream_error(prefix.error))
+            when Ok
+                request_body: Result(ProtocolStream, StreamProblem) = send_bytes(lease, prefix.value, request.body, deadline)
+                case request_body is
+                    when Err
+                        return Result.Err(error = stream_error(request_body.error))
+                    when Ok
+                        return read_response(lease, request_body.value, deadline)
+                end case
+        end case
+    end exchange_stream
+
+    function read_response(lease: SocketLease, stream: ProtocolStream, deadline: Instant)
+        return Result(WireHttpResponse, HttpExchangeFailure) require none ensure none is
+        head: Result(ReceivedHead, HttpExchangeFailure) = receive_final_head(lease, stream, deadline)
+        case head is
+            when Err
+                return Result.Err(error = head.error)
+            when Ok
+                top: ReceivedHead = head.value
+                body: Result(ReceivedBody, HttpExchangeFailure) = receive_body(lease, top, deadline)
+                case body is
+                    when Err
+                        return Result.Err(error = body.error)
+                    when Ok
+                        if top.header.status == RESET_CONTENT and count(body.value.bytes) <> 0
+                            return Result.Err(error = HttpProtocolViolation)
+                        end if
+                        finish_stream(lease, body.value.stream, deadline)
+                        return Result.Ok(value = WireHttpResponse(head = top.header, body = body.value.bytes))
+                end case
+        end case
+    end read_response
+
+    group ReceivedHead is
+        header: HttpResponseHead
+        buffered: List(Byte)
+        stream: ProtocolStream
+    end ReceivedHead
+
+    group ReceivedBody is
+        bytes: List(Byte)
+        stream: ProtocolStream
+    end ReceivedBody
+
+    function stream_error(problem: StreamProblem) return HttpExchangeFailure require none ensure none is
+        case problem is
+            when StreamTimedOut
+                return HttpTimeout
+            when StreamIoFailed
+                return HttpIoFailure
+            when StreamTlsFailed
+                return HttpTlsFailure
+            when StreamCertificateRejected
+                return HttpCertificateRejected
+        end case
+    end stream_error
+
+    function receive_final_head(lease: SocketLease, initial: ProtocolStream, deadline: Instant)
+        return Result(ReceivedHead, HttpExchangeFailure) require none ensure none is
+        stream: ProtocolStream = initial
+        head: HeadReader = new_head()
+        buffered: List(Byte) = List()
+        informational: InformationalHeadCount = 0
+        while TRUE
+            if Clock.remaining(deadline) == Time.ZERO_DURATION
+                return Result.Err(error = HttpTimeout)
+            end if
+            parsed: HeadStep = read_head(head, buffered)
+            case parsed is
+                when HeadMalformed
+                    return Result.Err(error = HttpProtocolViolation)
+                when HeadLimitExceeded
+                    return Result.Err(error = HttpResponseLimit)
+                when HeadReady
+                    if parsed.head.status >= FINAL_STATUS_FIRST
+                        return Result.Ok(value = ReceivedHead(header = parsed.head, buffered = parsed.remainder, stream = stream))
+                    end if
+                    if informational == InformationalHeadCount'last
+                        return Result.Err(error = HttpResponseLimit)
+                    end if
+                    informational = InformationalHeadCount(informational + 1)
+                    head = new_head()
+                    buffered = parsed.remainder
+                when HeadPending
+                    head = parsed.state
+                    received: Result(StreamRead, StreamProblem) = receive_bytes(lease, stream, MAX_SOCKET_TRANSFER_BYTES, deadline)
+                    case received is
+                        when Err
+                            return Result.Err(error = stream_error(received.error))
+                        when Ok
+                            if received.value.finished or count(received.value.bytes) == 0
+                                return Result.Err(error = HttpProtocolViolation)
+                            end if
+                            buffered = received.value.bytes
+                            stream = received.value.stream
+                    end case
+            end case
+        end while
+    end receive_final_head
+
+    function receive_body(lease: SocketLease, top: ReceivedHead, deadline: Instant)
+        return Result(ReceivedBody, HttpExchangeFailure) require none ensure none is
+        stream: ProtocolStream = top.stream
+        body: BodyReader = new_body(top.header.framing)
+        buffered: List(Byte) = top.buffered
+        eof: Boolean = FALSE
+        mutable content: List(Byte) = List()
+        while TRUE
+            frame: BodyStep = read_body(body, buffered, eof)
+            case frame is
+                when BodyMalformed
+                    return Result.Err(error = HttpProtocolViolation)
+                when BodyLimitExceeded
+                    return Result.Err(error = HttpResponseLimit)
+                when BodyReady
+                    content = content & frame.bytes
+                    exit
+                when BodyPending
+                    body = frame.state
+                    content = content & frame.bytes
+                    packet: Result(StreamRead, StreamProblem) = receive_bytes(lease, stream, MAX_SOCKET_TRANSFER_BYTES, deadline)
+                    case packet is
+                        when Err
+                            return Result.Err(error = stream_error(packet.error))
+                        when Ok
+                            buffered = packet.value.bytes
+                            eof = packet.value.finished
+                            stream = packet.value.stream
+                    end case
+            end case
+        end while
+        result: List(Byte) = content
+        return Result.Ok(value = ReceivedBody(bytes = result, stream = stream))
+    end receive_body
+end NetHttpTransport

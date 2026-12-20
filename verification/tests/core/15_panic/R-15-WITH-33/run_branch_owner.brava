@@ -1,0 +1,142 @@
+#@test_id:           T-15-WITH-33-run-branch-owner
+#@spec:              R-15-WITH-3, R-15-WITH-13, R-15-WITH-26, R-15-WITH-33
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     0
+#@prove:             off
+#@expect-stdout:     acquisition failed
+#@expect-stdout:     construct error
+#@expect-stdout:     lease release
+#@expect-stdout:     listen failed
+#@expect-stdout:     construct error
+#@expect-stdout:     lease release
+#@expect-stdout:     outside lease handler
+#@expect-stdout:     delivered listener
+#@expect-stdout:     listener release
+#@expect-stdout:     lease release
+#@expect-stdout:     construct error
+#@expect-stdout:     lease release
+#@expect-stdout:     allocation failure
+#@expect-stdout:     lease release
+#@expect-stdout:     allocation failure
+
+# Finding #1962. The early Err must be built before releasing the lease.
+# A release panic goes to the caller, while a move into Listener passes
+# ownership exactly once. The last two calls fail while building each
+# result's payload. The over-limit collection exercises the runtime
+# AllocationFailure guard before an actual oversized allocation.
+
+use Collections
+use Io
+use Panic
+
+type Length is 0..MAX_LENGTH
+
+function make_payload(fail: Boolean) return String require none ensure none is
+    if fail
+        # The collection limit raises AllocationFailure before allocating.
+        values: List(Length) = Length'first..Length'last
+        return f"{count(values)}"
+    end if
+    return ""
+end make_payload
+
+class Lease is Releasable
+public
+    function acquire(opened: Boolean, release_fails: Boolean) return Result(Lease, String)
+        require none ensure none is
+        if not opened
+            return Err(error = "acquisition failed")
+        end if
+        with item: Lease = Lease(release_fails)
+            return Ok(item)
+        end with
+    end acquire
+
+    function release(item: Lease) require none ensure none is
+        Io.print_line("lease release")
+        if item.fails
+            panic "lease release failed"
+        end if
+    end release
+
+private
+    constructor Lease(fail_value: Boolean) require none is
+        fails = fail_value
+    end Lease
+
+    fails: Boolean
+end Lease
+
+class Listener is Releasable
+public
+    function make(opened: Boolean, ready: Boolean, release_fails: Boolean, allocation_fails: Boolean) return Result(Listener, String)
+        require none ensure none is
+        with lease: Lease = acquire(opened, release_fails)
+            if not ready
+                return Err(error = describe_error(allocation_fails))
+            end if
+            with listener: Listener = Listener(lease, allocation_fails)
+                return Ok(listener)
+            end with
+        when Err(failure)
+            return Err(error = failure)
+        when panic(problem)
+            case problem is
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when others
+                    Io.print_line("inside lease handler")
+                    return Err(error = "handled inside")
+            end case
+        end with
+    end make
+
+    function release(item: Listener) require none ensure none is
+        Io.print_line("listener release")
+        release(item.inner)
+    end release
+
+private
+    constructor Listener(resource: Lease, allocation_fails: Boolean) require none is
+        inner = resource
+        note = make_payload(allocation_fails)
+    end Listener
+
+    inner: Lease
+    note: String
+end Listener
+
+function describe_error(allocation_fails: Boolean) return String require none ensure none is
+    Io.print_line("construct error")
+    return "listen failed" & make_payload(allocation_fails)
+end describe_error
+
+function attempt(opened: Boolean, ready: Boolean, bad_release: Boolean, allocation_fails: Boolean) require none ensure none is
+    try
+        with listener: Listener = make(opened, ready, bad_release, allocation_fails)
+            Io.print_line("delivered listener")
+        when Err(failure)
+            Io.print_line(failure)
+        end with
+    when panic(problem)
+        case problem is
+            when AllocationFailure
+                Io.print_line("allocation failure")
+            when others
+                Io.print_line("outside lease handler")
+        end case
+    end try
+end attempt
+
+function main() require none ensure none is
+    attempt(FALSE, FALSE, FALSE, FALSE)
+    attempt(TRUE, FALSE, FALSE, FALSE)
+    attempt(TRUE, FALSE, TRUE, FALSE)
+    attempt(TRUE, TRUE, FALSE, FALSE)
+    attempt(TRUE, FALSE, FALSE, TRUE)
+    attempt(TRUE, TRUE, FALSE, TRUE)
+end main

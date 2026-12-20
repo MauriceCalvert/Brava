@@ -1,0 +1,149 @@
+# ebnfparser.brava — use parsers generated from W3C EBNF grammars.
+#
+#   ebnfparser                     checks languages/example.json and
+#                                  languages/example.xml, then breaks them
+#   ebnfparser <json|xml> <file>   checks one file
+#
+# JsonParser and XmlParser were written once by examples/ebnfparse from
+# languages/json.ebnf and languages/xml.ebnf:
+#
+#   ebnfparse languages/json.ebnf JsonParser/json_parser.brava JsonParser
+#   ebnfparse languages/xml.ebnf XmlParser/xml_parser.brava XmlParser
+#
+# and are used here like any package. For each language the program
+# parses the example, then makes deliberate edits to it, one at a time,
+# and shows where the parser refuses each edited text. ebnfparser.md
+# walks through the output.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - A grammar translated once and compiled in: the generated package
+#     is ordinary Brava source, used through its GRAMMAR constant.
+#   - One error at the end of the longest viable prefix
+#     (R-17-PARSEERR-4): the position is the first character no
+#     continuation of the text can accept.
+#   - Exclusion (R-17-PARSE-28) at work: XML's comment, character data
+#     and processing-instruction rules refuse "--", "]]>" and "xml".
+#   - The limit of a grammar: a well-formedness constraint such as
+#     matching start and end tags is checked after the parse, so an edit
+#     that breaks only a constraint still parses.
+
+use Args
+use File
+use Io
+use Parse
+use JsonParser
+use XmlParser
+
+# A place in a text, with room past its end.
+type Place is 0..8_589_934_592
+
+# One deliberate edit: replace the first occurrence of old by new.
+group Edit is
+    what: String
+    old: String
+    new: String
+end Edit
+
+function main() require none ensure none is
+    if arg_count() == 2
+        language: String = display_replacing(arg(1))
+        file: OsName = arg(2)
+        text_read: Result(String, FileError) = read_text(file)
+        case text_read is
+            when Err
+                Io.print_error_line("ebnfparser: cannot read " & display_replacing(file) & ": " &
+                    text_read.error.reason)
+            when Ok
+                Io.print_line(verdict(language, text_read.value))
+        end case
+        return
+    end if
+    if arg_count() <> 0
+        Io.print_error_line("usage: ebnfparser [<json|xml> <file>]")
+        return
+    end if
+    Io.print_line("ebnfparser: parsers generated from W3C EBNF")
+    demonstrate("json", "example.json", List(
+        Edit(what = "a missing comma", old = """safe"", ", new = """safe"" "),
+        Edit(what = "a trailing comma", old = """proved""]", new = """proved"",]"),
+        Edit(what = "an unquoted key", old = """depth""", new = "depth"),
+        Edit(what = "a capitalised literal", old = "true", new = "True"),
+        Edit(what = "a leading zero", old = "1000", new = "01000"),
+        Edit(what = "an exponent without digits", old = "e-3", new = "e-"),
+        Edit(what = "an unclosed object", old = "-1.5e-3}", new = "-1.5e-3")))
+    demonstrate("xml", "example.xml", List(
+        Edit(what = "-- inside a comment", old = "a small catalogue", new = "a small -- catalogue"),
+        Edit(what = "an unquoted attribute", old = "id=""b1""", new = "id=b1"),
+        Edit(what = "< in an attribute value", old = "lang=""en""", new = "lang=""<en"""),
+        Edit(what = "a bare &", old = "&amp;", new = "& "),
+        Edit(what = "]]> in character data", old = "proving<", new = "proving]]><"),
+        Edit(what = "a processing instruction named xml", old = "<?render", new = "<?xml"),
+        Edit(what = "an end tag that names another element", old = "</book>", new = "</bok>")))
+end main
+
+# Parse the example of a language, then each edited copy of it.
+function demonstrate(language: String, file_name: String, edits: List(Edit)) require none ensure none is
+    Io.print_line("")
+    Io.print_line("== " & language & ": languages/" & file_name)
+    text_read: Result(String, FileError) = read_text(join_path(List("languages", file_name)))
+    case text_read is
+        when Err
+            Io.print_line("cannot read: " & text_read.error.reason)
+        when Ok
+            Io.print_line("example: " & verdict(language, text_read.value))
+            for edit in edits
+                edited: String = replace_once(text_read.value, edit.old, edit.new)
+                if edited == text_read.value
+                    Io.print_line("  " & edit.what & ": the edit does not apply")
+                else
+                    Io.print_line("  " & edit.what & ": " & verdict(language, edited))
+                end if
+            end for
+    end case
+end demonstrate
+
+# "parses", or the error, for text in language.
+function verdict(language: String, text: String) return String require none ensure none is
+    if language == "json"
+        return outcome(Parse.parse(text, JsonParser.GRAMMAR))
+    elsif language == "xml"
+        return outcome(Parse.parse(text, XmlParser.GRAMMAR))
+    else
+        return "unknown language " & language & " (json or xml)"
+    end if
+end verdict
+
+function outcome(got: Result(Match, ParseError)) return String require none ensure none is
+    case got is
+        when Ok
+            return "parses"
+        when Err
+            return "refused at " & format_error(got.error)
+    end case
+end outcome
+
+# s with the first occurrence of old replaced by new (s when old does
+# not occur).
+function replace_once(s: String, old: String, new: String) return String require none ensure none is
+    width: Place = count(old)
+    if width == 0
+        return s
+    end if
+    for k in s'range
+        at: Place = k
+        if part(s, at, at + width) == old
+            return part(s, 1, at) & new & part(s, at + width, count(s) + 1)
+        end if
+    end for
+    return s
+end replace_once
+
+# s from place first up to, not including, upto ("" when that is not
+# inside s).
+function part(s: String, first: Place, upto: Place) return String require none ensure none is
+    if first >= 1 and upto >= first + 1 and upto - 1 <= count(s)
+        return slice(s, first..upto - 1)
+    end if
+    return ""
+end part

@@ -1,0 +1,2583 @@
+# inflate.brava
+#
+# §17.42 Inflate: DEFLATE (RFC 1951) decoding and encoding, its zlib
+# (RFC 1950) and gzip (RFC 1952) wrappers, and their checksums CRC-32
+# and Adler-32 (R-17-INFLATE-1..11, docs/graphics/01_inflate.md).
+#
+# Every function is pure and total: malformed, hostile or over-limit
+# input is an `Err`, never a panic, and no call produces more output
+# than the caller's limit.
+#
+# Realisation.
+#
+# One decoder, `run`, serves the whole-buffer functions and the
+# incremental `Inflater`. It decodes from a buffer of input bytes as
+# far as the buffer goes and stops in one of three ways: the stream
+# ended, an error was found, or the input ran out. When the input runs
+# out it reports the bit where the unit it was decoding began (a
+# Huffman symbol with its extra bits, a block header, a header or
+# trailer field) and keeps every byte from that bit on; the next piece
+# is appended to them and the unit is decoded again from its start.
+# Every decision depends only on bits already read, so the decoder
+# makes the same decisions at the same bits whatever the partition of
+# the input (R-17-INFLATE-8). The whole-buffer functions are the
+# incremental decoder fed one piece.
+#
+# Huffman codes are decoded through a table indexed by the next
+# FAST bits of input (10 for literal/length codes, 8 for distance
+# codes, 7 for the code-length code); a code longer than the table is
+# decoded canonically bit by bit from the count of codes per length
+# (the slow path, taken only by rare long codes). The symbol loop
+# keeps its bit buffer in locals and refills it to at least 49 bits
+# per symbol, enough for the longest symbol (a 15-bit length code, 5
+# extra bits, a 15-bit distance code and 13 extra bits), so it reads
+# no input byte twice and calls nothing on the common path.
+#
+# The encoder is LZ77 over a 32 768-byte window with hash chains
+# (Fast: 4 candidates, greedy; Thorough: 128 candidates, lazy by one
+# byte), then per block of at most 65 536 input bytes the shorter of a
+# fixed and a dynamic Huffman block. Dynamic codes are Huffman codes
+# limited to 15 bits (7 for the code-length code) by the Kraft
+# adjustment of miniz; ties order by symbol, so the output is a
+# function of the input and the effort alone (R-17-INFLATE-9).
+
+package Inflate is
+    use Collections
+    use Bits
+    use Math
+public
+
+    # ---- Limits ------------------------------------------------------
+
+    # The largest output any call may produce: the longest List. A
+    # caller passes a smaller limit for the case at hand (a PNG passes
+    # the exact size its header implies).
+    MAX_OUTPUT = MAX_LENGTH
+
+    type OutputLimit is 0..MAX_OUTPUT
+    type ByteCount   is 0..MAX_LENGTH
+
+    # ---- Errors ------------------------------------------------------
+
+    type InflateErrorKind is
+        (Truncated,              # input ended inside a block or trailer
+         ReservedBlockType,      # BTYPE = 3
+         StoredLengthMismatch,   # LEN is not the complement of NLEN
+         BadCodeLengths,         # over-subscribed or incomplete code (R-17-INFLATE-4)
+         BadSymbol,              # literal/length 286, 287, distance 30, 31, or an unused code
+         DistanceTooFar,         # distance reaches before the output start
+         LimitExceeded,          # output would pass the caller's limit
+         BadHeader,              # zlib or gzip header invalid
+         PresetDictionary,       # zlib FDICT set (not supported)
+         ChecksumMismatch,       # Adler-32, CRC-32 or ISIZE mismatch
+         TrailingData)           # bytes after the end of a wrapped stream
+
+    group InflateError is Equatable, Formattable
+        kind:     InflateErrorKind
+        position: ByteCount        # input byte where the error was found
+    end InflateError
+
+    # ---- Decoding -----------------------------------------------------
+
+    group Inflated is Equatable
+        data:     List(Byte)
+        consumed: ByteCount        # input bytes used, through the final block
+    end Inflated
+
+    # Raw DEFLATE. Bytes after the final block are not read and are
+    # reported through `consumed`.
+    function inflate(input: List(Byte), limit: OutputLimit)
+        return Result(Inflated, InflateError)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        ran: Run = run(fresh_machine(StreamFormat.Raw), input, 0, 0, limit, EMPTY, mutable out)
+        case ran.status is
+            when Failed
+                return Result.Err(error = ran.error)
+            when Suspended
+                return Result.Err(error = failure(InflateErrorKind.Truncated, count(input)))
+            when Ended
+                data: List(Byte) = out
+                return Result.Ok(value = Inflated(data = data, consumed = bytes_through(ran.stop)))
+        end case
+    end inflate
+
+    # zlib and gzip: the whole input must be exactly one stream.
+    function zlib_decode(input: List(Byte), limit: OutputLimit)
+        return Result(List(Byte), InflateError)
+        require none
+        ensure  none
+    is
+        return wrapped_decode(StreamFormat.Zlib, input, limit)
+    end zlib_decode
+
+    function gzip_decode(input: List(Byte), limit: OutputLimit)
+        return Result(List(Byte), InflateError)
+        require none
+        ensure  none
+    is
+        return wrapped_decode(StreamFormat.Gzip, input, limit)
+    end gzip_decode
+
+    # ---- Incremental decoding ----------------------------------------
+
+    type StreamFormat is (Raw, Zlib, Gzip)
+
+    type FeedStatus is (NeedMore, Finished)
+
+    group Fed is
+        output:   List(Byte)       # bytes produced by this piece
+        status:   FeedStatus
+        consumed: ByteCount        # bytes of this piece used; less than its
+                                   # length only when status is Finished
+    end Fed
+
+    # A decoder fed in pieces, for data that arrives in chunks (a
+    # channel of byte chunks, a PNG's IDAT chunks).
+    class Inflater is
+    public
+        constructor Inflater(format: StreamFormat, limit: OutputLimit)
+            require none
+        is
+            state = Feeding(machine = fresh_machine(format), limit = limit, pending = List(),
+                            skip = 0, base = 0, window = List(), ended = FALSE, end_offset = 0,
+                            failed = FALSE,
+                            error = InflateError(kind = InflateErrorKind.Truncated, position = 0))
+        end Inflater
+
+        function feed(mutable decoder: Inflater, piece: List(Byte))
+            return Result(Fed, InflateError)
+            require none
+            ensure  none
+        is
+            now: Feeding = decoder.state
+            if now.failed
+                return Result.Err(error = now.error)
+            end if
+            if now.ended
+                if count(piece) == 0 or now.machine.format == StreamFormat.Raw
+                    return Result.Ok(value = Fed(output = List(), status = FeedStatus.Finished, consumed = 0))
+                end if
+                trailing: InflateError = failure(InflateErrorKind.TrailingData, now.end_offset)
+                decoder = Inflater(Feeding(from now, failed = TRUE, error = trailing))
+                return Result.Err(error = trailing)
+            end if
+            input: List(Byte) = now.pending & piece
+            piece_start: ByteCount = now.base + count(now.pending)
+            mutable out: List(Byte) = List()
+            ran: Run = run(now.machine, input, now.skip, now.base, now.limit, now.window, mutable out)
+            produced: List(Byte) = out
+            case ran.status is
+                when Failed
+                    decoder = Inflater(Feeding(from now, failed = TRUE, error = ran.error))
+                    return Result.Err(error = ran.error)
+                when Suspended
+                    whole: ByteCount = ByteCount(Math.quotient(ran.stop, 8))
+                    kept: List(Byte) = tail_from(input, whole + 1)
+                    decoder = Inflater(Feeding(from now, machine = ran.machine, pending = kept,
+                                               skip = ran.stop - whole * 8, base = now.base + whole,
+                                               window = next_window(now.window, produced)))
+                    return Result.Ok(value = Fed(output = produced, status = FeedStatus.NeedMore,
+                                                 consumed = count(piece)))
+                when Ended
+                    used: ByteCount = bytes_through(ran.stop)
+                    stream_end: ByteCount = now.base + used
+                    if now.machine.format <> StreamFormat.Raw and used < count(input)
+                        trailing: InflateError = failure(InflateErrorKind.TrailingData, stream_end)
+                        decoder = Inflater(Feeding(from now, failed = TRUE, error = trailing))
+                        return Result.Err(error = trailing)
+                    end if
+                    decoder = Inflater(Feeding(from now, machine = ran.machine, pending = List(),
+                                               skip = 0, base = stream_end, window = List(),
+                                               ended = TRUE, end_offset = stream_end))
+                    taken: ByteCount = 0
+                    if stream_end > piece_start
+                        taken = stream_end - piece_start
+                    end if
+                    return Result.Ok(value = Fed(output = produced, status = FeedStatus.Finished,
+                                                 consumed = taken))
+            end case
+        end feed
+
+        # Ends the input: Err(Truncated) unless the stream has finished.
+        # The decoder is lent so that the Err it returns is the Err of
+        # every later call (R-17-INFLATE-8).
+        function finish(mutable decoder: Inflater) return Result(Fed, InflateError)
+            require none
+            ensure  none
+        is
+            now: Feeding = decoder.state
+            if now.failed
+                return Result.Err(error = now.error)
+            end if
+            if now.ended
+                return Result.Ok(value = Fed(output = List(), status = FeedStatus.Finished, consumed = 0))
+            end if
+            cut: InflateError = failure(InflateErrorKind.Truncated, now.base + count(now.pending))
+            decoder = Inflater(Feeding(from now, failed = TRUE, error = cut))
+            return Result.Err(error = cut)
+        end finish
+
+    private
+        constructor Inflater(saved: Feeding)
+            require none
+        is
+            state = saved
+        end Inflater
+
+        state: Feeding
+    end Inflater
+
+    # ---- Encoding -----------------------------------------------------
+
+    type Effort is (Stored, Fast, Thorough)
+
+    function deflate(input: List(Byte), effort: Effort) return List(Byte)
+        require count(input) <= MAX_OUTPUT
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        deflate_into(input, effort, mutable out)
+        result: List(Byte) = out
+        return result
+    end deflate
+
+    function zlib_encode(input: List(Byte), effort: Effort) return List(Byte)
+        require count(input) <= MAX_OUTPUT
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        out = append(out, Byte(0x78))
+        case effort is
+            when Stored
+                out = append(out, Byte(0x01))
+            when Fast
+                out = append(out, Byte(0x5E))
+            when Thorough
+                out = append(out, Byte(0x9C))
+        end case
+        deflate_into(input, effort, mutable out)
+        sum: Checksum32 = adler_32(input)
+        out = append(out, byte_of(sum, 24))
+        out = append(out, byte_of(sum, 16))
+        out = append(out, byte_of(sum, 8))
+        out = append(out, byte_of(sum, 0))
+        result: List(Byte) = out
+        return result
+    end zlib_encode
+
+    function gzip_encode(input: List(Byte), effort: Effort) return List(Byte)
+        require count(input) <= MAX_OUTPUT
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        out = append(out, Byte(0x1F))
+        out = append(out, Byte(0x8B))
+        out = append(out, Byte(8))
+        out = append(out, Byte(0))           # FLG: no optional fields
+        out = append(out, Byte(0))           # MTIME 0: no time recorded
+        out = append(out, Byte(0))
+        out = append(out, Byte(0))
+        out = append(out, Byte(0))
+        case effort is
+            when Stored
+                out = append(out, Byte(0))
+            when Fast
+                out = append(out, Byte(4))   # XFL: fastest
+            when Thorough
+                out = append(out, Byte(2))   # XFL: maximum compression
+        end case
+        out = append(out, Byte(255))         # OS: unknown
+        deflate_into(input, effort, mutable out)
+        sum: Checksum32 = crc_32(input)
+        size: Checksum32 = Math.remainder(count(input), 4_294_967_296)
+        out = append(out, byte_of(sum, 0))
+        out = append(out, byte_of(sum, 8))
+        out = append(out, byte_of(sum, 16))
+        out = append(out, byte_of(sum, 24))
+        out = append(out, byte_of(size, 0))
+        out = append(out, byte_of(size, 8))
+        out = append(out, byte_of(size, 16))
+        out = append(out, byte_of(size, 24))
+        result: List(Byte) = out
+        return result
+    end gzip_encode
+
+    # ---- Checksums ----------------------------------------------------
+
+    type Checksum32 is 0..2 ** 32 - 1
+
+    function crc_32(data: List(Byte)) return Checksum32
+        require none
+        ensure  none
+    is
+        return crc_update(0, data, 1, count(data))
+    end crc_32
+
+    function crc_32(previous: Checksum32, data: List(Byte)) return Checksum32
+        require none
+        ensure  none
+    is
+        return crc_update(previous, data, 1, count(data))
+    end crc_32
+
+    function adler_32(data: List(Byte)) return Checksum32
+        require none
+        ensure  none
+    is
+        return adler_update(1, data, 1, count(data))
+    end adler_32
+
+    function adler_32(previous: Checksum32, data: List(Byte)) return Checksum32
+        require none
+        ensure  none
+    is
+        return adler_update(previous, data, 1, count(data))
+    end adler_32
+
+private
+
+    # ===================================================================
+    # Types
+    # ===================================================================
+
+    # The one working integer of the decoder and encoder (64 bits, so
+    # every loop keeps machine words): a place in a List of at most
+    # MAX_LENGTH elements and a bit place in it, the bit buffer (at
+    # most 56 bits: 48 or fewer plus one byte), a table entry, a symbol,
+    # a code, a count. A table entry is (symbol + 1) * 16 + code
+    # length; 0 sends the decoder to the slow path; an entry below 16
+    # with a non-zero length marks an unused code of that length.
+    type Amount is -(2 ** 62)..2 ** 62
+
+    type Phase is
+        (ZlibHeader, GzipFixed, GzipExtraLength, GzipExtra, GzipName, GzipComment,
+         GzipHeaderCheck, BlockHeader, StoredData, CodedData, ZlibTrailer, GzipCrc,
+         GzipSize, Done)
+
+    type CodeShape is (Complete, Single, Empty, Incomplete, OverSubscribed)
+
+    # A Huffman code ready for decoding.
+    group Code is
+        fast:    List(Amount)        # 2 ** width entries
+        counts:  List(Amount)        # counts[n]: codes of length n, n in 1..15
+        symbols: List(Amount)        # symbols by length, then value
+        width:   Amount
+        shape:   CodeShape
+    end Code
+
+    # The decoder between two runs.
+    group Machine is
+        format:       StreamFormat
+        phase:        Phase
+        last_block:   Boolean
+        remaining:    Amount    # stored bytes, gzip extra bytes or header bytes left
+        flags:        Byte          # gzip FLG, or zlib CMF while the header is read
+        header_check: Checksum32    # CRC-32 of the gzip header so far
+        literal:      Code
+        distance:     Code
+        produced:     ByteCount     # output bytes so far, every run
+        check:        Checksum32    # Adler-32 or CRC-32 of the output so far
+    end Machine
+
+    type RunStatus is (Suspended, Ended, Failed)
+
+    group Run is
+        machine: Machine
+        status:  RunStatus
+        error:   InflateError
+        stop:    Amount           # bits of the input used, from its first bit
+    end Run
+
+    group Feeding is
+        machine:    Machine
+        limit:      OutputLimit
+        pending:    List(Byte)      # input kept from the last checkpoint on
+        skip:       Amount        # bits of pending's first byte already used
+        base:       ByteCount       # stream offset of pending's first byte
+        window:     List(Byte)      # the last output bytes, at least 32 768 of them
+        ended:      Boolean
+        end_offset: ByteCount       # stream length once ended
+        failed:     Boolean
+        error:      InflateError
+    end Feeding
+
+    # The bit reader of the slow phases. `short` is set, and stays set,
+    # when a read needed more bits than the input holds; the bits read
+    # then are zeros and nothing is decided from them.
+    group Reader is
+        word:  Amount
+        held:  Amount
+        next:  Amount
+        short: Boolean
+    end Reader
+
+    type StepStatus is (Going, Suspend, Fail, Finish)
+
+    group Step is
+        status: StepStatus
+        error:  InflateError
+        stop:   Amount
+    end Step
+
+    WINDOW = 32_768
+    LITERAL_WIDTH: Amount = 10
+    DISTANCE_WIDTH: Amount = 8
+    LENGTHS_WIDTH: Amount = 7
+    EMPTY: List(Byte) = List()
+
+    # Length symbols 257..285 and distance symbols 0..29: base * 16 +
+    # extra bits (RFC 1951 §3.2.5).
+    LENGTH_INFO: List(Amount) = List(
+        48, 64, 80, 96, 112, 128, 144, 160, 177, 209, 241, 273, 306, 370,
+        434, 498, 563, 691, 819, 947, 1_076, 1_332, 1_588, 1_844, 2_101,
+        2_613, 3_125, 3_637, 4_128)
+    DISTANCE_INFO: List(Amount) = List(
+        16, 32, 48, 64, 81, 113, 146, 210, 275, 403, 532, 788, 1_045,
+        1_557, 2_070, 3_094, 4_119, 6_167, 8_216, 12_312, 16_409, 24_601,
+        32_794, 49_178, 65_563, 98_331, 131_100, 196_636, 262_173,
+        393_245)
+
+    # The order of the code-length code lengths (RFC 1951 §3.2.7).
+    LENGTH_ORDER: List(Amount) = List(16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)
+
+    # ===================================================================
+    # Small helpers
+    # ===================================================================
+
+    function failure(kind: InflateErrorKind, position: Integral) return InflateError
+        require none
+        ensure  none
+    is
+        at: ByteCount = 0
+        if position >= 0 and position <= MAX_LENGTH
+            at = position
+        end if
+        return InflateError(kind = kind, position = at)
+    end failure
+
+    # The bytes holding the first `bits` bits.
+    function bytes_through(bits: Amount) return ByteCount
+        require none
+        ensure  none
+    is
+        whole: Amount = Math.quotient(bits + 7, 8)
+        if whole > MAX_LENGTH
+            return MAX_LENGTH
+        end if
+        return ByteCount(whole)
+    end bytes_through
+
+    # The stream offset of the byte holding the last of `bits` bits
+    # read from an input whose first byte is at `base`.
+    function last_byte(base: ByteCount, bits: Amount) return Integral
+        require none
+        ensure  none
+    is
+        if bits == 0
+            return base
+        end if
+        return base + Math.quotient(bits - 1, 8)
+    end last_byte
+
+    function bits_read(reader: Reader) return Amount
+        require none
+        ensure  none
+    is
+        used: Amount = (reader.next - 1) * 8 - reader.held
+        if used < 0
+            return 0
+        end if
+        return used
+    end bits_read
+
+    function low_bits(width: Amount) return Amount
+        require none
+        ensure  none
+    is
+        return shift_left(Amount(1), width) - 1
+    end low_bits
+
+    # The byte of `value` from bit `shift` up.
+    function byte_of(value: Checksum32, shift: Amount) return Byte
+        require none
+        ensure  none
+    is
+        return Byte(bit_and(shift_right(value, shift), Checksum32(255)))
+    end byte_of
+
+    # Input from 1-based place `from` to the end (empty past it).
+    function tail_from(input: List(Byte), start_at: Amount) return List(Byte)
+        require none
+        ensure  none
+    is
+        if start_at < 1 or start_at > count(input)
+            return List()
+        end if
+        last: Amount = count(input)
+        return slice(input, start_at..last)
+    end tail_from
+
+    # The window after a feed: its old bytes then the new output, cut
+    # to the last WINDOW bytes once it is twice that long, so the copy
+    # is amortised over the bytes appended.
+    function next_window(window: List(Byte), output: List(Byte)) return List(Byte)
+        require none
+        ensure  none
+    is
+        if count(output) >= WINDOW
+            last: Amount = count(output)
+            return slice(output, last - WINDOW + 1..last)
+        end if
+        if count(output) == 0
+            return window
+        end if
+        joined: List(Byte) = window & output
+        if count(joined) > 2 * WINDOW
+            last_joined: Amount = count(joined)
+            return slice(joined, last_joined - WINDOW + 1..last_joined)
+        end if
+        return joined
+    end next_window
+
+    function empty_code() return Code
+        require none
+        ensure  none
+    is
+        return Code(fast = List(), counts = List(), symbols = List(), width = 1, shape = CodeShape.Empty)
+    end empty_code
+
+    function fresh_machine(format: StreamFormat) return Machine
+        require none
+        ensure  none
+    is
+        phase: Phase = Phase.BlockHeader
+        check: Checksum32 = 0
+        case format is
+            when Raw
+                phase = Phase.BlockHeader
+            when Zlib
+                phase = Phase.ZlibHeader
+                check = 1
+            when Gzip
+                phase = Phase.GzipFixed
+        end case
+        return Machine(format = format, phase = phase, last_block = FALSE, remaining = 0, flags = 0,
+                       header_check = 0, literal = empty_code(), distance = empty_code(),
+                       produced = 0, check = check)
+    end fresh_machine
+
+    function wrapped_decode(format: StreamFormat, input: List(Byte), limit: OutputLimit)
+        return Result(List(Byte), InflateError)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        ran: Run = run(fresh_machine(format), input, 0, 0, limit, EMPTY, mutable out)
+        case ran.status is
+            when Failed
+                return Result.Err(error = ran.error)
+            when Suspended
+                return Result.Err(error = failure(InflateErrorKind.Truncated, count(input)))
+            when Ended
+                used: ByteCount = bytes_through(ran.stop)
+                if used < count(input)
+                    return Result.Err(error = failure(InflateErrorKind.TrailingData, used))
+                end if
+                data: List(Byte) = out
+                return Result.Ok(value = data)
+        end case
+    end wrapped_decode
+
+    # ===================================================================
+    # The bit reader of the slow phases
+    # ===================================================================
+
+    function start_reader(input: List(Byte), skip: Amount) return Reader
+        require none
+        ensure  none
+    is
+        mutable reader: Reader = Reader(word = 0, held = 0, next = 1, short = FALSE)
+        if skip > 0 and skip < 8
+            _ = pull(mutable reader, input, skip)
+        end if
+        result: Reader = reader
+        return result
+    end start_reader
+
+    # The next `width` bits, least significant first; 0, with `short`
+    # set, when the input holds fewer.
+    function pull(mutable reader: Reader, input: List(Byte), width: Amount) return Amount
+        require none
+        ensure  none
+    is
+        mutable word: Amount = reader.word
+        mutable held: Amount = reader.held
+        mutable next: Amount = reader.next
+        total: Amount = count(input)
+        while held <= 48 and next <= total
+            word = bit_or(word, shift_left(Amount(input[next]), held))
+            held = held + 8
+            next = next + 1
+        end while
+        if held < width
+            reader = Reader(word = word, held = held, next = next, short = TRUE)
+            return 0
+        end if
+        value: Amount = bit_and(word, low_bits(width))
+        reader = Reader(word = shift_right(word, width), held = held - width, next = next,
+                        short = reader.short)
+        return value
+    end pull
+
+    # Drop the bits up to the next byte boundary.
+    function align(mutable reader: Reader, input: List(Byte))
+        require none
+        ensure  none
+    is
+        spare: Amount = Math.remainder(reader.held, 8)
+        if spare > 0
+            _ = pull(mutable reader, input, spare)
+        end if
+    end align
+
+    # The next symbol of a code whose codes all fit its table (the
+    # code-length code); 0 with `short` set when the input holds too
+    # few bits.
+    function pull_symbol(mutable reader: Reader, input: List(Byte), code: Code) return Amount
+        require none
+        ensure  none
+    is
+        mutable word: Amount = reader.word
+        mutable held: Amount = reader.held
+        mutable next: Amount = reader.next
+        total: Amount = count(input)
+        while held <= 48 and next <= total
+            word = bit_or(word, shift_left(Amount(input[next]), held))
+            held = held + 8
+            next = next + 1
+        end while
+        index: Amount = bit_and(word, low_bits(code.width)) + 1
+        entry: Amount = 0
+        if index <= count(code.fast)
+            entry = code.fast[index]
+        end if
+        width: Amount = bit_and(entry, Amount(15))
+        if entry < 16 or width > held
+            reader = Reader(word = word, held = held, next = next, short = TRUE)
+            return 0
+        end if
+        reader = Reader(word = shift_right(word, width), held = held - width, next = next,
+                        short = reader.short)
+        return shift_right(entry, 4) - 1
+    end pull_symbol
+
+    # ===================================================================
+    # Huffman code construction
+    # ===================================================================
+
+    # The code of the `number` lengths from place `first` of `lengths`
+    # (symbol s has length lengths[first + s]), with a table of
+    # 2 ** width entries.
+    function build_code(lengths: List(Amount), first: Amount, number: Amount, width: Amount)
+        return Code
+        require none
+        ensure  none
+    is
+        mutable counts: List(Amount) = List()
+        for len in 0..15
+            counts = append(counts, 0)
+        end for
+        last_symbol: Amount = number - 1
+        for symbol in 0..last_symbol
+            at: Amount = first + symbol
+            if at >= 1 and at <= count(lengths)
+                len: Amount = lengths[at]
+                if len > 0 and len + 1 <= count(counts)
+                    counts[len + 1] = counts[len + 1] + 1
+                end if
+            end if
+        end for
+        # Kraft: left is the number of unused codes of the current length.
+        mutable left: Amount = 1
+        mutable used: Amount = 0
+        mutable over: Boolean = FALSE
+        for len in 1..15
+            here: Amount = 0
+            if len + 1 <= count(counts)
+                here = counts[len + 1]
+            end if
+            left = left * 2 - here
+            used = used + here
+            if left < 0
+                over = TRUE
+            end if
+            exit when over
+        end for
+        shape: CodeShape = CodeShape.Complete
+        if over
+            shape = CodeShape.OverSubscribed
+        elsif used == 0
+            shape = CodeShape.Empty
+        elsif left > 0
+            shape = CodeShape.Incomplete
+            if used == 1 and count(counts) >= 2 and counts[2] == 1
+                shape = CodeShape.Single
+            end if
+        else
+            shape = CodeShape.Complete
+        end if
+        case shape is
+            when OverSubscribed
+                return Code(fast = List(), counts = List(), symbols = List(), width = width, shape = shape)
+            when Incomplete
+                return Code(fast = List(), counts = List(), symbols = List(), width = width, shape = shape)
+            when Empty
+                return Code(fast = List(), counts = List(), symbols = List(), width = width, shape = shape)
+            when Complete
+                _ = 0
+            when Single
+                _ = 0
+        end case
+        # Canonical first codes and the slow path's symbol order.
+        mutable next_code: List(Amount) = List()
+        mutable offsets: List(Amount) = List()
+        mutable code_value: Amount = 0
+        mutable offset: Amount = 0
+        next_code = append(next_code, 0)
+        offsets = append(offsets, 0)
+        for len in 1..15
+            previous: Amount = 0
+            here_count: Amount = 0
+            if len <= count(counts)
+                previous = counts[len]
+            end if
+            if len + 1 <= count(counts)
+                here_count = counts[len + 1]
+            end if
+            code_value = (code_value + previous) * 2
+            if len == 1
+                code_value = 0
+            end if
+            next_code = append(next_code, Amount(Math.remainder(code_value, 16_384)))
+            offsets = append(offsets, Amount(Math.remainder(offset, 16_384)))
+            offset = offset + here_count
+        end for
+        mutable symbols: List(Amount) = List()
+        for k in 1..used
+            symbols = append(symbols, 0)
+        end for
+        table_size: Amount = shift_left(Amount(1), width)
+        mutable fast: List(Amount) = List()
+        for k in 1..table_size
+            fast = append(fast, 0)
+        end for
+        for symbol in 0..last_symbol
+            at: Amount = first + symbol
+            if at >= 1 and at <= count(lengths)
+                len: Amount = lengths[at]
+                if len > 0 and len + 1 <= count(next_code) and len + 1 <= count(offsets)
+                    canonical: Amount = next_code[len + 1]
+                    next_code[len + 1] = Amount(Math.remainder(canonical + 1, 16_384))
+                    slot: Amount = offsets[len + 1] + 1
+                    offsets[len + 1] = Amount(Math.remainder(slot, 16_384))
+                    if slot >= 1 and slot <= count(symbols)
+                        symbols[slot] = Amount(symbol)
+                    end if
+                    if len <= width
+                        # The code's bits reversed: the table is indexed
+                        # by bits in the order they arrive.
+                        mutable reversed: Amount = 0
+                        mutable rest: Amount = canonical
+                        for bit in 1..len
+                            reversed = reversed * 2 + Math.remainder(rest, 2)
+                            rest = Math.quotient(rest, 2)
+                        end for
+                        entry: Amount = Amount((symbol + 1) * 16 + len)
+                        step: Amount = shift_left(Amount(1), len)
+                        mutable spot: Amount = reversed + 1
+                        while spot <= count(fast)
+                            fast[spot] = entry
+                            spot = spot + step
+                        end while
+                    end if
+                end if
+            end if
+        end for
+        if shape == CodeShape.Single
+            # The unused code is the single bit 1.
+            mutable spot_unused: Amount = 2
+            while spot_unused <= count(fast)
+                fast[spot_unused] = 1
+                spot_unused = spot_unused + 2
+            end while
+        end if
+        table: List(Amount) = fast
+        per_length: List(Amount) = slice_counts(counts)
+        ordered: List(Amount) = symbols
+        return Code(fast = table, counts = per_length, symbols = ordered, width = width, shape = shape)
+    end build_code
+
+    # counts without its length-0 slot: element n is the number of codes
+    # of length n.
+    function slice_counts(counts: List(Amount)) return List(Amount)
+        require none
+        ensure  none
+    is
+        if count(counts) < 2
+            return List()
+        end if
+        last: Amount = count(counts)
+        return slice(counts, 2..last)
+    end slice_counts
+
+    function fixed_literal() return Code
+        require none
+        ensure  none
+    is
+        mutable lengths: List(Amount) = List()
+        for symbol in 0..287
+            len: Amount = 8
+            if symbol >= 144 and symbol <= 255
+                len = 9
+            end if
+            if symbol >= 256 and symbol <= 279
+                len = 7
+            end if
+            lengths = append(lengths, len)
+        end for
+        all_lengths: List(Amount) = lengths
+        return build_code(all_lengths, 1, 288, LITERAL_WIDTH)
+    end fixed_literal
+
+    function fixed_distance() return Code
+        require none
+        ensure  none
+    is
+        mutable lengths: List(Amount) = List()
+        for symbol in 0..31
+            lengths = append(lengths, 5)
+        end for
+        all_lengths: List(Amount) = lengths
+        return build_code(all_lengths, 1, 32, DISTANCE_WIDTH)
+    end fixed_distance
+
+    # The symbol of a code longer than the table, decoded canonically
+    # from the bits of word (puff's decode): an entry as the table would
+    # hold it, 0 when more than `held` bits are needed, or an unused-code
+    # entry of length 15 when no code matches.
+    function slow_decode(code: Code, word: Amount, held: Amount) return Amount
+        require none
+        ensure  none
+    is
+        mutable bits: Amount = word
+        mutable value: Amount = 0
+        mutable first: Amount = 0
+        mutable index: Amount = 0
+        for len in 1..15
+            if len > held
+                return 0
+            end if
+            value = value + bit_and(bits, Amount(1))
+            bits = shift_right(bits, 1)
+            number: Amount = 0
+            if len <= count(code.counts)
+                number = code.counts[len]
+            end if
+            if value < first + number
+                at: Amount = index + value - first + 1
+                if at >= 1 and at <= count(code.symbols)
+                    return Amount((code.symbols[at] + 1) * 16 + len)
+                end if
+                return 15
+            end if
+            index = index + number
+            first = (first + number) * 2
+            value = value * 2
+            if first > 65_536 or index > 65_536 or value > 65_536
+                return 15
+            end if
+        end for
+        return 15
+    end slow_decode
+
+    # ===================================================================
+    # The decoder
+    # ===================================================================
+
+    # Decode from input (its first `skip` bits already used; its first
+    # byte at stream offset `base`) appending to out, whose bytes follow
+    # those of history in the output (history: the last output bytes
+    # of earlier runs, at least 32 768 of them when there are).
+    function run(start: Machine, input: List(Byte), skip: Amount, base: ByteCount,
+                 limit: OutputLimit, history: List(Byte), mutable out: List(Byte)) return Run
+        require none
+        ensure  none
+    is
+        mutable machine: Machine = start
+        mutable reader: Reader = start_reader(input, skip)
+        mutable folded: Amount = 0
+        mutable step: Step = going()
+        while step.status == StepStatus.Going
+            case machine.phase is
+                when ZlibHeader
+                    step = zlib_header(mutable machine, mutable reader, input, base)
+                when GzipFixed
+                    step = gzip_fixed(mutable machine, mutable reader, input, base)
+                when GzipExtraLength
+                    step = gzip_extra_length(mutable machine, mutable reader, input)
+                when GzipExtra
+                    step = gzip_skip(mutable machine, mutable reader, input)
+                when GzipName
+                    step = gzip_skip(mutable machine, mutable reader, input)
+                when GzipComment
+                    step = gzip_skip(mutable machine, mutable reader, input)
+                when GzipHeaderCheck
+                    step = gzip_header_check(mutable machine, mutable reader, input, base)
+                when BlockHeader
+                    step = block_header(mutable machine, mutable reader, input, base)
+                when StoredData
+                    step = stored_data(mutable machine, mutable reader, input, base, limit, mutable out)
+                when CodedData
+                    step = decode_codes(mutable machine, mutable reader, input, base, limit, history,
+                                        mutable out)
+                when ZlibTrailer
+                    machine = Machine(from machine, check = adler_update(machine.check, out, folded + 1, count(out)))
+                    folded = count(out)
+                    step = zlib_trailer(mutable machine, mutable reader, input, base)
+                when GzipCrc
+                    machine = Machine(from machine, check = crc_update(machine.check, out, folded + 1, count(out)))
+                    folded = count(out)
+                    step = gzip_crc(mutable machine, mutable reader, input, base)
+                when GzipSize
+                    step = gzip_size(mutable machine, mutable reader, input, base, count(out))
+                when Done
+                    step = Step(status = StepStatus.Finish, error = no_error(), stop = bits_read(reader))
+            end case
+        end while
+        case machine.format is
+            when Raw
+                _ = 0
+            when Zlib
+                machine = Machine(from machine, check = adler_update(machine.check, out, folded + 1, count(out)))
+            when Gzip
+                machine = Machine(from machine, check = crc_update(machine.check, out, folded + 1, count(out)))
+        end case
+        machine = Machine(from machine, produced = machine.produced + count(out))
+        final: Machine = machine
+        case step.status is
+            when Going
+                return Run(machine = final, status = RunStatus.Suspended, error = no_error(), stop = step.stop)
+            when Suspend
+                return Run(machine = final, status = RunStatus.Suspended, error = no_error(), stop = step.stop)
+            when Fail
+                return Run(machine = final, status = RunStatus.Failed, error = step.error, stop = step.stop)
+            when Finish
+                return Run(machine = final, status = RunStatus.Ended, error = no_error(), stop = step.stop)
+        end case
+    end run
+
+    function no_error() return InflateError
+        require none
+        ensure  none
+    is
+        return InflateError(kind = InflateErrorKind.Truncated, position = 0)
+    end no_error
+
+    function going() return Step
+        require none
+        ensure  none
+    is
+        return Step(status = StepStatus.Going, error = no_error(), stop = 0)
+    end going
+
+    function suspend_at(stop: Amount) return Step
+        require none
+        ensure  none
+    is
+        return Step(status = StepStatus.Suspend, error = no_error(), stop = stop)
+    end suspend_at
+
+    # An error found once the reader has read the bits that show it.
+    function fail_at(kind: InflateErrorKind, reader: Reader, base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        used: Amount = bits_read(reader)
+        return Step(status = StepStatus.Fail, error = failure(kind, last_byte(base, used)), stop = used)
+    end fail_at
+
+    # ---- zlib and gzip headers ----------------------------------------
+
+    function zlib_header(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                         base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        octet: Byte = Byte(pull(mutable reader, input, 8))
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if machine.remaining == 0
+            # CMF: CM = 8, CINFO <= 7.
+            if bit_and(octet, Byte(15)) <> 8 or shift_right(octet, 4) > 7
+                return fail_at(InflateErrorKind.BadHeader, reader, base)
+            end if
+            machine = Machine(from machine, flags = octet, remaining = 1)
+            return going()
+        end if
+        if Math.remainder(machine.flags * 256 + octet, 31) <> 0
+            return fail_at(InflateErrorKind.BadHeader, reader, base)
+        end if
+        if bit_and(octet, Byte(0x20)) <> 0
+            return fail_at(InflateErrorKind.PresetDictionary, reader, base)
+        end if
+        machine = Machine(from machine, flags = 0, remaining = 0, phase = Phase.BlockHeader)
+        return going()
+    end zlib_header
+
+    # The ten fixed bytes, one at a time; remaining counts those read.
+    function gzip_fixed(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                        base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        octet: Byte = Byte(pull(mutable reader, input, 8))
+        if reader.short
+            return suspend_at(mark)
+        end if
+        place: Amount = machine.remaining
+        if place == 0 and octet <> 31
+            return fail_at(InflateErrorKind.BadHeader, reader, base)
+        end if
+        if place == 1 and octet <> 139
+            return fail_at(InflateErrorKind.BadHeader, reader, base)
+        end if
+        if place == 2 and octet <> 8
+            return fail_at(InflateErrorKind.BadHeader, reader, base)
+        end if
+        flags: Byte = machine.flags
+        if place == 3
+            if bit_and(octet, Byte(0xE0)) <> 0
+                return fail_at(InflateErrorKind.BadHeader, reader, base)
+            end if
+            flags = octet
+        end if
+        header_check: Checksum32 = crc_byte(machine.header_check, octet)
+        if place < 9
+            machine = Machine(from machine, remaining = place + 1, flags = flags, header_check = header_check)
+            return going()
+        end if
+        machine = Machine(from machine, remaining = 0, flags = flags, header_check = header_check,
+                          phase = after_gzip_field(flags, Phase.GzipFixed))
+        return going()
+    end gzip_fixed
+
+    # The phase after a gzip header field: the next optional field the
+    # flags announce, else the first block.
+    function after_gzip_field(flags: Byte, field: Phase) return Phase
+        require none
+        ensure  none
+    is
+        # The optional fields in their order: 1 FEXTRA, 2 FNAME,
+        # 3 FCOMMENT, 4 FHCRC.
+        stage: Amount = 4
+        case field is
+            when GzipFixed
+                stage = 0
+            when GzipExtraLength | GzipExtra
+                stage = 1
+            when GzipName
+                stage = 2
+            when GzipComment
+                stage = 3
+            when ZlibHeader | GzipHeaderCheck | BlockHeader | StoredData | CodedData | ZlibTrailer |
+                 GzipCrc | GzipSize | Done
+                stage = 4
+        end case
+        if stage < 1 and bit_and(flags, Byte(4)) <> 0
+            return Phase.GzipExtraLength
+        end if
+        if stage < 2 and bit_and(flags, Byte(8)) <> 0
+            return Phase.GzipName
+        end if
+        if stage < 3 and bit_and(flags, Byte(16)) <> 0
+            return Phase.GzipComment
+        end if
+        if stage < 4 and bit_and(flags, Byte(2)) <> 0
+            return Phase.GzipHeaderCheck
+        end if
+        return Phase.BlockHeader
+    end after_gzip_field
+
+    function gzip_extra_length(mutable machine: Machine, mutable reader: Reader, input: List(Byte)) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        low: Amount = pull(mutable reader, input, 8)
+        high: Amount = pull(mutable reader, input, 8)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        header_check: Checksum32 = crc_byte(crc_byte(machine.header_check, Byte(low)), Byte(high))
+        machine = Machine(from machine, remaining = Amount(high * 256 + low), header_check = header_check,
+                          phase = Phase.GzipExtra)
+        return going()
+    end gzip_extra_length
+
+    # FEXTRA data (remaining bytes left), or FNAME / FCOMMENT up to and
+    # including their zero byte, folded into the header CRC.
+    function gzip_skip(mutable machine: Machine, mutable reader: Reader, input: List(Byte)) return Step
+        require none
+        ensure  none
+    is
+        mutable header_check: Checksum32 = machine.header_check
+        mutable remaining: Amount = machine.remaining
+        phase: Phase = machine.phase
+        mutable done: Boolean = phase == Phase.GzipExtra and remaining == 0
+        while not done
+            mark: Amount = bits_read(reader)
+            octet: Byte = Byte(pull(mutable reader, input, 8))
+            if reader.short
+                machine = Machine(from machine, header_check = header_check, remaining = remaining)
+                return suspend_at(mark)
+            end if
+            header_check = crc_byte(header_check, octet)
+            if phase == Phase.GzipExtra
+                remaining = remaining - 1
+                done = remaining == 0
+            else
+                done = octet == 0
+            end if
+        end while
+        machine = Machine(from machine, header_check = header_check, remaining = 0,
+                          phase = after_gzip_field(machine.flags, phase))
+        return going()
+    end gzip_skip
+
+    function gzip_header_check(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                               base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        stated: Amount = pull(mutable reader, input, 16)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if stated <> bit_and(machine.header_check, Checksum32(0xFFFF))
+            return fail_at(InflateErrorKind.ChecksumMismatch, reader, base)
+        end if
+        machine = Machine(from machine, phase = Phase.BlockHeader)
+        return going()
+    end gzip_header_check
+
+    # ---- Trailers -------------------------------------------------------
+
+    function zlib_trailer(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                          base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        first: Amount = pull(mutable reader, input, 8)
+        second: Amount = pull(mutable reader, input, 8)
+        third: Amount = pull(mutable reader, input, 8)
+        fourth: Amount = pull(mutable reader, input, 8)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if ((first * 256 + second) * 256 + third) * 256 + fourth <> machine.check
+            return fail_at(InflateErrorKind.ChecksumMismatch, reader, base)
+        end if
+        machine = Machine(from machine, phase = Phase.Done)
+        return going()
+    end zlib_trailer
+
+    function gzip_crc(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                      base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        stated: Amount = pull(mutable reader, input, 32)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if stated <> machine.check
+            return fail_at(InflateErrorKind.ChecksumMismatch, reader, base)
+        end if
+        machine = Machine(from machine, phase = Phase.GzipSize)
+        return going()
+    end gzip_crc
+
+    function gzip_size(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                       base: ByteCount, fresh: Integral) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        stated: Amount = pull(mutable reader, input, 32)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if stated <> Math.remainder(machine.produced + fresh, 4_294_967_296)
+            return fail_at(InflateErrorKind.ChecksumMismatch, reader, base)
+        end if
+        machine = Machine(from machine, phase = Phase.Done)
+        return going()
+    end gzip_size
+
+    # ---- Blocks ---------------------------------------------------------
+
+    # The phase after a block: the next block, or the trailer.
+    function after_block(mutable machine: Machine, mutable reader: Reader, input: List(Byte))
+        require none
+        ensure  none
+    is
+        if not machine.last_block
+            machine = Machine(from machine, phase = Phase.BlockHeader)
+            return
+        end if
+        case machine.format is
+            when Raw
+                machine = Machine(from machine, phase = Phase.Done)
+            when Zlib
+                align(mutable reader, input)
+                machine = Machine(from machine, phase = Phase.ZlibTrailer)
+            when Gzip
+                align(mutable reader, input)
+                machine = Machine(from machine, phase = Phase.GzipCrc)
+        end case
+    end after_block
+
+    # A block header, decoded whole: BFINAL and BTYPE, then LEN and NLEN
+    # of a stored block or the code description of a dynamic one.
+    function block_header(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                          base: ByteCount) return Step
+        require none
+        ensure  none
+    is
+        mark: Amount = bits_read(reader)
+        final_bit: Amount = pull(mutable reader, input, 1)
+        kind: Amount = pull(mutable reader, input, 2)
+        if reader.short
+            return suspend_at(mark)
+        end if
+        is_last: Boolean = final_bit == 1
+        case kind is
+            when 0
+                align(mutable reader, input)
+                stated: Amount = pull(mutable reader, input, 16)
+                complement: Amount = pull(mutable reader, input, 16)
+                if reader.short
+                    return suspend_at(mark)
+                end if
+                if stated + complement <> 65_535
+                    return fail_at(InflateErrorKind.StoredLengthMismatch, reader, base)
+                end if
+                machine = Machine(from machine, last_block = is_last, remaining = Amount(stated),
+                                  phase = Phase.StoredData)
+                return going()
+            when 1
+                machine = Machine(from machine, last_block = is_last, literal = fixed_literal(),
+                                  distance = fixed_distance(), phase = Phase.CodedData)
+                return going()
+            when 2
+                return dynamic_header(mutable machine, mutable reader, input, base, mark, is_last)
+            when others
+                return fail_at(InflateErrorKind.ReservedBlockType, reader, base)
+        end case
+    end block_header
+
+    function dynamic_header(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                            base: ByteCount, mark: Amount, is_last: Boolean) return Step
+        require none
+        ensure  none
+    is
+        literal_count: Amount = pull(mutable reader, input, 5) + 257
+        distance_count: Amount = pull(mutable reader, input, 5) + 1
+        length_count: Amount = pull(mutable reader, input, 4) + 4
+        if reader.short
+            return suspend_at(mark)
+        end if
+        if literal_count > 286 or distance_count > 30
+            return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+        end if
+        mutable order_lengths: List(Amount) = List()
+        for k in 1..19
+            order_lengths = append(order_lengths, 0)
+        end for
+        for k in 1..length_count
+            len: Amount = Amount(pull(mutable reader, input, 3))
+            if k <= count(LENGTH_ORDER)
+                symbol: Amount = LENGTH_ORDER[k]
+                if symbol + 1 <= count(order_lengths)
+                    order_lengths[symbol + 1] = len
+                end if
+            end if
+        end for
+        if reader.short
+            return suspend_at(mark)
+        end if
+        length_lengths: List(Amount) = order_lengths
+        length_code: Code = build_code(length_lengths, 1, 19, LENGTHS_WIDTH)
+        if length_code.shape <> CodeShape.Complete
+            return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+        end if
+        total: Amount = literal_count + distance_count
+        mutable lengths: List(Amount) = List()
+        while count(lengths) < total
+            symbol: Amount = pull_symbol(mutable reader, input, length_code)
+            if reader.short
+                return suspend_at(mark)
+            end if
+            repeat: Amount = 0
+            value: Amount = 0
+            case symbol is
+                when 0..15
+                    repeat = 1
+                    value = symbol
+                when 16
+                    if count(lengths) == 0
+                        return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+                    end if
+                    value = lengths[count(lengths)]
+                    repeat = 3 + pull(mutable reader, input, 2)
+                when 17
+                    repeat = 3 + pull(mutable reader, input, 3)
+                when 18
+                    repeat = 11 + pull(mutable reader, input, 7)
+                when others
+                    return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+            end case
+            if reader.short
+                return suspend_at(mark)
+            end if
+            if count(lengths) + repeat > total
+                return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+            end if
+            for k in 1..repeat
+                lengths = append(lengths, value)
+            end for
+        end while
+        all_lengths: List(Amount) = lengths
+        if count(all_lengths) < 257 or all_lengths[257] == 0
+            return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+        end if
+        literal: Code = build_code(all_lengths, 1, literal_count, LITERAL_WIDTH)
+        if literal.shape <> CodeShape.Complete
+            return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+        end if
+        distance: Code = build_code(all_lengths, literal_count + 1, distance_count, DISTANCE_WIDTH)
+        case distance.shape is
+            when Complete
+                _ = 0
+            when Single
+                _ = 0
+            when Empty
+                _ = 0
+            when Incomplete
+                return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+            when OverSubscribed
+                return fail_at(InflateErrorKind.BadCodeLengths, reader, base)
+        end case
+        machine = Machine(from machine, last_block = is_last, literal = literal, distance = distance,
+                          phase = Phase.CodedData)
+        return going()
+    end dynamic_header
+
+    # Stored bytes, one at a time: each byte is a unit of its own, so a
+    # stop keeps no stored byte for the next piece.
+    function stored_data(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                         base: ByteCount, limit: OutputLimit, mutable out: List(Byte)) return Step
+        require none
+        ensure  none
+    is
+        mutable remaining: Amount = machine.remaining
+        prior: ByteCount = machine.produced
+        # Bytes already in the bit buffer first.
+        while remaining > 0 and reader.held >= 8
+            octet: Byte = Byte(pull(mutable reader, input, 8))
+            if prior + count(out) >= limit
+                machine = Machine(from machine, remaining = remaining)
+                return fail_at(InflateErrorKind.LimitExceeded, reader, base)
+            end if
+            out = append(out, octet)
+            remaining = remaining - 1
+        end while
+        if remaining > 0
+            # The buffer is empty and byte aligned: copy from the input.
+            mutable next: Amount = reader.next
+            total: Amount = count(input)
+            while remaining > 0 and next <= total
+                if prior + count(out) >= limit
+                    machine = Machine(from machine, remaining = remaining)
+                    return Step(status = StepStatus.Fail,
+                                error = failure(InflateErrorKind.LimitExceeded, base + next - 1),
+                                stop = next * 8)
+                end if
+                out = append(out, input[next])
+                next = next + 1
+                remaining = remaining - 1
+            end while
+            reader = Reader(word = 0, held = 0, next = next, short = reader.short)
+        end if
+        machine = Machine(from machine, remaining = remaining)
+        if remaining > 0
+            return suspend_at(bits_read(reader))
+        end if
+        after_block(mutable machine, mutable reader, input)
+        return going()
+    end stored_data
+
+    # The symbols of a Huffman block, to its end-of-block code. The loop
+    # keeps the bit buffer in locals; every symbol starts a unit.
+    function decode_codes(mutable machine: Machine, mutable reader: Reader, input: List(Byte),
+                          base: ByteCount, limit: OutputLimit, history: List(Byte),
+                          mutable out: List(Byte)) return Step
+        require none
+        ensure  none
+    is
+        literal_fast: List(Amount) = machine.literal.fast
+        literal_size: Amount = count(literal_fast)
+        literal_mask: Amount = low_bits(machine.literal.width)
+        distance_fast: List(Amount) = machine.distance.fast
+        distance_size: Amount = count(distance_fast)
+        distance_mask: Amount = low_bits(machine.distance.width)
+        no_distance: Boolean = machine.distance.shape == CodeShape.Empty
+        length_info: List(Amount) = LENGTH_INFO
+        distance_info: List(Amount) = DISTANCE_INFO
+        prior: Amount = Amount(machine.produced)
+        room: Amount = Amount(limit) - prior  # bytes this run may still write
+        kept: Amount = count(history)
+        total: Amount = count(input)
+        mutable have: Amount = count(out)     # count(out), kept in a local
+        mutable word: Amount = reader.word
+        mutable held: Amount = reader.held
+        mutable cursor: Amount = reader.next
+        while TRUE
+            while held <= 48 and cursor <= total
+                word = bit_or(word, shift_left(Amount(input[cursor]), held))
+                held = held + 8
+                cursor = cursor + 1
+            end while
+            # The symbol's unit starts here; a stop keeps it whole.
+            mark_next: Amount = cursor
+            mark_held: Amount = held
+            # ---- literal/length symbol
+            literal_index: Amount = bit_and(word, literal_mask) + 1
+            entry: Amount = 0
+            if literal_index <= literal_size
+                entry = literal_fast[literal_index]
+            end if
+            if entry == 0
+                entry = slow_decode(machine.literal, word, held)
+                if entry == 0
+                    reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                    return suspend_at((mark_next - 1) * 8 - mark_held)
+                end if
+            end if
+            code_width: Amount = bit_and(entry, Amount(15))
+            if code_width > held
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return suspend_at((mark_next - 1) * 8 - mark_held)
+            end if
+            word = shift_right(word, code_width)
+            held = held - code_width
+            if entry < 16
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.BadSymbol, reader, base)
+            end if
+            symbol: Amount = shift_right(entry, 4) - 1
+            if symbol < 256
+                if have >= room
+                    reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                    return fail_at(InflateErrorKind.LimitExceeded, reader, base)
+                end if
+                out = append(out, Byte(symbol))
+                have = have + 1
+                next when TRUE
+            end if
+            if symbol == 256
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                after_block(mutable machine, mutable reader, input)
+                return going()
+            end if
+            if symbol > 285
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.BadSymbol, reader, base)
+            end if
+            # ---- length
+            info: Amount = length_info[symbol - 256]
+            extra: Amount = bit_and(info, Amount(15))
+            if extra > held
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return suspend_at((mark_next - 1) * 8 - mark_held)
+            end if
+            length: Amount = shift_right(info, 4) + bit_and(word, shift_left(Amount(1), extra) - 1)
+            word = shift_right(word, extra)
+            held = held - extra
+            if no_distance
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.BadSymbol, reader, base)
+            end if
+            # ---- distance symbol
+            distance_index: Amount = bit_and(word, distance_mask) + 1
+            far_entry: Amount = 0
+            if distance_index <= distance_size
+                far_entry = distance_fast[distance_index]
+            end if
+            if far_entry == 0
+                far_entry = slow_decode(machine.distance, word, held)
+                if far_entry == 0
+                    reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                    return suspend_at((mark_next - 1) * 8 - mark_held)
+                end if
+            end if
+            far_width: Amount = bit_and(far_entry, Amount(15))
+            if far_width > held
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return suspend_at((mark_next - 1) * 8 - mark_held)
+            end if
+            word = shift_right(word, far_width)
+            held = held - far_width
+            far_symbol: Amount = shift_right(far_entry, 4) - 1
+            if far_entry < 16 or far_symbol > 29
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.BadSymbol, reader, base)
+            end if
+            far_info: Amount = distance_info[far_symbol + 1]
+            far_extra: Amount = bit_and(far_info, Amount(15))
+            if far_extra > held
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return suspend_at((mark_next - 1) * 8 - mark_held)
+            end if
+            distance: Amount = shift_right(far_info, 4) + bit_and(word, shift_left(Amount(1), far_extra) - 1)
+            word = shift_right(word, far_extra)
+            held = held - far_extra
+            if distance > prior + have
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.DistanceTooFar, reader, base)
+            end if
+            if have + length > room
+                reader = Reader(word = word, held = held, next = cursor, short = FALSE)
+                return fail_at(InflateErrorKind.LimitExceeded, reader, base)
+            end if
+            # ---- copy: the source is behind the end, so every byte it
+            # reads is written before it is read (overlap repeats).
+            if distance <= have
+                source: Amount = have - distance
+                for k in 1..length
+                    out = append(out, out[source + k])
+                end for
+            else
+                for k in 1..length
+                    at_source: Amount = have + k - distance
+                    octet: Byte = 0
+                    if at_source >= 1
+                        octet = out[at_source]
+                    elsif kept + at_source >= 1
+                        octet = history[kept + at_source]
+                    else
+                        octet = 0
+                    end if
+                    out = append(out, octet)
+                end for
+            end if
+            have = have + length
+        end while
+        return going()
+    end decode_codes
+
+    # ===================================================================
+    # Checksums
+    # ===================================================================
+
+    # CRC-32 of the reflected polynomial 0xEDB8_8320, one entry per
+    # byte value (generated; R-17-INFLATE-11).
+    CRC_TABLE: List(Checksum32) = List(
+        0x0000_0000, 0x7707_3096, 0xEE0E_612C, 0x9909_51BA, 0x076D_C419, 0x706A_F48F, 0xE963_A535, 0x9E64_95A3,
+        0x0EDB_8832, 0x79DC_B8A4, 0xE0D5_E91E, 0x97D2_D988, 0x09B6_4C2B, 0x7EB1_7CBD, 0xE7B8_2D07, 0x90BF_1D91,
+        0x1DB7_1064, 0x6AB0_20F2, 0xF3B9_7148, 0x84BE_41DE, 0x1ADA_D47D, 0x6DDD_E4EB, 0xF4D4_B551, 0x83D3_85C7,
+        0x136C_9856, 0x646B_A8C0, 0xFD62_F97A, 0x8A65_C9EC, 0x1401_5C4F, 0x6306_6CD9, 0xFA0F_3D63, 0x8D08_0DF5,
+        0x3B6E_20C8, 0x4C69_105E, 0xD560_41E4, 0xA267_7172, 0x3C03_E4D1, 0x4B04_D447, 0xD20D_85FD, 0xA50A_B56B,
+        0x35B5_A8FA, 0x42B2_986C, 0xDBBB_C9D6, 0xACBC_F940, 0x32D8_6CE3, 0x45DF_5C75, 0xDCD6_0DCF, 0xABD1_3D59,
+        0x26D9_30AC, 0x51DE_003A, 0xC8D7_5180, 0xBFD0_6116, 0x21B4_F4B5, 0x56B3_C423, 0xCFBA_9599, 0xB8BD_A50F,
+        0x2802_B89E, 0x5F05_8808, 0xC60C_D9B2, 0xB10B_E924, 0x2F6F_7C87, 0x5868_4C11, 0xC161_1DAB, 0xB666_2D3D,
+        0x76DC_4190, 0x01DB_7106, 0x98D2_20BC, 0xEFD5_102A, 0x71B1_8589, 0x06B6_B51F, 0x9FBF_E4A5, 0xE8B8_D433,
+        0x7807_C9A2, 0x0F00_F934, 0x9609_A88E, 0xE10E_9818, 0x7F6A_0DBB, 0x086D_3D2D, 0x9164_6C97, 0xE663_5C01,
+        0x6B6B_51F4, 0x1C6C_6162, 0x8565_30D8, 0xF262_004E, 0x6C06_95ED, 0x1B01_A57B, 0x8208_F4C1, 0xF50F_C457,
+        0x65B0_D9C6, 0x12B7_E950, 0x8BBE_B8EA, 0xFCB9_887C, 0x62DD_1DDF, 0x15DA_2D49, 0x8CD3_7CF3, 0xFBD4_4C65,
+        0x4DB2_6158, 0x3AB5_51CE, 0xA3BC_0074, 0xD4BB_30E2, 0x4ADF_A541, 0x3DD8_95D7, 0xA4D1_C46D, 0xD3D6_F4FB,
+        0x4369_E96A, 0x346E_D9FC, 0xAD67_8846, 0xDA60_B8D0, 0x4404_2D73, 0x3303_1DE5, 0xAA0A_4C5F, 0xDD0D_7CC9,
+        0x5005_713C, 0x2702_41AA, 0xBE0B_1010, 0xC90C_2086, 0x5768_B525, 0x206F_85B3, 0xB966_D409, 0xCE61_E49F,
+        0x5EDE_F90E, 0x29D9_C998, 0xB0D0_9822, 0xC7D7_A8B4, 0x59B3_3D17, 0x2EB4_0D81, 0xB7BD_5C3B, 0xC0BA_6CAD,
+        0xEDB8_8320, 0x9ABF_B3B6, 0x03B6_E20C, 0x74B1_D29A, 0xEAD5_4739, 0x9DD2_77AF, 0x04DB_2615, 0x73DC_1683,
+        0xE363_0B12, 0x9464_3B84, 0x0D6D_6A3E, 0x7A6A_5AA8, 0xE40E_CF0B, 0x9309_FF9D, 0x0A00_AE27, 0x7D07_9EB1,
+        0xF00F_9344, 0x8708_A3D2, 0x1E01_F268, 0x6906_C2FE, 0xF762_575D, 0x8065_67CB, 0x196C_3671, 0x6E6B_06E7,
+        0xFED4_1B76, 0x89D3_2BE0, 0x10DA_7A5A, 0x67DD_4ACC, 0xF9B9_DF6F, 0x8EBE_EFF9, 0x17B7_BE43, 0x60B0_8ED5,
+        0xD6D6_A3E8, 0xA1D1_937E, 0x38D8_C2C4, 0x4FDF_F252, 0xD1BB_67F1, 0xA6BC_5767, 0x3FB5_06DD, 0x48B2_364B,
+        0xD80D_2BDA, 0xAF0A_1B4C, 0x3603_4AF6, 0x4104_7A60, 0xDF60_EFC3, 0xA867_DF55, 0x316E_8EEF, 0x4669_BE79,
+        0xCB61_B38C, 0xBC66_831A, 0x256F_D2A0, 0x5268_E236, 0xCC0C_7795, 0xBB0B_4703, 0x2202_16B9, 0x5505_262F,
+        0xC5BA_3BBE, 0xB2BD_0B28, 0x2BB4_5A92, 0x5CB3_6A04, 0xC2D7_FFA7, 0xB5D0_CF31, 0x2CD9_9E8B, 0x5BDE_AE1D,
+        0x9B64_C2B0, 0xEC63_F226, 0x756A_A39C, 0x026D_930A, 0x9C09_06A9, 0xEB0E_363F, 0x7207_6785, 0x0500_5713,
+        0x95BF_4A82, 0xE2B8_7A14, 0x7BB1_2BAE, 0x0CB6_1B38, 0x92D2_8E9B, 0xE5D5_BE0D, 0x7CDC_EFB7, 0x0BDB_DF21,
+        0x86D3_D2D4, 0xF1D4_E242, 0x68DD_B3F8, 0x1FDA_836E, 0x81BE_16CD, 0xF6B9_265B, 0x6FB0_77E1, 0x18B7_4777,
+        0x8808_5AE6, 0xFF0F_6A70, 0x6606_3BCA, 0x1101_0B5C, 0x8F65_9EFF, 0xF862_AE69, 0x616B_FFD3, 0x166C_CF45,
+        0xA00A_E278, 0xD70D_D2EE, 0x4E04_8354, 0x3903_B3C2, 0xA767_2661, 0xD060_16F7, 0x4969_474D, 0x3E6E_77DB,
+        0xAED1_6A4A, 0xD9D6_5ADC, 0x40DF_0B66, 0x37D8_3BF0, 0xA9BC_AE53, 0xDEBB_9EC5, 0x47B2_CF7F, 0x30B5_FFE9,
+        0xBDBD_F21C, 0xCABA_C28A, 0x53B3_9330, 0x24B4_A3A6, 0xBAD0_3605, 0xCDD7_0693, 0x54DE_5729, 0x23D9_67BF,
+        0xB366_7A2E, 0xC461_4AB8, 0x5D68_1B02, 0x2A6F_2B94, 0xB40B_BE37, 0xC30C_8EA1, 0x5A05_DF1B, 0x2D02_EF8D)
+
+    function crc_byte(previous: Checksum32, octet: Byte) return Checksum32
+        require none
+        ensure  none
+    is
+        one: List(Byte) = List(octet)
+        return crc_update(previous, one, 1, 1)
+    end crc_byte
+
+    type CrcTableIndex is 1..256
+
+    # The CRC-32 `previous` continued over data[from..upto].
+    function crc_update(previous: Checksum32, data: List(Byte), start_at: Amount, upto: Amount)
+        return Checksum32
+        require none
+        ensure  none
+    is
+        table: List(Checksum32) = CRC_TABLE
+        mutable value: Checksum32 = bit_xor(previous, Checksum32(0xFFFF_FFFF))
+        first: Amount = 1
+        if start_at > 1 and start_at <= MAX_LENGTH + 1
+            first = start_at
+        end if
+        last: Amount = 0
+        if upto >= 0 and upto <= count(data)
+            last = upto
+        end if
+        for k in first..last
+            at: CrcTableIndex = Math.remainder(bit_xor(value, Checksum32(data[k])), 256) + 1
+            row: Checksum32 = 0
+            if at <= count(table)
+                row = table[at]
+            end if
+            value = bit_xor(row, shift_right(value, 8))
+        end for
+        return bit_xor(value, Checksum32(0xFFFF_FFFF))
+    end crc_update
+
+    # The Adler-32 `previous` continued over data[from..upto]: the sums
+    # are reduced every 65 536 bytes, before they can pass 2 ** 63.
+    type AdlerChunkLow is 0..16_777_200
+
+    function adler_update(previous: Checksum32, data: List(Byte), start_at: Amount, upto: Amount)
+        return Checksum32
+        require none
+        ensure  none
+    is
+        mutable low: Amount = Amount(bit_and(previous, Checksum32(0xFFFF)))
+        mutable high: Amount = Amount(shift_right(previous, 16))
+        mutable sum_low: Amount = Math.remainder(low, 65_521)
+        mutable sum_high: Amount = Math.remainder(high, 65_521)
+        first: Amount = 1
+        if start_at > 1 and start_at <= MAX_LENGTH + 1
+            first = start_at
+        end if
+        last: Amount = 0
+        if upto >= 0 and upto <= count(data)
+            last = upto
+        end if
+        mutable at: Amount = first
+        while at <= last
+            invariant at >= 1
+            invariant last <= count(data)
+            invariant 0 <= sum_low and sum_low <= 65_520
+            invariant 0 <= sum_high and sum_high <= 65_520
+            chunk_end: Amount = last
+            if last - at >= 65_536
+                chunk_end = at + 65_535
+            end if
+            mutable cursor: Amount = at
+            while cursor <= chunk_end
+                invariant cursor >= at
+                invariant cursor <= chunk_end + 1
+                invariant cursor - at <= 65_536
+                invariant chunk_end <= count(data)
+                invariant chunk_end - at <= 65_535
+                invariant 0 <= sum_low and sum_low <= 65_520 + 255 * (cursor - at)
+                invariant 0 <= sum_high and sum_high <= 65_520 + 16_777_200 * (cursor - at)
+                octet: Byte = data[cursor]
+                sum_low = sum_low + octet
+                increment: AdlerChunkLow = AdlerChunkLow(sum_low)
+                sum_high = sum_high + increment
+                cursor = cursor + 1
+            end while
+            sum_low = Math.remainder(sum_low, 65_521)
+            sum_high = Math.remainder(sum_high, 65_521)
+            at = chunk_end + 1
+        end while
+        return Checksum32(sum_high * 65_536 + sum_low)
+    end adler_update
+
+    # ===================================================================
+    # The encoder
+    # ===================================================================
+
+
+    group BitSink is
+        word: Amount
+        held: Amount
+    end BitSink
+
+    BLOCK = 65_536
+    STORED_BLOCK = 65_535
+    MAX_MATCH = 258
+    MIN_MATCH = 3
+
+    function deflate_into(input: List(Byte), effort: Effort, mutable out: List(Byte))
+        require none
+        ensure  none
+    is
+        case effort is
+            when Stored
+                stored_blocks(input, mutable out)
+            when Fast
+                coded_blocks(input, 4, FALSE, mutable out)
+            when Thorough
+                coded_blocks(input, 128, TRUE, mutable out)
+        end case
+    end deflate_into
+
+    function stored_blocks(input: List(Byte), mutable out: List(Byte))
+        require none
+        ensure  none
+    is
+        total: Amount = count(input)
+        if total == 0
+            out = append(out, Byte(1))
+            out = append(out, Byte(0))
+            out = append(out, Byte(0))
+            out = append(out, Byte(255))
+            out = append(out, Byte(255))
+            return
+        end if
+        mutable at: Amount = 1
+        while at <= total
+            upto: Amount = total
+            if total - at >= STORED_BLOCK
+                upto = at + STORED_BLOCK - 1
+            end if
+            size: Amount = upto - at + 1
+            if upto == total
+                out = append(out, Byte(1))
+            else
+                out = append(out, Byte(0))
+            end if
+            out = append(out, Byte(Math.remainder(size, 256)))
+            out = append(out, Byte(Math.quotient(size, 256)))
+            out = append(out, Byte(255 - Math.remainder(size, 256)))
+            out = append(out, Byte(255 - Math.quotient(size, 256)))
+            for k in at..upto
+                out = append(out, input[k])
+            end for
+            at = upto + 1
+        end while
+    end stored_blocks
+
+    # Bits into out, least significant first.
+    function put_bits(mutable out: List(Byte), mutable sink: BitSink, value: Amount, width: Amount)
+        require none
+        ensure  none
+    is
+        mutable word: Amount = bit_or(sink.word, shift_left(bit_and(value, low_bits(width)), sink.held))
+        mutable held: Amount = sink.held + width
+        while held >= 8
+            out = append(out, Byte(bit_and(word, Amount(255))))
+            word = shift_right(word, 8)
+            held = held - 8
+        end while
+        sink = BitSink(word = word, held = held)
+    end put_bits
+
+    function flush_bits(mutable out: List(Byte), mutable sink: BitSink)
+        require none
+        ensure  none
+    is
+        if sink.held > 0
+            out = append(out, Byte(bit_and(sink.word, Amount(255))))
+        end if
+        sink = BitSink(word = 0, held = 0)
+    end flush_bits
+
+    # The hash of the three bytes from place here (here + 2 <= count).
+    function hash_at(input: List(Byte), here: Amount) return Amount
+        require none
+        ensure  none
+    is
+        joined: Amount = (input[here] + input[here + 1] * 256 + input[here + 2] * 65_536) * 2_654_435_761
+        return shift_right(bit_and(joined, Amount(0xFFFF_FFFF)), 17)
+    end hash_at
+
+    function coded_blocks(input: List(Byte), depth: Amount, lazy: Boolean, mutable out: List(Byte))
+        require none
+        ensure  none
+    is
+        total: Amount = count(input)
+        mutable head: List(Amount) = List()
+        for k in 1..WINDOW
+            head = append(head, 0)
+        end for
+        mutable chain: List(Amount) = List()
+        for k in 1..WINDOW
+            chain = append(chain, 0)
+        end for
+        length_symbols: List(Amount) = length_symbol_table()
+        distance_symbols: List(Amount) = distance_symbol_table()
+        mutable sink: BitSink = BitSink(word = 0, held = 0)
+        mutable tokens: List(Amount) = List()
+        mutable at: Amount = 1
+        mutable first_block: Boolean = TRUE
+        while first_block or at <= total
+            first_block = FALSE
+            upto: Amount = total
+            if total - at >= BLOCK
+                upto = at + BLOCK - 1
+            end if
+            tokens = clear(tokens)
+            if lazy
+                lazy_tokens(input, at, upto, depth, mutable head, mutable chain, mutable tokens)
+            else
+                greedy_tokens(input, at, upto, depth, mutable head, mutable chain, mutable tokens)
+            end if
+            block_tokens: List(Amount) = tokens
+            write_block(block_tokens, upto >= total, length_symbols, distance_symbols, mutable out, mutable sink)
+            at = upto + 1
+        end while
+        flush_bits(mutable out, mutable sink)
+    end coded_blocks
+
+    # Insert place here (with at least three bytes from it) in the
+    # chains: its chain link is the bucket's previous head, which is
+    # returned as the first candidate for a match at here.
+    function chain_insert(input: List(Byte), here: Amount, mutable head: List(Amount),
+                          mutable chain: List(Amount)) return Amount
+        require none
+        ensure  none
+    is
+        if here < 1 or here + 2 > count(input)
+            return 0
+        end if
+        bucket: Amount = hash_at(input, here) + 1
+        older: Amount = head[bucket]
+        chain[bit_and(here - 1, Amount(32_767)) + 1] = older
+        head[bucket] = here
+        return older
+    end chain_insert
+
+    # The longest match for place here among `depth` candidates of the
+    # chain from `candidate`, ending by upto: length * 65 536 +
+    # distance, or 0.
+    function longest(input: List(Byte), here: Amount, upto: Amount, depth: Amount, first: Amount,
+                     chain: List(Amount)) return Amount
+        require none
+        ensure  none
+    is
+        total: Amount = count(input)
+        reach: Amount = upto - here + 1
+        if reach > MAX_MATCH
+            reach = MAX_MATCH
+        end if
+        if reach < MIN_MATCH or here < 1 or upto > total
+            return 0
+        end if
+        mutable candidate: Amount = first
+        mutable best: Amount = MIN_MATCH - 1
+        mutable best_distance: Amount = 0
+        mutable tries: Amount = depth
+        while candidate >= 1 and candidate < here and here - candidate <= WINDOW and tries > 0
+            # The byte past the best so far first: most candidates fail there.
+            if input[candidate + best] == input[here + best]
+                mutable len: Amount = 0
+                while len < reach and input[candidate + len] == input[here + len]
+                    len = len + 1
+                end while
+                if len > best
+                    best = len
+                    best_distance = here - candidate
+                end if
+            end if
+            exit when best >= reach
+            tries = tries - 1
+            older: Amount = chain[bit_and(candidate - 1, Amount(32_767)) + 1]
+            if older >= candidate
+                candidate = 0
+            else
+                candidate = older
+            end if
+        end while
+        if best_distance == 0
+            return 0
+        end if
+        return best * 65_536 + best_distance
+    end longest
+
+    function greedy_tokens(input: List(Byte), start_at: Amount, upto: Amount, depth: Amount,
+                           mutable head: List(Amount), mutable chain: List(Amount),
+                           mutable tokens: List(Amount))
+        require none
+        ensure  none
+    is
+        mutable here: Amount = start_at
+        while here <= upto
+            first: Amount = chain_insert(input, here, mutable head, mutable chain)
+            found: Amount = longest(input, here, upto, depth, first, chain)
+            if found > 0
+                tokens = append(tokens, found)
+                len: Amount = shift_right(found, 16)
+                for k in 1..len - 1
+                    _ = chain_insert(input, here + k, mutable head, mutable chain)
+                end for
+                here = here + len
+            else
+                tokens = append(tokens, Amount(input[here]))
+                here = here + 1
+            end if
+        end while
+    end greedy_tokens
+
+    # Lazy matching by one byte: a match at here is kept unless the
+    # match at here + 1 is longer, in which case here is a literal and
+    # the comparison moves on.
+    function lazy_tokens(input: List(Byte), start_at: Amount, upto: Amount, depth: Amount,
+                         mutable head: List(Amount), mutable chain: List(Amount),
+                         mutable tokens: List(Amount))
+        require none
+        ensure  none
+    is
+        mutable here: Amount = start_at
+        mutable waiting: Boolean = FALSE
+        mutable previous: Amount = 0
+        while here <= upto
+            first: Amount = chain_insert(input, here, mutable head, mutable chain)
+            found: Amount = longest(input, here, upto, depth, first, chain)
+            previous_length: Amount = shift_right(previous, 16)
+            if waiting and previous_length >= MIN_MATCH and shift_right(found, 16) <= previous_length
+                tokens = append(tokens, previous)
+                for k in 1..previous_length - 2
+                    _ = chain_insert(input, here + k, mutable head, mutable chain)
+                end for
+                here = here - 1 + previous_length
+                waiting = FALSE
+                previous = 0
+            else
+                if waiting
+                    tokens = append(tokens, Amount(input[here - 1]))
+                end if
+                waiting = TRUE
+                previous = found
+                here = here + 1
+            end if
+        end while
+        if waiting
+            tokens = append(tokens, Amount(input[upto]))
+        end if
+    end lazy_tokens
+
+    # Length 3..258 (index length + 1) to its symbol 257..285.
+    function length_symbol_table() return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable table: List(Amount) = List()
+        table = append(table, 0)
+        table = append(table, 0)
+        table = append(table, 0)
+        mutable code: Amount = 0
+        for len in 3..258
+            while code + 1 < count(LENGTH_INFO) and shift_right(LENGTH_INFO[code + 2], 4) <= len
+                code = code + 1
+            end while
+            table = append(table, Amount(257 + code))
+        end for
+        result: List(Amount) = table
+        return result
+    end length_symbol_table
+
+    # Distance d to its symbol: element d for d <= 256, element
+    # 256 + quotient(d - 1, 128) + 1 above.
+    function distance_symbol_table() return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable table: List(Amount) = List()
+        for d in 1..256
+            table = append(table, distance_symbol_slow(d))
+        end for
+        for k in 0..255
+            table = append(table, distance_symbol_slow(k * 128 + 1))
+        end for
+        result: List(Amount) = table
+        return result
+    end distance_symbol_table
+
+    function distance_symbol_slow(distance: Amount) return Amount
+        require none
+        ensure  none
+    is
+        mutable code: Amount = 0
+        while code + 1 < count(DISTANCE_INFO) and shift_right(DISTANCE_INFO[code + 2], 4) <= distance
+            code = code + 1
+        end while
+        return Amount(code)
+    end distance_symbol_slow
+
+    function distance_symbol(table: List(Amount), distance: Amount) return Amount
+        require none
+        ensure  none
+    is
+        at: Amount = distance
+        if distance > 256
+            at = 256 + Math.quotient(distance - 1, 128) + 1
+        end if
+        if at >= 1 and at <= count(table)
+            return table[at]
+        end if
+        return 0
+    end distance_symbol
+
+    function info_at(table: List(Amount), k: Amount) return Amount
+        require none
+        ensure  none
+    is
+        if k >= 1 and k <= count(table)
+            return table[k]
+        end if
+        return 0
+    end info_at
+
+    function zeros(size: Amount) return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable list: List(Amount) = List()
+        for k in 1..size
+            list = append(list, 0)
+        end for
+        result: List(Amount) = list
+        return result
+    end zeros
+
+    function length_at(lengths: List(Amount), k: Amount) return Amount
+        require none
+        ensure  none
+    is
+        if k >= 1 and k <= count(lengths)
+            return lengths[k]
+        end if
+        return 0
+    end length_at
+
+    function word_at(words: List(Amount), k: Amount) return Amount
+        require none
+        ensure  none
+    is
+        if k >= 1 and k <= count(words)
+            return words[k]
+        end if
+        return 0
+    end word_at
+
+    # One block of tokens, fixed or dynamic, whichever is shorter.
+    function write_block(tokens: List(Amount), is_last: Boolean, length_symbols: List(Amount),
+                         distance_symbols: List(Amount), mutable out: List(Byte), mutable sink: BitSink)
+        require none
+        ensure  none
+    is
+        mutable literal_frequency: List(Amount) = zeros(286)
+        mutable distance_frequency: List(Amount) = zeros(30)
+        mutable extra_bits: Amount = 0
+        for token in tokens
+            if token < 256
+                literal_frequency[token + 1] = literal_frequency[token + 1] + 1
+            else
+                len: Amount = shift_right(token, 16)
+                far: Amount = bit_and(token, Amount(65_535))
+                symbol: Amount = 0
+                if len + 1 <= count(length_symbols) and len >= 0
+                    symbol = length_symbols[len + 1]
+                end if
+                if symbol >= 257 and symbol <= 285
+                    literal_frequency[symbol + 1] = literal_frequency[symbol + 1] + 1
+                    extra_bits = extra_bits + bit_and(info_at(LENGTH_INFO, symbol - 256), Amount(15))
+                end if
+                far_symbol: Amount = distance_symbol(distance_symbols, far)
+                if far_symbol + 1 <= count(distance_frequency)
+                    distance_frequency[far_symbol + 1] = distance_frequency[far_symbol + 1] + 1
+                end if
+                extra_bits = extra_bits + bit_and(info_at(DISTANCE_INFO, far_symbol + 1), Amount(15))
+            end if
+        end for
+        literal_frequency[257] = 1
+        literal_counts: List(Amount) = literal_frequency
+        distance_counts: List(Amount) = distance_frequency
+        # Dynamic codes: at least two codes each, so both are complete.
+        literal_lengths: List(Amount) = code_lengths(at_least_two(literal_counts), 15)
+        distance_lengths: List(Amount) = code_lengths(at_least_two(distance_counts), 15)
+        mutable literal_used: Amount = 257
+        for k in 258..286
+            if length_at(literal_lengths, k) > 0
+                literal_used = k
+            end if
+        end for
+        mutable distance_used: Amount = 1
+        for k in 1..30
+            if length_at(distance_lengths, k) > 0
+                distance_used = k
+            end if
+        end for
+        # The code-length sequence, run-length coded: symbol * 256 + extra.
+        mutable sequence: List(Amount) = List()
+        for k in 1..literal_used
+            sequence = append(sequence, length_at(literal_lengths, k))
+        end for
+        for k in 1..distance_used
+            sequence = append(sequence, length_at(distance_lengths, k))
+        end for
+        all_lengths: List(Amount) = sequence
+        runs: List(Amount) = run_lengths(all_lengths)
+        mutable length_frequency: List(Amount) = zeros(19)
+        for item in runs
+            run_symbol: Amount = shift_right(item, 8)
+            if run_symbol + 1 <= count(length_frequency)
+                length_frequency[run_symbol + 1] = length_frequency[run_symbol + 1] + 1
+            end if
+        end for
+        length_counts: List(Amount) = length_frequency
+        length_lengths: List(Amount) = code_lengths(at_least_two(length_counts), 7)
+        mutable order_used: Amount = 4
+        for k in 1..19
+            if k <= count(LENGTH_ORDER) and length_at(length_lengths, LENGTH_ORDER[k] + 1) > 0 and k > order_used
+                order_used = k
+            end if
+        end for
+        # Costs in bits, extra bits of the symbols aside (equal in both).
+        mutable fixed_cost: Amount = 3
+        mutable dynamic_cost: Amount = 3 + 14 + 3 * order_used
+        for k in 1..286
+            frequency: Amount = 0
+            if k <= count(literal_counts)
+                frequency = literal_counts[k]
+            end if
+            fixed_cost = fixed_cost + frequency * fixed_length(k - 1)
+            dynamic_cost = dynamic_cost + frequency * length_at(literal_lengths, k)
+        end for
+        for k in 1..30
+            frequency_far: Amount = 0
+            if k <= count(distance_counts)
+                frequency_far = distance_counts[k]
+            end if
+            fixed_cost = fixed_cost + frequency_far * 5
+            dynamic_cost = dynamic_cost + frequency_far * length_at(distance_lengths, k)
+        end for
+        for item in runs
+            run_symbol_cost: Amount = shift_right(item, 8)
+            dynamic_cost = dynamic_cost + length_at(length_lengths, run_symbol_cost + 1) + run_extra_width(run_symbol_cost)
+        end for
+        last_bit: Amount = 0
+        if is_last
+            last_bit = 1
+        end if
+        if dynamic_cost < fixed_cost
+            put_bits(mutable out, mutable sink, last_bit + 4, 3)
+            put_bits(mutable out, mutable sink, Amount(literal_used - 257), 5)
+            put_bits(mutable out, mutable sink, Amount(distance_used - 1), 5)
+            put_bits(mutable out, mutable sink, Amount(order_used - 4), 4)
+            for k in 1..order_used
+                order_symbol: Amount = 0
+                if k <= count(LENGTH_ORDER)
+                    order_symbol = LENGTH_ORDER[k]
+                end if
+                put_bits(mutable out, mutable sink, Amount(length_at(length_lengths, order_symbol + 1)), 3)
+            end for
+            length_codes: List(Amount) = canonical_codes(length_lengths)
+            for item in runs
+                run_symbol_put: Amount = shift_right(item, 8)
+                put_bits(mutable out, mutable sink, Amount(word_at(length_codes, run_symbol_put + 1)),
+                    length_at(length_lengths, run_symbol_put + 1))
+                put_bits(mutable out, mutable sink, Amount(bit_and(item, Amount(255))), run_extra_width(run_symbol_put))
+            end for
+            write_tokens(tokens, literal_lengths, canonical_codes(literal_lengths), distance_lengths,
+                         canonical_codes(distance_lengths), length_symbols, distance_symbols,
+                         mutable out, mutable sink)
+        else
+            put_bits(mutable out, mutable sink, last_bit + 2, 3)
+            fixed_lengths: List(Amount) = fixed_literal_lengths()
+            mutable five: List(Amount) = List()
+            for k in 1..30
+                five = append(five, 5)
+            end for
+            fixed_far: List(Amount) = five
+            write_tokens(tokens, fixed_lengths, canonical_codes(fixed_lengths), fixed_far,
+                         canonical_codes(fixed_far), length_symbols, distance_symbols,
+                         mutable out, mutable sink)
+        end if
+    end write_block
+
+    function fixed_length(symbol: Amount) return Amount
+        require none
+        ensure  none
+    is
+        if symbol <= 143
+            return 8
+        end if
+        if symbol <= 255
+            return 9
+        end if
+        if symbol <= 279
+            return 7
+        end if
+        return 8
+    end fixed_length
+
+    function fixed_literal_lengths() return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable lengths: List(Amount) = List()
+        for symbol in 0..287
+            lengths = append(lengths, Amount(fixed_length(symbol)))
+        end for
+        result: List(Amount) = lengths
+        return result
+    end fixed_literal_lengths
+
+    function run_extra_width(symbol: Amount) return Amount
+        require none
+        ensure  none
+    is
+        if symbol == 16
+            return 2
+        end if
+        if symbol == 17
+            return 3
+        end if
+        if symbol == 18
+            return 7
+        end if
+        return 0
+    end run_extra_width
+
+    # The code-length sequence as code-length symbols with their extra
+    # bits (symbol * 256 + extra value): runs of zeros by 17 and 18,
+    # repeats of a length by 16 after the length itself.
+    function run_lengths(lengths: List(Amount)) return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable runs: List(Amount) = List()
+        total: Amount = count(lengths)
+        mutable at: Amount = 1
+        while at <= total
+            value: Amount = length_at(lengths, at)
+            mutable same: Amount = 1
+            while at + same <= total and length_at(lengths, at + same) == value
+                same = same + 1
+            end while
+            if value == 0
+                mutable left: Amount = same
+                while left > 0
+                    if left >= 11
+                        piece: Amount = left
+                        if piece > 138
+                            piece = 138
+                        end if
+                        runs = append(runs, Amount(18 * 256 + piece - 11))
+                        left = left - piece
+                    else
+                        if left >= 3
+                            runs = append(runs, Amount(17 * 256 + left - 3))
+                            left = 0
+                        else
+                            runs = append(runs, Amount(0))
+                            left = left - 1
+                        end if
+                    end if
+                end while
+            else
+                runs = append(runs, Amount(value * 256))
+                mutable rest: Amount = same - 1
+                while rest > 0
+                    if rest >= 3
+                        piece_repeat: Amount = rest
+                        if piece_repeat > 6
+                            piece_repeat = 6
+                        end if
+                        runs = append(runs, Amount(16 * 256 + piece_repeat - 3))
+                        rest = rest - piece_repeat
+                    else
+                        runs = append(runs, Amount(value * 256))
+                        rest = rest - 1
+                    end if
+                end while
+            end if
+            at = at + same
+        end while
+        result: List(Amount) = runs
+        return result
+    end run_lengths
+
+    # The frequencies with, when fewer than two are non-zero, the first
+    # zero ones raised to 1: a code of one symbol is incomplete.
+    function at_least_two(frequencies: List(Amount)) return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable used: Amount = 0
+        for value in frequencies
+            if value > 0
+                used = used + 1
+            end if
+        end for
+        mutable raised: List(Amount) = frequencies
+        mutable slot: Amount = 1
+        while used < 2 and slot <= count(raised)
+            if raised[slot] == 0
+                raised[slot] = 1
+                used = used + 1
+            end if
+            slot = slot + 1
+        end while
+        result: List(Amount) = raised
+        return result
+    end at_least_two
+
+    # Huffman code lengths of the frequencies, at most `limit` bits: a
+    # Huffman tree by the two-queue method over the symbols ordered by
+    # (frequency, symbol), its depths cut to `limit` by miniz's Kraft
+    # adjustment, the longest lengths given to the least frequent.
+    function code_lengths(frequencies: List(Amount), limit: Amount) return List(Amount)
+        require none
+        ensure  none
+    is
+        size: Amount = count(frequencies)
+        mutable lengths: List(Amount) = List()
+        for k in 1..size
+            lengths = append(lengths, 0)
+        end for
+        mutable keys: List(Amount) = List()
+        for k in 1..size
+            value: Amount = frequencies[k]
+            if value > 0
+                keys = append(keys, Amount(value * 512 + k - 1))
+            end if
+        end for
+        keys = sort(keys)
+        leaves: Amount = count(keys)
+        if leaves == 0
+            result_none: List(Amount) = lengths
+            return result_none
+        end if
+        if leaves == 1
+            only: Amount = bit_and(keys[1], Amount(511)) + 1
+            if only <= count(lengths)
+                lengths[only] = 1
+            end if
+            result_one: List(Amount) = lengths
+            return result_one
+        end if
+        # Nodes 1..leaves are the leaves in key order; internal nodes
+        # follow in creation order, so a parent's number is above its
+        # children's.
+        mutable weight: List(Amount) = List()
+        for k in 1..leaves
+            weight = append(weight, Amount(shift_right(keys[k], 9)))
+        end for
+        nodes: Amount = 2 * leaves - 1
+        mutable parent: List(Amount) = List()
+        for k in 1..nodes
+            parent = append(parent, 0)
+        end for
+        mutable next_leaf: Amount = 1
+        mutable next_inner: Amount = leaves + 1
+        for made in 1..leaves - 1
+            mutable pair: List(Amount) = List()
+            for pick in 1..2
+                take_leaf: Boolean = next_leaf <= leaves
+                if take_leaf and next_inner < leaves + made and next_inner <= count(weight)
+                    take_leaf = weight[next_leaf] <= weight[next_inner]
+                end if
+                if (not take_leaf) and next_inner >= leaves + made
+                    take_leaf = TRUE
+                end if
+                if take_leaf
+                    pair = append(pair, Amount(next_leaf))
+                    next_leaf = next_leaf + 1
+                else
+                    pair = append(pair, Amount(next_inner))
+                    next_inner = next_inner + 1
+                end if
+            end for
+            node: Amount = leaves + made
+            if count(pair) == 2
+                first_child: Amount = pair[1]
+                second_child: Amount = pair[2]
+                combined: Amount = 0
+                if first_child <= count(weight) and second_child <= count(weight)
+                    combined = weight[first_child] + weight[second_child]
+                end if
+                weight = append(weight, Amount(combined))
+                if first_child <= count(parent) and second_child <= count(parent)
+                    parent[first_child] = Amount(node)
+                    parent[second_child] = Amount(node)
+                end if
+            end if
+        end for
+        # Depths from the root (the last node) down.
+        mutable depth: List(Amount) = List()
+        for k in 1..nodes
+            depth = append(depth, 0)
+        end for
+        for node_back in 1..nodes - 1
+            node_at: Amount = nodes - node_back
+            up: Amount = parent[node_at]
+            if up >= 1 and up <= count(depth) and node_at <= count(depth)
+                depth[node_at] = depth[up] + 1
+            end if
+        end for
+        # Codes per length, depths over the limit counted at the limit.
+        mutable per_length: List(Amount) = List()
+        for k in 0..limit
+            per_length = append(per_length, 0)
+        end for
+        for k in 1..leaves
+            deep: Amount = depth[k]
+            if deep > limit
+                deep = limit
+            end if
+            per_length[deep + 1] = per_length[deep + 1] + 1
+        end for
+        mutable kraft: Amount = 0
+        for len in 1..limit
+            kraft = kraft + per_length[len + 1] * shift_left(Amount(1), limit - len)
+        end for
+        full: Amount = shift_left(Amount(1), limit)
+        while kraft > full
+            per_length[limit + 1] = per_length[limit + 1] - 1
+            mutable shorter: Amount = limit - 1
+            mutable moved: Boolean = FALSE
+            while shorter >= 1 and not moved
+                if per_length[shorter + 1] > 0
+                    per_length[shorter + 1] = per_length[shorter + 1] - 1
+                    per_length[shorter + 2] = per_length[shorter + 2] + 2
+                    moved = TRUE
+                end if
+                shorter = shorter - 1
+            end while
+            kraft = kraft - 1
+        end while
+        # The least frequent symbols take the longest codes.
+        mutable taken: Amount = 1
+        for back in 0..limit - 1
+            len_now: Amount = limit - back
+            how_many: Amount = per_length[len_now + 1]
+            for k in 1..how_many
+                if taken <= count(keys)
+                    symbol_at: Amount = bit_and(keys[taken], Amount(511)) + 1
+                    if symbol_at <= count(lengths)
+                        lengths[symbol_at] = Amount(len_now)
+                    end if
+                end if
+                taken = taken + 1
+            end for
+        end for
+        result: List(Amount) = lengths
+        return result
+    end code_lengths
+
+    # The canonical codes of the lengths, bit-reversed for writing least
+    # significant bit first.
+    function canonical_codes(lengths: List(Amount)) return List(Amount)
+        require none
+        ensure  none
+    is
+        mutable per_length: List(Amount) = List()
+        for k in 0..15
+            per_length = append(per_length, 0)
+        end for
+        for len in lengths
+            if len > 0
+                per_length[len + 1] = per_length[len + 1] + 1
+            end if
+        end for
+        mutable next_code: List(Amount) = List()
+        mutable value: Amount = 0
+        next_code = append(next_code, 0)
+        for len in 1..15
+            value = (value + per_length[len]) * 2
+            if len == 1
+                value = 0
+            end if
+            next_code = append(next_code, Amount(Math.remainder(value, 65_536)))
+        end for
+        mutable codes: List(Amount) = List()
+        for len in lengths
+            reversed: Amount = 0
+            if len > 0
+                canonical: Amount = next_code[len + 1]
+                next_code[len + 1] = Amount(canonical + 1)
+                mutable rest: Amount = canonical
+                mutable flipped: Amount = 0
+                for bit in 1..len
+                    flipped = flipped * 2 + Math.remainder(rest, 2)
+                    rest = Math.quotient(rest, 2)
+                end for
+                reversed = flipped
+            end if
+            codes = append(codes, Amount(reversed))
+        end for
+        result: List(Amount) = codes
+        return result
+    end canonical_codes
+
+    function write_tokens(tokens: List(Amount), literal_lengths: List(Amount), literal_codes: List(Amount),
+                          distance_lengths: List(Amount), distance_codes: List(Amount),
+                          length_symbols: List(Amount), distance_symbols: List(Amount),
+                          mutable out: List(Byte), mutable sink: BitSink)
+        require none
+        ensure  none
+    is
+        for token in tokens
+            if token < 256
+                put_bits(mutable out, mutable sink, Amount(word_at(literal_codes, token + 1)),
+                    length_at(literal_lengths, token + 1))
+            else
+                len: Amount = shift_right(token, 16)
+                far: Amount = bit_and(token, Amount(65_535))
+                symbol: Amount = 257
+                if len >= 0 and len + 1 <= count(length_symbols)
+                    symbol = length_symbols[len + 1]
+                end if
+                put_bits(mutable out, mutable sink, Amount(word_at(literal_codes, symbol + 1)),
+                    length_at(literal_lengths, symbol + 1))
+                info: Amount = info_at(LENGTH_INFO, symbol - 256)
+                extra: Amount = Amount(bit_and(info, Amount(15)))
+                put_bits(mutable out, mutable sink, Amount(len - shift_right(info, 4)), extra)
+                far_symbol: Amount = distance_symbol(distance_symbols, far)
+                put_bits(mutable out, mutable sink, Amount(word_at(distance_codes, far_symbol + 1)),
+                    length_at(distance_lengths, far_symbol + 1))
+                far_info: Amount = info_at(DISTANCE_INFO, far_symbol + 1)
+                far_extra: Amount = Amount(bit_and(far_info, Amount(15)))
+                put_bits(mutable out, mutable sink, Amount(far - shift_right(far_info, 4)), far_extra)
+            end if
+        end for
+        # End of block.
+        put_bits(mutable out, mutable sink, Amount(word_at(literal_codes, 257)), length_at(literal_lengths, 257))
+    end write_tokens
+
+end Inflate

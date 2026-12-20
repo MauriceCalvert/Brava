@@ -1,0 +1,199 @@
+# A429 package — ARINC 429 types and decoder, pure (see ../flight.brava,
+# section 2).
+#
+# Every function here is pure. No gateway calls. Fully testable:
+# construct a RawWord, decode it, check the fields.
+
+package A429 is
+
+    use Bits
+    use Math       # Math.quotient(), Math.remainder()
+
+public
+
+    # Label: 8 bits, 0..255. Labels are conventionally written
+    # in octal (e.g. label 204 octal = 132 decimal).
+    type Label is 0..255
+
+    # SDI: Source/Destination Identifier, 2 bits.
+    type Sdi is 0..3
+
+    # SSM: Sign/Status Matrix, 2 bits.
+    # Interpretation depends on data type (BNR, BCD, discrete).
+    # For BNR: 0 = normal, 1 = no computed data, 2 = test, 3 = warning.
+    type Ssm is (Normal, NoComputedData, FunctionalTest, Warning)
+
+    # A raw 32-bit ARINC 429 word, as an unsigned named range.
+    type RawWord is 0..4_294_967_295
+
+    # Raw BNR data: 19 bits signed = -262_144..262_143.
+    type BnrData is -262_144..262_143
+
+    # A decoded ARINC 429 word.
+    group Word is Equatable, Formattable
+        label: Label
+        sdi: Sdi
+        data: BnrData
+        ssm: Ssm
+        parity_valid: Boolean
+    end Word
+
+    # Known labels (octal values converted to decimal).
+    # ARINC 429 standard label assignments:
+    LABEL_ALTITUDE: Label = 132      # octal 204
+    LABEL_AIRSPEED: Label = 134      # octal 206
+    LABEL_HEADING: Label = 135       # octal 207
+    LABEL_VERT_SPEED: Label = 136    # octal 210
+    LABEL_GEAR_POSITION: Label = 163 # octal 243
+    LABEL_FLAP_POSITION: Label = 167 # octal 247
+
+    # Decode a 32-bit ARINC 429 word.
+    #
+    # A field of `w` bits starting at bit `low` is the quotient of the
+    # word by 2 ** low, reduced modulo 2 ** w: exact arithmetic whose
+    # result range the compiler knows, so each field binds to its
+    # range type without a check. Bit 31 (parity) is not a data field.
+    #
+    # The label field is transmitted LSB-first (bit 0 of the word
+    # is the MSB of the label). This function reverses the label
+    # bits to produce the conventional label number.
+    #
+    # The data field is extracted as a 19-bit two's-complement
+    # integer (BNR encoding).
+    function decode(raw: RawWord) return Word
+        require none ensure none
+    is
+        ssm_bits: SsmBits = SsmBits(Math.remainder(Math.quotient(raw, 2 ** 29), 4))
+        data_bits: DataBits = DataBits(Math.remainder(Math.quotient(raw, 2 ** 10), 2 ** 19))
+        sdi_val: Sdi = Sdi(Math.remainder(Math.quotient(raw, 2 ** 8), 4))
+        label_raw: Label = Label(Math.remainder(raw, 2 ** 8))
+        return Word(label = reverse_label(label_raw),
+                    sdi = sdi_val,
+                    data = to_signed(data_bits),
+                    ssm = ssm_of(ssm_bits),
+                    parity_valid = check_odd_parity(raw))
+    end decode
+
+    # Encode a word as it travels on the bus: the inverse of decode.
+    # The label is reversed back to transmission order, the data is
+    # stored as 19-bit two's complement, and the parity bit is chosen
+    # so the word has odd parity when w.parity_valid holds (even
+    # parity, a corrupted word, otherwise).
+    function encode(w: Word) return RawWord
+        require none ensure none
+    is
+        data_bits: DataBits = to_unsigned(w.data)
+        body: BodyBits = BodyBits(bits_of(w.ssm) * 2 ** 29 +
+                                  data_bits * 2 ** 10 +
+                                  w.sdi * 2 ** 8 +
+                                  reverse_label(w.label))
+        odd: Boolean = check_odd_parity(RawWord(body))
+        if odd == w.parity_valid
+            return RawWord(body)
+        end if
+        return RawWord(body + 2 ** 31)
+    end encode
+
+    # Check if a word carries valid data.
+    # A word is valid if parity is correct and SSM is normal.
+    function is_valid(w: Word) return Boolean
+        require none ensure none
+    is
+        return w.parity_valid and w.ssm == Normal
+    end is_valid
+
+private
+
+    # Unsigned field widths.
+    type SsmBits is 0..3
+    type DataBits is 0..524_287          # 19 bits
+    type BitCount is 0..32
+    type BodyBits is 0..2_147_483_647    # bits 30-0: the word less parity
+
+    # The two bits that encode an SSM value (declaration order).
+    function bits_of(ssm: Ssm) return SsmBits
+        require none ensure none
+    is
+        case ssm is
+            when Normal
+                return 0
+            when NoComputedData
+                return 1
+            when FunctionalTest
+                return 2
+            when Warning
+                return 3
+        end case
+    end bits_of
+
+    # The SSM value encoded by two bits (declaration order).
+    function ssm_of(bits: SsmBits) return Ssm
+        require none ensure none
+    is
+        case bits is
+            when 0
+                return Normal
+            when 1
+                return NoComputedData
+            when 2
+                return FunctionalTest
+            when 3
+                return Warning
+        end case
+    end ssm_of
+
+    # Interpret 19 bits as a two's-complement integer.
+    function to_signed(bits: DataBits) return BnrData
+        require none ensure none
+    is
+        if bits >= 262_144
+            return BnrData(bits - 524_288)
+        end if
+        return BnrData(bits)
+    end to_signed
+
+    # The 19 bits of a two's-complement integer: the inverse of
+    # to_signed.
+    function to_unsigned(value_v: BnrData) return DataBits
+        require none ensure none
+    is
+        if value_v < 0
+            return DataBits(value_v + 524_288)
+        end if
+        return DataBits(value_v)
+    end to_unsigned
+
+    # Reverse the 8 label bits.
+    # ARINC 429 transmits label LSB first: bit 0 of the word
+    # is bit 7 (MSB) of the label. We reverse to get the
+    # conventional label number.
+    function reverse_label(raw: Label) return Label
+        require none ensure none
+    is
+        result: Label = 0
+        # bit i of raw is bit 7 - i of the label: the bit 128 moved down i
+        for i in 0..7
+            if bit_and(shift_right(raw, i), 1) == 1
+                result = bit_or(result, shift_right(Label(128), i))
+            end if
+        end for
+        return result
+    end reverse_label
+
+    # Odd parity check: the total number of 1-bits in the
+    # 32-bit word must be odd.
+    function check_odd_parity(raw: RawWord) return Boolean
+        require none ensure none
+    is
+        ones: BitCount = 0
+        val: RawWord = raw
+        for i in 0..31
+            if bit_and(val, RawWord(1)) == RawWord(1)
+                ones = ones + 1
+            end if
+            val = shift_right(val, 1)
+        end for
+        return Math.remainder(ones, 2) == 1
+    end check_odd_parity
+
+end A429

@@ -1,0 +1,165 @@
+-- runtime/os.brava — the OS-backed standard library surface (findings
+-- #707, #720). The operating-system calls (the environment and the file
+-- read) are the platform files' (os_windows.brava over kernel32,
+-- os_linux.brava over system calls); the OsName operations here are shared.
+--
+-- File.OsName (§17.11.1) is the UTF-16 code units Windows holds, kept as
+-- the OsName object's one field (a List of units). The primitives:
+--   os_name_from_string / os_name_decode   text <-> OsName
+--   os_name_file_name / _directory_name / _extension / os_name_join
+--                                          the File path operations
+--   os_env(name)        the variable's value, or NONE when it is not set
+--                       (GetEnvironmentVariableW)
+--   os_env_all()        every name and value in platform order
+--                       (GetEnvironmentStringsW)
+--   os_read_all(path)   the file's bytes as a List(Byte), or NONE when
+--                       it cannot be opened or read (CreateFileW,
+--                       GetFileSizeEx, ReadFile)
+-- Brava Strings are UTF-8; the wide forms are converted with
+-- MultiByteToWideChar / WideCharToMultiByte (args.brava).
+
+package Runtime.RtOs is
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0
+    use Runtime.RtOsL1
+    use Runtime.RtOsL1Plat
+    use Runtime.RtOsL2
+    use Runtime.RtOsPlat
+    use Runtime.RtPanicL2
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- File.extension: the units after the last dot of the file name.
+    function os_name_extension(name: @Byte) return @Byte is
+        base: @Byte = os_name_file_name(name)
+        n: Count = seq_length(os_name_units(base))
+        p: Count = os_name_last(base, n, DOT_UNIT)
+        if p == 0
+            return os_name_new(seq_new_raw_tag(SEQ_TAG_UNITS))
+        end if
+        return os_name_slice(base, p, n)
+    end os_name_extension
+
+    -- create_directory: parents as needed. 0 created, FILE_EXISTED when
+    -- the directory was there, else an error class.
+    function os_file_mkdir(path: @Byte) return Count is
+        trimmed: @Byte = os_name_trimmed(path)
+        code: Count = os_mkdir_native(trimmed)
+        os_name_drop(trimmed)
+        return code
+    end os_file_mkdir
+
+    function os_mkdir_native(path: @Byte) return Count is
+        kind: Count = os_file_kind(path)
+        if kind == KIND_DIRECTORY
+            return FILE_EXISTED
+        end if
+        if kind <> 0
+            return ERR_EXISTS
+        end if
+        parent: @Byte = os_name_directory_name(path)
+        parent_code: Count = os_mkdir_parent(parent)
+        os_name_drop(parent)
+        if parent_code <> 0 and parent_code <> FILE_EXISTED
+            return parent_code
+        end if
+        code: Count = plat_mkdir(path)
+        if code == ERR_EXISTS and os_file_kind(path) == KIND_DIRECTORY
+            return FILE_EXISTED
+        end if
+        return code
+    end os_mkdir_native
+
+    function os_mkdir_parent(parent: @Byte) return Count is
+        if seq_length(os_name_units(parent)) == 0
+            return 0
+        end if
+        kind: Count = os_file_kind(parent)
+        if kind == 0
+            return os_file_mkdir(parent)
+        end if
+        if kind <> KIND_DIRECTORY
+            return ERR_NOT_DIR
+        end if
+        return 0
+    end os_mkdir_parent
+
+    -- list_directory: the names, sorted by code unit; NONE when the
+    -- directory cannot be listed (os_file_list_code says why).
+    function os_file_list(path: @Byte, template: @Byte) return @Byte is
+        names: @Byte = plat_list(path, template)
+        if not names?
+            return NONE
+        end if
+        n: Count = seq_length(names)
+        gap: Count = 1
+        while gap * 3 < n
+            gap = gap * 3 + 1
+        end while
+        while gap > 0
+            i: Count = gap
+            while i < n
+                held: Count = seq_slot(names, i)
+                j: Count = i
+                while j >= gap and os_name_before(int_to_ptr(held), int_to_ptr(seq_slot(names, j - gap)))
+                    seq_slot_set(names, j, seq_slot(names, j - gap))
+                    j = j - gap
+                end while
+                seq_slot_set(names, j, held)
+                i = i + 1
+            end while
+            gap = raw_quotient(gap, 3)
+        end while
+        return names
+    end os_file_list
+
+    -- read_lines: the text split at LF, one CR before an LF dropped; a
+    -- final line needs no LF, and a text ending in LF has no empty line after it.
+    function os_lines_of_bytes(data: @Byte) return @Byte is
+        text: @Byte = os_text_of_bytes(data)
+        result: @Byte = seq_seq_new()
+        line: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        held_cr: Boolean = FALSE
+        pending: Boolean = FALSE
+        n: Count = seq_length(text)
+        i: Count = 0
+        while i < n
+            cp: Count = seq_slot(text, i)
+            if cp == 10
+                seq_append(result, ptr_to_int(line))
+                line = seq_new_raw_tag(SEQ_TAG_TEXT)
+                held_cr = FALSE
+                pending = FALSE
+            else
+                if held_cr
+                    seq_append(line, 13)
+                    held_cr = FALSE
+                end if
+                if cp == 13
+                    held_cr = TRUE
+                else
+                    seq_append(line, cp)
+                end if
+                pending = TRUE
+            end if
+            i = i + 1
+        end while
+        if pending
+            if held_cr
+                seq_append(line, 13)
+            end if
+            seq_append(result, ptr_to_int(line))
+        else
+            seq_release(line)
+        end if
+        seq_release(text)
+        return result
+    end os_lines_of_bytes
+
+end Runtime.RtOs

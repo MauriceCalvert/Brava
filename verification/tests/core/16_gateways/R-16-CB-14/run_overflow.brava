@@ -1,0 +1,135 @@
+#@test_id:           T-16-CB-14-run_overflow
+#@spec:              R-16-CB-14, R-16-CB-15, R-16-CB-12
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      windows
+#@expect:            run-pass
+#@expect-stdout:     drop keeps 1
+#@expect-stdout:     drop then empty
+#@expect-stdout:     overwrite keeps 3
+#@expect-stdout:     block 1
+#@expect-stdout:     block 2
+#@expect-stdout:     block 3
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.4.6 R-16-CB-14 (finding #600): the overflow policies. FlsFree
+# calls a fiber-local slot's callback with the slot's value, on this
+# thread; three slots holding 1, 2 and 3 fire three deliveries into a
+# callback of capacity 1 before the Brava side receives anything.
+#   drop       keeps the first value and discards the newer ones;
+#   overwrite  overwrites the oldest unread value, keeping the last;
+#   block      makes each delivery wait for room: the bridge runs the
+#              scheduler, the consumer task takes the value, and all
+#              three arrive in order.
+use Io
+use Task
+
+type Value is 0..1000
+
+gateway FlsGw is
+    use Hardware
+    use Channel
+    use Channel
+    use Concurrent
+    use Memory
+    use Io
+
+    callback on_drop(data: Hardware.Pointer) overflow drop
+    callback on_over(data: Hardware.Pointer) overflow overwrite
+    callback on_block(data: Hardware.Pointer)
+
+    function alloc_drop(cb: on_drop) return Hardware.Uint32
+        is external "kernel32.dll" "FlsAlloc"
+    function alloc_over(cb: on_over) return Hardware.Uint32
+        is external "kernel32.dll" "FlsAlloc"
+    function alloc_block(cb: on_block) return Hardware.Uint32
+        is external "kernel32.dll" "FlsAlloc"
+    function fls_set(index: Hardware.Uint32, data: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "FlsSetValue"
+    function fls_free(index: Hardware.Uint32) return Hardware.Int32
+        is external "kernel32.dll" "FlsFree"
+
+    function fire(index: Hardware.Uint32, v: Value) require none ensure none is
+        set: Hardware.Int32 = fls_set(index, Hardware.Pointer(v))
+        done: Hardware.Int32 = fls_free(index)
+    end fire
+
+    function fire_drop(cb: on_drop) require none ensure none is
+        value_v: Value = 1
+        while value_v <= 3
+            fire(alloc_drop(cb), value_v)
+            value_v = value_v + 1
+        end while
+    end fire_drop
+
+    function fire_over(cb: on_over) require none ensure none is
+        value_v: Value = 1
+        while value_v <= 3
+            fire(alloc_over(cb), value_v)
+            value_v = value_v + 1
+        end while
+    end fire_over
+
+    function fire_block(cb: on_block) require none ensure none is
+        value_v: Value = 1
+        while value_v <= 3
+            fire(alloc_block(cb), value_v)
+            value_v = value_v + 1
+        end while
+    end fire_block
+
+    # A default for an absent value is a user function (R-08-ONE-1).
+    function pointer_or(r: @Hardware.Pointer, d: Hardware.Pointer) return Hardware.Pointer require none ensure none is
+        if r?
+            return r
+        end if
+        return d
+    end pointer_or
+
+    function show_drop() require none ensure none is
+        drops: on_drop = on_drop(capacity = 1)
+        fire_drop(drops)
+        first: @Hardware.Pointer = try_receive(drops)
+        Io.print_line(f"drop keeps {Value(pointer_or(first, Hardware.Pointer(0)))}")
+        second: @Hardware.Pointer = try_receive(drops)
+        if second?
+            Io.print_line("drop kept more")
+        else
+            Io.print_line("drop then empty")
+        end if
+    end show_drop
+
+    function show_over() require none ensure none is
+        overs: on_over = on_over(capacity = 1)
+        fire_over(overs)
+        last: @Hardware.Pointer = try_receive(overs)
+        Io.print_line(f"overwrite keeps {Value(pointer_or(last, Hardware.Pointer(0)))}")
+    end show_over
+
+    function consume(cb: on_block) require none ensure none is
+        value_n: Value = 1
+        while value_n <= 3
+            got: Hardware.Pointer = receive(cb)
+            Io.print_line(f"block {Value(got)}")
+            value_n = value_n + 1
+        end while
+    end consume
+end FlsGw
+
+function consumer(cb: FlsGw.on_block) require none ensure none is
+    FlsGw.consume(cb)
+end consumer
+
+function main() require none ensure none is
+    FlsGw.show_drop()
+    FlsGw.show_over()
+    blocks: FlsGw.on_block = FlsGw.on_block(capacity = 1)
+    with root: TaskScope = Task.scope()
+        value_c: Task() = Task.start(root, consumer, blocks)
+        FlsGw.fire_block(blocks)
+        Task.join(value_c)
+    end with
+end main

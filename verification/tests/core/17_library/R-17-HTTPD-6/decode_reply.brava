@@ -1,0 +1,158 @@
+#@test_id:           T-17-HTTPD-6-decode_reply
+#@spec:              R-17-HTTPD-6, R-17-JSON-7, R-17-JSON-8, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     fits: 200 Content-Type: application/json {"lines":2,"total":2.50}
+#@expect-stdout:     fits sent: HTTP/1.1 200 OK
+#@expect-stdout:     fits sent: Content-Type: application/json
+#@expect-stdout:     fits sent: {"lines":2,"total":2.50}
+#@expect-stdout:     outside: 422 Content-Type: application/json {"misfit":"OutsideType","path":"lines[1].quantity","detail":"outside 1..100"}
+#@expect-stdout:     outside sent: HTTP/1.1 422 Unprocessable Content
+#@expect-stdout:     outside sent: Content-Type: application/json
+#@expect-stdout:     outside sent: {"misfit":"OutsideType","path":"lines[1].quantity","detail":"outside 1..100"}
+#@expect-stdout:     missing: 422 Content-Type: application/json {"misfit":"MissingMember","path":"lines[1].quantity","detail":"a member is missing"}
+#@expect-stdout:     missing sent: HTTP/1.1 422 Unprocessable Content
+#@expect-stdout:     missing sent: Content-Type: application/json
+#@expect-stdout:     missing sent: {"misfit":"MissingMember","path":"lines[1].quantity","detail":"a member is missing"}
+#@expect-stdout:     unknown: 422 Content-Type: application/json {"misfit":"UnknownMember","path":"","detail":"unknown member colour"}
+#@expect-stdout:     unknown sent: HTTP/1.1 422 Unprocessable Content
+#@expect-stdout:     unknown sent: Content-Type: application/json
+#@expect-stdout:     unknown sent: {"misfit":"UnknownMember","path":"","detail":"unknown member colour"}
+#@expect-stdout:     malformed: 400 Content-Type: application/json {"misfit":"Malformed","path":"","detail":"expected a JSON value, found '}'"}
+#@expect-stdout:     malformed sent: HTTP/1.1 400 Bad Request
+#@expect-stdout:     malformed sent: Content-Type: text/plain; charset=utf-8
+#@expect-stdout:     duplicate: 400 Content-Type: application/json {"misfit":"Malformed","path":"","detail":"a duplicate object key"}
+#@expect-stdout:     duplicate sent: HTTP/1.1 400 Bad Request
+#@expect-stdout:     duplicate sent: Content-Type: text/plain; charset=utf-8
+#@expect-stdout:     not UTF-8: 400 {"misfit":"Malformed","path":"","detail":"the content is not UTF-8"}
+# R-17-HTTPD-6: decode reads the request content as the service's own
+# type by the JSON mapping (§17.25.1) and reply writes the service's reply
+# as JSON. Content that is not UTF-8 or not one JSON text is a 400 reply,
+# content that does not fit the type a 422; both name the misfit and its
+# member path. The handler's replies then pass through the scripted front
+# end (R-17-HTTPD-18), which checks and writes them (R-17-HTTPD-9).
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Time
+use Utf8
+
+type Quantity is 1..100
+type Sku is BoundedString(16)
+type Price is delta 0.01 0.0..10_000.0
+
+group Line is
+    sku:      Sku
+    quantity: Quantity
+end Line
+
+type Lines is BoundedList(Line, 8)
+type Tally is 0..8
+
+group Order is
+    lines: Lines
+    note:  @Sku
+end Order
+
+group Receipt is
+    lines: Quantity
+    total: Price
+end Receipt
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080" &
+        ",""hosts"":[""example.test""]},{""address"":""0.0.0.0"",""port"":8443," &
+        """hosts"":[""example.test"",""other.test""],""identities"":[{""chain""" &
+        ":""example.pem"",""key"":""example.key""},{""chain"":""other.pem"",""ke" &
+        "y"":""other.key""}]}],""services"":[{""name"":""orders"",""routes"":[{""" &
+        "host"":""example.test"",""path"":""/orders/{id}""}],""methods"":[""GET" &
+        """,""POST""],""media_type"":""application/json"",""body_limit"":1024," &
+        """pool"":{""program"":""orders"",""arguments"":[],""workers"":1,""queue" &
+        """:4,""queue_deadline_milliseconds"":1000},""reply_deadline_mill" &
+        "iseconds"":5000,""cors"":{""origins"":[""https://app.example.test""" &
+        "],""methods"":[""GET"",""POST""],""fields"":[],""credentials"":false,""" &
+        "max_age_seconds"":600}},{""name"":""account"",""routes"":[{""host"":""" &
+        "example.test"",""path"":""/account""}],""methods"":[""GET""],""authent" &
+        "ication"":{""token_verifier"":""11qYAYKxCrfVS/7TyWQHOg7hcvPapiMl" &
+        "rwIaaPcHURo=""},""pool"":{""program"":""account"",""arguments"":[],""w" &
+        "orkers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""n" &
+        "ame"":""site"",""routes"":[{""host"":""example.test"",""path"":""/site/{" &
+        "file}""}],""methods"":[""GET"",""HEAD""],""static"":""site""}]}"
+
+
+function content_of(bytes: List(Byte)) return Content require none ensure none is
+    mutable found: Content = List()
+    for octet in bytes
+        if count(found) < MAX_CONTENT
+            found = append(found, octet)
+        end if
+    end for
+    done: Content = found
+    return done
+end content_of
+
+function request_of(bytes: List(Byte)) return ServiceRequest require none ensure none is
+    return ServiceRequest(method = Method.Post, route = "/orders/{id}", parameters = List(), query = "",
+                          fields = List(), identity = Identity.Anonymous, client = "192.0.2.1",
+                          request_id = "1", trace = NONE, idempotency = NONE, deadline = instant_at(0),
+                          content = content_of(bytes))
+end request_of
+
+# The service's handler: business code sees only an Order.
+function handle(request: ServiceRequest) return ServiceReply require none ensure none is
+    order: Result(Order, ServiceReply) = HttpServer.decode(request)
+    case order is
+        when Err
+            return order.error
+        when Ok
+            lines: Tally = count(order.value.lines)
+            if lines == 0
+                return HttpServer.reply(200, Receipt(lines = 1, total = 0.0))
+            end if
+            return HttpServer.reply(200, Receipt(lines = Quantity(lines), total = 2.5))
+    end case
+end handle
+
+# The handler's reply, then that reply as the front end sends it.
+function serve(label: String, bytes: List(Byte)) require none ensure none is
+    given: ServiceReply = handle(request_of(bytes))
+    for field in given.fields
+        print_line(f"{label}: {given.status} {field.name}: {field.value} " & decode_replacing(to_list(given.content)))
+    end for
+    head: String = "POST /orders/1 HTTP/1.1" & CRLF & "Host: example.test" & CRLF &
+                   "Content-Type: application/json" & CRLF & f"Content-Length: {count(bytes)}" & CRLF & CRLF
+    input: List(Byte) = encode(head)
+    for octet in bytes
+        input = append(input, octet)
+    end for
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(configuration = CONFIGURATION,
+                                                                          input = input,
+                                                                          workers = List(Answer(reply = given))))
+    case outcome is
+        when Err
+            panic "configuration refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ") or starts_with(line, "Content-Type:") or starts_with(line, "{")
+                    print_line(label & " sent: " & line)
+                end if
+            end for
+    end case
+end serve
+
+function main() require none ensure none is
+    serve("fits", encode("{""lines"":[{""sku"":""bolt"",""quantity"":3},{""sku"":""nut"",""quantity"":4}]}"))
+    serve("outside", encode("{""lines"":[{""sku"":""bolt"",""quantity"":300}]}"))
+    serve("missing", encode("{""lines"":[{""sku"":""bolt""}]}"))
+    serve("unknown", encode("{""lines"":[],""colour"":""red""}"))
+    serve("malformed", encode("{""lines"":[}"))
+    serve("duplicate", encode("{""lines"":[],""lines"":[]}"))
+    given: ServiceReply = handle(request_of(List(34, 255, 34)))
+    print_line(f"not UTF-8: {given.status} " & decode_replacing(to_list(given.content)))
+end main

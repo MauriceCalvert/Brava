@@ -1,0 +1,965 @@
+# TLS 1.3 client handshake shared by HTTPS and SMTP.
+package NetTlsClient is
+    use Clock
+    use Time
+    use Collections
+    use Hash
+    use Memory
+    use NetAddress
+    use NetCertificateSignatures
+    use NetDns
+    use NetEd25519
+    use NetP256
+    use NetPkcs8
+    use NetPkix
+    use NetSystem
+    use NetTlsClientAuth
+    use NetTlsHandshakeWire
+    use NetTlsHello
+    use NetTlsKeys
+    use NetTlsProtection
+    use NetTlsRecord
+    use NetTlsServerHello
+    use NetTlsSocket
+    use NetX25519
+    use NetX509
+    use Utf8
+
+public
+    MAX_PEER_KEY_UPDATES = 16
+    type PeerKeyUpdateCount is 0..MAX_PEER_KEY_UPDATES
+
+    group TlsSession is
+        receiving: RecordProtector
+        sending: RecordProtector
+        peer_updates: PeerKeyUpdateCount
+        receive_closed: Boolean = FALSE
+    end TlsSession
+
+    type TlsHandshakeFailure is (TlsHandshakeFailed, TlsCertificateRejected)
+
+    # A failed handshake fails the connection closed: after the alert the
+    # failure calls for, the transport is shut down (R-17-NET-4).
+    function negotiate_tls(lease: SocketLease, expected_name: String, protocol: @String,
+                           trust: TrustSettings, when_checked: Timestamp, deadline: Instant) return Result(TlsSession, TlsHandshakeFailure)
+        require none ensure none is
+        try
+            outcome: Result(TlsSession, TlsHandshakeFailure) =
+                establish_tls(lease, expected_name, protocol, trust, when_checked, deadline)
+            case outcome is
+                when Err
+                    shut_down(lease)
+                when Ok
+            end case
+            return outcome
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end negotiate_tls
+
+    # A client identity for mutual TLS (R-17-NET-11): the key kind, the
+    # private key and the certificate chain, leaf first.
+    group ClientCredential is
+        kind: PrivateKeyKind
+        key: List(Byte)
+        chain: List(List(Byte))
+    end ClientCredential
+
+    # A completed mutual-TLS handshake: the record state and the server's
+    # certificate chain, leaf first, validated.
+    group MutualSession is
+        session: TlsSession
+        peer_chain: List(List(Byte))
+    end MutualSession
+
+    # The client handshake of a link (R-17-NET-11): the profile of
+    # R-17-NET-4 without ALPN, the server's chain checked against `anchors`
+    # alone (no system store, no distrust list) and against `peer_name`,
+    # and a CertificateRequest the client must answer with `credential`'s
+    # chain and a CertificateVerify by its key. A server that requests no
+    # certificate is unexpected_message; one that lists no scheme of the
+    # client's key, handshake_failure. Fails closed as negotiate_tls.
+    function negotiate_mutual_tls(lease: SocketLease, peer_name: String, credential: ClientCredential,
+                                  anchors: List(List(Byte)), when_checked: Timestamp, deadline: Instant)
+        return Result(MutualSession, TlsHandshakeFailure) require none ensure none is
+        try
+            outcome: Result(MutualSession, TlsHandshakeFailure) =
+                establish_mutual_tls(lease, peer_name, credential, anchors, when_checked, deadline)
+            case outcome is
+                when Err
+                    shut_down(lease)
+                when Ok
+            end case
+            return outcome
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end negotiate_mutual_tls
+
+private
+    function establish_tls(lease: SocketLease, expected_name: String, protocol: @String,
+                           trust: TrustSettings, when_checked: Timestamp, deadline: Instant) return Result(TlsSession, TlsHandshakeFailure)
+        require none ensure none is
+        sni: @String = NONE
+        literal: @IpLiteral = parse_ip(expected_name)
+        if not literal?
+            sni = canonical_host(expected_name)
+            if not sni?
+                return Result.Err(error = TlsHandshakeFailed)
+            end if
+        end if
+        handshake: @PreparedHandshake = begin_handshake(lease, sni, protocol, deadline)
+        if not handshake?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        return authenticate_server(lease, handshake, expected_name, trust, when_checked, deadline)
+    end establish_tls
+
+    KEY_ATTEMPTS = 4
+    # One message in records of one byte, the read that completes it and
+    # one dummy change_cipher_spec (RFC 8446 section 5.1, appendix D.4).
+    MAX_FLIGHT_RECORDS = MAX_HANDSHAKE_RECORDS + 2
+    ALERT_DESCRIPTION_INDEX = 2
+    CLOSE_NOTIFY_ALERT: Byte = 0
+    BAD_CERTIFICATE: Byte = 42
+    UNSUPPORTED_CERTIFICATE: Byte = 43
+    CERTIFICATE_EXPIRED: Byte = 45
+    CERTIFICATE_UNKNOWN: Byte = 46
+    UNKNOWN_CA: Byte = 48
+    DECRYPT_ERROR: Byte = 51
+    PROTOCOL_VERSION: Byte = 70
+    MISSING_EXTENSION: Byte = 109
+    UNSUPPORTED_EXTENSION: Byte = 110
+    # RFC 8446 section 6.2: a failure of the client's own (entropy, key
+    # generation, key schedule), unrelated to the peer's messages.
+    INTERNAL_ERROR: Byte = 80
+    VERIFY_PREFIX_LENGTH = 64
+    VERIFY_PREFIX_BYTE: Byte = 0x20
+    VERIFY_SEPARATOR: Byte = 0
+    VERIFY_CONTEXT: String = "TLS 1.3, server CertificateVerify"
+
+    group PrivateShare is
+        offer: KeyShare
+        secret: List(Byte)
+    end PrivateShare
+
+    group FlightCursor is
+        buffered: List(Byte)
+        protection: @RecordProtector
+    end FlightCursor
+
+    group FlightMessage is
+        message: HandshakeMessage
+        cursor: FlightCursor
+    end FlightMessage
+
+    group AgreedHello is
+        cipher: RecordCipher
+        shared: List(Byte)
+        transcript: List(Byte)
+    end AgreedHello
+
+    group PreparedHandshake is
+        offer: ClientOffer
+        cipher: RecordCipher
+        transcript: List(Byte)
+        secrets: HandshakeSecrets
+    end PreparedHandshake
+
+    # The private share and raw ECDH output are owned by this flight.
+    # Certificate authentication receives only the derived handshake state.
+    function begin_handshake(lease: SocketLease, sni: @String, protocol: @String, deadline: Instant)
+        return @PreparedHandshake require none ensure none is
+        share: @PrivateShare = new_share(X25519)
+        random: @List(Byte) = network_entropy()
+        session_id: @List(Byte) = network_entropy()
+        if not share? or not random? or not session_id?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        offer: ClientOffer = ClientOffer(random = random, session_id = session_id,
+                                        server_name = sni, application_protocol = protocol, shares = List(share.offer))
+        hello: @AgreedHello = agree_hello(lease, offer, share, deadline)
+        if not hello?
+            return NONE
+        end if
+        secrets: @HandshakeSecrets = handshake_secrets(hello.shared, sha_256(hello.transcript))
+        if not secrets?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        return PreparedHandshake(offer = offer, cipher = hello.cipher, transcript = hello.transcript, secrets = secrets)
+    end begin_handshake
+
+    function new_share(group_name: KeyGroup) return @PrivateShare require none ensure none is
+        if group_name == X25519
+            secret: @List(Byte) = network_entropy()
+            if not secret?
+                return NONE
+            end if
+            key: @List(Byte) = x25519_public(secret)
+            if key?
+                return PrivateShare(offer = KeyShare(named = group_name, public_key = key), secret = secret)
+            end if
+            return NONE
+        end if
+        domain: @P256Domain = p256_domain()
+        if not domain?
+            return NONE
+        end if
+        for _ in 1..KEY_ATTEMPTS
+            secret: @List(Byte) = network_entropy()
+            if not secret?
+                return NONE
+            end if
+            key: @List(Byte) = p256_public(domain, secret)
+            if key?
+                return PrivateShare(offer = KeyShare(named = group_name, public_key = key), secret = secret)
+            end if
+        end for
+        return NONE
+    end new_share
+
+    function agree_hello(lease: SocketLease, offer: ClientOffer, local_share: PrivateShare, deadline: Instant)
+        return @AgreedHello require none ensure none is
+        encoded: @List(Byte) = client_hello(offer, NONE)
+        if not encoded?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        if not send_plain_handshake(lease, encoded, deadline)
+            return NONE
+        end if
+        empty: List(Byte) = List()
+        cursor: FlightCursor = FlightCursor(buffered = empty, protection = NONE)
+        reply: @FlightMessage = next_message(lease, cursor, NONE, SERVER_HELLO, NONE, deadline)
+        if not reply?
+            return NONE
+        end if
+        parsed: @HelloChoice = check_server_hello(lease, reply.message.body, offer, deadline)
+        if not parsed?
+            return NONE
+        end if
+        choice: HelloChoice = parsed
+        case choice is
+            when ServerHello
+                return agree_share(lease, local_share, choice.share, choice.cipher, encoded & reply.message.encoded,
+                                   deadline)
+            when HelloRetry
+                return retry_hello(lease, offer, local_share, choice.cipher, choice.requested_group, choice.cookie,
+                                   encoded, reply.message.encoded, deadline)
+        end case
+    end agree_hello
+
+    function retry_hello(lease: SocketLease, original: ClientOffer, first_key: PrivateShare, cipher: RecordCipher,
+                         requested: @KeyGroup, cookie: @List(Byte), first: List(Byte), retry_message: List(Byte),
+                         deadline: Instant) return @AgreedHello require none ensure none is
+        local_share: @PrivateShare = first_key
+        if requested?
+            local_share = new_share(requested)
+        end if
+        if not local_share?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        offer: ClientOffer = ClientOffer(random = original.random, session_id = original.session_id,
+                                        server_name = original.server_name, application_protocol = original.application_protocol,
+                                        shares = List(local_share.offer))
+        second: @List(Byte) = client_hello(offer, cookie)
+        compressed: @List(Byte) = handshake_message(MESSAGE_HASH, sha_256(first).bytes)
+        if not second? or not compressed?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        if not send_plain_handshake(lease, second, deadline)
+            return NONE
+        end if
+        empty: List(Byte) = List()
+        cursor: FlightCursor = FlightCursor(buffered = empty, protection = NONE)
+        reply: @FlightMessage = next_message(lease, cursor, NONE, SERVER_HELLO, NONE, deadline)
+        if not reply?
+            return NONE
+        end if
+        parsed: @HelloChoice = check_server_hello(lease, reply.message.body, offer, deadline)
+        if not parsed?
+            return NONE
+        end if
+        choice: HelloChoice = parsed
+        case choice is
+            when HelloRetry
+                send_record_alert(lease, NONE, RecordUnexpectedMessage, deadline)
+                return NONE
+            when ServerHello
+                if choice.cipher <> cipher
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                transcript: List(Byte) = compressed & retry_message & second & reply.message.encoded
+                return agree_share(lease, local_share, choice.share, cipher, transcript, deadline)
+        end case
+    end retry_hello
+
+    function check_server_hello(lease: SocketLease, body: List(Byte), offer: ClientOffer, deadline: Instant)
+        return @HelloChoice require none ensure none is
+        checked: Result(HelloChoice, HelloFailure) = decode_server_choice(body, offer)
+        case checked is
+            when Ok
+                return checked.value
+            when Err
+                send_hello_alert(lease, NONE, checked.error, deadline)
+                return NONE
+        end case
+    end check_server_hello
+
+    function send_hello_alert(lease: SocketLease, protector: @RecordProtector,
+                              failure: HelloFailure, deadline: Instant) require none ensure none is
+        case failure is
+            when HelloDecodeError
+                send_record_alert(lease, protector, RecordDecodeError, deadline)
+            when HelloIllegalParameter
+                send_record_alert(lease, protector, RecordIllegalParameter, deadline)
+            when HelloProtocolVersion
+                send_fatal_alert(lease, protector, PROTOCOL_VERSION, deadline)
+            when HelloMissingExtension
+                send_fatal_alert(lease, protector, MISSING_EXTENSION, deadline)
+            when HelloUnsupportedExtension
+                send_fatal_alert(lease, protector, UNSUPPORTED_EXTENSION, deadline)
+        end case
+    end send_hello_alert
+
+    # A peer share that yields no shared secret (an X25519 point whose
+    # result is all zero, RFC 8446 section 7.4.2, or a P-256 value that is
+    # not a point on the curve, section 4.2.8.2) is the peer's
+    # illegal_parameter; a failure of the client's own arithmetic is
+    # internal_error (section 6.2). Both are sent before any key exists.
+    function agree_share(lease: SocketLease, local_key: PrivateShare, peer: KeyShare, cipher: RecordCipher,
+                         transcript: List(Byte), deadline: Instant) return @AgreedHello require none ensure none is
+        if local_key.offer.named <> peer.named
+            send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+            return NONE
+        end if
+        shared: @List(Byte) = NONE
+        case peer.named is
+            when X25519
+                shared = x25519_agree(local_key.secret, peer.public_key)
+                if not shared?
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+            when P256
+                domain: @P256Domain = p256_domain()
+                if not domain?
+                    send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+                    return NONE
+                end if
+                if not valid_public_key(domain, peer.public_key)
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                shared = p256_agree(domain, local_key.secret, peer.public_key)
+        end case
+        if not shared?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        return AgreedHello(cipher = cipher, shared = shared, transcript = transcript)
+    end agree_share
+
+    function next_message(lease: SocketLease, previous: FlightCursor, sending: @RecordProtector,
+                          expected: Byte, alternative: @Byte, deadline: Instant)
+        return @FlightMessage require none ensure none is
+        reader: HandshakeReader = start_handshake()
+        fragment: List(Byte) = previous.buffered
+        protection: @RecordProtector = previous.protection
+        # A message whose first bytes have arrived. RFC 8446 section 5.1
+        # forbids any other record between the fragments of one message.
+        partial: Boolean = FALSE
+        for _ in 1..MAX_FLIGHT_RECORDS
+            state: HandshakeStep = read_handshake(reader, fragment)
+            case state is
+                when InvalidHandshakeFrame
+                    send_record_alert(lease, sending, RecordDecodeError, deadline)
+                    return NONE
+                when HandshakeReady
+                    key_boundary: Boolean = expected == SERVER_HELLO or expected == FINISHED
+                    allowed: Boolean = state.message.kind == expected or
+                                       (alternative? and state.message.kind == alternative)
+                    if (not allowed) or (key_boundary and count(state.remainder) <> 0)
+                        send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                        return NONE
+                    end if
+                    cursor: FlightCursor = FlightCursor(buffered = state.remainder, protection = protection)
+                    return FlightMessage(message = state.message, cursor = cursor)
+                when HandshakeMore
+                    reader = state.next
+                    partial = partial or count(fragment) > 0
+            end case
+            received: TlsRecordRead = receive_or_abandon(lease, protection, WriteSide(sending = sending, during_handshake = TRUE), deadline)
+            case received is
+                when RecordAlertFailure
+                    send_record_alert(lease, sending, received.reason, deadline)
+                    return NONE
+                when RecordInputStopped
+                    return NONE
+                when RecordReceived
+                    incoming: TlsRecord = received.value
+                    case incoming.plaintext.content is
+                        when ChangeCipherSpec
+                            # RFC 8446 section 5 drops a dummy CCS before the server
+                            # Finished, but only between whole handshake messages.
+                            if partial
+                                send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                                return NONE
+                            end if
+                            fragment = List()
+                        when HandshakeRecord
+                            protection = incoming.next
+                            fragment = incoming.plaintext.message
+                        when AlertRecord
+                            # A peer's close_notify ends the handshake without an
+                            # error alert, so the client closes its own write side
+                            # with close_notify too (RFC 8446 section 6.1); an
+                            # error alert ends it at once (section 6.2).
+                            description: @Byte = get(incoming.plaintext.message, ALERT_DESCRIPTION_INDEX)
+                            if description? and description == CLOSE_NOTIFY_ALERT
+                                abandon_connection(lease, WriteSide(sending = sending, during_handshake = FALSE))
+                            end if
+                            return NONE
+                        when ApplicationRecord
+                            send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                            return NONE
+                    end case
+            end case
+        end for
+        # More records than any accepted message spans: the failure closes
+        # with an alert like every other (R-17-NET-4).
+        send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+        return NONE
+    end next_message
+
+    function authenticate_server(lease: SocketLease, handshake: PreparedHandshake, identity: String,
+                                 trust: TrustSettings, utc: Timestamp, deadline: Instant) return Result(TlsSession, TlsHandshakeFailure)
+        require none ensure none is
+        secrets: HandshakeSecrets = handshake.secrets
+        incoming: @RecordProtector = new_protection(secrets.traffic.server, handshake.cipher)
+        outgoing: @RecordProtector = new_protection(secrets.traffic.client, handshake.cipher)
+        if not incoming? or not outgoing?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        empty: List(Byte) = List()
+        cursor: FlightCursor = FlightCursor(buffered = empty, protection = incoming)
+        extensions: @FlightMessage = next_message(lease, cursor, outgoing, ENCRYPTED_EXTENSIONS, NONE, deadline)
+        if not extensions?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        extension_failure: @HelloFailure = check_encrypted_extensions(extensions.message.body, handshake.offer)
+        if extension_failure?
+            send_hello_alert(lease, outgoing, extension_failure, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        certificates: @FlightMessage = next_message(lease, extensions.cursor, outgoing, CERTIFICATE,
+                                                    CERTIFICATE_REQUEST, deadline)
+        if not certificates?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript: List(Byte) = handshake.transcript & extensions.message.encoded
+        client_certificate_requested: Boolean = certificates.message.kind == CERTIFICATE_REQUEST
+        if client_certificate_requested
+            request_failure: @HelloFailure = check_certificate_request(certificates.message.body)
+            if request_failure?
+                send_hello_alert(lease, outgoing, request_failure, deadline)
+                return Result.Err(error = TlsHandshakeFailed)
+            end if
+            transcript = transcript & certificates.message.encoded
+            certificates = next_message(lease, certificates.cursor, outgoing, CERTIFICATE, NONE, deadline)
+        end if
+        if not certificates?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        decoded: Result(List(List(Byte)), ChainFailure) = decode_certificate_chain(certificates.message.body)
+        chain: List(List(Byte)) = List()
+        case decoded is
+            when Ok
+                chain = decoded.value
+            when Err
+                case decoded.error is
+                    when ChainDecodeError
+                        send_record_alert(lease, outgoing, RecordDecodeError, deadline)
+                        return Result.Err(error = TlsCertificateRejected)
+                    when ChainIllegalParameter
+                        send_record_alert(lease, outgoing, RecordIllegalParameter, deadline)
+                    when ChainUnsupportedExtension
+                        send_fatal_alert(lease, outgoing, UNSUPPORTED_EXTENSION, deadline)
+                end case
+                return Result.Err(error = TlsHandshakeFailed)
+        end case
+        decision: CertificateDecision = judge_chain(lease, outgoing, chain, trust, identity, utc, deadline)
+        case decision is
+            when CertificateAccepted
+            when ValidationTimedOut
+                return Result.Err(error = abandon_at_deadline(lease, outgoing))
+            when UntrustedCertificate
+                send_fatal_alert(lease, outgoing, UNKNOWN_CA, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when MalformedCertificate | RejectedIdentity
+                send_fatal_alert(lease, outgoing, BAD_CERTIFICATE, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when RejectedCertificate
+                send_fatal_alert(lease, outgoing, rejection_alert(chain, utc), deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when PathLimitReached
+                send_fatal_alert(lease, outgoing, CERTIFICATE_UNKNOWN, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+        end case
+        checked_chain: List(List(Byte)) = chain
+        if count(checked_chain) < 1
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsCertificateRejected)
+        end if
+        leaf: @Certificate = read_certificate(checked_chain[1])
+        if not leaf?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        verify: @FlightMessage = next_message(lease, certificates.cursor, outgoing, CERTIFICATE_VERIFY, NONE, deadline)
+        if not verify?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript = transcript & certificates.message.encoded
+        fields: @SignatureMessage = certificate_verify(verify.message.body)
+        if not fields?
+            send_record_alert(lease, outgoing, RecordDecodeError, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        scheme: @VerificationScheme = signature_scheme(fields.scheme)
+        if not scheme?
+            send_record_alert(lease, outgoing, RecordIllegalParameter, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        # The CertificateVerify check is part of the call's deadline
+        # (R-17-NET-5): it does not start after the deadline, and a check
+        # that ends past it fails at the deadline as a read does.
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = abandon_at_deadline(lease, outgoing))
+        end if
+        authentic: Boolean = check_signature(lease, outgoing, leaf.public_key, scheme, fields.signature,
+                                             sha_256(transcript))
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = abandon_at_deadline(lease, outgoing))
+        end if
+        if not authentic
+            send_fatal_alert(lease, outgoing, DECRYPT_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        finished: @FlightMessage = next_message(lease, verify.cursor, outgoing, FINISHED, NONE, deadline)
+        if not finished?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript = transcript & verify.message.encoded
+        server_mac: @Digest = finished_mac(secrets.traffic.server, sha_256(transcript))
+        if not server_mac?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        if not constant_time_equal(server_mac, Digest(bytes = finished.message.body))
+            send_fatal_alert(lease, outgoing, DECRYPT_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        completed: @TlsSession = finalize(lease, secrets, outgoing, handshake.cipher,
+                                          transcript & finished.message.encoded, client_certificate_requested, deadline)
+        if completed?
+            return Result.Ok(value = completed)
+        end if
+        return Result.Err(error = TlsHandshakeFailed)
+    end authenticate_server
+
+    # Path validation and the CertificateVerify check are long computations
+    # during which the write side sits between records, so a cancellation
+    # there closes the connection as one during a read does. Path
+    # validation runs under the call's deadline (R-17-NET-5).
+    function judge_chain(lease: SocketLease, outgoing: RecordProtector, chain: List(List(Byte)),
+                         trust: TrustSettings, identity: String, utc: Timestamp, deadline: Instant)
+        return CertificateDecision require none ensure none is
+        try
+            return verify_server_chain_until(chain, trust.anchors, trust.distrusted, identity, utc, deadline)
+        when panic(failure)
+            abandon_connection(lease, WriteSide(sending = outgoing, during_handshake = TRUE))
+            panic failure
+        end try
+    end judge_chain
+
+    # The deadline passed while the client computed: it gives up the
+    # handshake as at a timed-out read, with user_canceled then
+    # close_notify, and the failure reads as the deadline's (R-17-NET-4).
+    function abandon_at_deadline(lease: SocketLease, outgoing: RecordProtector) return TlsHandshakeFailure
+        require none ensure none is
+        abandon_connection(lease, WriteSide(sending = outgoing, during_handshake = TRUE))
+        return TlsHandshakeFailed
+    end abandon_at_deadline
+
+    function check_signature(lease: SocketLease, outgoing: RecordProtector, key: CertificateKey,
+                             scheme: VerificationScheme, signature: List(Byte), hash: Digest) return Boolean
+        require none ensure none is
+        try
+            return authentic_signature(key, scheme, signature, hash)
+        when panic(failure)
+            abandon_connection(lease, WriteSide(sending = outgoing, during_handshake = TRUE))
+            panic failure
+        end try
+    end check_signature
+
+    # The alert for a well-formed server certificate that path validation
+    # rejected (RFC 8446 section 6.2). bad_certificate is for a corrupt
+    # certificate (MalformedCertificate) and for one that does not carry the
+    # reference identity (RejectedIdentity), as OpenSSL and Go send it;
+    # unknown_ca is for a path to no trust anchor (UntrustedCertificate),
+    # certificate_unknown for the path limits. Of the rejections of the leaf
+    # itself, path validation checks its validity period before its key,
+    # so the first that fails names the alert: certificate_expired outside
+    # the validity period, unsupported_certificate for a key the handshake
+    # cannot verify CertificateVerify with. Every other rejection (key
+    # usage, extended key usage, an unsupported critical extension, a
+    # distrusted certificate, a policy or name constraint) is
+    # certificate_unknown, the alert for a certificate unacceptable for
+    # another reason. This client checks no revocation, so it never sends
+    # certificate_revoked.
+    function rejection_alert(chain: List(List(Byte)), utc: Timestamp) return Byte
+        require none ensure none is
+        if count(chain) < 1
+            return CERTIFICATE_UNKNOWN
+        end if
+        leaf: @Certificate = read_certificate(chain[1])
+        if not leaf?
+            return BAD_CERTIFICATE
+        end if
+        if not current_at(leaf, utc)
+            return CERTIFICATE_EXPIRED
+        end if
+        if not usable_handshake_key(leaf.public_key)
+            return UNSUPPORTED_CERTIFICATE
+        end if
+        return CERTIFICATE_UNKNOWN
+    end rejection_alert
+
+    function authentic_signature(key: CertificateKey, scheme: VerificationScheme, signature: List(Byte), hash: Digest)
+        return Boolean require none ensure none is
+        suffix: List(Byte) = Utf8.encode(VERIFY_CONTEXT) & List(VERIFY_SEPARATOR) & hash.bytes
+        padding_byte: List(Byte) = List(VERIFY_PREFIX_BYTE)
+        padding: List(Byte) = repeat(padding_byte, VERIFY_PREFIX_LENGTH)
+        signed: List(Byte) = padding & suffix
+        return verify_tls_signature(key, scheme, signed, signature)
+    end authentic_signature
+
+    function signature_scheme(scheme: WireWord) return @VerificationScheme require none ensure none is
+        case scheme is
+            when RSA_PSS_RSAE_SHA256
+                return RsaPssSha256
+            when ECDSA_P256_SHA256
+                return EcdsaP256Sha256
+            when ED25519_SCHEME
+                return Ed25519
+            when others
+                return NONE
+        end case
+    end signature_scheme
+
+    function finalize(lease: SocketLease, secrets: HandshakeSecrets, outgoing: RecordProtector, cipher: RecordCipher,
+                      transcript: List(Byte), client_certificate_requested: Boolean, deadline: Instant)
+        return @TlsSession require none ensure none is
+        server_hash: Digest = sha_256(transcript)
+        client_hash: Digest = server_hash
+        certificate: @List(Byte) = NONE
+        if client_certificate_requested
+            certificate = empty_client_certificate()
+            if not certificate?
+                send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+                return NONE
+            end if
+            client_hash = sha_256(transcript & certificate)
+        end if
+        mac: @Digest = finished_mac(secrets.traffic.client, client_hash)
+        traffic: @TrafficSecrets = application_secrets(secrets.handshake, server_hash)
+        if not mac? or not traffic?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        message: @List(Byte) = handshake_message(FINISHED, mac.bytes)
+        if not message?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        received: @RecordProtector = new_protection(traffic.server, cipher)
+        sent: @RecordProtector = new_protection(traffic.client, cipher)
+        if not received? or not sent?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        protection: RecordProtector = outgoing
+        if certificate?
+            after_certificate: @RecordProtector = send_tls_record(lease, protection, HandshakeRecord, certificate, deadline)
+            if not after_certificate?
+                return NONE
+            end if
+            protection = after_certificate
+        end if
+        advanced: @RecordProtector = send_tls_record(lease, protection, HandshakeRecord, message, deadline)
+        if not advanced?
+            return NONE
+        end if
+        return TlsSession(receiving = received, sending = sent, peer_updates = 0)
+    end finalize
+    HANDSHAKE_FAILURE: Byte = 40
+
+    function establish_mutual_tls(lease: SocketLease, peer_name: String, credential: ClientCredential,
+                                  anchors: List(List(Byte)), when_checked: Timestamp, deadline: Instant)
+        return Result(MutualSession, TlsHandshakeFailure) require none ensure none is
+        sni: @String = NONE
+        literal: @IpLiteral = parse_ip(peer_name)
+        if not literal?
+            sni = canonical_host(peer_name)
+            if not sni?
+                return Result.Err(error = TlsHandshakeFailed)
+            end if
+        end if
+        handshake: @PreparedHandshake = begin_handshake(lease, sni, NONE, deadline)
+        if not handshake?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        nobody: List(List(Byte)) = List()
+        trust: TrustSettings = TrustSettings(anchors = anchors, distrusted = nobody)
+        return authenticate_mutual(lease, handshake, peer_name, trust, credential, when_checked, deadline)
+    end establish_mutual_tls
+
+    # authenticate_server with a CertificateRequest required before the
+    # server's Certificate, and the client's Certificate and
+    # CertificateVerify sent before its Finished (finalize_mutual).
+    function authenticate_mutual(lease: SocketLease, handshake: PreparedHandshake, identity: String,
+                                 trust: TrustSettings, credential: ClientCredential, utc: Timestamp, deadline: Instant)
+        return Result(MutualSession, TlsHandshakeFailure) require none ensure none is
+        secrets: HandshakeSecrets = handshake.secrets
+        incoming: @RecordProtector = new_protection(secrets.traffic.server, handshake.cipher)
+        outgoing: @RecordProtector = new_protection(secrets.traffic.client, handshake.cipher)
+        if not incoming? or not outgoing?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        empty: List(Byte) = List()
+        cursor: FlightCursor = FlightCursor(buffered = empty, protection = incoming)
+        extensions: @FlightMessage = next_message(lease, cursor, outgoing, ENCRYPTED_EXTENSIONS, NONE, deadline)
+        if not extensions?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        extension_failure: @HelloFailure = check_encrypted_extensions(extensions.message.body, handshake.offer)
+        if extension_failure?
+            send_hello_alert(lease, outgoing, extension_failure, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        request: @FlightMessage = next_message(lease, extensions.cursor, outgoing, CERTIFICATE_REQUEST, NONE, deadline)
+        if not request?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        request_failure: @HelloFailure = check_certificate_request(request.message.body)
+        if request_failure?
+            send_hello_alert(lease, outgoing, request_failure, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        schemes: @List(WireWord) = requested_schemes(request.message.body)
+        if not schemes?
+            send_record_alert(lease, outgoing, RecordDecodeError, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        signing: @WireWord = client_scheme(credential.kind, schemes)
+        if not signing?
+            send_fatal_alert(lease, outgoing, HANDSHAKE_FAILURE, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript: List(Byte) = handshake.transcript & extensions.message.encoded & request.message.encoded
+        certificates: @FlightMessage = next_message(lease, request.cursor, outgoing, CERTIFICATE, NONE, deadline)
+        if not certificates?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        decoded: Result(List(List(Byte)), ChainFailure) = decode_certificate_chain(certificates.message.body)
+        chain: List(List(Byte)) = List()
+        case decoded is
+            when Ok
+                chain = decoded.value
+            when Err
+                case decoded.error is
+                    when ChainDecodeError
+                        send_record_alert(lease, outgoing, RecordDecodeError, deadline)
+                        return Result.Err(error = TlsCertificateRejected)
+                    when ChainIllegalParameter
+                        send_record_alert(lease, outgoing, RecordIllegalParameter, deadline)
+                    when ChainUnsupportedExtension
+                        send_fatal_alert(lease, outgoing, UNSUPPORTED_EXTENSION, deadline)
+                end case
+                return Result.Err(error = TlsHandshakeFailed)
+        end case
+        decision: CertificateDecision = judge_chain(lease, outgoing, chain, trust, identity, utc, deadline)
+        case decision is
+            when CertificateAccepted
+            when ValidationTimedOut
+                return Result.Err(error = abandon_at_deadline(lease, outgoing))
+            when UntrustedCertificate
+                send_fatal_alert(lease, outgoing, UNKNOWN_CA, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when MalformedCertificate | RejectedIdentity
+                send_fatal_alert(lease, outgoing, BAD_CERTIFICATE, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when RejectedCertificate
+                send_fatal_alert(lease, outgoing, rejection_alert(chain, utc), deadline)
+                return Result.Err(error = TlsCertificateRejected)
+            when PathLimitReached
+                send_fatal_alert(lease, outgoing, CERTIFICATE_UNKNOWN, deadline)
+                return Result.Err(error = TlsCertificateRejected)
+        end case
+        checked_chain: List(List(Byte)) = chain
+        if count(checked_chain) < 1
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsCertificateRejected)
+        end if
+        leaf: @Certificate = read_certificate(checked_chain[1])
+        if not leaf?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        verify: @FlightMessage = next_message(lease, certificates.cursor, outgoing, CERTIFICATE_VERIFY, NONE, deadline)
+        if not verify?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript = transcript & certificates.message.encoded
+        fields: @SignatureMessage = certificate_verify(verify.message.body)
+        if not fields?
+            send_record_alert(lease, outgoing, RecordDecodeError, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        scheme: @VerificationScheme = signature_scheme(fields.scheme)
+        if not scheme?
+            send_record_alert(lease, outgoing, RecordIllegalParameter, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = abandon_at_deadline(lease, outgoing))
+        end if
+        authentic: Boolean = check_signature(lease, outgoing, leaf.public_key, scheme, fields.signature,
+                                             sha_256(transcript))
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = abandon_at_deadline(lease, outgoing))
+        end if
+        if not authentic
+            send_fatal_alert(lease, outgoing, DECRYPT_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        finished: @FlightMessage = next_message(lease, verify.cursor, outgoing, FINISHED, NONE, deadline)
+        if not finished?
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        transcript = transcript & verify.message.encoded
+        server_mac: @Digest = finished_mac(secrets.traffic.server, sha_256(transcript))
+        if not server_mac?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        if not constant_time_equal(server_mac, Digest(bytes = finished.message.body))
+            send_fatal_alert(lease, outgoing, DECRYPT_ERROR, deadline)
+            return Result.Err(error = TlsHandshakeFailed)
+        end if
+        completed: @TlsSession = finalize_mutual(lease, secrets, outgoing, handshake.cipher,
+                                                 transcript & finished.message.encoded, credential, signing, deadline)
+        if completed?
+            return Result.Ok(value = MutualSession(session = completed, peer_chain = checked_chain))
+        end if
+        return Result.Err(error = TlsHandshakeFailed)
+    end authenticate_mutual
+
+    # The client's flight of a mutual handshake: Certificate (its chain),
+    # CertificateVerify (its key's signature over the client context and
+    # the transcript through that Certificate; the signing functions verify
+    # each signature before they return it) and Finished over the
+    # transcript through the CertificateVerify. The application keys come
+    # from the transcript through the server's Finished (RFC 8446 7.1).
+    function finalize_mutual(lease: SocketLease, secrets: HandshakeSecrets, outgoing: RecordProtector,
+                             cipher: RecordCipher, transcript: List(Byte), credential: ClientCredential,
+                             signing: WireWord, deadline: Instant) return @TlsSession require none ensure none is
+        # A client with no certificate answers with an empty Certificate and
+        # no CertificateVerify (RFC 8446 section 4.4.2); the server decides.
+        if count(credential.chain) == 0
+            nothing: @List(Byte) = empty_client_certificate()
+            if not nothing?
+                send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+                return NONE
+            end if
+            return send_client_flight(lease, secrets, outgoing, cipher, transcript, nothing, List(), deadline)
+        end if
+        certificate: @List(Byte) = certificate_message(credential.chain)
+        if not certificate?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        content: List(Byte) = client_verify_content(sha_256(transcript & certificate).bytes)
+        signed: Result(List(Byte), String) = Result.Err(error = "")
+        case credential.kind is
+            when P256PrivateKey
+                signed = sign_p256(credential.key, content)
+            when Ed25519PrivateKey
+                signed = sign_ed25519(credential.key, content)
+        end case
+        verify: @List(Byte) = NONE
+        case signed is
+            when Err
+            when Ok
+                verify = certificate_verify_message(signing, signed.value)
+        end case
+        if not verify?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        return send_client_flight(lease, secrets, outgoing, cipher, transcript, certificate, verify, deadline)
+    end finalize_mutual
+
+    # The client's last flight: its Certificate and CertificateVerify, in
+    # records of at most MAX_TLS_FRAGMENT octets, then Finished in a record
+    # of its own; the application keys follow from the transcript through
+    # the server's Finished.
+    function send_client_flight(lease: SocketLease, secrets: HandshakeSecrets, outgoing: RecordProtector,
+                                cipher: RecordCipher, transcript: List(Byte), certificate: List(Byte),
+                                verify: List(Byte), deadline: Instant) return @TlsSession
+        require none ensure none is
+        mac: @Digest = finished_mac(secrets.traffic.client, sha_256(transcript & certificate & verify))
+        traffic: @TrafficSecrets = application_secrets(secrets.handshake, sha_256(transcript))
+        if not mac? or not traffic?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        message: @List(Byte) = handshake_message(FINISHED, mac.bytes)
+        if not message?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        received: @RecordProtector = new_protection(traffic.server, cipher)
+        sent: @RecordProtector = new_protection(traffic.client, cipher)
+        if not received? or not sent?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        protection: RecordProtector = outgoing
+        flight: List(Byte) = certificate & verify
+        while count(flight) > 0
+            part: List(Byte) = left(flight, MAX_TLS_FRAGMENT)
+            advanced: @RecordProtector = send_tls_record(lease, protection, HandshakeRecord, part, deadline)
+            if not advanced?
+                return NONE
+            end if
+            protection = advanced
+            flight = right(flight, count(flight) - count(part))
+        end while
+        finished: @RecordProtector = send_tls_record(lease, protection, HandshakeRecord, message, deadline)
+        if not finished?
+            return NONE
+        end if
+        return TlsSession(receiving = received, sending = sent, peer_updates = 0)
+    end send_client_flight
+end NetTlsClient

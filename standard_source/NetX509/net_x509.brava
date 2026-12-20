@@ -1,0 +1,468 @@
+# Structural X.509 certificate reader. Preserve the original signed DER.
+package NetX509 is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetCertificateLimits
+    use NetDer
+    use NetDistinguishedName
+
+public
+    OID_SUBJECT_ALT_NAME: List(Byte) = List(0x55, 0x1D, 0x11)
+    type CertificateVersion is 0..2
+
+    group AlgorithmIdentifier is
+        oid: List(Byte)
+        parameters: @List(Byte)
+    end AlgorithmIdentifier
+
+    group CertificateValidity is
+        begins: Timestamp
+        ends: Timestamp
+    end CertificateValidity
+
+    group CertificateKey is
+        algorithm: AlgorithmIdentifier
+        bits: List(Byte)
+    end CertificateKey
+
+    group CertificateExtension is
+        oid: List(Byte)
+        critical: Boolean
+        value: List(Byte)
+    end CertificateExtension
+
+    group Certificate is
+        signed_der: List(Byte)
+        version: CertificateVersion
+        serial: List(Byte)
+        issuer: List(Byte)
+        subject: List(Byte)
+        validity: CertificateValidity
+        public_key: CertificateKey
+        extensions: List(CertificateExtension)
+        signature_algorithm: AlgorithmIdentifier
+        signature: List(Byte)
+    end Certificate
+
+    function read_certificate(bytes: List(Byte)) return @Certificate require none ensure none is
+        if count(bytes) > MAX_CERTIFICATE_BYTES
+            return NONE
+        end if
+        root: @DerItem = read_der(bytes)
+        if not root? or not universal(root, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(bytes, root, CERTIFICATE_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        parts: List(DerItem) = decoded
+        if count(parts) <> CERTIFICATE_FIELDS
+            return NONE
+        end if
+        tbs: DerItem = parts[1]
+        if not universal(tbs, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        signed: @List(Byte) = encoded_bytes(bytes, tbs)
+        outer_algorithm: @AlgorithmIdentifier = algorithm_identifier(bytes, parts[2])
+        outer_der: @List(Byte) = encoded_bytes(bytes, parts[2])
+        signature: @DerBits = bit_string(bytes, parts[CERTIFICATE_FIELDS])
+        if not signed? or not outer_algorithm? or not outer_der? or not signature? or
+           signature.unused <> 0 or count(signature.octets) == 0
+            return NONE
+        end if
+        return signed_certificate(bytes, tbs, signed, outer_algorithm, outer_der, signature.octets)
+    end read_certificate
+
+    function algorithm_identifier(source: List(Byte), item: DerItem) return @AlgorithmIdentifier
+        require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, item, ALGORITHM_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        parts: List(DerItem) = decoded
+        if count(parts) == 0
+            return NONE
+        end if
+        oid: @List(Byte) = object_identifier(source, parts[1])
+        if not oid?
+            return NONE
+        end if
+        params: @List(Byte) = NONE
+        if count(parts) == ALGORITHM_FIELDS
+            params = encoded_bytes(source, parts[ALGORITHM_FIELDS])
+            if not params?
+                return NONE
+            end if
+        end if
+        return AlgorithmIdentifier(oid = oid, parameters = params)
+    end algorithm_identifier
+
+    function read_general_names(value: List(Byte)) return @List(DerItem) require none ensure none is
+        root: @DerItem = read_der(value)
+        if not root? or not universal(root, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        names: @List(DerItem) = bounded_children(value, root, MAX_ALTERNATIVE_NAME_COUNT)
+        if not names? or count(names) == 0
+            return NONE
+        end if
+        return names
+    end read_general_names
+
+    function current_at(cert: Certificate, utc: Timestamp) return Boolean require none ensure none is
+        return cert.validity.begins <= utc and utc <= cert.validity.ends
+    end current_at
+
+private
+    DEFAULT_VERSION: CertificateVersion = 0
+    EXTENSION_VERSION: CertificateVersion = 2
+    VERSION_TAG: DerTagNumber = 0
+    ISSUER_ID_TAG: DerTagNumber = 1
+    SUBJECT_ID_TAG: DerTagNumber = 2
+    EXTENSIONS_TAG: DerTagNumber = 3
+    CERTIFICATE_FIELDS = 3
+    BASE_TBS_FIELDS = 6
+    OPTIONAL_TBS_FIELDS = 4
+    MAX_TBS_FIELDS = BASE_TBS_FIELDS + OPTIONAL_TBS_FIELDS
+    SIGNATURE_FIELD = 2
+    ISSUER_FIELD = 3
+    VALIDITY_FIELD = 4
+    SUBJECT_FIELD = 5
+    PUBLIC_KEY_FIELD = BASE_TBS_FIELDS
+    ALGORITHM_FIELDS = 2
+    PUBLIC_KEY_FIELDS = 2
+    VALIDITY_FIELDS = 2
+    EXTENSION_LONG_FIELDS = 3
+    EXTENSION_SHORT_FIELDS = 2
+    MAX_SERIAL_OCTETS = 20
+
+    function signed_certificate(source: List(Byte), root: DerItem, signed: List(Byte),
+                                algorithm: AlgorithmIdentifier, algorithm_der: List(Byte),
+                                signature: List(Byte)) return @Certificate require none ensure none is
+        decoded: @List(DerItem) = bounded_children(source, root, MAX_TBS_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) < BASE_TBS_FIELDS
+            return NONE
+        end if
+        version: CertificateVersion = DEFAULT_VERSION
+        shift: ElementCount = 0
+        first: DerItem = fields[1]
+        if first.kind == ContextTag and first.tag == VERSION_TAG
+            parsed: @CertificateVersion = explicit_version(source, first)
+            if not parsed? or parsed == DEFAULT_VERSION
+                return NONE
+            end if
+            version = parsed
+            shift = 1
+        end if
+        if count(fields) < shift + BASE_TBS_FIELDS
+            return NONE
+        end if
+        # CertificateSerialNumber ::= INTEGER. RFC 5280 4.1.2.2 binds positivity on the CA
+        # and asks certificate users to handle zero and negative serials (trust stores
+        # hold such roots); the 20-octet bound stays.
+        serial: @List(Byte) = integer_octets(source, fields[shift + 1])
+        algorithm_encoding: @List(Byte) = encoded_bytes(source, fields[shift + SIGNATURE_FIELD])
+        issuer_field: DerItem = fields[shift + ISSUER_FIELD]
+        subject_field: DerItem = fields[shift + SUBJECT_FIELD]
+        issuer_name: @List(List(NameAttribute)) = read_name(source, issuer_field)
+        subject_name: @List(List(NameAttribute)) = read_name(source, subject_field)
+        issuer: @List(Byte) = encoded_bytes(source, issuer_field)
+        subject: @List(Byte) = encoded_bytes(source, subject_field)
+        dates: @CertificateValidity = validity(source, fields[shift + VALIDITY_FIELD])
+        key: @CertificateKey = subject_public_key(source, fields[shift + PUBLIC_KEY_FIELD])
+        if not serial? or count(serial) > MAX_SERIAL_OCTETS or not algorithm_encoding? or
+           algorithm_encoding <> algorithm_der or not issuer? or not subject? or not dates? or not key? or
+           not issuer_name? or count(issuer_name) == 0 or not subject_name?
+            return NONE
+        end if
+        trailing: List(DerItem) = right(fields, count(fields) - shift - BASE_TBS_FIELDS)
+        extensions: @List(CertificateExtension) = tbs_extensions(source, trailing, version)
+        if not extensions?
+            return NONE
+        end if
+        if not valid_subject_binding(extensions, count(subject_name) == 0)
+            return NONE
+        end if
+        return Certificate(signed_der = signed, version = version, serial = serial, issuer = issuer,
+                           subject = subject, validity = dates, public_key = key, extensions = extensions,
+                           signature_algorithm = algorithm, signature = signature)
+    end signed_certificate
+
+    function explicit_version(source: List(Byte), wrapper: DerItem) return @CertificateVersion
+        require none ensure none is
+        decoded: @List(DerItem) = bounded_children(source, wrapper, EXPLICIT_CHILD_COUNT)
+        if not decoded?
+            return NONE
+        end if
+        versions: List(DerItem) = decoded
+        if count(versions) <> EXPLICIT_CHILD_COUNT
+            return NONE
+        end if
+        value: @List(Byte) = unsigned_integer(source, versions[1])
+        if not value?
+            return NONE
+        end if
+        octets: List(Byte) = value
+        if count(octets) <> 1
+            return NONE
+        end if
+        return CertificateVersion'try(octets[1])
+    end explicit_version
+
+    function valid_subject_binding(extensions: List(CertificateExtension), empty_subject: Boolean) return Boolean
+        require none ensure none is
+        for extension in extensions
+            if extension.oid == OID_SUBJECT_ALT_NAME
+                names: @List(DerItem) = read_general_names(extension.value)
+                return names? and ((not empty_subject) or extension.critical)
+            end if
+        end for
+        return not empty_subject
+    end valid_subject_binding
+
+    function subject_public_key(source: List(Byte), item: DerItem) return @CertificateKey
+        require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, item, PUBLIC_KEY_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) <> PUBLIC_KEY_FIELDS
+            return NONE
+        end if
+        identifier: @AlgorithmIdentifier = algorithm_identifier(source, fields[1])
+        key: @DerBits = bit_string(source, fields[PUBLIC_KEY_FIELDS])
+        if not identifier? or not key? or key.unused <> 0 or count(key.octets) == 0
+            return NONE
+        end if
+        return CertificateKey(algorithm = identifier, bits = key.octets)
+    end subject_public_key
+
+    function validity(source: List(Byte), item: DerItem) return @CertificateValidity require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, item, VALIDITY_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        items: List(DerItem) = decoded
+        if count(items) <> VALIDITY_FIELDS
+            return NONE
+        end if
+        begins: @Timestamp = certificate_time(source, items[1])
+        ends: @Timestamp = certificate_time(source, items[VALIDITY_FIELDS])
+        if not begins? or not ends? or begins > ends
+            return NONE
+        end if
+        return CertificateValidity(begins = begins, ends = ends)
+    end validity
+
+    function tbs_extensions(source: List(Byte), fields: List(DerItem), version: CertificateVersion)
+        return @List(CertificateExtension) require none ensure none is
+        empty: List(CertificateExtension) = List()
+        previous: DerTagNumber = VERSION_TAG
+        for item in fields
+            if item.kind <> ContextTag or item.tag <= previous
+                return NONE
+            end if
+            if version == DEFAULT_VERSION
+                return NONE
+            end if
+            previous = item.tag
+            case item.tag is
+                when ISSUER_ID_TAG | SUBJECT_ID_TAG
+                    if item.constructed
+                        return NONE
+                    end if
+                    identifier: @DerBits = bit_string(source,
+                        DerItem(from item, kind = UniversalTag, tag = TAG_BIT_STRING))
+                    if not identifier?
+                        return NONE
+                    end if
+                when EXTENSIONS_TAG
+                    if version <> EXTENSION_VERSION
+                        return NONE
+                    end if
+                when others
+                    return NONE
+            end case
+        end for
+        if previous <> EXTENSIONS_TAG or count(fields) == 0
+            return empty
+        end if
+        wrapper: DerItem = fields[count(fields)]
+        inner: @List(DerItem) = bounded_children(source, wrapper, EXPLICIT_CHILD_COUNT)
+        if not inner?
+            return NONE
+        end if
+        explicit: List(DerItem) = inner
+        if count(explicit) <> EXPLICIT_CHILD_COUNT
+            return NONE
+        end if
+        sequence: DerItem = explicit[1]
+        if not universal(sequence, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        entries: @List(DerItem) = children(source, sequence)
+        if not entries? or count(entries) == 0
+            return NONE
+        end if
+        mutable identifiers: List(List(Byte)) = List()
+        mutable result: List(CertificateExtension) = List()
+        for entry in entries
+            extension: @CertificateExtension = read_extension(source, entry)
+            if not extension?
+                return NONE
+            end if
+            identifiers = append(identifiers, extension.oid)
+            result = append(result, extension)
+        end for
+        unsorted: List(List(Byte)) = identifiers
+        ordered: List(List(Byte)) = sort(unsorted)
+        previous_oid: @List(Byte) = NONE
+        for identifier in ordered
+            if previous_oid? and previous_oid == identifier
+                return NONE
+            end if
+            previous_oid = identifier
+        end for
+        frozen: List(CertificateExtension) = result
+        return frozen
+    end tbs_extensions
+
+    function read_extension(source: List(Byte), item: DerItem) return @CertificateExtension
+        require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, item, EXTENSION_LONG_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        parts: List(DerItem) = decoded
+        if count(parts) < EXTENSION_SHORT_FIELDS
+            return NONE
+        end if
+        oid: @List(Byte) = object_identifier(source, parts[1])
+        value: DerItem = parts[count(parts)]
+        if not oid? or not universal(value, TAG_OCTET_STRING, FALSE)
+            return NONE
+        end if
+        critical: Boolean = FALSE
+        if count(parts) == EXTENSION_LONG_FIELDS
+            flag: @Boolean = boolean_value(source, parts[2])
+            if not flag? or not flag
+                return NONE
+            end if
+            critical = TRUE
+        end if
+        bytes: @List(Byte) = value_bytes(source, value)
+        if bytes?
+            return CertificateExtension(oid = oid, critical = critical, value = bytes)
+        end if
+        return NONE
+    end read_extension
+
+    UTC_TIME_BYTES = 13
+    GENERAL_TIME_BYTES = 15
+    UTC_PIVOT = 50
+    PREVIOUS_CENTURY = 1900
+    CURRENT_CENTURY = 2000
+    UTC_DESIGNATOR: Byte = 0x5A
+    DECIMAL_RADIX = 10
+    ZERO: Byte = 0x30
+    NINE: Byte = 0x39
+    type TwoDigits is 0..99
+
+    function certificate_time(source: List(Byte), item: DerItem) return @Timestamp require none ensure none is
+        extracted: @List(Byte) = value_bytes(source, item)
+        if not extracted?
+            return NONE
+        end if
+        bytes: List(Byte) = extracted
+        year: @Year = NONE
+        month_start: ElementCount = 3
+        initial: @TwoDigits = decimal_pair(bytes, 1)
+        if not initial?
+            return NONE
+        end if
+        if universal(item, TAG_UTC_TIME, FALSE) and count(bytes) == UTC_TIME_BYTES
+            if initial >= UTC_PIVOT
+                year = Year'try(PREVIOUS_CENTURY + initial)
+            else
+                year = Year'try(CURRENT_CENTURY + initial)
+            end if
+        elsif universal(item, TAG_GENERALIZED_TIME, FALSE) and count(bytes) == GENERAL_TIME_BYTES
+            end_year: @TwoDigits = decimal_pair(bytes, month_start)
+            if not end_year?
+                return NONE
+            end if
+            # RFC 5280 4.1.2.5 tells CAs to use UTCTime through 2049; that binds the
+            # issuer, and a GeneralizedTime before 2050 still names one instant
+            # (NIST PKITS 4.2.4 is a valid path), so any year is read.
+            year = Year'try(initial * 100 + end_year)
+            month_start = 5
+        else
+            return NONE
+        end if
+        designator: @Byte = get(bytes, count(bytes))
+        if not year? or not designator? or designator <> UTC_DESIGNATOR
+            return NONE
+        end if
+        return civil_time(bytes, year, month_start)
+    end certificate_time
+
+    function civil_time(bytes: List(Byte), year: Year, offset: ElementCount) return @Timestamp require none ensure none is
+        WIDTH: ElementCount = 2
+        months: @TwoDigits = decimal_pair(bytes, offset)
+        days: @TwoDigits = decimal_pair(bytes, offset + WIDTH)
+        hours: @TwoDigits = decimal_pair(bytes, offset + WIDTH * 2)
+        minutes: @TwoDigits = decimal_pair(bytes, offset + WIDTH * 3)
+        seconds: @TwoDigits = decimal_pair(bytes, offset + WIDTH * 4)
+        if not months? or not days? or not hours? or not minutes? or not seconds?
+            return NONE
+        end if
+        month: @Month = Month'try(months)
+        day: @DayOfMonth = DayOfMonth'try(days)
+        hour: @HourOfDay = HourOfDay'try(hours)
+        minute: @MinuteOfHour = MinuteOfHour'try(minutes)
+        second: @SecondOfMinute = SecondOfMinute'try(seconds)
+        if not month? or not day? or not hour? or not minute? or not second?
+            return NONE
+        end if
+        date: Date = Date(year = year, month = month, day = day)
+        time: TimeOfDay = TimeOfDay(hour = hour, minute = minute, second = second, microsecond = 0)
+        if is_valid_utc(date, time)
+            return timestamp(date, time)
+        end if
+        return NONE
+    end civil_time
+
+    function decimal_pair(bytes: List(Byte), start: Integral) return @TwoDigits
+        require none ensure none is
+        if start < 1 or start >= count(bytes)
+            return NONE
+        end if
+        tens: Byte = bytes[start]
+        units: Byte = bytes[start + 1]
+        if tens < ZERO or tens > NINE or units < ZERO or units > NINE
+            return NONE
+        end if
+        return TwoDigits((tens - ZERO) * DECIMAL_RADIX + units - ZERO)
+    end decimal_pair
+end NetX509

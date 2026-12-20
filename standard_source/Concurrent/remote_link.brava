@@ -1,0 +1,390 @@
+package Concurrent is
+    use Clock
+    use Layout
+    use Collections
+    use Information
+    use Memory
+    use Panic
+    use Streams
+    use Time
+
+public
+    class Link(S, R) is Releasable
+    public
+        function take_sender(link: Link(S, R)) return Result(RemoteSender(S), LinkError)
+            require none ensure none is
+            with endpoint: RemoteSender(S) = claim_remote_sender(link.token, LinkAccess)
+                return Result.Ok(value = endpoint)
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        end take_sender
+
+        function take_receiver(link: Link(S, R)) return Result(RemoteReceiver(R), LinkError)
+            require none ensure none is
+            with endpoint: RemoteReceiver(R) = claim_remote_receiver(link.token, LinkAccess)
+                return Result.Ok(value = endpoint)
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        end take_receiver
+
+        function release(link: Link(S, R))
+            require none ensure none is
+            release_link_end(link.token, TRUE, 0)
+        end release
+
+        function new_remote_link() return Result(Link(S, R), LinkError)
+            require none ensure none is
+            return new_named_link(NONE)
+        end new_remote_link
+
+        # A link whose peer the transport authenticated, under the name the
+        # peer's certificate carries (Net.peer_name, R-17-NET-12).
+        function new_peer_link(peer_name: String) return Result(Link(S, R), LinkError)
+            require none ensure none is
+            return new_named_link(peer_name)
+        end new_peer_link
+
+        # The authenticated name of the link's peer; NONE for a link whose
+        # transport authenticates no peer.
+        function link_peer_name(link: Link(S, R)) return @String
+            require none ensure none is
+            return link.peer
+        end link_peer_name
+
+        function link_service(link: Link(S, R)) return Result(LinkService, LinkError)
+            require none ensure none is
+            if link_sealed(link.token)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.EndUnavailable))
+            end if
+            return keep_link_service(link.token, LinkAccess)
+        end link_service
+
+        function seal_link(link: Link(S, R))
+            require none ensure none is
+            seal_link_control(link.token)
+        end seal_link
+    private
+        constructor Link(handle: NativeErrorCode, name: @String)
+            require none is
+            token = handle
+            peer = name
+        end Link
+
+        function new_named_link(peer_name: @String) return Result(Link(S, R), LinkError)
+            require none ensure none is
+            token: NativeErrorCode = new_link_control()
+            if token == 0
+                panic Panic.AllocationFailure()
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with link: Link(S, R) = Link(token, peer_name)
+                    unclaimed = FALSE
+                    return Result.Ok(value = link)
+                end with
+            when panic(failure)
+                if unclaimed
+                    release_link_end(token, TRUE, 0)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected remote-link acquisition panic"
+                end case
+            end try
+        end new_named_link
+
+        token: NativeErrorCode
+        peer: @String
+    end Link
+
+    class RemoteSender(T) is Releasable
+    public
+        function send(endpoint: RemoteSender(T), value: T, deadline: Instant) return Result(ByteOffset, LinkError)
+            require none ensure none is
+            if link_is_lost(endpoint.token)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+            end if
+            if remaining(deadline) == ZERO_DURATION
+                return Result.Err(error = LinkError(kind = LinkErrorKind.TimedOut))
+            end if
+            encoded: Result(List(Byte), LayoutEncodeError) = Layout.encode_checked(value)
+            case encoded is
+                when Err
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed,
+                        message = "value cannot be encoded by its layout"))
+                when Ok
+                    if count(encoded.value) > 2_147_483_646
+                        return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed,
+                            message = "encoded value exceeds the frame limit"))
+                    end if
+                    while remaining(deadline) > ZERO_DURATION
+                        status: NativeErrorCode = offer_link_bytes(endpoint.token, TRUE, encoded.value)
+                        if status == 1
+                            return Result.Ok(value = link_frame_bytes(count(encoded.value)))
+                        end if
+                        if status < 0
+                            return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+                        end if
+                        link_pause(deadline)
+                    end while
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.TimedOut))
+            end case
+        end send
+
+        function release(endpoint: RemoteSender(T))
+            require none ensure none is
+            release_link_end(endpoint.token, FALSE, 1)
+        end release
+
+        function claim_remote_sender(token: NativeErrorCode, key: LinkKey) return Result(RemoteSender(T), LinkError)
+            require none ensure none is
+            if not claim_link_end(token, 1)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.EndUnavailable))
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with endpoint: RemoteSender(T) = RemoteSender(token)
+                    unclaimed = FALSE
+                    return Result.Ok(value = endpoint)
+                end with
+            when panic(failure)
+                if unclaimed
+                    release_link_end(token, FALSE, 1)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected remote-link sender acquisition panic"
+                end case
+            end try
+        end claim_remote_sender
+    private
+        constructor RemoteSender(handle: NativeErrorCode)
+            require none is
+            token = handle
+        end RemoteSender
+        token: NativeErrorCode
+    end RemoteSender
+
+    class RemoteReceiver(T) is Releasable
+    public
+        function receive(endpoint: RemoteReceiver(T), deadline: Instant) return Result(T, LinkError)
+            require none ensure none is
+            while TRUE
+                status: NativeErrorCode = poll_link_bytes(endpoint.token, FALSE)
+                if status <> 0
+                    return read_link_value(endpoint.token, status)
+                end if
+                if remaining(deadline) == ZERO_DURATION
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.TimedOut))
+                end if
+                link_pause(deadline)
+            end while
+        end receive
+
+        # The checker permits this overload only in a select arm. The
+        # arm has already found this exclusively owned end readable.
+        function take_ready_remote(endpoint: RemoteReceiver(T)) return Result(T, LinkError)
+            require none ensure none is
+            return read_link_value(endpoint.token, poll_link_bytes(endpoint.token, FALSE))
+        end take_ready_remote
+
+        function release(endpoint: RemoteReceiver(T))
+            require none ensure none is
+            release_link_end(endpoint.token, FALSE, 2)
+        end release
+
+        function claim_remote_receiver(token: NativeErrorCode, key: LinkKey) return Result(RemoteReceiver(T), LinkError)
+            require none ensure none is
+            if not claim_link_end(token, 2)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.EndUnavailable))
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with endpoint: RemoteReceiver(T) = RemoteReceiver(token)
+                    unclaimed = FALSE
+                    return Result.Ok(value = endpoint)
+                end with
+            when panic(failure)
+                if unclaimed
+                    release_link_end(token, FALSE, 2)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected remote-link receiver acquisition panic"
+                end case
+            end try
+        end claim_remote_receiver
+    private
+        constructor RemoteReceiver(handle: NativeErrorCode)
+            require none is
+            token = handle
+        end RemoteReceiver
+
+        token: NativeErrorCode
+    end RemoteReceiver
+
+    # Transport workers retain this control independently of the public
+    # ends. Bytes enter or leave the control only as a complete value.
+    class LinkService is Releasable
+    public
+        function take_encoded(service: LinkService) return @Result(List(Byte), LinkError)
+            require none ensure none is
+            status: NativeErrorCode = poll_link_bytes(service.token, TRUE)
+            if status > 0
+                bytes: Result(List(Byte), LinkError) = Result.Ok(value = adopt_link_bytes(status))
+                return bytes
+            end if
+            if status < 0
+                failed: Result(List(Byte), LinkError) = Result.Err(error = link_poll_error(status))
+                return failed
+            end if
+            return NONE
+        end take_encoded
+
+        function supply_encoded(service: LinkService, bytes: List(Byte)) return Boolean
+            require none ensure none is
+            return offer_link_bytes(service.token, FALSE, bytes) == 1
+        end supply_encoded
+
+        function peer_ended(service: LinkService)
+            require none ensure none is
+            end_peer_input(service.token)
+        end peer_ended
+
+        function lose_link(service: LinkService, invalid_frame: Boolean)
+            require none ensure none is
+            abort_link(service.token, invalid_frame)
+        end lose_link
+
+        function service_lost(service: LinkService) return Boolean
+            require none ensure none is
+            return link_is_lost(service.token)
+        end service_lost
+
+        function keep_link_service(token: NativeErrorCode, key: LinkKey) return Result(LinkService, LinkError)
+            require none ensure none is
+            with service: LinkService = LinkService(token)
+                keep_link_control(token)
+                return Result.Ok(value = service)
+            end with
+        end keep_link_service
+
+        function share_link_service(service: LinkService) return Result(LinkService, LinkError)
+            require none ensure none is
+            return keep_link_service(service.token, LinkAccess)
+        end share_link_service
+
+        function release(service: LinkService)
+            require none ensure none is
+            drop_link_control(service.token)
+        end release
+    private
+        constructor LinkService(handle: NativeErrorCode)
+            require none is
+            token = handle
+        end LinkService
+        token: NativeErrorCode
+    end LinkService
+
+private
+    type LinkKey is (LinkAccess)
+
+    function link_poll_error(status: NativeErrorCode) return LinkError
+        require none ensure none is
+        case status is
+            when -1
+                return LinkError(kind = LinkErrorKind.Closed)
+            when -3
+                return LinkError(kind = LinkErrorKind.DecodeFailed)
+            when others
+                return LinkError(kind = LinkErrorKind.LinkLost)
+        end case
+    end link_poll_error
+
+    type LinkFrameBodyBytes is 1..ElementCount'last + 1
+
+    function link_frame_bytes(payload: ElementCount) return ByteOffset
+        require none ensure none is
+        body: LinkFrameBodyBytes = LinkFrameBodyBytes(payload + 1)
+        if body < 128
+            return ByteOffset((body + 1) * Octet)
+        elsif body < 128 ** 2
+            return ByteOffset((body + 2) * Octet)
+        elsif body < 128 ** 3
+            return ByteOffset((body + 3) * Octet)
+        elsif body < 128 ** 4
+            return ByteOffset((body + 4) * Octet)
+        else
+            return ByteOffset((body + 5) * Octet)
+        end if
+    end link_frame_bytes
+
+    function link_pause(deadline: Instant)
+        require none ensure none is
+        left: Duration = remaining(deadline)
+        tick: Duration = milliseconds(1)
+        if left < tick
+            sleep(left)
+        else
+            sleep(tick)
+        end if
+    end link_pause
+
+internal
+    function read_link_value(token: NativeErrorCode, status: NativeErrorCode) return Result(T, LinkError)
+        require none ensure none is
+        if status <= 0
+            return Result.Err(error = link_poll_error(status))
+        end if
+        bytes: List(Byte) = adopt_link_bytes(status)
+        decoded: Result(T, LayoutDecodeError) = Layout.decode(T, bytes)
+        case decoded is
+            when Err
+                abort_link(token, FALSE)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed))
+            when Ok
+                return Result.Ok(value = decoded.value)
+        end case
+    end read_link_value
+
+    function new_link_control() return NativeErrorCode
+        require none ensure none is external "" "brava_rt_remote_link_new"
+    function keep_link_control(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_remote_link_keep"
+    function seal_link_control(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_remote_link_seal"
+    function link_sealed(token: NativeErrorCode) return Boolean
+        require none ensure none is external "" "brava_rt_remote_link_sealed"
+    function drop_link_control(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_remote_link_drop"
+    function claim_link_end(token: NativeErrorCode, bit: NativeErrorCode) return Boolean
+        require none ensure none is external "" "brava_rt_remote_link_claim"
+    function release_link_end(token: NativeErrorCode, unclaimed: Boolean, bit: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_remote_link_release"
+    function offer_link_bytes(token: NativeErrorCode, outgoing: Boolean, bytes: List(Byte)) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_remote_link_offer"
+    function poll_link_bytes(token: NativeErrorCode, outgoing: Boolean) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_remote_link_poll"
+    function adopt_link_bytes(word: NativeErrorCode) return List(Byte)
+        require none ensure none is external "" "brava_rt_process_pipe_adopt_bytes"
+    function link_is_lost(token: NativeErrorCode) return Boolean
+        require none ensure none is external "" "brava_rt_remote_link_lost"
+    function end_peer_input(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_remote_link_peer_ended"
+    function abort_link(token: NativeErrorCode, invalid_frame: Boolean)
+        require none ensure none is external "" "brava_rt_remote_link_abort"
+end Concurrent

@@ -1,0 +1,518 @@
+# Port of havlak/HavlakLoopFinder.java and UnionFindNode.java
+# (Are-We-Fast-Yet).
+#
+# The finder's fields are one group lent `mutable` to its methods; the
+# graph it reads (cfg) and the one it writes (lsg) are passed beside it,
+# as Java's final fields. A UnionFindNode reference is its index in
+# `nodes` (ID pattern), which is its DFS number once initialised. The
+# IdentityDictionary `number` is a Core Map (PORTING.md, Havlak). Each
+# setter takes a list out of the finder while it writes, so the list
+# has one holder and is updated in place. Java's lambdas are `for`
+# loops over the elements.
+
+package HavlakBenchmark is
+
+    use Collections
+    use Memory
+    use Som
+
+internal
+
+    type DfsNumber is VectorIndex 0..MAX_INT
+    type DfsRef is -1..MAX_INT
+    NO_NODE = -1
+    UNVISITED = MAX_INT
+    MAXNONBACKPREDS = 32 * 1_024
+
+    type BasicBlockClass is (BbTop, BbNonheader, BbReducible, BbSelf, BbIrreducible, BbDead, BbLast)
+
+    group UnionFindNode is
+        parent: DfsRef
+        bb: BlockRef
+        loop_id: LoopRef
+        dfs_number: DfsNumber
+    end UnionFindNode
+
+    group HavlakLoopFinder is
+        non_back_preds: Vector(IdentitySet(DfsNumber))
+        back_preds: Vector(Vector(DfsNumber))
+        number: Map(BlockName, DfsNumber)
+        max_size: VectorSize
+        header: List(DfsNumber)
+        kind: List(BasicBlockClass)
+        last: List(DfsNumber)
+        nodes: List(UnionFindNode)
+    end HavlakLoopFinder
+
+    function new_havlak_loop_finder() return HavlakLoopFinder
+        require none
+        ensure  none
+    is
+        non_back_preds: Vector(IdentitySet(DfsNumber)) = Vector()
+        back_preds: Vector(Vector(DfsNumber)) = Vector()
+        number: Map(BlockName, DfsNumber) = Map()
+        header: List(DfsNumber) = List()
+        kind: List(BasicBlockClass) = List()
+        last: List(DfsNumber) = List()
+        nodes: List(UnionFindNode) = List()
+        return HavlakLoopFinder(non_back_preds = non_back_preds, back_preds = back_preds,
+                                number = number, max_size = 0, header = header, kind = kind,
+                                last = last, nodes = nodes)
+    end new_havlak_loop_finder
+
+    function find_loops(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph,
+                        mutable lsg: LoopStructureGraph)
+        require none
+        ensure  none
+    is
+        start: @BlockName = BlockName'try(cfg.start_node)
+        if start?
+            find_loops_from(mutable finder, cfg, mutable lsg, start)
+        end if
+    end find_loops
+
+private
+
+    # findLoops after its null start test.
+    function find_loops_from(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph,
+                             mutable lsg: LoopStructureGraph, start: BlockName)
+        require none
+        ensure  none
+    is
+        node_count: @DfsNumber = DfsNumber'try(get_num_nodes(cfg))
+        if not node_count?
+            panic "graph size overflows a Java int"
+        end if
+        size: DfsNumber = node_count
+        non_back_preds: Vector(IdentitySet(DfsNumber)) = remove_all(finder.non_back_preds)
+        back_preds: Vector(Vector(DfsNumber)) = remove_all(finder.back_preds)
+        finder = HavlakLoopFinder(from finder, non_back_preds = non_back_preds,
+                                  back_preds = back_preds, number = clear(finder.number))
+        if size > finder.max_size
+            header: List(DfsNumber) = repeat(List(DfsNumber(0)), size)
+            kind: List(BasicBlockClass) = repeat(List(BasicBlockClass.BbTop), size)
+            last: List(DfsNumber) = repeat(List(DfsNumber(0)), size)
+            fresh: UnionFindNode = UnionFindNode(parent = NO_NODE, bb = NO_BLOCK, loop_id = NO_LOOP,
+                                                 dfs_number = 0)
+            nodes: List(UnionFindNode) = repeat(List(fresh), size)
+            finder = HavlakLoopFinder(from finder, header = header, kind = kind, last = last,
+                                      nodes = nodes, max_size = size)
+        end if
+        non_back_preds = finder.non_back_preds
+        back_preds = finder.back_preds
+        empty_sets: Vector(IdentitySet(DfsNumber)) = Vector()
+        empty_vectors: Vector(Vector(DfsNumber)) = Vector()
+        finder = HavlakLoopFinder(from finder, non_back_preds = empty_sets, back_preds = empty_vectors)
+        for i in 0..size - 1
+            new_set: IdentitySet(DfsNumber) = IdentitySet()
+            new_vector: Vector(DfsNumber) = Vector()
+            non_back_preds = append(non_back_preds, new_set)
+            back_preds = append(back_preds, new_vector)
+            set_node(mutable finder, i, UnionFindNode(parent = NO_NODE, bb = NO_BLOCK,
+                                                      loop_id = NO_LOOP, dfs_number = 0))
+        end for
+        finder = HavlakLoopFinder(from finder, non_back_preds = non_back_preds, back_preds = back_preds)
+        init_all_nodes(mutable finder, cfg, start)
+        identify_edges(mutable finder, cfg, size)
+        set_header(mutable finder, 0, 0)
+        abandoned: Boolean = FALSE
+        for w in 0..size - 1 step -1
+            node_pool: Vector(DfsNumber) = Vector()
+            node_w: BlockRef = node_at(finder, w).bb
+            if node_w <> NO_BLOCK
+                node_pool = step_d(mutable finder, w, node_pool)
+                work_list: Vector(DfsNumber) = Vector()
+                for niter in elements(node_pool)
+                    work_list = append(work_list, niter)
+                end for
+                if size(node_pool) <> 0
+                    set_kind(mutable finder, w, BasicBlockClass.BbReducible)
+                end if
+                while not is_empty(work_list)
+                    head: @DfsNumber = first(work_list)
+                    work_list = remove_first(work_list)
+                    if not head?
+                        panic "empty work list"
+                    end if
+                    x_number: DfsNumber = node_at(finder, head).dfs_number
+                    sets: Vector(IdentitySet(DfsNumber)) = finder.non_back_preds
+                    non_back_size: VectorSize = size(set_at(sets, x_number))
+                    if non_back_size > MAXNONBACKPREDS
+                        abandoned = TRUE
+                    end if
+                    exit when abandoned
+                    pools: Pools = step_e_process_non_back_preds(mutable finder, w, node_pool,
+                                                                 work_list, head)
+                    node_pool = pools.node_pool
+                    work_list = pools.work_list
+                end while
+                exit when abandoned
+                if size(node_pool) > 0 or kind_at(finder, w) == BasicBlockClass.BbSelf
+                    header_block: @BlockName = BlockName'try(node_w)
+                    if not header_block?
+                        panic "loop_id header is null"
+                    end if
+                    loop_id: LoopId = create_new_loop(mutable lsg, header_block,
+                                                   kind_at(finder, w) <> BasicBlockClass.BbIrreducible)
+                    set_loop_attributes(mutable finder, mutable lsg, w, node_pool, loop_id)
+                end if
+            end if
+        end for
+    end find_loops_from
+
+    function is_ancestor(finder: HavlakLoopFinder, w: DfsNumber, v: DfsNumber) return Boolean
+        require none
+        ensure  none
+    is
+        return w <= v and v <= dfs_in(finder.last, w)
+    end is_ancestor
+
+    function do_dfs(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph, current_node: BlockName,
+                    current: DfsNumber) return DfsNumber
+        require none
+        ensure  none
+    is
+        # nodes[current].initNode(currentNode, current)
+        set_node(mutable finder, current, UnionFindNode(parent = DfsRef(current), bb = BlockRef(current_node),
+                                                        loop_id = NO_LOOP, dfs_number = current))
+        # number.atPut(currentNode, current)
+        number: Map(BlockName, DfsNumber) = finder.number
+        empty: Map(BlockName, DfsNumber) = Map()
+        finder = HavlakLoopFinder(from finder, number = empty)
+        number = put(number, current_node, current)
+        finder = HavlakLoopFinder(from finder, number = number)
+        last_id: DfsNumber = current
+        blocks: Vector(BasicBlock) = cfg.basic_block_map
+        outer_blocks: Vector(BlockName) = block_in(blocks, current_node).out_edges
+        # Java walks outerBlocks by index.
+        for target in elements(outer_blocks)
+            if number_at(finder, target) == UNVISITED
+                next_id: @DfsNumber = DfsNumber'try(last_id + 1)
+                if not next_id?
+                    panic "DFS number overflows a Java int"
+                end if
+                last_id = do_dfs(mutable finder, cfg, target, next_id)
+            end if
+        end for
+        set_last(mutable finder, current, last_id)
+        return last_id
+    end do_dfs
+
+    function init_all_nodes(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph, start: BlockName)
+        require none
+        ensure  none
+    is
+        number: Map(BlockName, DfsNumber) = finder.number
+        empty: Map(BlockName, DfsNumber) = Map()
+        finder = HavlakLoopFinder(from finder, number = empty)
+        for bb in elements(cfg.basic_block_map)
+            number = put(number, bb.name, UNVISITED)
+        end for
+        finder = HavlakLoopFinder(from finder, number = number)
+        _ = do_dfs(mutable finder, cfg, start, 0)
+    end init_all_nodes
+
+    function identify_edges(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph, size: DfsNumber)
+        require none
+        ensure  none
+    is
+        for w in 0..size - 1
+            set_header(mutable finder, w, 0)
+            set_kind(mutable finder, w, BasicBlockClass.BbNonheader)
+            node_w: @BlockName = BlockName'try(node_at(finder, w).bb)
+            if not node_w?
+                set_kind(mutable finder, w, BasicBlockClass.BbDead)
+            else
+                process_edges(mutable finder, cfg, node_w, w)
+            end if
+        end for
+    end identify_edges
+
+    function process_edges(mutable finder: HavlakLoopFinder, cfg: ControlFlowGraph,
+                           node_w: BlockName, w: DfsNumber)
+        require none
+        ensure  none
+    is
+        blocks: Vector(BasicBlock) = cfg.basic_block_map
+        block: BasicBlock = block_in(blocks, node_w)
+        if get_num_pred(block) > 0
+            for node_v in elements(block.in_edges)
+                v_number: DfsNumber = number_at(finder, node_v)
+                if v_number <> UNVISITED
+                    if is_ancestor(finder, w, v_number)
+                        back_preds: Vector(Vector(DfsNumber)) = finder.back_preds
+                        empty: Vector(Vector(DfsNumber)) = Vector()
+                        finder = HavlakLoopFinder(from finder, back_preds = empty)
+                        back_preds = at_put(back_preds, w, append(vector_at(back_preds, w), v_number))
+                        finder = HavlakLoopFinder(from finder, back_preds = back_preds)
+                    else
+                        add_non_back_pred(mutable finder, w, v_number)
+                    end if
+                end if
+            end for
+        end if
+    end process_edges
+
+    # The node pool and the work list stepE's lambda appends to.
+    group Pools is
+        node_pool: Vector(DfsNumber)
+        work_list: Vector(DfsNumber)
+    end Pools
+
+    function step_e_process_non_back_preds(mutable finder: HavlakLoopFinder, w: DfsNumber,
+                                           node_pool: Vector(DfsNumber), work_list: Vector(DfsNumber),
+                                           x: DfsNumber) return Pools
+        require none
+        ensure  none
+    is
+        pool: Vector(DfsNumber) = node_pool
+        work: Vector(DfsNumber) = work_list
+        sets: Vector(IdentitySet(DfsNumber)) = finder.non_back_preds
+        preds: IdentitySet(DfsNumber) = set_at(sets, node_at(finder, x).dfs_number)
+        for iter in elements(preds)
+            ydash: DfsNumber = find_set(mutable finder, iter)
+            if not is_ancestor(finder, w, ydash)
+                set_kind(mutable finder, w, BasicBlockClass.BbIrreducible)
+                add_non_back_pred(mutable finder, w, ydash)
+            else
+                if ydash <> w
+                    if not contains_node(pool, ydash)
+                        work = append(work, ydash)
+                        pool = append(pool, ydash)
+                    end if
+                end if
+            end if
+        end for
+        return Pools(node_pool = pool, work_list = work)
+    end step_e_process_non_back_preds
+
+    # nodePool.hasSome(e -> e == ydash)
+    function contains_node(pool: Vector(DfsNumber), ydash: DfsNumber) return Boolean
+        require none
+        ensure  none
+    is
+        for e in elements(pool)
+            if e == ydash
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end contains_node
+
+    function set_loop_attributes(mutable finder: HavlakLoopFinder, mutable lsg: LoopStructureGraph,
+                                 w: DfsNumber, node_pool: Vector(DfsNumber), loop_id: LoopId)
+        require none
+        ensure  none
+    is
+        set_node(mutable finder, w, UnionFindNode(from node_at(finder, w), loop_id = LoopRef(loop_id)))
+        for node in elements(node_pool)
+            set_header(mutable finder, node_at(finder, node).dfs_number, w)
+            # node.union(nodes[w])
+            set_node(mutable finder, node, UnionFindNode(from node_at(finder, node), parent = DfsRef(w)))
+            node_loop: @LoopId = LoopId'try(node_at(finder, node).loop_id)
+            if node_loop?
+                set_parent(mutable lsg, node_loop, loop_id)
+            else
+                bb: @BlockName = BlockName'try(node_at(finder, node).bb)
+                if not bb?
+                    panic "pooled node has no basic block"
+                end if
+                add_node(mutable lsg, loop_id, bb)
+            end if
+        end for
+    end set_loop_attributes
+
+    # Returns the node pool Java's lambda appends to.
+    function step_d(mutable finder: HavlakLoopFinder, w: DfsNumber,
+                    node_pool: Vector(DfsNumber)) return Vector(DfsNumber)
+        require none
+        ensure  none
+    is
+        pool: Vector(DfsNumber) = node_pool
+        back_preds: Vector(Vector(DfsNumber)) = finder.back_preds
+        for v in elements(vector_at(back_preds, w))
+            if v <> w
+                pool = append(pool, find_set(mutable finder, v))
+            else
+                set_kind(mutable finder, w, BasicBlockClass.BbSelf)
+            end if
+        end for
+        return pool
+    end step_d
+
+    # UnionFindNode.findSet: the root of node x, with Java's path
+    # compression (each node on the path gets x's parent).
+    function find_set(mutable finder: HavlakLoopFinder, x: DfsNumber) return DfsNumber
+        require none
+        ensure  none
+    is
+        node_list: Vector(DfsNumber) = Vector()
+        node: DfsNumber = x
+        while node <> parent_of(finder, node)
+            parent: DfsNumber = parent_of(finder, node)
+            if parent <> parent_of(finder, parent)
+                node_list = append(node_list, node)
+            end if
+            node = parent
+        end while
+        parent_of_x: DfsNumber = parent_of(finder, x)
+        for iter in elements(node_list)
+            set_node(mutable finder, iter, UnionFindNode(from node_at(finder, iter), parent = DfsRef(parent_of_x)))
+        end for
+        return node
+    end find_set
+
+    # node.parent, which is set for every node findSet reaches.
+    function parent_of(finder: HavlakLoopFinder, node: DfsNumber) return DfsNumber
+        require none
+        ensure  none
+    is
+        parent: @DfsNumber = DfsNumber'try(node_at(finder, node).parent)
+        if not parent?
+            panic "union-find node has no parent"
+        end if
+        return parent
+    end parent_of
+
+    # number.at(bb)
+    function number_at(finder: HavlakLoopFinder, bb: BlockName) return DfsNumber
+        require none
+        ensure  none
+    is
+        value: @DfsNumber = get(finder.number, bb)
+        if not value?
+            panic "basic block has no number"
+        end if
+        return value
+    end number_at
+
+    function node_at(finder: HavlakLoopFinder, i: DfsNumber) return UnionFindNode
+        require none
+        ensure  none
+    is
+        nodes: List(UnionFindNode) = finder.nodes
+        position: @Position(nodes) = Position(nodes)'try(i + 1)
+        if not position?
+            panic "node index out of range"
+        end if
+        return nodes[position]
+    end node_at
+
+    function kind_at(finder: HavlakLoopFinder, i: DfsNumber) return BasicBlockClass
+        require none
+        ensure  none
+    is
+        kind: List(BasicBlockClass) = finder.kind
+        position: @Position(kind) = Position(kind)'try(i + 1)
+        if not position?
+            panic "type index out of range"
+        end if
+        return kind[position]
+    end kind_at
+
+    function dfs_in(numbers: List(DfsNumber), i: DfsNumber) return DfsNumber
+        require none
+        ensure  none
+    is
+        position: @Position(numbers) = Position(numbers)'try(i + 1)
+        if not position?
+            panic "array index out of range"
+        end if
+        return numbers[position]
+    end dfs_in
+
+    function set_at(sets: Vector(IdentitySet(DfsNumber)), i: DfsNumber) return IdentitySet(DfsNumber)
+        require none
+        ensure  none
+    is
+        set: @IdentitySet(DfsNumber) = at(sets, i)
+        if not set?
+            panic "nonBackPreds index out of range"
+        end if
+        return set
+    end set_at
+
+    function vector_at(vectors: Vector(Vector(DfsNumber)), i: DfsNumber) return Vector(DfsNumber)
+        require none
+        ensure  none
+    is
+        vector: @Vector(DfsNumber) = at(vectors, i)
+        if not vector?
+            panic "backPreds index out of range"
+        end if
+        return vector
+    end vector_at
+
+    # nonBackPreds.at(w).add(v)
+    function add_non_back_pred(mutable finder: HavlakLoopFinder, w: DfsNumber, v: DfsNumber)
+        require none
+        ensure  none
+    is
+        sets: Vector(IdentitySet(DfsNumber)) = finder.non_back_preds
+        empty: Vector(IdentitySet(DfsNumber)) = Vector()
+        finder = HavlakLoopFinder(from finder, non_back_preds = empty)
+        sets = at_put(sets, w, add(set_at(sets, w), v))
+        finder = HavlakLoopFinder(from finder, non_back_preds = sets)
+    end add_non_back_pred
+
+    function set_node(mutable finder: HavlakLoopFinder, i: DfsNumber, node: UnionFindNode)
+        require none
+        ensure  none
+    is
+        nodes: List(UnionFindNode) = finder.nodes
+        empty: List(UnionFindNode) = List()
+        finder = HavlakLoopFinder(from finder, nodes = empty)
+        position: @Position(nodes) = Position(nodes)'try(i + 1)
+        if not position?
+            panic "node index out of range"
+        end if
+        nodes[position] = node
+        finder = HavlakLoopFinder(from finder, nodes = nodes)
+    end set_node
+
+    function set_header(mutable finder: HavlakLoopFinder, i: DfsNumber, value: DfsNumber)
+        require none
+        ensure  none
+    is
+        header: List(DfsNumber) = finder.header
+        empty: List(DfsNumber) = List()
+        finder = HavlakLoopFinder(from finder, header = empty)
+        position: @Position(header) = Position(header)'try(i + 1)
+        if not position?
+            panic "header index out of range"
+        end if
+        header[position] = value
+        finder = HavlakLoopFinder(from finder, header = header)
+    end set_header
+
+    function set_last(mutable finder: HavlakLoopFinder, i: DfsNumber, value: DfsNumber)
+        require none
+        ensure  none
+    is
+        last: List(DfsNumber) = finder.last
+        empty: List(DfsNumber) = List()
+        finder = HavlakLoopFinder(from finder, last = empty)
+        position: @Position(last) = Position(last)'try(i + 1)
+        if not position?
+            panic "last index out of range"
+        end if
+        last[position] = value
+        finder = HavlakLoopFinder(from finder, last = last)
+    end set_last
+
+    function set_kind(mutable finder: HavlakLoopFinder, i: DfsNumber, value: BasicBlockClass)
+        require none
+        ensure  none
+    is
+        kind: List(BasicBlockClass) = finder.kind
+        empty: List(BasicBlockClass) = List()
+        finder = HavlakLoopFinder(from finder, kind = empty)
+        position: @Position(kind) = Position(kind)'try(i + 1)
+        if not position?
+            panic "type index out of range"
+        end if
+        kind[position] = value
+        finder = HavlakLoopFinder(from finder, kind = kind)
+    end set_kind
+
+end HavlakBenchmark

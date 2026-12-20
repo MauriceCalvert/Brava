@@ -1,0 +1,378 @@
+# display_host_terminal.brava
+#
+# §17.49 Display, the terminal host (R-17-DISPLAY-TERM-1..2): frames are
+# written to standard output with Io in the kitty graphics protocol, as
+# DEC sixel, or as half-block text cells. No input.
+
+package DisplayHostTerminal provides Display is
+    use Base64
+    use Channel
+    use Collections
+    use Display
+    use Image
+    use Io
+    use Math
+    use Memory
+    use Si
+    use Utf8
+public
+
+    # Reports HostReady at the terminal's size (R-17-DISPLAY-TERM-1), then
+    # writes each frame to standard output and reports it shown.
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        settings: DisplaySettings = spec.settings
+        size: Extent = spec.size
+        case settings.terminal is
+            when HalfblockGraphics
+                cells: CellExtent = settings.terminal_cells
+                if 2 * (cells.height / Cell) > Image.MAX_SIDE
+                    _ = report(input, HostInput.HostFailed(error = DisplayError(kind = DisplayErrorKind.TooLarge,
+                                                           detail = "the terminal has more lines than a raster's side")))
+                    return
+                end if
+                size = Extent(width = Side(cells.width / Cell), height = Side(2 * (cells.height / Cell)))
+            when KittyGraphics | SixelGraphics
+                size = spec.size
+        end case
+        capabilities: Capabilities = Capabilities(gpu_kernels = FALSE, input = FALSE, native_vector = FALSE,
+                                                  largest = size)
+        if not report(input, HostInput.HostReady(size = size, scale = 100 * Percent, capabilities = capabilities))
+            return
+        end if
+        shown: ShownCount = 0
+        while TRUE
+            assembly: Assembly = next_frame(frames)
+            case assembly is
+                when Abandoned
+                    return
+                when Broken
+                    _ = report(input, HostInput.HostFailed(error = assembly.error))
+                    return
+                when Assembled
+                    output: List(Byte) = List()
+                    case settings.terminal is
+                        when HalfblockGraphics
+                            output = halfblock(assembly.image, size, spec.backdrop)
+                        when KittyGraphics
+                            output = kitty(on_backdrop(assembly.image, size, spec.backdrop))
+                        when SixelGraphics
+                            output = sixel(on_backdrop(assembly.image, size, spec.backdrop))
+                    end case
+                    Io.print(Utf8.decode_replacing(output))
+                    number: FrameNumber = FrameNumber(shown + 1)
+                    shown = ShownCount(number)
+                    if not report(input, HostInput.HostShown(number = number))
+                        return
+                    end if
+            end case
+        end while
+    end host_serve
+
+private
+    type Wide is -2 ** 62..2 ** 62
+    type Gap  is -255..255
+
+    ESC = 27
+
+    # "ESC [ H": the cursor home.
+    function home(output: List(Byte)) return List(Byte)
+        require none ensure none is
+        return append(append(append(output, Byte(ESC)), 91), 72)
+    end home
+
+    function decimal(output: List(Byte), value: Wide) return List(Byte)
+        require none ensure none is
+        if value < 0
+            return decimal(append(output, 45), 0 - value)
+        end if
+        if value >= 10
+            return append(decimal(output, Math.quotient(value, 10)), Byte(48 + Math.remainder(value, 10)))
+        end if
+        return append(output, Byte(48 + value))
+    end decimal
+
+    function text(output: List(Byte), words: String) return List(Byte)
+        require none ensure none is
+        return output & Utf8.encode(words)
+    end text
+
+    # ---- halfblock (R-17-DISPLAY-TERM-2) --------------------------------
+
+    # Each cell shows two pixels: the upper as the foreground and the lower
+    # as the background of U+2580. A frame larger than the grid is reduced
+    # with BoxLinear, keeping its proportions.
+    function halfblock(image: Raster, grid: Extent, backdrop: Pixel) return List(Byte)
+        require none ensure none is
+        columns: Wide = Wide(width(image))
+        rows: Wide = Wide(height(image))
+        grid_columns: Wide = Wide(grid.width)
+        grid_rows: Wide = Wide(grid.height)
+        shown: Raster = image
+        if columns > grid_columns or rows > grid_rows
+            new_columns: Wide = grid_columns
+            new_rows: Wide = grid_rows
+            if columns * grid_rows <= rows * grid_columns
+                new_rows = grid_rows
+                new_columns = Math.max(1, Math.quotient(columns * grid_rows, rows))
+            else
+                new_columns = grid_columns
+                new_rows = Math.max(1, Math.quotient(rows * grid_columns, columns))
+            end if
+            if new_columns >= 1 and new_columns <= Image.MAX_SIDE and new_rows >= 1 and new_rows <= Image.MAX_SIDE
+                target: Extent = Extent(width = Side(new_columns), height = Side(new_rows))
+                if target.width * target.height <= Image.MAX_PIXELS
+                    shown = resize(image, target, BoxLinear)
+                end if
+            end if
+        end if
+        canvas: List(Byte) = backdrop_rgba(shown, grid, backdrop)
+        mutable output: List(Byte) = home(List())
+        upper_glyph: List(Byte) = Utf8.encode("" & CodePoint'code(0x2580))
+        cell_rows: Wide = Math.quotient(grid_rows, 2)
+        for cell_row in 1..cell_rows
+            if cell_row > 1
+                output = append(output, 10)
+            end if
+            last_top: Wide = -1
+            last_bottom: Wide = -1
+            for column in 1..grid_columns
+                top_at: Wide = 4 * ((2 * cell_row - 2) * grid_columns + column - 1) + 1
+                bottom_at: Wide = top_at + 4 * grid_columns
+                top: Wide = colour_word(canvas, top_at)
+                bottom: Wide = colour_word(canvas, bottom_at)
+                if top <> last_top
+                    output = sgr_colour(output, 38, top)
+                    last_top = top
+                end if
+                if bottom <> last_bottom
+                    output = sgr_colour(output, 48, bottom)
+                    last_bottom = bottom
+                end if
+                output = output & upper_glyph
+            end for
+            output = text(append(output, Byte(ESC)), "[0m")
+        end for
+        result: List(Byte) = output
+        return result
+    end halfblock
+
+    # The red, green and blue bytes at 1-based `at` of an RGBA list, as one
+    # word, or 0.
+    function colour_word(rgba: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        if at < 1 or at + 2 > count(rgba)
+            return 0
+        end if
+        return Wide(rgba[at]) * 65_536 + Wide(rgba[at + 1]) * 256 + Wide(rgba[at + 2])
+    end colour_word
+
+    # "ESC [ <layer> ; 2 ; r ; g ; b m"
+    function sgr_colour(output: List(Byte), layer: Wide, colour: Wide) return List(Byte)
+        require none ensure none is
+        mutable written: List(Byte) = append(append(output, Byte(ESC)), 91)
+        written = text(decimal(written, layer), ";2;")
+        written = append(decimal(written, Math.quotient(colour, 65_536)), 59)
+        written = append(decimal(written, Math.remainder(Math.quotient(colour, 256), 256)), 59)
+        written = append(decimal(written, Math.remainder(colour, 256)), 109)
+        result: List(Byte) = written
+        return result
+    end sgr_colour
+
+    # ---- kitty (R-17-DISPLAY-TERM-2) --------------------------------------
+
+    # Raw 32-bit RGBA, transmitted and displayed at once, image 1 reused,
+    # Base64 in chunks of 4096 bytes, at the cursor home.
+    function kitty(canvas: Raster) return List(Byte)
+        require none ensure none is
+        payload: List(Byte) = Utf8.encode(Base64.encode(to_rgba(canvas)))
+        total: Wide = count(payload)
+        mutable output: List(Byte) = home(List())
+        first: Wide = 0
+        while TRUE
+            piece: Wide = total - first
+            if piece > 4_096
+                piece = 4_096
+            end if
+            last: Boolean = first + piece >= total
+            output = text(append(output, Byte(ESC)), "_G")
+            if first == 0
+                output = text(output, "a=T,f=32,s=")
+                output = text(decimal(output, Wide(width(canvas))), ",v=")
+                output = text(decimal(output, Wide(height(canvas))), ",i=1,q=2,")
+            end if
+            if last
+                output = text(output, "m=0;")
+            else
+                output = text(output, "m=1;")
+            end if
+            if piece > 0
+                output = output & slice(payload, first + 1..first + piece)
+            end if
+            output = append(append(output, Byte(ESC)), 92)
+            first = first + piece
+            if last
+                exit
+            end if
+        end while
+        result: List(Byte) = output
+        return result
+    end kitty
+
+    # ---- sixel (R-17-DISPLAY-TERM-2) --------------------------------------
+
+    GREEN_LEVELS: List(Wide) = List(0, 42, 85, 128, 170, 212, 255)
+    SIXEL_BITS: List(Wide) = List(1, 2, 4, 8, 16, 32)
+
+    # The palette entry nearest a colour by squared distance, the lower
+    # index on a tie: entry 42·i + 6·j + k of the cube, or a grey 252..255.
+    function nearest_entry(red: Wide, green: Wide, blue: Wide) return Wide
+        require none ensure none is
+        red_index: Wide = Math.quotient(red + 25, 51)
+        blue_index: Wide = Math.quotient(blue + 25, 51)
+        green_index: Wide = 0
+        green_best: Wide = -1
+        for level in 0..6
+            value: Wide = GREEN_LEVELS[level + 1]
+            gap: Wide = (green - value) * (green - value)
+            if green_best < 0 or gap < green_best
+                green_best = gap
+                green_index = level
+            end if
+        end for
+        cube_red: Wide = 51 * red_index - red
+        cube_blue: Wide = 51 * blue_index - blue
+        best: Wide = cube_red * cube_red + green_best + cube_blue * cube_blue
+        entry: Wide = 42 * red_index + 6 * green_index + blue_index
+        for grey in 0..3
+            level: Wide = 32 + 64 * grey
+            red_gap: Gap = Gap(red - level)
+            green_gap: Gap = Gap(green - level)
+            blue_gap: Gap = Gap(blue - level)
+            distance: Wide = red_gap * red_gap + green_gap * green_gap + blue_gap * blue_gap
+            if distance < best
+                best = distance
+                entry = 252 + grey
+            end if
+        end for
+        return entry
+    end nearest_entry
+
+    # An encoded value 0..255 as a sixel colour percentage, rounded HalfEven.
+    function percent(value: Wide) return Wide
+        require none ensure none is
+        scaled: Wide = value * 100
+        whole: Wide = Math.quotient(scaled, 255)
+        rest: Wide = scaled - whole * 255
+        if 2 * rest > 255 or (2 * rest == 255 and Math.remainder(whole, 2) == 1)
+            return whole + 1
+        end if
+        return whole
+    end percent
+
+    function entry_colour(entry: Wide) return Wide
+        require none ensure none is
+        if entry >= 252
+            grey: Wide = 32 + 64 * (entry - 252)
+            return grey * 65_536 + grey * 256 + grey
+        end if
+        red: Wide = 51 * Math.quotient(entry, 42)
+        green: Wide = GREEN_LEVELS[Math.quotient(Math.remainder(entry, 42), 6) + 1]
+        blue: Wide = 51 * Math.remainder(entry, 6)
+        return red * 65_536 + green * 256 + blue
+    end entry_colour
+
+    function sixel(canvas: Raster) return List(Byte)
+        require none ensure none is
+        columns: Wide = Wide(width(canvas))
+        rows: Wide = Wide(height(canvas))
+        rgba: List(Byte) = to_rgba(canvas)
+        mutable entries: List(Byte) = List()
+        for place in 1..columns * rows
+            at: Wide = 4 * (place - 1) + 1
+            if at + 2 <= count(rgba)
+                entries = append(entries, Byte(nearest_entry(Wide(rgba[at]), Wide(rgba[at + 1]), Wide(rgba[at + 2]))))
+            end if
+        end for
+        indexed: List(Byte) = entries
+        mutable output: List(Byte) = home(List())
+        output = text(append(output, Byte(ESC)), "Pq" & CodePoint'code(34) & "1;1;")
+        output = append(decimal(output, columns), 59)
+        output = decimal(output, rows)
+        for entry in 0..255
+            colour: Wide = entry_colour(entry)
+            output = append(decimal(append(output, 35), entry), 59)
+            output = text(output, "2;")
+            output = append(decimal(output, percent(Math.quotient(colour, 65_536))), 59)
+            output = append(decimal(output, percent(Math.remainder(Math.quotient(colour, 256), 256))), 59)
+            output = decimal(output, percent(Math.remainder(colour, 256)))
+        end for
+        stripes: Wide = Math.quotient(rows + 5, 6)
+        for stripe in 1..stripes
+            if stripe > 1
+                output = append(output, 45)
+            end if
+            first_row: Wide = 6 * (stripe - 1) + 1
+            mutable used: List(Boolean) = repeat(List(FALSE), 256)
+            for row in first_row..Math.min(first_row + 5, rows)
+                for column in 1..columns
+                    at: Wide = (row - 1) * columns + column
+                    if at >= 1 and at <= count(indexed)
+                        used[Wide(indexed[at]) + 1] = TRUE
+                    end if
+                end for
+            end for
+            started: Boolean = FALSE
+            for entry in 0..255
+                if used[entry + 1]
+                    if started
+                        output = append(output, 36)
+                    end if
+                    started = TRUE
+                    output = decimal(append(output, 35), entry)
+                    run_char: Wide = -1
+                    run_length: Wide = 0
+                    for column in 1..columns
+                        bits: Wide = 0
+                        for offset in 0..5
+                            row: Wide = first_row + offset
+                            at: Wide = (row - 1) * columns + column
+                            if row <= rows and at >= 1 and at <= count(indexed) and Wide(indexed[at]) == entry
+                                bits = bits + SIXEL_BITS[offset + 1]
+                            end if
+                        end for
+                        symbol: Wide = 63 + bits
+                        if symbol == run_char
+                            run_length = run_length + 1
+                        else
+                            output = sixel_run(output, run_char, run_length)
+                            run_char = symbol
+                            run_length = 1
+                        end if
+                    end for
+                    output = sixel_run(output, run_char, run_length)
+                end if
+            end for
+        end for
+        output = append(append(output, Byte(ESC)), 92)
+        result: List(Byte) = output
+        return result
+    end sixel
+
+    # A run of `length` sixel characters: "!<length><char>" from four on.
+    function sixel_run(output: List(Byte), symbol: Wide, length: Wide) return List(Byte)
+        require none ensure none is
+        if symbol < 63 or symbol > 126 or length <= 0
+            return output
+        end if
+        if length >= 4
+            return append(decimal(append(output, 33), length), Byte(symbol))
+        end if
+        mutable written: List(Byte) = output
+        for _ in 1..length
+            written = append(written, Byte(symbol))
+        end for
+        result: List(Byte) = written
+        return result
+    end sixel_run
+end DisplayHostTerminal

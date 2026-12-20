@@ -1,0 +1,199 @@
+# SMTP reply framing and seven-bit DATA transparency (RFC 5321).
+package NetSmtpWire is
+    use Collections
+    use Memory
+    use NetSmtp
+    use Utf8
+
+public
+    group SmtpReply is
+        code: SmtpCode
+        lines: List(String)
+    end SmtpReply
+
+    type ReplyStep is (ReplyPending(state: ReplyReader),
+                       ReplyReady(reply: SmtpReply, remainder: List(Byte)),
+                       ReplyMalformed, ReplyLimitExceeded)
+
+    class ReplyReader is
+    public
+        function new_reply() return ReplyReader require none ensure none is
+            return ReplyReader(NONE, List(), List(), FALSE, 0)
+        end new_reply
+
+        function read_reply(reader: ReplyReader, input: List(Byte)) return ReplyStep
+            require none ensure none is
+            code: @SmtpCode = reader.expected
+            lines: List(String) = reader.text
+            line: List(Byte) = reader.line
+            after_cr: Boolean = reader.after_cr
+            total: ReplySize = reader.bytes_seen
+            consumed: ReplySize = 0
+            for octet in input
+                if total == ReplySize'last or consumed == ReplySize'last
+                    return ReplyLimitExceeded
+                end if
+                total = ReplySize(total + 1)
+                consumed = ReplySize(consumed + 1)
+                if after_cr
+                    if octet <> LF
+                        return ReplyMalformed
+                    end if
+                    parsed: @ReplyLine = parse_reply_line(line)
+                    if not parsed?
+                        return ReplyMalformed
+                    end if
+                    if code? and code <> parsed.code
+                        return ReplyMalformed
+                    end if
+                    code = parsed.code
+                    lines = append(lines, parsed.text)
+                    if not parsed.continued
+                        rest: List(Byte) = right(input, count(input) - consumed)
+                        ready: SmtpReply = SmtpReply(code = parsed.code, lines = lines)
+                        return ReplyReady(reply = ready, remainder = rest)
+                    end if
+                    line = List()
+                    after_cr = FALSE
+                elsif octet == CR
+                    after_cr = TRUE
+                else
+                    if octet <> HTAB and (octet < SPACE or octet > PRINTABLE_LAST)
+                        return ReplyMalformed
+                    end if
+                    if count(line) == REPLY_CONTENT_LIMIT
+                        return ReplyLimitExceeded
+                    end if
+                    line = append(line, octet)
+                end if
+            end for
+            return ReplyPending(state = ReplyReader(code, lines, line, after_cr, total))
+        end read_reply
+
+    private
+        constructor ReplyReader(code: @SmtpCode, lines: List(String), partial: List(Byte),
+                                saw_cr: Boolean, total: ReplySize)
+            require none is
+            expected = code
+            text = lines
+            line = partial
+            after_cr = saw_cr
+            bytes_seen = total
+        end ReplyReader
+
+        expected: @SmtpCode
+        text: List(String)
+        line: List(Byte)
+        after_cr: Boolean
+        bytes_seen: ReplySize
+    end ReplyReader
+
+    type DataFrame is (DataReady(bytes: List(Byte)), DataMalformed, DataLimitExceeded)
+
+    # Returns one complete DATA frame. A final unterminated text line gets CRLF.
+    # Bare CR/LF inside a message are rejected, so they cannot smuggle a terminator.
+    function encode_data(message: List(Byte)) return DataFrame require none ensure none is
+        framed: List(Byte) = List()
+        at_line_start: Boolean = TRUE
+        after_cr: Boolean = FALSE
+        width: TextWidth = 0
+        for octet in message
+            if count(framed) > MAX_LENGTH - MAX_DATA_EXPANSION
+                return DataLimitExceeded
+            end if
+            if after_cr
+                if octet <> LF
+                    return DataMalformed
+                end if
+                framed = append(append(framed, CR), LF)
+                width = 0
+                at_line_start = TRUE
+                after_cr = FALSE
+            elsif octet == CR
+                after_cr = TRUE
+            else
+                if octet == LF or octet == NUL or octet > ASCII_LAST
+                    return DataMalformed
+                end if
+                if width == TextWidth'last
+                    return DataLimitExceeded
+                end if
+                width = TextWidth(width + 1)
+                if at_line_start and octet == DOT
+                    framed = append(framed, DOT)
+                end if
+                framed = append(framed, octet)
+                at_line_start = FALSE
+            end if
+        end for
+        if after_cr
+            return DataMalformed
+        end if
+        if count(framed) > MAX_LENGTH - MAX_DATA_EXPANSION
+            return DataLimitExceeded
+        end if
+        if not at_line_start
+            framed = framed & LINE_ENDING
+        end if
+        return DataReady(bytes = framed & List(DOT) & LINE_ENDING)
+    end encode_data
+
+private
+    NUL: Byte = 0x00
+    HTAB: Byte = 0x09
+    LF: Byte = 0x0A
+    CR: Byte = 0x0D
+    SPACE: Byte = 0x20
+    HYPHEN: Byte = 0x2D
+    DOT: Byte = 0x2E
+    DIGIT_ZERO: Byte = 0x30
+    DIGIT_NINE: Byte = 0x39
+    PRINTABLE_LAST: Byte = 0x7E
+    ASCII_LAST: Byte = 0x7F
+    LINE_ENDING: List(Byte) = List(CR, LF)
+    CRLF_WIDTH = 2
+    REPLY_LINE_LIMIT = 512
+    REPLY_CONTENT_LIMIT = REPLY_LINE_LIMIT - CRLF_WIDTH
+    REPLY_TRANSACTION_LIMIT = 65_536
+    type ReplySize is 0..REPLY_TRANSACTION_LIMIT
+    TEXT_LINE_LIMIT = 1_000
+    type TextWidth is 0..TEXT_LINE_LIMIT - CRLF_WIDTH
+    DATA_TERMINATOR_WIDTH = 1 + CRLF_WIDTH
+    MAX_DATA_EXPANSION = CRLF_WIDTH + DATA_TERMINATOR_WIDTH
+
+    group ReplyLine is
+        code: SmtpCode
+        text: String
+        continued: Boolean
+    end ReplyLine
+
+    function parse_reply_line(line: List(Byte)) return @ReplyLine require none ensure none is
+        CODE_WIDTH: ElementCount = 3
+        PREFIX_WIDTH: ElementCount = CODE_WIDTH + 1
+        FIRST_CLASS: Byte = 2
+        LAST_CLASS: Byte = 5
+        LAST_SUBCLASS: Byte = 5
+        DECIMAL_RADIX: Byte = 10
+        if count(line) < CODE_WIDTH
+            return NONE
+        end if
+        hundreds: Byte = line[1]
+        tens: Byte = line[2]
+        ones: Byte = line[CODE_WIDTH]
+        if hundreds < DIGIT_ZERO + FIRST_CLASS or hundreds > DIGIT_ZERO + LAST_CLASS or
+           tens < DIGIT_ZERO or tens > DIGIT_ZERO + LAST_SUBCLASS or ones < DIGIT_ZERO or ones > DIGIT_NINE
+            return NONE
+        end if
+        code: SmtpCode = SmtpCode((hundreds - DIGIT_ZERO) * DECIMAL_RADIX * DECIMAL_RADIX +
+                                  (tens - DIGIT_ZERO) * DECIMAL_RADIX + ones - DIGIT_ZERO)
+        if count(line) == CODE_WIDTH
+            return ReplyLine(code = code, text = "", continued = FALSE)
+        end if
+        separator: Byte = line[PREFIX_WIDTH]
+        if separator <> SPACE and separator <> HYPHEN
+            return NONE
+        end if
+        return ReplyLine(code = code, text = Utf8.decode_replacing(right(line, count(line) - PREFIX_WIDTH)),
+                         continued = separator == HYPHEN)
+    end parse_reply_line
+end NetSmtpWire

@@ -1,0 +1,135 @@
+-- runtime/panic_state_l1.brava -- a layer of panic_state.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicStateL1 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL2
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtStaticBlock
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+public
+
+    -- panic_raise(message, type_name): the string-form raise (a catalogue
+    -- panic's message, or a user `panic "msg"` typed "String"). Its
+    -- PanicInfo is the task's reserved block (panic_info_new: the raise
+    -- acquires nothing, R-15-SINK-20); an allocation failure while it is
+    -- made re-enters and ends the process with the fixed line.
+    function panic_raise(message: @Byte, type_name: @Byte) is
+        panic_store(message, type_name)
+        raised()
+    end panic_raise
+
+public
+
+    -- panic_store(message, type_name): the string-form panic's state
+    -- stored, nothing raised (panic_raise's first part; a task killed
+    -- before it ran gets TaskCancelled this way, tasks.brava task_fiber).
+    function panic_store(message: @Byte, type_name: @Byte) is
+        if in_progress()
+            stderr: @Byte = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+            text_write_static(stderr, "Allocation_failure during panic")
+            Kernel32.write_file(stderr, floor_newline(), 1, NONE, NONE)
+            Kernel32.exit_process(134)
+        end if
+        set_in_progress(TRUE)
+        snapshot_sinks()
+        store_ptr(wp(PS_VALUE), message)
+        info: @Byte = panic_info_new()
+        store_ptr(wp(PS_INFO), info)
+        store_i64(wp(PS_KIND), 0)
+        store_ptr(wp(PS_TYPE), type_name)
+        -- the raise hands the String payload's reference to the state,
+        -- which releases it once (P8; a literal's is immortal)
+        set_state_owned(TRUE)
+        set_in_progress(FALSE)
+    end panic_store
+
+public
+
+    -- panic_user(message, location_id): `panic "msg"` in user code
+    -- (R-15-PANIC-3), a String payload typed "String" so a handler's
+    -- `case` does not take it for the catalogue panic its text may spell;
+    -- only `when others` catches it (R-15-TRY-4).
+    function panic_user(message: @Byte, location_id: Count) is
+        panic_raise(message, "String")
+    end panic_user
+
+public
+
+    -- panic_typed(value, info, type_name, fmt, owned): a typed `panic v`
+    -- (R-15-PANIC-3). The payload's formatter (or NONE) rides in the
+    -- PanicInfo block's tail (+40), the image is made when the walk
+    -- starts; owned 1: the raise hands the payload's reference to the
+    -- state, which releases it once (#1066).
+    function panic_typed(value: @Byte, info: @Byte, type_name: @Byte, fmt: @Byte, owned: Count) is
+        if info?
+            store_ptr(ptr_add(info, 40), fmt)
+        end if
+        snapshot_sinks()
+        store_ptr(wp(PS_VALUE), value)
+        store_ptr(wp(PS_INFO), info)
+        store_i64(wp(PS_KIND), 1)
+        store_ptr(wp(PS_TYPE), type_name)
+        set_state_owned(owned <> 0)
+        set_in_progress(FALSE)
+        raised()
+    end panic_typed
+
+public
+
+    -- panic_deadlock(call): the value-form raise of Deadlock (R-13-DET-7,
+    -- §17.26): the payload is the group `Deadlock{call}`, one of three
+    -- immutable one-word records in the static block (the ordinal of the
+    -- DeadlockCall: Join 0, Send 1, Receive 2), typed "Deadlock". The word
+    -- is written on every raise (the same value from every thread), so no
+    -- record is read before it is set; the state owns nothing, a handler
+    -- borrows the record (a runtime record, like PanicRecord).
+    function panic_deadlock(call: Count) is
+        rec: @Byte = ptr_add(static_block(), raw_add(STATIC_DEADLOCK, raw_mul(call, 8)))
+        atomic_store(rec, call)
+        panic_typed(rec, panic_info_new(), "Deadlock", NONE, 0)
+    end panic_deadlock
+
+public
+
+    -- panic_release_state(buf): a `try` handler's record dies (the panic
+    -- is recovered, R-15-TRY-1): the payload's reference the state held is
+    -- released (#1066). The handler's binder took a reference of its own.
+    -- The running state forgets it when it is still that panic's.
+    function panic_release_state(buf: @Byte) is
+        panic_discard_saved(buf, TRUE)
+        if load_i64(ptr_add(buf, SB_OWNED)) == 0
+            return
+        end if
+        v: @Byte = load_ptr(ptr_add(buf, SB_VALUE))
+        store_i64(ptr_add(buf, SB_OWNED), 0)
+        if ptr_to_int(load_ptr(wp(PS_VALUE))) == ptr_to_int(v)
+            set_state_owned(FALSE)
+        end if
+        store_release(v)
+    end panic_release_state
+
+public
+
+    -- panic_state_catchable(state): may `when others` catch the saved
+    -- panic (R-15-TRY-4)? A user payload (typed, or a `panic "msg"` String)
+    -- or a resource-class catalogue panic (R-15-CAT-6); a logic-class one is
+    -- a bug, never caught (R-15-TRY-9).
+    -- A panic no handler catches goes on without the buffer, which then
+    -- gives back the references its copy of the snapshot owns.
+    function panic_state_catchable(state: @Byte) return Boolean is
+        ok: Boolean = panic_state_catches(state)
+        if not ok
+            panic_discard_saved(state, FALSE)
+        end if
+        return ok
+    end panic_state_catchable
+
+end Runtime.RtPanicStateL1

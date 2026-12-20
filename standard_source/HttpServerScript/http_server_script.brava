@@ -1,0 +1,547 @@
+# The scripted front end (§17.50.9, R-17-HTTPD-18): the front end's logic
+# on one scripted connection, with no socket, no process and no file. It
+# runs the same configuration reader (HttpServerConfiguration), the same
+# parser and writer (HttpServerWire), the same connection logic
+# (HttpServerFront) and the same pool (HttpServerPool) as the front end
+# over sockets; only the transport, the workers, the files and the clock
+# are scripted.
+#
+# Net server plan status: S7 runs a connection up to the content of each
+# request; S8 adds the drain, reloads and the reply check of a worker's
+# Answer; S9 the content syntax check, the pools (every worker action,
+# the queue, 500, 502, 503, 504) and event streams. A request that passes
+# every check written so far and needs S10 (authentication, rate limits,
+# CORS, static content) stops with a panic naming that step, so no
+# outcome is invented for a rule that has no code yet.
+package HttpServerScript is
+    use Collections
+    use HttpServer
+    use HttpServerConfiguration
+    use HttpServerFront
+    use HttpServerPool
+    use HttpServerWire
+    use Math
+    use Memory
+    use Si
+public
+
+    # Named types for the spec's `Count` fields (Count is not a Core type).
+    type ListenerNumber is 1..64
+    type ModifiedSeconds is 0..253_402_300_799
+
+    type WorkerAction is
+        (Answer(reply: ServiceReply),   # the worker returns this reply
+         Stream(reply: ServiceReply,    # the worker returns this reply, then sends
+                events: List(List(Byte)),   # these events (each an Event's bytes) in order;
+                ends: Boolean),         # with ends, then the empty event that ends its
+                                        # stream (R-17-HTTPD-9)
+         HandlerPanic,                  # the handler panics (R-17-HTTPD-6)
+         Vanish,                        # the worker ends while it holds the request
+         Stall)                         # the worker never replies
+
+    group ScriptedFile is
+        path:             String        # below the service's `static` directory
+        content:          List(Byte)
+        modified_seconds: ModifiedSeconds   # seconds since 1970-01-01T00:00:00Z
+    end ScriptedFile
+
+    group ScriptedConnection is
+        configuration: String                  # the configuration file's text
+        client:        String = "192.0.2.1"    # the client's IP literal
+        listener:      ListenerNumber = 1      # 1-based index of the listener accepting
+        tls_names:     @List(String) = NONE    # names of the identity a handshake used;
+                                               # NONE: plain HTTP
+        input:         List(Byte)              # every byte the client sends
+        closes:        Boolean = FALSE         # the client ends its output after `input`
+        draining:      Boolean = FALSE         # a drain began before the connection
+        workers:       List(WorkerAction) = List()   # one per request a worker receives
+        files:         List(ScriptedFile) = List()
+        reloads:       List(String) = List()   # configuration texts the supervisor forwards
+                                               # after the connection is accepted
+    end ScriptedConnection
+
+    group ScriptedOutcome is
+        output:  List(Byte)             # every byte the front end sent, in order
+        records: List(String)           # the records it wrote (R-17-HTTPD-15), one per response
+    end ScriptedOutcome
+
+    function exchange(connection: ScriptedConnection)
+        return Result(ScriptedOutcome, String)
+        require none
+        ensure  none
+    is
+        read: Result(Configuration, String) = read_configuration(connection.configuration)
+        configuration: @Configuration = NONE
+        case read is
+            when Err
+                return Result.Err(error = read.error)
+            when Ok
+                configuration = read.value
+        end case
+        if not configuration?
+            return Result.Err(error = "the configuration was not read")
+        end if
+        listener: @Listener = get(configuration.listeners, connection.listener)
+        if not listener?
+            return Result.Err(error = f"listener {connection.listener}: the configuration has " &
+                                      f"{count(configuration.listeners)} listeners")
+        end if
+        tls_names: @List(String) = NONE
+        given: @List(String) = connection.tls_names
+        https: Boolean = count(listener.identities) > 0
+        if https and not given?
+            return Result.Err(error = f"listener {connection.listener} is HTTPS: tls_names must name " &
+                                      "the identity the handshake used")
+        end if
+        if given?
+            if not https
+                return Result.Err(error = f"listener {connection.listener} is plain HTTP: tls_names must be NONE")
+            end if
+            mutable names: List(String) = List()
+            for name in given
+                names = append(names, lower_ascii(name))
+            end for
+            chosen: List(String) = names
+            tls_names = chosen
+        end if
+
+        # The front end accepts the connection under the running version;
+        # a drain that began before it, and the versions the supervisor
+        # forwards while it is open, change the front end, not the
+        # connection's setting (R-17-HTTPD-3).
+        mutable state: FrontEndState = start_front_end(configuration)
+        accepted: @ConnectionSetting = accept_connection(state, ListenerIndex(connection.listener), tls_names,
+                                                         connection.client)
+        if not accepted?
+            return Result.Err(error = f"listener {connection.listener} is not in the configuration")
+        end if
+        setting: ConnectionSetting = accepted
+        if connection.draining
+            state = begin_drain(state, START_SECONDS)
+        end if
+        reload: ReloadNumber = 0
+        for text in connection.reloads
+            reload = ReloadNumber(reload + 1)
+            candidate: Result(Configuration, String) = read_configuration(text)
+            case candidate is
+                when Err
+                    return Result.Err(error = f"reload {reload}: " & candidate.error)
+                when Ok
+                    applied: Result(FrontEndState, String) = apply_version(state, candidate.value)
+                    case applied is
+                        when Err
+                            return Result.Err(error = f"reload {reload}: " & applied.error)
+                        when Ok
+                            state = applied.value
+                    end case
+            end case
+        end for
+
+        mutable output: List(Byte) = List()
+        mutable records: List(String) = List()
+        bytes: List(Byte) = connection.input
+        answered: RequestCount = 0
+        mutable run: ScriptedRun = ScriptedRun(pools = List(), now = 0, taken = 0)
+        open: Boolean = TRUE
+        while open
+            date: UnixSeconds = date_of(run.now)
+            current: FrontStep = step(setting, bytes, date, state.draining)
+            case current is
+                when Routed
+                    # The service's pool takes the request (R-17-HTTPD-5); a
+                    # worker's reply is checked before any byte of it is sent
+                    # (R-17-HTTPD-9).
+                    reached: Reached = worker_step(connection, setting, current.request, current.used, run)
+                    run = reached.run
+                    current = reached.step
+                when NeedBytes | Respond | Unfinished
+            end case
+            case current is
+                when NeedBytes
+                    # Every byte of input has arrived; the client either ends
+                    # its output or falls silent until the deadline passes.
+                    if not connection.closes
+                        waited: UnixSeconds = date_of(run.now)
+                        deadline: UnixSeconds = later_seconds(waited, IDLE_SECONDS)
+                        case current.waiting is
+                            when InRequestHead
+                                deadline = later_seconds(waited, HEAD_DEADLINE_SECONDS)
+                            when InRequestContent
+                                deadline = later_seconds(waited, REQUEST_DEADLINE_SECONDS)
+                            when BetweenRequests
+                        end case
+                        # A draining front end ends at its drain deadline,
+                        # closing the connection without an answer.
+                        if not drain_over(state, deadline)
+                            answer: @LateAnswer = late(setting, current.waiting, ElementCount(count(bytes)),
+                                                       deadline)
+                            if answer?
+                                output = output & answer.response
+                                records = append(records, answer.record)
+                            end if
+                        end if
+                    end if
+                    open = FALSE
+                when Respond
+                    output = output & current.response
+                    records = append(records, current.record)
+                    bytes = right(bytes, count(bytes) - current.used)
+                    answered = RequestCount(answered + 1)
+                    if current.close or answered == MAX_REQUESTS_PER_CONNECTION
+                        open = FALSE
+                    end if
+                when Routed
+                    panic "HttpServerScript: a routed request was not answered"
+                when Unfinished
+                    panic "HttpServerScript: " & current.stage & " is not implemented yet"
+            end case
+        end while
+        sent: List(Byte) = output
+        written: List(String) = records
+        return Result.Ok(value = ScriptedOutcome(output = sent, records = written))
+    end exchange
+
+private
+    # 2026-01-01T00:00:00Z, where the scripted clock starts (R-17-HTTPD-18).
+    START_SECONDS: UnixSeconds = 1_767_225_600
+    # The bytes an Event holds; a longer scripted event cannot cross a
+    # worker's link.
+    MAX_EVENT_BYTES = 65_536
+    type RequestCount is 0..MAX_REQUESTS_PER_CONNECTION
+    type ReloadNumber is 0..MAX_LENGTH
+
+    # One service's pool, kept across the connection's requests.
+    group ServicePool is
+        service: String
+        pool: Pool
+    end ServicePool
+
+    # What the run holds besides the connection: the pools, the scripted
+    # clock in milliseconds since START_SECONDS, and how many requests have
+    # reached a worker (the position in `workers`).
+    group ScriptedRun is
+        pools: List(ServicePool)
+        now: PoolMilliseconds
+        taken: ElementCount
+    end ScriptedRun
+
+    function date_of(now: PoolMilliseconds) return UnixSeconds require none ensure none is
+        seconds: @UnixSeconds = UnixSeconds'try(START_SECONDS + quotient(now, 1_000))
+        if seconds?
+            return seconds
+        end if
+        return MAX_UNIX_SECONDS
+    end date_of
+
+    function later_seconds(date: UnixSeconds, seconds: ElementCount) return UnixSeconds require none ensure none is
+        later: @UnixSeconds = UnixSeconds'try(date + seconds)
+        if later?
+            return later
+        end if
+        return MAX_UNIX_SECONDS
+    end later_seconds
+
+    # The service's pool, started when its first request arrives: a scripted
+    # worker starts at once.
+    function pool_of(run: ScriptedRun, service: Service) return Pool require none ensure none is
+        for held in run.pools
+            if held.service == service.name
+                return held.pool
+            end if
+        end for
+        workers: WorkerNumber = 1
+        bound: QueueLimit = 0
+        queue_milliseconds: WaitMilliseconds = 1
+        backend: Backend = service.backend
+        case backend is
+            when LocalPool
+                workers = WorkerNumber(backend.workers)
+                bound = QueueLimit(backend.queue)
+                queue_milliseconds = WaitMilliseconds(backend.queue_deadline_milliseconds / Millisecond)
+            when RemotePool
+                remotes: @WorkerNumber = WorkerNumber'try(count(backend.remote))
+                if remotes?
+                    workers = remotes
+                end if
+                bound = QueueLimit(backend.queue)
+                queue_milliseconds = WaitMilliseconds(backend.queue_deadline_milliseconds / Millisecond)
+            when StaticDirectory
+        end case
+        started: PoolStep = start_pool(workers, bound, queue_milliseconds,
+                                       WaitMilliseconds(service.reply_deadline_milliseconds / Millisecond))
+        mutable pool: Pool = started.pool
+        for event in started.events
+            case event is
+                when StartWorker
+                    ready: PoolStep = worker_ready(pool, event.worker, event.life, run.now)
+                    pool = ready.pool
+                when EndWorker | SendRequest | Refuse | EndStream
+            end case
+        end for
+        result: Pool = pool
+        return result
+    end pool_of
+
+    function with_pool(run: ScriptedRun, service: String, pool: Pool) return ScriptedRun require none ensure none is
+        mutable pools: List(ServicePool) = List()
+        found: Boolean = FALSE
+        for held in run.pools
+            if held.service == service
+                pools = append(pools, ServicePool(service = service, pool = pool))
+                found = TRUE
+            else
+                pools = append(pools, held)
+            end if
+        end for
+        if not found
+            pools = append(pools, ServicePool(service = service, pool = pool))
+        end if
+        kept: List(ServicePool) = pools
+        return ScriptedRun(from run, pools = kept)
+    end with_pool
+
+    # Where the pool sent a request, or what it answered instead.
+    type Placement is
+        (Placed(worker: WorkerNumber, life: LifeNumber, deadline: PoolMilliseconds),
+         Refused(cause: FailureCause),
+         StillQueued)
+
+    # Carries out the pool's events for a scripted run: a worker started is
+    # ready at once (a scripted start takes no time); the placement of
+    # ticket is reported, and every other request's event is not this
+    # connection's.
+    group Carried is
+        pool: Pool
+        placement: Placement
+    end Carried
+
+    function carry(pool: Pool, events: List(PoolEvent), ticket: TicketNumber, now: PoolMilliseconds) return Carried
+        require none ensure none is
+        mutable current: Pool = pool
+        mutable pending: List(PoolEvent) = events
+        mutable placement: Placement = StillQueued
+        while count(pending) > 0
+            event: PoolEvent = first(pending)
+            pending = right(pending, count(pending) - 1)
+            case event is
+                when StartWorker
+                    ready: PoolStep = worker_ready(current, event.worker, event.life, now)
+                    current = ready.pool
+                    pending = pending & ready.events
+                when SendRequest
+                    if event.ticket == ticket
+                        placement = Placed(worker = event.worker, life = event.life, deadline = event.deadline)
+                    end if
+                when Refuse
+                    if event.ticket == ticket
+                        placement = Refused(cause = event.cause)
+                    end if
+                when EndWorker | EndStream
+            end case
+        end while
+        result: Pool = current
+        return Carried(pool = result, placement = placement)
+    end carry
+
+    # The request reaches the service's pool (R-17-HTTPD-5): it is sent to
+    # a worker, waits in the queue while the scripted clock runs to the
+    # pool's next deadline, or is refused. The worker it reaches does what
+    # the next entry of `workers` says; an exhausted list acts as Vanish.
+    group Reached is
+        run: ScriptedRun
+        step: FrontStep
+    end Reached
+
+    function worker_step(connection: ScriptedConnection, setting: ConnectionSetting, request: RoutedRequest,
+                         used: ElementCount, given: ScriptedRun) return Reached
+        require none ensure none is
+        mutable run: ScriptedRun = given
+        case request.service.backend is
+            when StaticDirectory
+                panic "HttpServerScript: static content is not implemented yet (net server plan S10)"
+            when LocalPool | RemotePool
+        end case
+        service: String = request.service.name
+        arrival: Arrival = arrive(pool_of(run, request.service), run.now)
+        ticket: TicketNumber = arrival.ticket
+        mutable carried: Carried = carry(arrival.pool, arrival.events, ticket, run.now)
+        mutable waiting: Boolean = TRUE
+        while waiting
+            placement: Placement = carried.placement
+            case placement is
+                when StillQueued
+                    next: @PoolMilliseconds = next_deadline(carried.pool)
+                    if not next?
+                        panic "HttpServerScript: a queued request has no deadline"
+                    end if
+                    if next > run.now
+                        run = ScriptedRun(from run, now = next)
+                    end if
+                    advanced: PoolStep = advance(carried.pool, run.now)
+                    carried = carry(advanced.pool, advanced.events, ticket, run.now)
+                when Placed | Refused
+                    waiting = FALSE
+            end case
+        end while
+        placement: Placement = carried.placement
+        case placement is
+            when Refused
+                run = with_pool(run, service, carried.pool)
+                return Reached(run = run,
+                               step = pool_answer(setting, request, used, placement.cause,
+                                                  retry_for(carried.pool, placement.cause), date_of(run.now)))
+            when Placed
+                run = ScriptedRun(from run, taken = ElementCount(run.taken + 1))
+                action: @WorkerAction = get(connection.workers, run.taken)
+                done: Worked = Worked(pool = carried.pool, step = NeedBytes(waiting = BetweenRequests), now = run.now)
+                if action?
+                    done = worked(setting, request, used, carried.pool, placement.worker, placement.life, ticket,
+                                  placement.deadline, action, run.now)
+                else
+                    done = worked(setting, request, used, carried.pool, placement.worker, placement.life, ticket,
+                                  placement.deadline, Vanish, run.now)
+                end if
+                run = with_pool(ScriptedRun(from run, now = done.now), service, done.pool)
+                return Reached(run = run, step = done.step)
+            when StillQueued
+                panic "HttpServerScript: a request left the queue unplaced"
+        end case
+    end worker_step
+
+    function retry_for(pool: Pool, cause: FailureCause) return RetrySeconds require none ensure none is
+        case cause is
+            when Degraded
+                return backoff_seconds(pool)
+            when QueueFull | QueueDeadline | WorkerEnded | ReplyDeadline | HandlerPanicked
+                return 1
+        end case
+    end retry_for
+
+    group Worked is
+        pool: Pool
+        step: FrontStep
+        now: PoolMilliseconds
+    end Worked
+
+    # What the worker does with the request it was sent, and the front
+    # end's answer.
+    function worked(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount, pool: Pool,
+                    worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber, deadline: PoolMilliseconds,
+                    action: WorkerAction, now: PoolMilliseconds) return Worked require none ensure none is
+        case action is
+            when Answer
+                return replied(setting, request, used, pool, worker, life, ticket, action.reply, List(), TRUE, FALSE, now)
+            when Stream
+                return replied(setting, request, used, pool, worker, life, ticket, action.reply, action.events,
+                               action.ends, TRUE, now)
+            when HandlerPanic
+                failed: PoolStep = worker_panicked(pool, worker, life, ticket, now)
+                return failure(setting, request, used, failed, ticket, now)
+            when Vanish
+                ended: PoolStep = worker_ended(pool, worker, life, now)
+                return failure(setting, request, used, ended, ticket, now)
+            when Stall
+                late: PoolStep = advance(pool, deadline)
+                return failure(setting, request, used, late, ticket, deadline)
+        end case
+    end worked
+
+    # The front end's answer to the pool's refusal of ticket among step's
+    # events.
+    function failure(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount, step: PoolStep,
+                     ticket: TicketNumber, now: PoolMilliseconds) return Worked require none ensure none is
+        carried: Carried = carry(step.pool, step.events, ticket, now)
+        placement: Placement = carried.placement
+        case placement is
+            when Refused
+                return Worked(pool = carried.pool,
+                              step = pool_answer(setting, request, used, placement.cause,
+                                                 retry_for(carried.pool, placement.cause), date_of(now)),
+                              now = now)
+            when Placed | StillQueued
+                panic "HttpServerScript: a failed worker's request was not answered"
+        end case
+    end failure
+
+    function header_fields(reply: ServiceReply) return List(HeaderField) require none ensure none is
+        mutable fields: List(HeaderField) = List()
+        for field in reply.fields
+            fields = append(fields, HeaderField(name = to_string(field.name), value = to_string(field.value)))
+        end for
+        given: List(HeaderField) = fields
+        return given
+    end header_fields
+
+    # The worker's reply arrived. On an event route a 200 opens a stream
+    # (R-17-HTTPD-9): the reply's events follow, and the stream ends with
+    # the empty event (ends), at the route's lifetime, or at an event that
+    # fails its check. Events from a worker whose reply opened no stream
+    # break the link's protocol: the worker is ended and replaced.
+    function replied(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount, pool: Pool,
+                     worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber, reply: ServiceReply,
+                     events: List(List(Byte)), ends: Boolean, streams: Boolean, now: PoolMilliseconds)
+        return Worked require none ensure none is
+        fields: List(HeaderField) = header_fields(reply)
+        date: UnixSeconds = date_of(now)
+        lifetime: @StreamSeconds = NONE
+        if reply.status == 200
+            lifetime = event_lifetime(request)
+        end if
+        if not lifetime?
+            answered: PoolStep = worker_replied(pool, worker, life, ticket, now, NONE)
+            mutable after: Pool = answered.pool
+            if streams and count(events) > 0
+                faulted: PoolStep = worker_ended(after, worker, life, now)
+                after = faulted.pool
+            end if
+            return Worked(pool = after,
+                          step = answer_reply(setting, request, used, WireStatus(reply.status), fields,
+                                              to_list(reply.content), date),
+                          now = now)
+        end if
+        until: PoolMilliseconds = later(now, WaitMilliseconds((lifetime / Second) * 1_000))
+        opened: PoolStep = worker_replied(pool, worker, life, ticket, now, until)
+        refusal: @String = stream_failure(request, fields, count(reply.content))
+        if refusal?
+            cut: PoolStep = cut_stream(opened.pool, worker, life, ticket, now)
+            return Worked(pool = cut.pool, step = refused_reply(setting, request, used, refusal, date), now = now)
+        end if
+        mutable output: List(Byte) = stream_head(fields, date)
+        if request.head.method == MethodHead
+            cut: PoolStep = cut_stream(opened.pool, worker, life, ticket, now)
+            return streamed(setting, request, used, cut.pool, output, "head", now)
+        end if
+        for event in events
+            if count(event) == 0
+                finished: PoolStep = stream_finished(opened.pool, worker, life, ticket, now)
+                return streamed(setting, request, used, finished.pool, output & stream_end(), "finished", now)
+            end if
+            mutable bad: @String = event_failure(event)
+            if count(event) > MAX_EVENT_BYTES
+                bad = "an event is longer than an Event holds"
+            end if
+            if bad?
+                cut: PoolStep = cut_stream(opened.pool, worker, life, ticket, now)
+                return streamed(setting, request, used, cut.pool, output & stream_end(),
+                                "refused_event refused_event=""" & bad & """", now)
+            end if
+            output = output & event_chunk(event)
+        end for
+        if ends
+            finished: PoolStep = stream_finished(opened.pool, worker, life, ticket, now)
+            return streamed(setting, request, used, finished.pool, output & stream_end(), "finished", now)
+        end if
+        over: PoolStep = advance(opened.pool, until)
+        return streamed(setting, request, used, over.pool, output & stream_end(), "lifetime", until)
+    end replied
+
+    function streamed(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount, pool: Pool,
+                      output: List(Byte), ending: String, now: PoolMilliseconds) return Worked
+        require none ensure none is
+        return Worked(pool = pool,
+                      step = Respond(response = output,
+                                     record = stream_record(setting, request, used, count(output), ending),
+                                     used = used, close = TRUE),
+                      now = now)
+    end streamed
+end HttpServerScript

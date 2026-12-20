@@ -1,0 +1,289 @@
+-- The SMTP conversation shared by the floor's two platform socket adapters.
+-- Every call uses the floor's reserved memory and one absolute deadline.
+package Runtime.RtSmtpFloor is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicFloor
+    use Runtime.RtPanicFloorL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtSmtpFloorL0
+    use Runtime.RtSmtpFloorL0Plat
+    use Runtime.RtSmtpFloorL1
+    use Runtime.RtSmtpFloorPlat
+    use Memory
+
+public
+
+    function smtp_write(endpoint: Count, io: @Byte, deadline: Count,
+                        data: @Byte, size: Count) return Boolean is
+        sent: Count = 0
+        while sent < size
+            if not smtp_wait(endpoint, io, deadline, TRUE)
+                return FALSE
+            end if
+            count_sent: Count = smtp_send(endpoint, ptr_add(data, sent), raw_sub(size, sent))
+            if count_sent > 0
+                sent = raw_add(sent, count_sent)
+            elsif count_sent <> SMTP_RETRY
+                return FALSE
+            end if
+        end while
+        return TRUE
+    end smtp_write
+
+    function smtp_read_byte(endpoint: Count, io: @Byte, deadline: Count) return Count is
+        if smtp_remaining(deadline) <= 0
+            return -1
+        end if
+        position: Count = rd(io, SMTP_READ_POS)
+        data: @Byte = ptr_add(io, SMTP_READ_BYTES)
+        if position == rd(io, SMTP_READ_LEN)
+            size: Count = SMTP_RETRY
+            while size == SMTP_RETRY
+                if not smtp_wait(endpoint, io, deadline, FALSE)
+                    return -1
+                end if
+                size = smtp_receive(endpoint, data, 512)
+            end while
+            if size <= 0
+                return -1
+            end if
+            wr(io, SMTP_READ_LEN, size)
+            position = 0
+        end if
+        wr(io, SMTP_READ_POS, raw_add(position, 1))
+        return Count(load_byte(ptr_add(data, position)))
+    end smtp_read_byte
+
+    function smtp_reply(endpoint: Count, io: @Byte, deadline: Count) return Count is
+        expected: Count = 0
+        lines: Count = 0
+        while lines < 16
+            code: Count = 0
+            digits_read: Count = 0
+            while digits_read < 3
+                octet: Count = smtp_read_byte(endpoint, io, deadline)
+                if octet < 48 or octet > 57
+                    return 0
+                end if
+                code = raw_add(raw_mul(code, 10), raw_sub(octet, 48))
+                digits_read = raw_add(digits_read, 1)
+            end while
+            if expected <> 0 and expected <> code
+                return 0
+            end if
+            expected = code
+            separator: Count = smtp_read_byte(endpoint, io, deadline)
+            if separator == 13
+                if smtp_read_byte(endpoint, io, deadline) == 10
+                    return code
+                end if
+                return 0
+            end if
+            if separator <> 32 and separator <> 45
+                return 0
+            end if
+            length: Count = 4
+            ended: Boolean = FALSE
+            while length < 511 and not ended
+                item: Count = smtp_read_byte(endpoint, io, deadline)
+                if item == 13
+                    if smtp_read_byte(endpoint, io, deadline) <> 10
+                        return 0
+                    end if
+                    ended = TRUE
+                elsif item < 0 or item == 10
+                    return 0
+                end if
+                length = raw_add(length, 1)
+            end while
+            if not ended
+                return 0
+            end if
+            if separator == 32
+                return code
+            end if
+            lines = raw_add(lines, 1)
+        end while
+        return 0
+    end smtp_reply
+
+    function smtp_literal(endpoint: Count, io: @Byte, deadline: Count, line: @Byte) return Boolean is
+        buffer: @Byte = ptr_add(io, SMTP_WRITE_BYTES)
+        tail: @Byte = floor_copy_text(buffer, line)
+        store_byte(tail, 13)
+        store_byte(ptr_add(tail, 1), 10)
+        return smtp_write(endpoint, io, deadline, buffer, raw_add(raw_sub(ptr_to_int(tail), ptr_to_int(buffer)), 2))
+    end smtp_literal
+
+    function smtp_frame(endpoint: Count, io: @Byte, deadline: Count, frame: @Byte) return Boolean is
+        return smtp_write(endpoint, io, deadline, load_ptr(frame), rd(frame, 8))
+    end smtp_frame
+
+    function smtp_date(endpoint: Count, io: @Byte, deadline: Count) return Boolean is
+        -- FILETIME measures 100 ns ticks since 1601-01-01 UTC on both targets.
+        buffer: @Byte = ptr_add(io, SMTP_WRITE_BYTES)
+        store_i64(buffer, 0)
+        Kernel32.get_system_time_precise(buffer)
+        seconds: Count = raw_quotient(load_i64(buffer), 10_000_000)
+        days: Count = raw_quotient(seconds, 86400)
+        cycle: Count = raw_quotient(days, 146097)
+        year: Count = raw_add(1601, raw_mul(cycle, 400))
+        day: Count = raw_remainder(days, 146097)
+        while day >= 365
+            year_days: Count = 365
+            if smtp_leap_year(year)
+                year_days = 366
+            end if
+            exit when day < year_days
+            day = raw_sub(day, year_days)
+            year = raw_add(year, 1)
+        end while
+        month: Count = 1
+        while day >= smtp_month_days(month, year)
+            day = raw_sub(day, smtp_month_days(month, year))
+            month = raw_add(month, 1)
+        end while
+        at: @Byte = floor_number(floor_copy_text(buffer, "Date: "), raw_add(day, 1))
+        store_byte(at, 32)
+        names: @Byte = "JanFebMarAprMayJunJulAugSepOctNovDec"
+        offset: Count = raw_mul(raw_sub(month, 1), 3)
+        letter: Count = 0
+        while letter < 3
+            at = ptr_add(at, 1)
+            store_i64(at, seq_slot(names, raw_add(offset, letter)))
+            letter = raw_add(letter, 1)
+        end while
+        at = ptr_add(at, 1)
+        store_byte(at, 32)
+        at = floor_number(ptr_add(at, 1), year)
+        store_byte(at, 32)
+        at = smtp_two_digits(ptr_add(at, 1), raw_remainder(raw_quotient(seconds, 3600), 24))
+        store_byte(at, 58)
+        at = smtp_two_digits(ptr_add(at, 1), raw_remainder(raw_quotient(seconds, 60), 60))
+        store_byte(at, 58)
+        at = smtp_two_digits(ptr_add(at, 1), raw_remainder(seconds, 60))
+        at = floor_copy_text(at, " +0000")
+        store_byte(at, 13)
+        store_byte(ptr_add(at, 1), 10)
+        return smtp_write(endpoint, io, deadline, buffer, raw_add(raw_sub(ptr_to_int(at), ptr_to_int(buffer)), 2))
+    end smtp_date
+
+    function smtp_body(endpoint: Count, io: @Byte, deadline: Count, data: @Byte, size: Count) return Boolean is
+        buffer: @Byte = ptr_add(io, SMTP_WRITE_BYTES)
+        sent: Count = 0
+        while sent < size
+            group_size: Count = raw_sub(size, sent)
+            if group_size > 57
+                group_size = 57
+            end if
+            written: Count = smtp_base64_line(buffer, ptr_add(data, sent), group_size)
+            if not smtp_write(endpoint, io, deadline, buffer, written)
+                return FALSE
+            end if
+            sent = raw_add(sent, group_size)
+        end while
+        -- The base64 alphabet contains no dot, so transparency needs no escaping.
+        return smtp_literal(endpoint, io, deadline, ".") and (smtp_reply(endpoint, io, deadline) == 250)
+    end smtp_body
+
+    function smtp_identify(endpoint: Count, io: @Byte, deadline: Count) return Boolean is
+        -- Use the connected socket's local address as the SMTP address
+        -- literal. The address buffer sits beyond the outgoing line.
+        address: @Byte = ptr_add(io, 1280)
+        if not smtp_local_address(endpoint, io, address)
+            return FALSE
+        end if
+        buffer: @Byte = ptr_add(io, SMTP_WRITE_BYTES)
+        at: @Byte = floor_copy_text(buffer, "HELO [")
+        if Count(load_byte(address)) == 2
+            i: Count = 0
+            while i < 4
+                if i > 0
+                    store_byte(at, 46)
+                    at = ptr_add(at, 1)
+                end if
+                at = floor_number(at, Count(load_byte(ptr_add(address, raw_add(4, i)))))
+                i = raw_add(i, 1)
+            end while
+        else
+            at = floor_copy_text(at, "IPv6:")
+            hex: @Byte = "0123456789abcdef"
+            j: Count = 0
+            while j < 16
+                if j > 0 and raw_remainder(j, 2) == 0
+                    store_byte(at, 58)
+                    at = ptr_add(at, 1)
+                end if
+                octet: Count = Count(load_byte(ptr_add(address, raw_add(8, j))))
+                store_i64(at, seq_slot(hex, raw_shift_right(octet, 4)))
+                store_i64(ptr_add(at, 1), seq_slot(hex, raw_bit_and(octet, 15)))
+                at = ptr_add(at, 2)
+                j = raw_add(j, 1)
+            end while
+        end if
+        store_byte(at, 93)
+        store_byte(ptr_add(at, 1), 13)
+        store_byte(ptr_add(at, 2), 10)
+        return smtp_write(endpoint, io, deadline, buffer, raw_add(raw_sub(ptr_to_int(at), ptr_to_int(buffer)), 3))
+    end smtp_identify
+
+    function smtp_submit(endpoint: Count, io: @Byte, deadline: Count, config: @Byte,
+                         data: @Byte, size: Count) return Boolean is
+        wr(io, SMTP_READ_POS, 0)
+        wr(io, SMTP_READ_LEN, 0)
+        if smtp_reply(endpoint, io, deadline) <> 220
+            return FALSE
+        end if
+        if (not smtp_identify(endpoint, io, deadline)) or (smtp_reply(endpoint, io, deadline) <> 250)
+            return FALSE
+        end if
+        if (not smtp_frame(endpoint, io, deadline, ptr_add(config, 16))) or (smtp_reply(endpoint, io, deadline) <> 250)
+            return FALSE
+        end if
+        if not smtp_frame(endpoint, io, deadline, ptr_add(config, 32))
+            return FALSE
+        end if
+        recipient: Count = smtp_reply(endpoint, io, deadline)
+        if recipient <> 250 and recipient <> 251
+            return FALSE
+        end if
+        if (not smtp_literal(endpoint, io, deadline, "DATA")) or (smtp_reply(endpoint, io, deadline) <> 354)
+            return FALSE
+        end if
+        if (not smtp_date(endpoint, io, deadline)) or (not smtp_frame(endpoint, io, deadline, ptr_add(config, 48)))
+            return FALSE
+        end if
+        if not smtp_body(endpoint, io, deadline, data, size)
+            return FALSE
+        end if
+        -- Acceptance is final. QUIT is best effort within the same deadline.
+        _ = smtp_literal(endpoint, io, deadline, "QUIT")
+        return TRUE
+    end smtp_submit
+
+public
+
+    function mail_floor_deliver(value: @Byte, kind: Count, scratch: @Byte,
+                                config: @Byte, fatal_path: Boolean) is
+        if atomic_load(ptr_add(scratch, FLOOR_MAIL_READY)) == 0
+            floor_failure(scratch, "MailFailed", fatal_path)
+            return
+        end if
+        io: @Byte = ptr_add(scratch, FLOOR_IO_OFFSET)
+        data: @Byte = ptr_add(scratch, FLOOR_RECORD_OFFSET)
+        tail: @Byte = floor_json(data, scratch, value, kind, fatal_path)
+        deadline: Count = raw_add(Kernel32.get_tick_count_64(), SMTP_DEADLINE_MS)
+        endpoint: Count = smtp_connect(io, deadline, load_ptr(config), rd(config, 8))
+        delivered: Boolean = FALSE
+        if endpoint <> -1
+            delivered = smtp_submit(endpoint, io, deadline, config, data, raw_sub(ptr_to_int(tail), ptr_to_int(data)))
+            smtp_close(endpoint)
+        end if
+        if not delivered
+            floor_failure(scratch, "MailFailed", fatal_path)
+        end if
+    end mail_floor_deliver
+
+end Runtime.RtSmtpFloor

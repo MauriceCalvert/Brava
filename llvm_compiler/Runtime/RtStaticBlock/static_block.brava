@@ -1,0 +1,225 @@
+-- runtime/static_block.brava — the runtime's static storage (D-RC-19,
+-- docs/spec/design/rc_reliability.md 5.2).
+--
+-- The language has no package-level variables (R-12-PUBCONT-2). The
+-- runtime still needs a few words that outlive every call: the Store
+-- pool's per-class cells, the debug heap's counters and, once R9 ports the
+-- scheduler, its queues. They live in one block of STATIC_BLOCK_BYTES
+-- reserved in the image, zero at start, whose address the runtime-only
+-- intrinsic static_block() returns (R-16-INTR-16). The block holds raw
+-- words only, never a value; it is read and written with the raw-memory
+-- intrinsics and, where several threads meet, the atomic ones.
+--
+-- Layout (byte offsets):
+--
+--   0    the Store pool's cells: per size class (7) a free-list head, a
+--        bump pointer, the slab end and a lock word, 32 bytes each
+--   256  the debug heap's live-object count
+--   264  the first descriptor record the debug heap has seen (+40 of each
+--        is the next)
+--   272  the debug heap's live count per Store kind (STORE_KINDS words)
+--   448  the debug heap's quarantine cells: head, tail, bytes, SRW lock
+--   480  standard input's pushed-back byte + 1, 0 when none (io.brava)
+--   488  the first callback record whose ring owns its values (+136 of
+--        each is the next; callbacks.brava cb_own)
+--   496  the floor sink's spin lock (panic.brava floor_serialised,
+--        R-15-FLOOR-1: concurrent invocations are serialised)
+--   504  the panic exit code's set flag, 512 the code (panic.brava
+--        panic_set_exit_code; 134 while unset, R-15-EXIT-1)
+--   520  the newline byte of the panic path (panic.brava floor_newline)
+--   528  the spin lock of the static text buffer (strings.brava
+--        text_write_static)
+--   536  the three Deadlock payload records, one word each: the ordinal
+--        of its DeadlockCall (Join 0, Send 1, Receive 2), written before
+--        each raise (panic_state.brava panic_deadlock)
+--   560  the snapshot token counter (panic_state.brava fresh_site_token):
+--        a number for each raise's sink snapshot
+--   568  the Linux start-up words (linux.brava linux_start): argc, the argv
+--        pointer, the envp pointer, the thread-pointer offset from the Store
+--        words (thread_pointer), the next free TLS slot; 568..607, unused on
+--        Windows
+--   1024 the static text buffer: STATIC_TEXT_BYTES of UTF-8 (the panic
+--        path writes a String without allocating)
+--   2048 the platform-exception message (fatal.brava): a String behind
+--        its immortal Store header, with room for FATAL_MESSAGE_CAP code
+--        points
+--   3840 the fatal end (fatal.brava): the id + 1 of the thread ending the
+--        process (0 while none is), a spin lock for the stack guarantee's
+--        in/out word, that word
+--   4992 the scheduler's words: a Sched record (sched.brava)
+--   5248 the run queues' directory: 256 worker blocks
+--   9472 the dead record (TASK_BYTES): an ended task that is never ready,
+--        the scope of an orphaned task and the filler of a purged queue
+--        slot (tasks.brava)
+--   11904 the delivery save area of the root panic block (panic_info.brava
+--        panic_save_area, PANIC_SAVE_BYTES)
+--   17888 the reserved panic block of the program's own task before any
+--        task starts (panic_info.brava, PANIC_BLOCK_BYTES)
+--
+--   23872 the Store budget's counter (budget.brava), a cache line of its own
+--   24040 the Linux probe library's area, 144 bytes (probe_linux.brava)
+--   23936 the budget's limit word (+1; 0 = not read yet) and, at 23944, the
+--        96-byte scratch the Windows read of BRAVA_MEMORY_BUDGET uses
+--
+--   24184 the regular-file worker queue
+--   24224 the Windows subprocess pipe counter and Linux process reaper
+--   24264 the Linux socket reactor lock, epoll descriptor, token and buckets
+--
+--   26144 the program thread's worker block with console scratch (WB_BYTES)
+--
+--   32448 the memory region's allocator state (region.brava): its lock, the
+--         region's base, end, top and high-water mark, and the free lists by size
+--         bin, STATIC_REGION_BYTES (1024) in all
+--
+-- STATIC_BLOCK_BYTES is the size lower/static_block.go reserves
+-- (TestStaticBlockInStep keeps them equal).
+
+package Runtime.RtStaticBlock is
+    use Runtime.RtIntrinsics
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    STATIC_BLOCK_BYTES:    Count = 33472
+    STATIC_STORE_CELLS:    Count = 0
+    STATIC_REGION:         Count = 32448   -- the memory region's allocator state, STATIC_REGION_BYTES (region.brava)
+    STATIC_REGION_BYTES:   Count = 1024
+    STATIC_HEAP_LIVE:      Count = 256
+    STATIC_HEAP_DESCS:     Count = 264
+    STATIC_HEAP_LIVE_KIND: Count = 272
+    STATIC_HEAP_CELLS:     Count = 448
+    STATIC_IO_PUSHBACK:    Count = 480
+    STATIC_CB_RINGS:       Count = 488
+    STATIC_FLOOR_LOCK:     Count = 496
+    STATIC_EXIT_CODE_SET:  Count = 504
+    STATIC_EXIT_CODE:      Count = 512
+    STATIC_FLOOR_NEWLINE:  Count = 520
+    STATIC_TEXT_LOCK:      Count = 528
+    STATIC_DEADLOCK:       Count = 536
+    STATIC_SITE_SEQ:       Count = 560
+    STATIC_LX_ARGC:        Count = 568
+    STATIC_LX_ARGV:        Count = 576
+    STATIC_LX_ENVP:        Count = 584
+    STATIC_LX_TPOFF:       Count = 592
+    STATIC_LX_TLS_NEXT:    Count = 600
+    STATIC_LX_TLS_IMAGE:   Count = 608
+    STATIC_LX_TLS_FILE:    Count = 616
+    STATIC_LX_TLS_BELOW:   Count = 624
+    STATIC_LX_TMR_LOCK:    Count = 632
+    STATIC_LX_TMR_HEAD:    Count = 640
+    STATIC_LX_TMR_WAKE:    Count = 648
+    STATIC_LX_TMR_STARTED: Count = 656
+    STATIC_LX_FAULT_REC:   Count = 664   -- the fault record (4 words) and the pointers to it (1)
+    STATIC_LX_FAULT_PTRS:  Count = 696
+    STATIC_STORE_BUDGET:   Count = 23872   -- the budget's used bytes, alone on its cache line (budget.brava)
+    STATIC_STORE_LIMIT:    Count = 23936   -- the budget limit + 1, 0 until read (budget.brava)
+    STATIC_NET_REACTOR:    Count = 24264
+    STATIC_PROBE:          Count = 24040   -- 144 bytes: the Linux probe library's callback slots, scratch and image (probe_linux.brava)
+    STATIC_FILE_QUEUE:     Count = 24184   -- regular-file worker lock, condition, head, tail and state
+    STATIC_PROCESS_PIPE:   Count = 24224   -- unique Windows pipe suffix
+    STATIC_PROCESS_CLOCK:  Count = 24232   -- Windows monotonic time scratch and lock
+    STATIC_PROCESS_SCRIPT: Count = 24800   -- lock, head and tail of the scripted launch queue
+    STATIC_LINK_STDIO:     Count = 24824   -- identity check and two one-shot stdio claims
+    STATIC_LINK_DETECT:    Count = 24848   -- lock and 1280 bytes of allocation-free detection scratch
+    STATIC_STORE_ENV:      Count = 23944   -- 96 bytes of scratch for reading BRAVA_MEMORY_BUDGET (os_windows.brava)
+    STATIC_TEXT:           Count = 1024
+    STATIC_TEXT_BYTES:     Count = 1024
+    STATIC_FATAL_MESSAGE:  Count = 2048
+    FATAL_MESSAGE_CAP:     Count = 96
+    STATIC_PANIC_SAVE:     Count = 11904
+    STATIC_FATAL_OWNER:    Count = 3840
+    STATIC_FATAL_LOCK:     Count = 3848
+    STATIC_FATAL_STACK:    Count = 3856
+    STATIC_PANIC_ROOT:     Count = 17888
+    STATIC_SCHED:          Count = 4992
+    STATIC_SCHED_QUEUES:   Count = 5248
+    STATIC_W_MAIN:         Count = 26144
+    STATIC_SCHED_DEAD:     Count = 9472
+
+    -- The Store pool's cells (memory.brava): 32 bytes per size class.
+    function store_cells() return @Byte is
+        return ptr_add(static_block(), STATIC_STORE_CELLS)
+    end store_cells
+
+    -- The pool's spin lock on the word at `lock`: 0 free, 1 held. A
+    -- waiter reads the word until it is free before it tries again, so
+    -- the waiting stays in its own cache.
+    function store_lock(lock: @Byte) is
+        while compare_swap(lock, 0, 1) <> 0
+            while atomic_load(lock) <> 0
+            end while
+        end while
+    end store_lock
+
+    function store_unlock(lock: @Byte) is
+        atomic_store(lock, 0)
+    end store_unlock
+
+    -- The debug heap's live-object counts (docs/debug_heap.md, W7 of
+    -- docs/spec/design/rc_reliability.md), in total and per Store kind: the guarded acquire
+    -- adds one and free takes one away, under --debug-heap only; the
+    -- production Store never calls this. A descriptor word at or above
+    -- STORE_KINDS is a descriptor record (store_kinds.brava): its kind (+0)
+    -- is counted, its own live count (+32) too, an acquisition (change 1)
+    -- adds one to its acquired count (+48), and at its first the record is
+    -- put on the list of seen descriptors (through +40). The acquired count
+    -- is never taken back: the exit report's `debug-heap acquired` lines
+    -- (the harness's `#@alloc-count:`). Atomic: the callback bridge's
+    -- foreign threads acquire too.
+    -- The offsets are raw (a kind below STORE_KINDS): the debug Store's
+    -- free raises nothing (#1072).
+    function heap_live_add(kind: Count, change: Count) is
+        block: @Byte = static_block()
+        _ = atomic_add(ptr_add(block, STATIC_HEAP_LIVE), change)
+        if raw_ult(kind, STORE_KINDS)
+            _ = atomic_add(ptr_add(block, raw_add(STATIC_HEAP_LIVE_KIND, raw_shift_left(kind, 3))), change)
+            return
+        end if
+        d: @Byte = int_to_ptr(kind)
+        dk: Count = load_i64(d)
+        if not raw_ult(dk, STORE_KINDS)
+            dk = 0
+        end if
+        _ = atomic_add(ptr_add(block, raw_add(STATIC_HEAP_LIVE_KIND, raw_shift_left(dk, 3))), change)
+        _ = atomic_add(ptr_add(d, 32), change)
+        if change <> 1
+            return
+        end if
+        if atomic_add(ptr_add(d, 48), 1) == 0
+            head_cell: @Byte = ptr_add(block, STATIC_HEAP_DESCS)
+            head: Count = atomic_load(head_cell)
+            store_i64(ptr_add(d, 40), head)
+            seen: Count = compare_swap(head_cell, head, ptr_to_int(d))
+            while seen <> head
+                head = seen
+                store_i64(ptr_add(d, 40), head)
+                seen = compare_swap(head_cell, head, ptr_to_int(d))
+            end while
+        end if
+    end heap_live_add
+
+    function heap_live() return Count is
+        return atomic_load(ptr_add(static_block(), STATIC_HEAP_LIVE))
+    end heap_live
+
+    function heap_live_of(kind: Count) return Count is
+        if raw_ult(kind, STORE_KINDS)
+            return atomic_load(ptr_add(static_block(), raw_add(STATIC_HEAP_LIVE_KIND, raw_shift_left(kind, 3))))
+        end if
+        return 0
+    end heap_live_of
+
+    -- The first descriptor record the debug heap has seen (NONE when
+    -- none); each record's +40 is the next.
+    function heap_descs() return @Byte is
+        return int_to_ptr(atomic_load(ptr_add(static_block(), STATIC_HEAP_DESCS)))
+    end heap_descs
+
+    -- The debug heap's quarantine cells (memory_debug.brava,
+    -- dbg_quarantine): head, tail, bytes and an SRW lock.
+    function heap_cells() return @Byte is
+        return ptr_add(static_block(), STATIC_HEAP_CELLS)
+    end heap_cells
+
+end Runtime.RtStaticBlock

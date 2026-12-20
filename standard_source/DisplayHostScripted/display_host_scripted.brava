@@ -1,0 +1,647 @@
+# display_host_scripted.brava
+#
+# §17.49 Display, the scripted host (R-17-DISPLAY-TEST-1): a deterministic
+# provider for tests. `settings.script_file` names a file of events, one
+# per line in Brava constructor syntax, or `wait <n>` (after frame n is
+# shown); the first line declares the capabilities. Each frame shown is
+# written to `settings.record_directory` as frame-<n>.png.
+
+package DisplayHostScripted provides Display is
+    use Channel
+    use Collections
+    use Display
+    use File
+    use Image
+    use ImageCodec
+    use Math
+    use Memory
+    use Si
+    use Utf8
+public
+
+    # Reads the script, reports HostReady (or why it cannot), then plays
+    # the script: each event is reported in turn; `wait <n>` shows frames
+    # until frame n is shown. After the last line it shows the frames the
+    # program sends until the program drops its end.
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        loaded: Result(Script, DisplayError) = load_script(spec)
+        case loaded is
+            when Err
+                _ = report(input, HostInput.HostFailed(error = loaded.error))
+                return
+            when Ok
+                play(spec, frames, input, loaded.value)
+        end case
+    end host_serve
+
+private
+    type Wide is -2 ** 62..2 ** 62
+
+    function play(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput), script: Script)
+        require none ensure none is
+        if not report(input, HostInput.HostReady(size = spec.size, scale = 100 * Percent, capabilities = script.capabilities))
+            return
+        end if
+        player: Player = Player(size = spec.size, shown = 0, frames_open = TRUE)
+        for step in script.steps
+            case step is
+                when EmitStep
+                    resized: @Extent = resized_size(step.event)
+                    if resized?
+                        player = Player(size = resized, shown = player.shown, frames_open = player.frames_open)
+                    end if
+                    if not report(input, HostInput.HostEvent(event = step.event))
+                        return
+                    end if
+                when WaitStep
+                    while player.frames_open and player.shown < step.number
+                        player = show_next(spec, frames, input, player)
+                    end while
+                    if not player.frames_open
+                        # the frames waited for will not come: the stream ends
+                        return
+                    end if
+            end case
+        end for
+        while player.frames_open
+            player = show_next(spec, frames, input, player)
+        end while
+    end play
+
+    type ScriptStep is (EmitStep(event: DisplayEvent), WaitStep(number: FrameNumber))
+
+    group Script is
+        capabilities: Capabilities
+        steps:        List(ScriptStep)
+    end Script
+
+    # The playing state: the window size frames are shown at, the frames
+    # shown so far, and whether the program still sends frames (FALSE also
+    # once the window is lost).
+    group Player is
+        size:        Extent
+        shown:       ShownCount
+        frames_open: Boolean
+    end Player
+
+    function load_script(spec: WindowSpec) return Result(Script, DisplayError)
+        require none ensure none is
+        capabilities: Capabilities = Capabilities(gpu_kernels = FALSE, input = TRUE, native_vector = FALSE,
+                                                  largest = spec.size)
+        script_path: String = spec.settings.script_file
+        mutable steps: List(ScriptStep) = List()
+        if script_path <> ""
+            read: Result(List(Byte), File.FileError) = File.read_bytes(script_path)
+            case read is
+                when Err
+                    return Result.Err(error = DisplayError(kind = Unavailable, detail = "the script file cannot be read"))
+                when Ok
+                    decoded: Result(String, Utf8.DecodeError) = Utf8.decode(read.value)
+                    case decoded is
+                        when Err
+                            return Result.Err(error = DisplayError(kind = Protocol, detail = "the script is not UTF-8"))
+                        when Ok
+                    end case
+                    lines: List(List(Byte)) = split(read.value, List(Byte(10)))
+                    declared: Boolean = FALSE
+                    for number in lines'range
+                        line: List(Byte) = trimmed(lines[number])
+                        if count(line) == 0 or line[1] == 35
+                            next when TRUE
+                        end if
+                        tokens: List(Token) = tokenised(line)
+                        if not declared
+                            parsed_capabilities: @Capabilities = capabilities_line(tokens)
+                            if not parsed_capabilities?
+                                return Result.Err(error = bad_line(number, "Capabilities(...) on the first line"))
+                            end if
+                            capabilities = parsed_capabilities
+                            declared = TRUE
+                            next when TRUE
+                        end if
+                        step: @ScriptStep = step_line(tokens)
+                        if not step?
+                            return Result.Err(error = bad_line(number, "an event or wait <n>"))
+                        end if
+                        steps = append(steps, step)
+                    end for
+            end case
+        end if
+        prepared: List(ScriptStep) = steps
+        return Result.Ok(value = Script(capabilities = capabilities, steps = prepared))
+    end load_script
+
+    # Takes and shows the next frame (R-17-DISPLAY-5): recorded as
+    # frame-<n>.png when a record directory is set, then reported shown.
+    function show_next(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput), player: Player)
+        return Player
+        require none ensure none is
+        closed: Player = Player(size = player.size, shown = player.shown, frames_open = FALSE)
+        assembly: Assembly = next_frame(frames)
+        case assembly is
+            when Abandoned
+                return closed
+            when Broken
+                _ = report(input, HostInput.HostFailed(error = assembly.error))
+                return closed
+            when Assembled
+                number: FrameNumber = FrameNumber(player.shown + 1)
+                directory: String = spec.settings.record_directory
+                if directory <> ""
+                    shown: Raster = on_backdrop(assembly.image, player.size, spec.backdrop)
+                    bytes: List(Byte) = encode_png(shown, PngOptions(colour = PngColour.AlwaysRgba))
+                    written: Result(File.ByteCount, File.FileError) =
+                        File.write_bytes(f"{directory}/frame-{number}.png", bytes)
+                    case written is
+                        when Err
+                            _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                                    detail = "a frame could not be recorded")))
+                            return closed
+                        when Ok
+                    end case
+                end if
+                if not report(input, HostInput.HostShown(number = number))
+                    return closed
+                end if
+                return Player(size = player.size, shown = ShownCount(number), frames_open = TRUE)
+        end case
+    end show_next
+
+    function resized_size(event: DisplayEvent) return @Extent
+        require none ensure none is
+        case event is
+            when Resized
+                return event.size
+            when Opened | Wheel | FrameShown | CloseRequested | Lost | FocusChanged | KeyPressed | KeyReleased |
+                 TextEntered | PointerMoved | PointerPressed | PointerReleased | EventsDropped
+                return NONE
+        end case
+    end resized_size
+
+    type TokenKind is (NameToken, NumberToken, TextToken, OpenToken, CloseToken, CommaToken, EqualsToken)
+
+    group Token is
+        kind:   TokenKind
+        text:   String
+        number: Wide
+    end Token
+
+    FAILED = -1
+
+    function bad_line(number: Wide, expected: String) return DisplayError
+        require none ensure none is
+        return DisplayError(kind = Protocol, detail = error_text(f"script line {number}: expected {expected}"))
+    end bad_line
+
+    function trimmed(line: List(Byte)) return List(Byte)
+        require none ensure none is
+        first: Wide = 1
+        last: Wide = count(line)
+        while first <= last and blank_byte(line[first])
+            first = first + 1
+        end while
+        while last >= first and blank_byte(line[last])
+            last = last - 1
+        end while
+        if first > last
+            return List()
+        end if
+        return slice(line, first..last)
+    end trimmed
+
+    function blank_byte(octet: Byte) return Boolean
+        require none ensure none is
+        return octet == 32 or octet == 9 or octet == 13
+    end blank_byte
+
+    # Names, decimal numbers (with an optional '-'), "text" (no escapes),
+    # and ( ) , =. Anything else ends the list with an unmatched token.
+    function tokenised(line: List(Byte)) return List(Token)
+        require none ensure none is
+        mutable tokens: List(Token) = List()
+        at: Wide = 1
+        total: Wide = count(line)
+        while at <= total
+            octet: Byte = line[at]
+            if blank_byte(octet)
+                at = at + 1
+            elsif name_start(octet)
+                first: Wide = at
+                while at <= total and (name_start(line[at]) or digit(line[at]))
+                    at = at + 1
+                end while
+                tokens = append(tokens, Token(kind = NameToken, text = Utf8.decode_replacing(slice(line, first..at - 1)),
+                                              number = 0))
+            elsif digit(octet) or octet == 45
+                negative: Boolean = octet == 45
+                if negative
+                    at = at + 1
+                end if
+                value: Wide = 0
+                digits: Wide = 0
+                while at <= total and digit(line[at]) and digits < 12
+                    value = value * 10 + Wide(line[at]) - 48
+                    digits = digits + 1
+                    at = at + 1
+                end while
+                if digits == 0 or (at <= total and digit(line[at]))
+                    return List()
+                end if
+                if negative
+                    value = 0 - value
+                end if
+                tokens = append(tokens, Token(kind = NumberToken, text = "", number = value))
+            elsif octet == 34
+                # A text: up to the next lone quote; `""` is one quote.
+                at = at + 1
+                mutable octets: List(Byte) = List()
+                closed: Boolean = FALSE
+                while at <= total and not closed
+                    if line[at] <> 34
+                        octets = append(octets, line[at])
+                        at = at + 1
+                    elsif at < total and line[at + 1] == 34
+                        octets = append(octets, 34)
+                        at = at + 2
+                    else
+                        closed = TRUE
+                        at = at + 1
+                    end if
+                end while
+                if not closed
+                    return List()
+                end if
+                tokens = append(tokens, Token(kind = TextToken, text = Utf8.decode_replacing(octets), number = 0))
+            else
+                kind: @TokenKind = punctuation(octet)
+                if not kind?
+                    return List()
+                end if
+                tokens = append(tokens, Token(kind = kind, text = "", number = 0))
+                at = at + 1
+            end if
+        end while
+        result: List(Token) = tokens
+        return result
+    end tokenised
+
+    function punctuation(octet: Byte) return @TokenKind
+        require none ensure none is
+        case octet is
+            when 40
+                return TokenKind.OpenToken
+            when 41
+                return TokenKind.CloseToken
+            when 44
+                return TokenKind.CommaToken
+            when 61
+                return TokenKind.EqualsToken
+            when others
+                return NONE
+        end case
+    end punctuation
+
+    function name_start(octet: Byte) return Boolean
+        require none ensure none is
+        return (octet >= 65 and octet <= 90) or (octet >= 97 and octet <= 122) or octet == 95
+    end name_start
+
+    function digit(octet: Byte) return Boolean
+        require none ensure none is
+        return octet >= 48 and octet <= 57
+    end digit
+
+    # ---- The token cursor: each reader takes the place of its first
+    # token and returns the place after what it read, or FAILED. --------
+
+    function kind_at(tokens: List(Token), at: Wide, kind: TokenKind) return Boolean
+        require none ensure none is
+        return at >= 1 and at <= count(tokens) and tokens[at].kind == kind
+    end kind_at
+
+    function symbol(tokens: List(Token), at: Wide, kind: TokenKind) return Wide
+        require none ensure none is
+        if kind_at(tokens, at, kind)
+            return at + 1
+        end if
+        return FAILED
+    end symbol
+
+    function name_is(tokens: List(Token), at: Wide, name: String) return Boolean
+        require none ensure none is
+        return kind_at(tokens, at, TokenKind.NameToken) and tokens[at].text == name
+    end name_is
+
+    # `name =`, then the place of the value.
+    function field(tokens: List(Token), at: Wide, name: String) return Wide
+        require none ensure none is
+        if not name_is(tokens, at, name)
+            return FAILED
+        end if
+        return symbol(tokens, at + 1, TokenKind.EqualsToken)
+    end field
+
+    # ',' before every field but the first.
+    function after_comma(tokens: List(Token), at: Wide) return Wide
+        require none ensure none is
+        return symbol(tokens, at, TokenKind.CommaToken)
+    end after_comma
+
+    function boolean_value(tokens: List(Token), at: Wide) return Boolean, Wide
+        require none ensure none is
+        if name_is(tokens, at, "TRUE")
+            return TRUE, at + 1
+        end if
+        if name_is(tokens, at, "FALSE")
+            return FALSE, at + 1
+        end if
+        return FALSE, FAILED
+    end boolean_value
+
+    function number_value(tokens: List(Token), at: Wide, lowest: Wide, highest: Wide) return Wide, Wide
+        require none ensure none is
+        if kind_at(tokens, at, TokenKind.NumberToken)
+            value: Wide = tokens[at].number
+            if value >= lowest and value <= highest
+                return value, at + 1
+            end if
+        end if
+        return 0, FAILED
+    end number_value
+
+    function text_value(tokens: List(Token), at: Wide) return String, Wide
+        require none ensure none is
+        if kind_at(tokens, at, TokenKind.TextToken)
+            return tokens[at].text, at + 1
+        end if
+        return "", FAILED
+    end text_value
+
+    # Extent(width = w, height = h)
+    function extent_value(tokens: List(Token), at: Wide) return Extent, Wide
+        require none ensure none is
+        fallback: Extent = Extent(width = 1, height = 1)
+        if not name_is(tokens, at, "Extent")
+            return fallback, FAILED
+        end if
+        place: Wide = field(tokens, symbol(tokens, at + 1, TokenKind.OpenToken), "width")
+        columns: Wide = 0
+        columns, place = number_value(tokens, place, 1, Image.MAX_SIDE)
+        place = field(tokens, after_comma(tokens, place), "height")
+        rows: Wide = 0
+        rows, place = number_value(tokens, place, 1, Image.MAX_SIDE)
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED or columns < 1 or rows < 1 or columns > Image.MAX_SIDE or rows > Image.MAX_SIDE
+            return fallback, FAILED
+        end if
+        return Extent(width = Side(columns), height = Side(rows)), place
+    end extent_value
+
+    # PointerPosition(column = c, row = r)
+    function position_value(tokens: List(Token), at: Wide) return PointerPosition, Wide
+        require none ensure none is
+        fallback: PointerPosition = PointerPosition(column = 1, row = 1)
+        if not name_is(tokens, at, "PointerPosition")
+            return fallback, FAILED
+        end if
+        place: Wide = field(tokens, symbol(tokens, at + 1, TokenKind.OpenToken), "column")
+        column: Wide = 0
+        column, place = number_value(tokens, place, 0 - Image.MAX_SIDE, Image.MAX_SIDE)
+        place = field(tokens, after_comma(tokens, place), "row")
+        row: Wide = 0
+        row, place = number_value(tokens, place, 0 - Image.MAX_SIDE, Image.MAX_SIDE)
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED or column < 0 - Image.MAX_SIDE or column > Image.MAX_SIDE or row < 0 - Image.MAX_SIDE
+            or row > Image.MAX_SIDE
+            return fallback, FAILED
+        end if
+        return PointerPosition(column = Image.PlacementCoordinate(column), row = Image.PlacementCoordinate(row)), place
+    end position_value
+
+    # Modifiers(...): any of shift, control, alt, super, in that order;
+    # an omitted one is FALSE.
+    function modifiers_value(tokens: List(Token), at: Wide) return Modifiers, Wide
+        require none ensure none is
+        fallback: Modifiers = Modifiers()
+        if not name_is(tokens, at, "Modifiers")
+            return fallback, FAILED
+        end if
+        place: Wide = symbol(tokens, at + 1, TokenKind.OpenToken)
+        flags: List(Boolean) = List(FALSE, FALSE, FALSE, FALSE)
+        names: List(String) = List("shift", "control", "alt", "super")
+        mutable values: List(Boolean) = flags
+        first: Boolean = TRUE
+        for index in 1..4
+            later: Boolean = (not first) and kind_at(tokens, place, TokenKind.CommaToken) and
+                             name_is(tokens, place + 1, names[index])
+            if (first and name_is(tokens, place, names[index])) or later
+                if not first
+                    place = after_comma(tokens, place)
+                end if
+                flag: Boolean = FALSE
+                flag, place = boolean_value(tokens, field(tokens, place, names[index]))
+                values[index] = flag
+                first = FALSE
+            end if
+        end for
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED
+            return fallback, FAILED
+        end if
+        return Modifiers(shift = values[1], control = values[2], alt = values[3], super = values[4]), place
+    end modifiers_value
+
+    function key_value(tokens: List(Token), at: Wide) return Key, Wide
+        require none ensure none is
+        if kind_at(tokens, at, TokenKind.NameToken)
+            for candidate in Key'range
+                if f"{candidate}" == tokens[at].text
+                    return candidate, at + 1
+                end if
+            end for
+        end if
+        return Key.Unidentified, FAILED
+    end key_value
+
+    function button_value(tokens: List(Token), at: Wide) return PointerButton, Wide
+        require none ensure none is
+        if kind_at(tokens, at, TokenKind.NameToken)
+            for candidate in PointerButton'range
+                if f"{candidate}" == tokens[at].text
+                    return candidate, at + 1
+                end if
+            end for
+        end if
+        return PointerButton.Primary, FAILED
+    end button_value
+
+    # DisplayError(kind = K, detail = "text")
+    function error_value(tokens: List(Token), at: Wide) return DisplayError, Wide
+        require none ensure none is
+        fallback: DisplayError = DisplayError(kind = Protocol, detail = "")
+        if not name_is(tokens, at, "DisplayError")
+            return fallback, FAILED
+        end if
+        place: Wide = field(tokens, symbol(tokens, at + 1, TokenKind.OpenToken), "kind")
+        kind: DisplayErrorKind = Protocol
+        found: Boolean = FALSE
+        if kind_at(tokens, place, TokenKind.NameToken)
+            for candidate in DisplayErrorKind'range
+                if f"{candidate}" == tokens[place].text
+                    kind = candidate
+                    found = TRUE
+                end if
+            end for
+        end if
+        if not found
+            return fallback, FAILED
+        end if
+        place = field(tokens, after_comma(tokens, place + 1), "detail")
+        detail: String = ""
+        detail, place = text_value(tokens, place)
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED
+            return fallback, FAILED
+        end if
+        return DisplayError(kind = kind, detail = error_text(detail)), place
+    end error_value
+
+    # Capabilities(gpu_kernels = b, input = b, native_vector = b, largest = Extent(...))
+    function capabilities_line(tokens: List(Token)) return @Capabilities
+        require none ensure none is
+        if not name_is(tokens, 1, "Capabilities")
+            return NONE
+        end if
+        place: Wide = field(tokens, symbol(tokens, 2, TokenKind.OpenToken), "gpu_kernels")
+        gpu: Boolean = FALSE
+        gpu, place = boolean_value(tokens, place)
+        place = field(tokens, after_comma(tokens, place), "input")
+        input: Boolean = FALSE
+        input, place = boolean_value(tokens, place)
+        place = field(tokens, after_comma(tokens, place), "native_vector")
+        vector: Boolean = FALSE
+        vector, place = boolean_value(tokens, place)
+        place = field(tokens, after_comma(tokens, place), "largest")
+        largest: Extent = Extent(width = 1, height = 1)
+        largest, place = extent_value(tokens, place)
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED or place <> count(tokens) + 1
+            return NONE
+        end if
+        return Capabilities(gpu_kernels = gpu, input = input, native_vector = vector, largest = largest)
+    end capabilities_line
+
+    # One script line: `wait <n>` or a DisplayEvent variant other than
+    # Opened and FrameShown, which the host itself produces.
+    function step_line(tokens: List(Token)) return @ScriptStep
+        require none ensure none is
+        if not kind_at(tokens, 1, TokenKind.NameToken)
+            return NONE
+        end if
+        if tokens[1].text == "wait"
+            frame: Wide = 0
+            place: Wide = 0
+            frame, place = number_value(tokens, 2, 1, 2 ** 62)
+            if place <> count(tokens) + 1 or frame < 1
+                return NONE
+            end if
+            return ScriptStep.WaitStep(number = FrameNumber(frame))
+        end if
+        event: @DisplayEvent = event_line(tokens)
+        if not event?
+            return NONE
+        end if
+        return ScriptStep.EmitStep(event = event)
+    end step_line
+
+    function event_line(tokens: List(Token)) return @DisplayEvent
+        require none ensure none is
+        name: String = tokens[1].text
+        if name == "CloseRequested"
+            if count(tokens) <> 1
+                return NONE
+            end if
+            return DisplayEvent.CloseRequested
+        end if
+        place: Wide = symbol(tokens, 2, TokenKind.OpenToken)
+        event: @DisplayEvent = NONE
+        case name is
+            when "Resized"
+                size: Extent = Extent(width = 1, height = 1)
+                size, place = extent_value(tokens, field(tokens, place, "size"))
+                scale: Wide = 0
+                scale, place = number_value(tokens, field(tokens, after_comma(tokens, place), "scale"), 25, 800)
+                if place <> FAILED and scale >= 25 and scale <= 800
+                    event = DisplayEvent.Resized(size = size, scale = ScalePercent(scale * Percent))
+                end if
+            when "Lost"
+                failure: DisplayError = DisplayError(kind = Protocol, detail = "")
+                failure, place = error_value(tokens, field(tokens, place, "error"))
+                event = DisplayEvent.Lost(error = failure)
+            when "FocusChanged"
+                focused: Boolean = FALSE
+                focused, place = boolean_value(tokens, field(tokens, place, "focused"))
+                event = DisplayEvent.FocusChanged(focused = focused)
+            when "KeyPressed"
+                key: Key = Key.Unidentified
+                key, place = key_value(tokens, field(tokens, place, "key"))
+                modifiers: Modifiers = Modifiers()
+                modifiers, place = modifiers_value(tokens, field(tokens, after_comma(tokens, place), "modifiers"))
+                repeated: Boolean = FALSE
+                repeated, place = boolean_value(tokens, field(tokens, after_comma(tokens, place), "repeated"))
+                event = DisplayEvent.KeyPressed(key = key, modifiers = modifiers, repeated = repeated)
+            when "KeyReleased"
+                key: Key = Key.Unidentified
+                key, place = key_value(tokens, field(tokens, place, "key"))
+                modifiers: Modifiers = Modifiers()
+                modifiers, place = modifiers_value(tokens, field(tokens, after_comma(tokens, place), "modifiers"))
+                event = DisplayEvent.KeyReleased(key = key, modifiers = modifiers)
+            when "TextEntered"
+                words: String = ""
+                words, place = text_value(tokens, field(tokens, place, "text"))
+                event = DisplayEvent.TextEntered(text = event_text(words))
+            when "PointerMoved"
+                at: PointerPosition = PointerPosition(column = 1, row = 1)
+                at, place = position_value(tokens, field(tokens, place, "at"))
+                modifiers: Modifiers = Modifiers()
+                modifiers, place = modifiers_value(tokens, field(tokens, after_comma(tokens, place), "modifiers"))
+                event = DisplayEvent.PointerMoved(at = at, modifiers = modifiers)
+            when "PointerPressed" | "PointerReleased"
+                at: PointerPosition = PointerPosition(column = 1, row = 1)
+                at, place = position_value(tokens, field(tokens, place, "at"))
+                button: PointerButton = PointerButton.Primary
+                button, place = button_value(tokens, field(tokens, after_comma(tokens, place), "button"))
+                modifiers: Modifiers = Modifiers()
+                modifiers, place = modifiers_value(tokens, field(tokens, after_comma(tokens, place), "modifiers"))
+                if name == "PointerPressed"
+                    event = DisplayEvent.PointerPressed(at = at, button = button, modifiers = modifiers)
+                else
+                    event = DisplayEvent.PointerReleased(at = at, button = button, modifiers = modifiers)
+                end if
+            when "Wheel"
+                at: PointerPosition = PointerPosition(column = 1, row = 1)
+                at, place = position_value(tokens, field(tokens, place, "at"))
+                horizontal: Wide = 0
+                horizontal, place = number_value(tokens, field(tokens, after_comma(tokens, place), "horizontal"), -1_200, 1_200)
+                vertical: Wide = 0
+                vertical, place = number_value(tokens, field(tokens, after_comma(tokens, place), "vertical"), -1_200, 1_200)
+                if place <> FAILED and horizontal >= -1_200 and horizontal <= 1_200 and vertical >= -1_200 and vertical <= 1_200
+                    event = DisplayEvent.Wheel(at = at, horizontal = WheelSteps(horizontal), vertical = WheelSteps(vertical))
+                end if
+            when "EventsDropped"
+                dropped: Wide = 0
+                dropped, place = number_value(tokens, field(tokens, place, "dropped"), 1, 2 ** 32)
+                if place <> FAILED and dropped >= 1 and dropped <= 2 ** 32
+                    event = DisplayEvent.EventsDropped(dropped = DropCount(dropped))
+                end if
+            when others
+                return NONE
+        end case
+        place = symbol(tokens, place, TokenKind.CloseToken)
+        if place == FAILED or place <> count(tokens) + 1
+            return NONE
+        end if
+        return event
+    end event_line
+end DisplayHostScripted

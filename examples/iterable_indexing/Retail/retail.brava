@@ -1,0 +1,123 @@
+# Retail package — rolling average over lazy windows
+# (see ../iterable_indexing.brava, scenario 3).
+#
+# Problem: 200 shops, 365 days of daily revenue each. Compute a
+# 7-day rolling average for each shop to smooth weekday/weekend
+# variation. Display alongside each day's raw figure.
+#
+# Each window is the lazy selection `revenue.at(lo..hi)` — a Range
+# of positions is an Iterable index, O(1) to create. The average
+# traverses exactly `window` elements per step. Peak memory: no
+# copy of the revenue list, only the running total.
+
+package Retail is
+
+    use Collections
+    use Math
+    use Query
+    use Io
+
+public
+
+    # A day's position in the year (1-based).
+    type Day is 1..366
+
+    # Rolling-window length in days.
+    type Window is 1..31
+
+    # A shop's position in the shops list (1-based).
+    type ShopId is 1..200
+
+    # Daily revenue in whole currency units.
+    type Revenue is 0..10_000_000
+
+    group ShopData is Formattable
+
+        name:    String
+        revenue: List(Revenue)
+    end ShopData
+
+    # One reported day: raw revenue and the rolling average.
+    group DayFigures is Formattable
+
+        day: Day
+        raw: Revenue
+        avg: Revenue
+    end DayFigures
+
+    # Yield (day, raw_revenue, rolling_average) per day.
+    # Each window is a lazy `.at(range)` selection — O(1) to create.
+    # (The natural signature is the multi-value yield
+    # `yield Day, Revenue, Revenue` of §11.8.1; bravac's parser does
+    # not accept it yet, so the triple travels as a group.)
+    # A shop's figures cover at most a year (Day'last days).
+    function rolling_analysis(shop: ShopData,
+                              window: Window) yield DayFigures
+        require count(shop.revenue) >= 1 and count(shop.revenue) <= 366
+    is
+        value_n: Day = count(shop.revenue)
+        for i in Day(1)..value_n invariant value_n == count(shop.revenue)
+            raw: Revenue = shop.revenue[i]
+            if i < window
+                # Days before a full window: report raw only.
+                yield DayFigures(day = i, raw = raw, avg = raw)
+            else
+                # Days with a full window: lazy positions lo..i.
+                lo: Day = Day(i - window + 1)
+                avg: Revenue = window_mean(shop.revenue.at(lo..i), window)
+                yield DayFigures(day = i, raw = raw, avg = avg)
+            end if
+        end for
+    end rolling_analysis
+
+    # Print the weekly trend report for selected shops only.
+    # shops.at(shop_ids) fetches only those shops — a 3-shop query
+    # on a 200-shop system never reads the other 197 records.
+    function weekly_report(shops:    List(ShopData),
+                           shop_ids: List(ShopId),
+                           window:   Window) is
+        # An id past the shops list selects nothing (the `.where`
+        # pre-filter, R-09-IDX-9); a shop's figures span at most a
+        # year, Day'last days, and a shop with none reports nothing.
+        for shop in shops.at(shop_ids.from(id).where(id <= count(shops)))
+            Io.print_line(f"=== {shop.name} ===")
+            if count(shop.revenue) > 366
+                panic f"retail: {shop.name} has figures for more than a year"
+            end if
+            if count(shop.revenue) >= 1
+                for fig in rolling_analysis(shop, window)
+                    trend: String = "^"
+                    if fig.avg > fig.raw
+                        trend = "v"
+                    end if
+                    Io.print_line(f"  Day {fig.day}: raw={fig.raw} avg={fig.avg} {trend}")
+                end for
+            end if
+        end for
+    end weekly_report
+
+private
+
+    # Sum of up to Window'last revenues.
+    type RevenueTotal is 0..310_000_000
+
+    # The mean of the `size` revenues `run` yields (truncated).
+    # A window holds `size` revenues, which the Iterable does not
+    # state: a run longer than the window is a broken window, an
+    # explicit panic.
+    function window_mean(run: Iterable(Revenue), size: Window) return Revenue is
+        total: RevenueTotal = 0
+        for r in run
+            if total + r > RevenueTotal'last
+                panic "retail: a window holds more than Window'last revenues"
+            end if
+            total = total + r
+        end for
+        mean: RevenueTotal = Math.quotient(total, RevenueTotal(size))
+        if mean > Revenue'last
+            panic "retail: a window holds more revenues than its size"
+        end if
+        return Revenue(mean)
+    end window_mean
+
+end Retail

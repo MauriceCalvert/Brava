@@ -1,0 +1,114 @@
+#@test_id:           T-13-CLIFE-1-run_class_object_shared
+#@spec:              R-13-CLIFE-1, R-00-PERF-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     copies 4000
+#@expect-stdout:     shared sent
+#@expect-stdout:     mapped sent
+#@expect-stdout:     mapped send: ChannelClosed
+#@expect-stdout:     replaced send: ChannelClosed
+#@expect-stdout:     done
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 0.4 R-00-PERF-3, Sec. 13.8 (finding #746): one class object is
+# shared by holders in several tasks, which copy it concurrently; its
+# reference count is updated atomically, so the object and the channel
+# end it holds stay alive while any holder does. A Map value holding
+# the object drops it with the Map, and a reassigned binding drops its
+# old object.
+use Io
+use Panic
+use Collections
+use Task
+use Concurrent
+
+type Item is 0..9
+type Round is 0..10_000
+
+class Port
+public
+    constructor Port(s: SharedSender(Item)) require none is
+        out = s
+    end Port
+    function port_out(p: Port) return SharedSender(Item) require none ensure none is
+        return p.out
+    end port_out
+private
+    out: SharedSender(Item)
+end Port
+
+class Box
+public
+    constructor Box(r: SharedReceiver(Item)) require none is
+        inp = r
+    end Box
+private
+    inp: SharedReceiver(Item)
+end Box
+
+function attempt(out: SharedSender(Item), label: String) require none ensure none is
+    try
+        send(out, Item(1))
+        Io.print_line(label & " sent")
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(label & " send: ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end attempt
+
+function copier(p: Port) return Round require none ensure none is
+    value_n: Round = 0
+    for k in 1..1000
+        value_c: Port = p
+        value_d: Port = value_c
+        value_n = value_n + 1
+    end for
+    return value_n
+end copier
+
+function shared_by_tasks() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel(capacity = 4)
+    value_b: Box = Box(inp)
+    value_p: Port = Port(out)
+    total: Round = 0
+    with root: TaskScope = Task.scope()
+        t1: Task(Round) = Task.start(root, copier, value_p)
+        t2: Task(Round) = Task.start(root, copier, value_p)
+        t3: Task(Round) = Task.start(root, copier, value_p)
+        t4: Task(Round) = Task.start(root, copier, value_p)
+        total = Task.join(t1) + Task.join(t2) + Task.join(t3) + Task.join(t4)
+    end with
+    Io.print_line(f"copies {total}")
+    attempt(port_out(value_p), "shared")
+    return out
+end shared_by_tasks
+
+function mapped() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    value_m: Map(Item, Box) = Map(Item(1) = Box(inp))
+    attempt(out, "mapped")
+    return out
+end mapped
+
+function replaced() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    a2: SharedSender(Item), b2: SharedReceiver(Item) = channel()
+    mutable value_b: Box = Box(inp)
+    value_b = Box(b2)
+    return out
+end replaced
+
+function main() require none ensure none is
+    value_s: SharedSender(Item) = shared_by_tasks()
+    attempt(mapped(), "mapped")
+    attempt(replaced(), "replaced")
+    Io.print_line("done")
+end main

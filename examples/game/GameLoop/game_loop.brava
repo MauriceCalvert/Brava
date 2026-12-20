@@ -1,0 +1,189 @@
+# GameLoop package — orchestration via channels (see ../game.brava).
+#
+# Three concurrent tasks:
+#
+#   Physics task:  owns mutable entities, publishes snapshots
+#   Render task:   receives snapshots, draws frames
+#   AI task:       receives snapshots, sends commands
+#
+# Three channels:
+#
+#   snapshot_ch:     Physics → Rendering
+#   ai_snapshot_ch:  Physics → AI
+#   command_ch:      AI → Physics
+#
+# The snapshot channels have capacity 1. This means:
+#   - Physics can be one frame ahead of rendering.
+#   - If rendering is slow, physics blocks (back-pressure).
+#   - If physics is slow, rendering waits (no stale frames).
+#
+# This is the standard double-buffer: physics writes frame N+1
+# while rendering draws frame N. The channel IS the double
+# buffer.
+#
+#   +----------+   snapshot_ch   +-----------+
+#   | Physics  |---------------->| Rendering |
+#   |  (owns   |       |         +-----------+
+#   |  mutable |       |
+#   |  state)  |       +-------->+-----------+
+#   |          |<------+         |    AI     |
+#   +----------+ command_ch      +-----------+
+
+package GameLoop is
+
+    use EntityTypes
+    use Physics
+    use Renderer
+    use Ai
+    use Collections
+    use Concurrent
+    use Clock
+    use Time
+    use Memory
+    use Math
+    use Task
+
+public
+
+    # Bounded types for the task locals — anonymous range types
+    # are not allowed in storage positions.
+    type AiInterval is 1..100
+
+    # PHYSICS TASK
+    # Owns the mutable entity state. Runs at fixed tick rate.
+    # Publishes a snapshot every frame; the last one is marked
+    # `last` so the consumers know to stop.
+    function physics_task(initial_entities: List(Entity),
+                          max_frames: FrameNumber,
+                          token: CancelToken,
+                          snapshot_ch: SharedSender(WorldSnapshot),
+                          ai_snapshot_ch: SharedSender(WorldSnapshot),
+                          command_ch: SharedReceiver(CommandBatch),
+                          tick_ms: TickMs)
+        require none ensure none
+    is
+        mutable entities: List(Entity) = initial_entities
+        frame: FrameNumber = 0
+        elapsed: ElapsedMs = 0
+        DT: Scalar = Scalar(tick_ms) / Scalar(1000.0)
+        while TRUE
+            # Read commands from AI (non-blocking).
+            # If AI hasn't sent anything yet, use empty.
+            commands: List(Command) = List()
+            pending: @CommandBatch = try_receive(command_ch)
+            if pending?
+                commands = to_list(pending)
+            end if
+
+            # Run one physics tick. Mutates entities in place
+            # (the list is on loan to tick).
+            tick(mutable entities, DT, commands)
+
+            # Publish the completed frame as an immutable
+            # snapshot. This is the one copy per frame.
+            last: Boolean = frame + 1 >= max_frames or
+                            is_cancelled(token)
+            snap: WorldSnapshot = snapshot(
+                entities, frame, elapsed, last)
+            send(snapshot_ch, snap)
+            send(ai_snapshot_ch, snap)
+            exit when last
+
+            # the run ends before FrameNumber'last frames (max_frames)
+            if frame < FrameNumber'last
+                frame = frame + 1
+            end if
+            if elapsed + tick_ms <= ElapsedMs'last
+                elapsed = elapsed + tick_ms
+            end if
+
+            # Sleep to maintain fixed tick rate.
+            sleep(milliseconds(tick_ms))
+        end while
+    end physics_task
+
+    # RENDERING TASK
+    # Receives snapshots, draws them. Runs as fast as
+    # snapshots arrive. Never modifies entity data.
+    function rendering_task(snapshot_ch: SharedReceiver(WorldSnapshot))
+        require none ensure none
+    is
+        start: Instant = mark()
+        while TRUE
+            snap: WorldSnapshot = receive(snapshot_ch)
+            render(snap, start)
+            exit when snap.last
+        end while
+    end rendering_task
+
+    # AI TASK
+    # Receives snapshots at a lower rate, thinks, sends
+    # commands back to physics.
+    function ai_task(ai_snapshot_ch: SharedReceiver(WorldSnapshot),
+                     command_ch: SharedSender(CommandBatch))
+        require none ensure none
+    is
+        AI_INTERVAL: AiInterval = 5  # think every 5th frame
+        frame_count: FrameNumber = 0
+        while TRUE
+            snap: WorldSnapshot = receive(ai_snapshot_ch)
+            exit when snap.last
+            if frame_count < FrameNumber'last
+                frame_count = frame_count + 1
+            end if
+
+            # Only think every Nth frame.
+            if Math.remainder(frame_count, FrameNumber(AI_INTERVAL)) == 0
+                commands: List(Command) = think(snap)
+                if count(commands) > 0
+                    # Non-blocking: if physics has not yet consumed
+                    # the previous batch, these commands are dropped
+                    # and the AI re-plans in five frames.
+                    _ = try_send(command_ch, command_batch(commands))
+                end if
+            end if
+        end while
+    end ai_task
+
+    # Run the game for the given number of frames.
+    function run(initial_entities: List(Entity),
+                 max_frames: FrameNumber)
+        require none ensure none
+    is
+
+        # Snapshot channel: physics publishes, rendering
+        # consumes. Capacity 1 = double buffer.
+        snapshot_ch_out: SharedSender(WorldSnapshot), snapshot_ch: SharedReceiver(WorldSnapshot) = channel(capacity = 1)
+
+        # A second snapshot channel for AI. Physics sends to
+        # both. Rendering and AI each receive independently.
+        ai_snapshot_ch_out: SharedSender(WorldSnapshot), ai_snapshot_ch: SharedReceiver(WorldSnapshot) = channel(capacity = 1)
+
+        # Command channel: AI sends, physics receives.
+        command_ch_out: SharedSender(CommandBatch), command_ch: SharedReceiver(CommandBatch) = channel(capacity = 1)
+
+        # Cooperative early stop: cancelling the token makes
+        # physics publish its next snapshot as the last one.
+        token: CancelToken = cancel_token()
+
+        # Scope owns task lifecycle (§13.2). When the with body
+        # exits, every task in the scope is killed and joined.
+        with root: TaskScope = Task.scope()
+            physics: Task() = Task.start(root, physics_task,
+                initial_entities, max_frames, token, snapshot_ch_out,
+                ai_snapshot_ch_out, command_ch, TICK_MS)
+            rendering: Task() = Task.start(root, rendering_task,
+                snapshot_ch)
+            ai: Task() = Task.start(root, ai_task, ai_snapshot_ch,
+                command_ch_out)
+
+            # Wait for physics to complete. Rendering and AI
+            # exit after the snapshot marked `last`.
+            Task.join(physics)
+            Task.join(rendering)
+            Task.join(ai)
+        end with
+
+    end run
+
+end GameLoop

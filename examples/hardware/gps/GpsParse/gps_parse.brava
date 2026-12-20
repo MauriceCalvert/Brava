@@ -1,0 +1,100 @@
+# GpsParse package — pure bit extraction and validation
+# (see ../gps.brava).
+#
+# Every function here is pure. No I/O. No gateway calls. Fully
+# testable without hardware: hand it a byte list, check the
+# result.
+
+package GpsParse is
+
+    use BitField
+    use Collections
+    use Discrete
+    use GpsTypes
+
+public
+
+    # Parse a 12-byte binary message into a Position.
+    # Panics if data has fewer than 12 bytes. Each field's bit width
+    # bounds its value to exactly its type's range, so every
+    # conversion below fits.
+    function parse_position(data: List(Byte)) return Position
+        require count(data) >= MSG_LENGTH_BYTES
+    is
+        msg: MsgType = MsgType(read_unsigned(data, 0, 3))
+        sats: SatCount = SatCount(read_unsigned(data, 3, 6))
+        fix: FixQuality = Discrete.val(FixQuality,
+            read_unsigned(data, 9, 2) + 1)
+        lat: RawLatitude = RawLatitude(read_signed(data, 11, 25))
+        lon: RawLongitude = RawLongitude(read_signed(data, 36, 26))
+        alt: RawAltitude = RawAltitude(read_signed(data, 62, 12))
+        spd: RawSpeed = RawSpeed(read_unsigned(data, 74, 10))
+        hdg: RawHeading = RawHeading(read_unsigned(data, 84, 9))
+        return Position(msg_type = msg,
+                        satellites = sats,
+                        fix = fix,
+                        latitude = lat,
+                        longitude = lon,
+                        altitude = alt,
+                        speed = spd,
+                        heading = hdg)
+    end parse_position
+
+    # Encode a Position back to a 12-byte binary message.
+    # Pure inverse of parse_position.
+    function encode_position(pos: Position) return List(Byte) is
+        bits: BitCount = BitCount(MSG_LENGTH_BITS)
+        msg: List(Byte) = make_buffer(bits)
+        msg = write_unsigned(msg, 0, 3, UnsignedField(pos.msg_type))
+        msg = write_unsigned(msg, 3, 6, UnsignedField(pos.satellites))
+        msg = write_unsigned(msg, 9, 2, fix_code(pos.fix))
+        msg = write_signed(msg, 11, 25, SignedField(pos.latitude))
+        msg = write_signed(msg, 36, 26, SignedField(pos.longitude))
+        msg = write_signed(msg, 62, 12, SignedField(pos.altitude))
+        msg = write_unsigned(msg, 74, 10, UnsignedField(pos.speed))
+        msg = write_unsigned(msg, 84, 9, UnsignedField(pos.heading))
+        return msg
+    end encode_position
+
+    # Validate a parsed position for physical plausibility.
+    # Returns TRUE if all fields are within Earth-valid ranges.
+    # A position can be bit-valid but physically impossible
+    # (latitude 167 degrees, for instance).
+    function is_valid(pos: Position) return Boolean is
+        LAT_LIMIT: RawLatitude = 9_000_000     # 90.00000 degrees
+        LON_LIMIT: RawLongitude = 18_000_000   # 180.00000 degrees
+        case pos.fix is
+            when NoFix
+                return FALSE
+            when Fix2D | Fix3D | Dgps
+        end case
+        if pos.latitude < -LAT_LIMIT or pos.latitude > LAT_LIMIT
+            return FALSE
+        end if
+        if pos.longitude < -LON_LIMIT or pos.longitude > LON_LIMIT
+            return FALSE
+        end if
+        if pos.heading <> HEADING_UNAVAILABLE and
+           pos.heading > 359
+            return FALSE
+        end if
+        return TRUE
+    end is_valid
+
+private
+
+    # The 2-bit code of a fix quality: its 0-based ordinal.
+    function fix_code(fix: FixQuality) return UnsignedField is
+        case fix is
+            when NoFix
+                return 0
+            when Fix2D
+                return 1
+            when Fix3D
+                return 2
+            when Dgps
+                return 3
+        end case
+    end fix_code
+
+end GpsParse

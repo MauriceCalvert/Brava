@@ -1,0 +1,117 @@
+# FlightRecorder package — impure, reads from the bus
+# (see ../flight.brava, section 5).
+#
+# This package reads ARINC 429 words from the bus, decodes them
+# into flight parameters, and feeds the state machine.
+#
+# The compiler marks everything here as impure — it transitively
+# calls ArincBus's driver slots. But every execution path is
+# defined. No read returns garbage. No decode produces a corrupt
+# value. No state transition is undefined. The programme is
+# impure and verifiable.
+
+package FlightRecorder is
+
+    use ArincBus
+    use A429
+    use FlightTypes
+    use FlightMonitor
+    use Memory     # the decoded optionals
+
+public
+
+    # A recorder session: bus handle plus current state.
+    class Session is Releasable
+    public
+        constructor Session(bus_value: BusHandle, state_value: FlightState)
+            require none
+        is
+            bus = bus_value
+            state = state_value
+        end Session
+
+        function bus_handle(s: Session) return BusHandle
+            require none ensure none
+        is
+            return s.bus
+        end bus_handle
+
+        function flight_state(s: Session) return FlightState
+            require none ensure none
+        is
+            return s.state
+        end flight_state
+
+        function release(s: Session) require none ensure none is
+            close_channel(s.bus)
+        end release
+    private
+        bus: BusHandle
+        state: FlightState
+    end Session
+
+    # Open a recording session on the given bus channel.
+    function start_session(channel: ChannelNumber) return Result(Session, String)
+        require none ensure none
+    is
+        handle: BusHandle = open_channel(channel)
+        if handle == ArincBus.INVALID_BUS
+            return Result.Err(error = f"cannot open channel {channel}")
+        end if
+        return Result.Ok(value = Session(handle, initial_state()))
+    end start_session
+
+    # Read word number `serial` and update the parameter snapshot.
+    # Returns the updated parameters if the word was valid and
+    # recognized, or the unchanged parameters if not.
+    #
+    # Each update copies the snapshot and overrides one field
+    # (`FlightParams(from current, ...)`, §4): no mutation.
+    #
+    # Unrecognised labels are silently ignored — a real bus
+    # carries hundreds of labels, and the flight recorder only
+    # cares about a handful.
+    function read_and_update(bus: BusHandle,
+                             serial: WordSerial,
+                             current: FlightParams) return FlightParams
+        require none ensure none
+    is
+        raw: RawWord = RawWord(read_word(bus, serial))
+        value_w: Word = decode(raw)
+        if not is_valid(value_w)
+            return current
+        end if
+        # A value outside its physical range decodes to NONE and is
+        # ignored like an invalid word.
+        case value_w.label is
+            when LABEL_ALTITUDE
+                altitude: @Altitude = decode_altitude(value_w)
+                if altitude?
+                    return FlightParams(from current, altitude = altitude)
+                end if
+            when LABEL_AIRSPEED
+                airspeed: @Airspeed = decode_airspeed(value_w)
+                if airspeed?
+                    return FlightParams(from current, airspeed = airspeed)
+                end if
+            when LABEL_HEADING
+                return FlightParams(from current, heading = decode_heading(value_w))
+            when LABEL_VERT_SPEED
+                vertical_speed: @VerticalSpeed = decode_vertical_speed(value_w)
+                if vertical_speed?
+                    return FlightParams(from current, vertical_speed = vertical_speed)
+                end if
+            when LABEL_GEAR_POSITION
+                return FlightParams(from current, gear = decode_gear(value_w))
+            when LABEL_FLAP_POSITION
+                flaps: @FlapAngle = decode_flaps(value_w)
+                if flaps?
+                    return FlightParams(from current, flaps = flaps)
+                end if
+            when others
+                return current
+        end case
+        return current
+    end read_and_update
+
+end FlightRecorder

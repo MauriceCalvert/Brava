@@ -1,0 +1,375 @@
+#@test_id:           T-17-DISPLAY-X11-1-session
+#@spec:              R-17-DISPLAY-X11-1, R-17-DISPLAY-X11-2
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     setup: order 108, protocol 11.0, auth MIT-MAGIC-COOKIE-1, cookie matches TRUE
+#@expect-stdout:     InternAtom WM_PROTOCOLS
+#@expect-stdout:     InternAtom WM_DELETE_WINDOW
+#@expect-stdout:     InternAtom _NET_WM_NAME
+#@expect-stdout:     InternAtom UTF8_STRING
+#@expect-stdout:     GetKeyboardMapping 8 2
+#@expect-stdout:     GetProperty root TRUE, property 23, words 16384
+#@expect-stdout:     CreateWindow 4x2, parent root TRUE, mask 2066, background 255, gravity 1, events 2261071
+#@expect-stdout:     CreateGC on the window TRUE
+#@expect-stdout:     ChangeProperty 39 type 31: x11 test
+#@expect-stdout:     ChangeProperty 103 type 104: x11 test
+#@expect-stdout:     ChangeProperty 101 type 4: 1 words, first 102
+#@expect-stdout:     MapWindow
+#@expect-stdout:     PutImage 4x2 at 0,0 depth 24, 32 bytes, first pixel 1 128 255 0
+#@expect-stdout:     PutImage 4x2 at 0,0 depth 24, 32 bytes, first pixel 1 128 255 0
+#@expect-stdout:     server: the connection ended
+#@expect-stdout:     Opened(size = Extent(width = 4, height = 2), scale = 150)
+#@expect-stdout:     FrameShown(number = 1)
+#@expect-stdout:     KeyPressed(key = KeyA, modifiers = Modifiers(shift = TRUE, control = FALSE, alt = FALSE, super = FALSE), repeated = FALSE)
+#@expect-stdout:     TextEntered(text = "A")
+#@expect-stdout:     KeyPressed(key = KeyA, modifiers = Modifiers(shift = TRUE, control = FALSE, alt = FALSE, super = FALSE), repeated = TRUE)
+#@expect-stdout:     TextEntered(text = "A")
+#@expect-stdout:     KeyReleased(key = KeyA, modifiers = Modifiers(shift = FALSE, control = FALSE, alt = FALSE, super = FALSE))
+#@expect-stdout:     Wheel(at = PointerPosition(column = 3, row = 2), horizontal = 0, vertical = 120)
+#@expect-stdout:     PointerPressed(at = PointerPosition(column = 1, row = 1), button = Secondary, modifiers = Modifiers(shift = FALSE, control = FALSE, alt = FALSE, super = FALSE))
+#@expect-stdout:     PointerMoved(at = PointerPosition(column = 2, row = 2), modifiers = Modifiers(shift = FALSE, control = FALSE, alt = FALSE, super = FALSE))
+#@expect-stdout:     FocusChanged(focused = TRUE)
+#@expect-stdout:     Resized(size = Extent(width = 8, height = 4), scale = 150)
+#@expect-stdout:     CloseRequested
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@prove:             off
+
+# Sec. 17.49.9 R-17-DISPLAY-X11-1..2: the program is its own X server on
+# 127.0.0.1:6041 (display 127.0.0.1:41). It checks the setup request and
+# its MIT-MAGIC-COOKIE-1 (the second entry of an authority file the
+# program writes), answers with one TrueColor screen, answers the atoms,
+# the keyboard mapping and RESOURCE_MANAGER (Xft.dpi 144: scale 150),
+# shows the window when it is mapped, receives the frame as PutImage, and
+# sends keys (with an autorepeat pair), the wheel, a button, motion,
+# focus, an Expose (the frame again), a resize and WM_DELETE_WINDOW.
+use Channel
+use Clock
+use Collections
+use Display
+use File
+use Image
+use Io
+use Math
+use Net
+use Task
+use Time
+use Utf8
+
+PORT = 6_041
+ROOT = 0x100
+type Wide is -2 ** 62..2 ** 62
+
+function cookie() return List(Byte) require none ensure none is
+    return List(Byte(1), Byte(2), Byte(3), Byte(4), Byte(5), Byte(6), Byte(7), Byte(8),
+                Byte(9), Byte(10), Byte(11), Byte(12), Byte(13), Byte(14), Byte(15), Byte(16))
+end cookie
+
+function put8(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return append(out, Byte(Math.remainder(value, 256)))
+end put8
+
+function put16(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return append(append(out, Byte(Math.remainder(value, 256))), Byte(Math.remainder(Math.quotient(value, 256), 256)))
+end put16
+
+function put32(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return put16(put16(out, Math.remainder(value, 65_536)), Math.quotient(value, 65_536))
+end put32
+
+function zeros(out: List(Byte), size: Wide) return List(Byte) require none ensure none is
+    mutable more: List(Byte) = out
+    for place in 1..size
+        more = append(more, Byte(0))
+    end for
+    done: List(Byte) = more
+    return done
+end zeros
+
+function word16(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    return Wide(bytes[at]) + 256 * Wide(bytes[at + 1])
+end word16
+
+function word32(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    return word16(bytes, at) + 65_536 * word16(bytes, at + 2)
+end word32
+
+function signed16(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    value: Wide = word16(bytes, at)
+    if value >= 32_768
+        return value - 65_536
+    end if
+    return value
+end signed16
+
+function padded(size: Wide) return Wide require none ensure none is
+    return Math.quotient(size + 3, 4) * 4
+end padded
+
+# A big-endian counted field of an authority entry.
+function counted(bytes: List(Byte)) return List(Byte) require none ensure none is
+    return List(Byte(Math.quotient(count(bytes), 256)), Byte(Math.remainder(count(bytes), 256))) & bytes
+end counted
+
+# Two entries: display 40 on this machine (not ours), then 127.0.0.1:41.
+function authority_file() return List(Byte) require none ensure none is
+    name: List(Byte) = Utf8.encode("MIT-MAGIC-COOKIE-1")
+    other: List(Byte) = List(Byte(1), Byte(0)) & counted(Utf8.encode("box")) & counted(Utf8.encode("40")) &
+                        counted(name) & counted(List(Byte(9), Byte(9)))
+    ours: List(Byte) = List(Byte(0), Byte(0)) & counted(List(Byte(127), Byte(0), Byte(0), Byte(1))) &
+                       counted(Utf8.encode("41")) & counted(name) & counted(cookie())
+    return other & ours
+end authority_file
+
+function gather(events: Receiver(ConnectionEvent), held: List(Byte), wanted: Wide) return List(Byte)
+    require none ensure none is
+    mutable got: List(Byte) = held
+    ended: Boolean = FALSE
+    while count(got) < wanted and (not ended)
+        event: ConnectionEvent = receive(events)
+        case event is
+            when Received
+                got = got & to_list(event.bytes)
+            when PeerFinished | Net.Lost | Finished
+                ended = TRUE
+            when Accepted
+        end case
+    end while
+    done: List(Byte) = got
+    return done
+end gather
+
+function send_bytes(output: Sender(ByteChunk), bytes: List(Byte)) require none ensure none is
+    at: Wide = 1
+    while at <= count(bytes)
+        last: Wide = Math.min(at + 65_535, Wide(count(bytes)))
+        empty: ByteChunk = List()
+        send(output, empty & slice(bytes, at..last))
+        at = last + 1
+    end while
+end send_bytes
+
+function rest_after(bytes: List(Byte), used: Wide) return List(Byte) require none ensure none is
+    if used >= count(bytes)
+        return List()
+    end if
+    return slice(bytes, used + 1..count(bytes))
+end rest_after
+
+# The setup answer: one screen, root 0x100, a TrueColor visual 0x21 of
+# depth 24 (red 0xFF0000), 32 bits per pixel, LSBFirst, keycodes 8..9.
+function setup_answer() return List(Byte) require none ensure none is
+    out: List(Byte) = put16(put16(put16(List(Byte(1), Byte(0)), 11), 0), 29)
+    out = put32(put32(put32(put32(out, 0), 0x0040_0000), 0x001F_FFFF), 0)
+    out = put16(put16(out, 4), 4_096)
+    out = put8(put8(put8(put8(put8(put8(put8(put8(out, 1), 1), 0), 0), 32), 32), 8), 9)
+    out = put32(out, 0) & Utf8.encode("test")
+    out = zeros(put8(put8(put8(out, 24), 32), 32), 5)
+    out = put32(put32(put32(put32(put32(out, ROOT), 0x20), 0xFF_FFFF), 0), 0)
+    out = put16(put16(put16(put16(put16(put16(out, 1_024), 768), 300), 200), 1), 1)
+    out = put8(put8(put8(put8(put32(out, 0x21), 0), 0), 24), 1)
+    out = zeros(put16(put8(put8(out, 24), 0), 1), 4)
+    out = put32(put32(put32(put32(put16(put8(put8(put32(out, 0x21), 4), 8), 256), 0xFF_0000), 0xFF00), 0xFF), 0)
+    done: List(Byte) = out
+    return done
+end setup_answer
+
+function reply_head(sequence: Wide, detail: Wide, length: Wide) return List(Byte) require none ensure none is
+    return put32(put16(put8(List(Byte(1)), detail), Math.remainder(sequence, 65_536)), length)
+end reply_head
+
+# A 32-byte input event: code, detail, time, position, state.
+function input_event(code: Wide, detail: Wide, time: Wide, column: Wide, row: Wide, state: Wide, window: Wide)
+    return List(Byte) require none ensure none is
+    out: List(Byte) = put32(put32(put32(put32(put16(put8(List(Byte(code)), detail), 0), time), ROOT), window), 0)
+    return put8(put8(put16(put16(put16(put16(put16(out, column), row), column), row), state), 1), 0)
+end input_event
+
+function first_events(window: Wide) return List(Byte) require none ensure none is
+    keys: List(Byte) = input_event(2, 8, 1, 1, 1, 1, window) & input_event(3, 8, 2, 1, 1, 1, window) &
+                       input_event(2, 8, 2, 1, 1, 1, window) & input_event(3, 8, 3, 1, 1, 0, window)
+    pointer: List(Byte) = input_event(4, 4, 4, 2, 1, 0, window) & input_event(5, 4, 5, 2, 1, 0, window) &
+                          input_event(4, 3, 6, 0, 0, 0, window) & input_event(6, 0, 7, 1, 1, 256, window)
+    focus: List(Byte) = zeros(put8(put32(put16(List(Byte(9), Byte(3)), 0), window), 0), 23)
+    unknown: List(Byte) = zeros(List(Byte(64)), 31)
+    expose: List(Byte) = zeros(put16(put16(put16(put16(put16(put32(put16(List(Byte(12), Byte(0)), 0), window), 0), 0), 4), 2), 0), 14)
+    return keys & pointer & focus & unknown & expose
+end first_events
+
+function second_events(window: Wide) return List(Byte) require none ensure none is
+    configure: List(Byte) = put32(put32(put32(put16(List(Byte(22), Byte(0)), 0), window), window), 0)
+    configure = zeros(put16(put16(put16(put16(put16(configure, 10), 10), 8), 4), 0), 6)
+    close: List(Byte) = put32(put32(put32(put32(put16(List(Byte(33 + 128), Byte(32)), 0), window), 101), 102), 0)
+    close = zeros(close, 12)
+    return configure & close
+end second_events
+
+function server(ready: Sender(Boolean)) return Boolean require none ensure none is
+    with listener: TcpListener = listen_loopback(Port(PORT))
+        send(ready, TRUE)
+        with connection: TcpConnection = accept(listener, Clock.mark() + seconds(20))
+            with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+                with output: Sender(ByteChunk) = take_output(connection)
+                    serve(events, output)
+                when Err(error)
+                    Io.print_line("server: no output")
+                end with
+            when Err(error)
+                Io.print_line("server: no events")
+            end with
+        when Err(error)
+            Io.print_line("server: no connection")
+        end with
+    when Err(error)
+        Io.print_line("server: cannot listen")
+        send(ready, FALSE)
+    end with
+    return TRUE
+end server
+
+function serve(events: Receiver(ConnectionEvent), output: Sender(ByteChunk)) require none ensure none is
+    held: List(Byte) = gather(events, List(), 12)
+    if count(held) < 12
+        Io.print_line("server: no setup request")
+        return
+    end if
+    name_size: Wide = word16(held, 7)
+    data_size: Wide = word16(held, 9)
+    total: Wide = 12 + padded(name_size) + padded(data_size)
+    held = gather(events, held, total)
+    if count(held) < total
+        Io.print_line("server: a short setup request")
+        return
+    end if
+    name: String = Utf8.decode_replacing(slice(held, 13..12 + name_size))
+    data: List(Byte) = slice(held, 13 + padded(name_size)..12 + padded(name_size) + data_size)
+    Io.print_line(f"setup: order {held[1]}, protocol {word16(held, 3)}.{word16(held, 5)}, auth {name}, cookie matches {data == cookie()}")
+    send_bytes(output, setup_answer())
+    held = rest_after(held, total)
+    sequence: Wide = 0
+    window: Wide = 0
+    images: Wide = 0
+    while TRUE
+        held = gather(events, held, 4)
+        if count(held) < 4
+            Io.print_line("server: the connection ended")
+            return
+        end if
+        length: Wide = 4 * word16(held, 3)
+        held = gather(events, held, length)
+        if length < 4 or count(held) < length
+            Io.print_line("server: the connection ended")
+            return
+        end if
+        request: List(Byte) = slice(held, 1..length)
+        held = rest_after(held, length)
+        sequence = sequence + 1
+        opcode: Wide = Wide(request[1])
+        case opcode is
+            when 16
+                atom_name: String = Utf8.decode_replacing(slice(request, 9..8 + word16(request, 5)))
+                Io.print_line(f"InternAtom {atom_name}")
+                send_bytes(output, zeros(put32(reply_head(sequence, 0, 0), 100 + sequence), 20))
+            when 101
+                first: Wide = Wide(request[5])
+                keycodes: Wide = Wide(request[6])
+                Io.print_line(f"GetKeyboardMapping {first} {keycodes}")
+                reply: List(Byte) = zeros(reply_head(sequence, 2, 2 * keycodes), 24)
+                reply = put32(put32(put32(put32(reply, 0x61), 0x41), 0xFF0D), 0)
+                answer: List(Byte) = reply
+                send_bytes(output, answer)
+            when 20
+                Io.print_line(f"GetProperty root {word32(request, 5) == ROOT}, property {word32(request, 9)}, words {word32(request, 21)}")
+                value: List(Byte) = Utf8.encode("Xft.antialias:" & Utf8.decode_replacing(List(Byte(9))) & "1" &
+                                                Utf8.decode_replacing(List(Byte(10))) & "Xft.dpi:" &
+                                                Utf8.decode_replacing(List(Byte(9))) & "144" &
+                                                Utf8.decode_replacing(List(Byte(10))))
+                head: List(Byte) = zeros(put32(put32(put32(reply_head(sequence, 8, Math.quotient(padded(count(value)), 4)),
+                                                           31), 0), count(value)), 12)
+                send_bytes(output, zeros(head & value, padded(count(value)) - count(value)))
+            when 1
+                window = word32(request, 5)
+                Io.print_line(f"CreateWindow {word16(request, 17)}x{word16(request, 19)}, parent root {word32(request, 9) == ROOT}, mask {word32(request, 29)}, background {word32(request, 33)}, gravity {word32(request, 37)}, events {word32(request, 41)}")
+            when 55
+                Io.print_line(f"CreateGC on the window {word32(request, 9) == window}")
+            when 18
+                property: Wide = word32(request, 9)
+                format: Wide = Wide(request[17])
+                units: Wide = word32(request, 21)
+                if format == 8
+                    Io.print_line(f"ChangeProperty {property} type {word32(request, 13)}: {Utf8.decode_replacing(slice(request, 25..24 + units))}")
+                else
+                    Io.print_line(f"ChangeProperty {property} type {word32(request, 13)}: {units} words, first {word32(request, 25)}")
+                end if
+            when 8
+                Io.print_line("MapWindow")
+                send_bytes(output, zeros(put32(put32(put16(List(Byte(19), Byte(0)), sequence), window), window), 20))
+            when 72
+                images = images + 1
+                Io.print_line(f"PutImage {word16(request, 13)}x{word16(request, 15)} at {signed16(request, 17)},{signed16(request, 19)} depth {request[22]}, {length - 24} bytes, first pixel {request[25]} {request[26]} {request[27]} {request[28]}")
+                if images == 2
+                    send_bytes(output, second_events(window))
+                end if
+            when 43
+                send_bytes(output, zeros(put32(reply_head(sequence, 1, 0), window), 20))
+                if images == 1
+                    send_bytes(output, first_events(window))
+                end if
+            when 4
+                Io.print_line("DestroyWindow")
+            when others
+                Io.print_line(f"request {opcode}")
+        end case
+    end while
+end serve
+
+function main() require none ensure none is
+    path: String = "x11_session_authority.bin"
+    _ = File.write_bytes(path, authority_file())
+    mutable seen: List(String) = List()
+    with workers: TaskScope = Task.scope()
+        with ready_out: Sender(Boolean), ready_in: Receiver(Boolean) = Channel.channel(1)
+            peer: Task(Boolean) = Task.start(workers, server, ready_out)
+            if receive(ready_in)
+                spec: WindowSpec = WindowSpec(title = "x11 test", size = Extent(width = 4, height = 2),
+                                              backdrop = Pixel(red = 0, green = 0, blue = 255),
+                                              settings = DisplaySettings(x11_display = "127.0.0.1:41.0",
+                                                                         x11_authority = path))
+                with window: Window = Display.open(spec)
+                    with frames: Sender(FramePart) = take_frames(window)
+                        with events: Receiver(DisplayEvent) = Display.take_events(window)
+                            for turn in 1..40
+                                event: DisplayEvent = receive(events)
+                                seen = append(seen, describe(event))
+                                case event is
+                                    when Opened
+                                        send_frame(frames, Frame.RasterFrame(image = blank(Extent(width = 4, height = 2),
+                                                                             Pixel(red = 255, green = 128, blue = 1))))
+                                    when CloseRequested | Display.Lost
+                                        exit
+                                    when FrameShown | Resized | FocusChanged | KeyPressed | KeyReleased |
+                                         TextEntered | PointerMoved | PointerPressed | PointerReleased | Wheel |
+                                         EventsDropped
+                                end case
+                            end for
+                        when Err(error)
+                            seen = append(seen, "no events")
+                        end with
+                    when Err(error)
+                        seen = append(seen, "no frames")
+                    end with
+                when Err(error)
+                    seen = append(seen, f"open failed: {error}")
+                end with
+            end if
+            _ = Task.join(peer)
+        end with
+    end with
+    _ = File.delete_file(path)
+    for line in seen
+        Io.print_line(line)
+    end for
+end main

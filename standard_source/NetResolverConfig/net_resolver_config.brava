@@ -1,0 +1,190 @@
+# Pure readers for the standard hosts and resolv.conf file formats.
+package NetResolverConfig is
+    use Collections
+    use Memory
+    use NetAddress
+    use NetDns
+    use NetConfigText
+
+public
+    MAX_RESOLVER_FILE_BYTES = 1_048_576
+    MAX_NAMESERVERS = 3
+
+    group HostMapping is
+        hostname: String
+        address: IpLiteral
+    end HostMapping
+
+    type MalformedLineCount is 0..MAX_RESOLVER_FILE_BYTES
+
+    group HostsConfig is
+        mappings: List(HostMapping)
+        malformed_lines: MalformedLineCount
+    end HostsConfig
+
+    group NameserverConfig is
+        servers: List(IpLiteral)
+        malformed_lines: MalformedLineCount
+    end NameserverConfig
+
+    function read_hosts(bytes: List(Byte)) return HostsConfig
+        require none ensure none is
+        if count(bytes) > MAX_RESOLVER_FILE_BYTES
+            return HostsConfig(mappings = List(), malformed_lines = 0)
+        end if
+        mutable mappings: List(HostMapping) = List()
+        malformed: MalformedLineCount = 0
+        for line in config_lines(bytes, LfOrCrlf)
+            if line.overlong
+                malformed = count_malformed_line(malformed)
+            else
+                fields: List(String) = words(line.text, false)
+                if count(fields) <> 0
+                    entries: @List(HostMapping) = host_entries(fields)
+                    if entries?
+                        parsed: List(HostMapping) = entries
+                        for mapping in parsed
+                            mappings = append(mappings, mapping)
+                        end for
+                    else
+                        malformed = count_malformed_line(malformed)
+                    end if
+                end if
+            end if
+        end for
+        parsed_mappings: List(HostMapping) = mappings
+        return HostsConfig(mappings = parsed_mappings, malformed_lines = malformed)
+    end read_hosts
+
+    function read_nameservers(bytes: List(Byte)) return NameserverConfig
+        require none ensure none is
+        if count(bytes) > MAX_RESOLVER_FILE_BYTES
+            return NameserverConfig(servers = List(), malformed_lines = 0)
+        end if
+        servers: List(IpLiteral) = List()
+        malformed: MalformedLineCount = 0
+        for line in config_lines(bytes, LfOrCrlf)
+            if line.overlong
+                malformed = count_malformed_line(malformed)
+            else
+                fields: List(String) = words(line.text, true)
+                if count(fields) <> 0 and fields[1] == "nameserver"
+                    if count(fields) == NAMESERVER_FIELD_COUNT
+                        parsed: @IpLiteral = parse_ip(fields[NAMESERVER_ADDRESS])
+                        if parsed?
+                            if count(servers) < MAX_NAMESERVERS
+                                servers = append(servers, parsed)
+                            end if
+                        else
+                            malformed = count_malformed_line(malformed)
+                        end if
+                    else
+                        malformed = count_malformed_line(malformed)
+                    end if
+                end if
+            end if
+        end for
+        return NameserverConfig(servers = servers, malformed_lines = malformed)
+    end read_nameservers
+
+    function local_addresses(mappings: List(HostMapping), canonical: String) return List(IpLiteral)
+        require none ensure none is
+        mutable candidates: List(AddressCandidate) = List()
+        for index in 1..count(mappings)
+            mapping: HostMapping = mappings[index]
+            if mapping.hostname == canonical
+                candidate: AddressCandidate = AddressCandidate(label = format_literal(mapping.address), index = index)
+                candidates = append(candidates, candidate)
+            end if
+        end for
+        # Group equal addresses, retaining the first position for each address.
+        by_label: List(AddressCandidate) = sort(candidates)
+        mutable positions: List(ElementCount) = List()
+        previous: @String = NONE
+        for candidate in by_label
+            if not previous? or previous <> candidate.label
+                positions = append(positions, candidate.index)
+                previous = candidate.label
+            end if
+        end for
+        # Restore file order inside each family.
+        ipv6: List(IpLiteral) = List()
+        ipv4: List(IpLiteral) = List()
+        for index in sort(positions)
+            mapped: @HostMapping = get(mappings, index)
+            if mapped?
+                mapping: HostMapping = mapped
+                if address_family(mapping.address.address) == SocketIpv6
+                    ipv6 = append(ipv6, mapping.address)
+                else
+                    ipv4 = append(ipv4, mapping.address)
+                end if
+            end if
+        end for
+        return ipv6 & ipv4
+    end local_addresses
+
+private
+    group AddressCandidate is Comparable(label, index)
+        label: String
+        index: ElementCount
+    end AddressCandidate
+
+    FIRST_HOST = 2
+    MIN_HOST_FIELDS = FIRST_HOST
+    NAMESERVER_ADDRESS = 2
+    NAMESERVER_FIELD_COUNT = NAMESERVER_ADDRESS
+
+    function count_malformed_line(counted: MalformedLineCount) return MalformedLineCount
+        require none ensure none is
+        # Each counted line consumed at least one input byte.
+        if counted < MalformedLineCount'last
+            return MalformedLineCount(counted + 1)
+        end if
+        return counted
+    end count_malformed_line
+
+    function host_entries(fields: List(String)) return @List(HostMapping)
+        require none ensure none is
+        if count(fields) < MIN_HOST_FIELDS
+            return NONE
+        end if
+        address: @IpLiteral = parse_ip(fields[1])
+        if not address?
+            return NONE
+        end if
+        literal: IpLiteral = address
+        mutable mappings: List(HostMapping) = List()
+        for index in FIRST_HOST..count(fields)
+            host: @String = canonical_host(fields[index])
+            if not host?
+                return NONE
+            end if
+            mappings = append(mappings, HostMapping(hostname = host, address = literal))
+        end for
+        result: List(HostMapping) = mappings
+        return result
+    end host_entries
+
+    function words(line: String, semicolon_comment: Boolean) return List(String)
+        require none ensure none is
+        fields: List(String) = List()
+        field: String = ""
+        for point in line
+            char: String = "" & point
+            exit when char == "#" or (semicolon_comment and char == ";")
+            if char == " " or point == Tab or point == CarriageReturn
+                if count(field) > 0
+                    fields = append(fields, field)
+                    field = ""
+                end if
+            else
+                field = field & point
+            end if
+        end for
+        if count(field) > 0
+            fields = append(fields, field)
+        end if
+        return fields
+    end words
+end NetResolverConfig

@@ -1,0 +1,151 @@
+-- runtime/panic_floor_l0.brava -- a layer of panic_floor.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicFloorL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL2
+    use Runtime.RtPanicStateL0
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    function floor_image(value: @Byte, kind: Count) return @Byte is
+        if kind == 1
+            return panic_image(panic_get_info(), panic_get_type())
+        end if
+        return value
+    end floor_image
+
+    -- The first 80 bytes of each reserve hold the fatal walk's failures.
+    -- A normal panic records them in its existing panic block.
+    FLOOR_IO_OFFSET: Count = 80
+
+    FLOOR_RECORD_OFFSET: Count = 16384
+
+    -- The last two words of the 128 KiB record reserve live across
+    -- child deliveries. Platform buffers and JSON use the earlier bytes.
+    FLOOR_MAIL_READY: Count = 131056
+
+    FLOOR_DUMP_SERIAL: Count = 131064
+
+    function floor_failure(scratch: @Byte, name: @Byte, fatal_path: Boolean) is
+        if fatal_path
+            size: Count = load_i64(scratch)
+            if size < WALK_SUP_MAX
+                store_ptr(ptr_add(scratch, raw_mul(raw_add(size, 1), 8)), name)
+                store_i64(scratch, raw_add(size, 1))
+            end if
+        else
+            info: @Byte = load_ptr(wp(PS_INFO))
+            if info?
+                panic_walk_suppress(info, name)
+            end if
+        end if
+    end floor_failure
+
+    function floor_copy_text(out: @Byte, text: @Byte) return @Byte is
+        consumed: Count = 0
+        bytes: Count = 0
+        consumed, bytes = text_utf8_into(text, 0, out, 1024)
+        return ptr_add(out, bytes)
+    end floor_copy_text
+
+    function floor_json_text(out: @Byte, text: @Byte) return @Byte is
+        store_byte(out, 34)
+        at: @Byte = ptr_add(out, 1)
+        size: Count = 0
+        if text?
+            size = seq_length(text)
+        end if
+        i: Count = 0
+        while i < size and i < PANIC_TEXT_CAP
+            cp: Count = seq_slot(text, i)
+            if cp == 34 or cp == 92
+                store_byte(at, 92)
+                store_i64(ptr_add(at, 1), cp)
+                at = ptr_add(at, 2)
+            elsif cp < 32
+                at = floor_copy_text(at, "\u00")
+                hex: @Byte = "0123456789abcdef"
+                store_i64(at, seq_slot(hex, raw_shift_right(cp, 4)))
+                store_i64(ptr_add(at, 1), seq_slot(hex, raw_bit_and(cp, 15)))
+                at = ptr_add(at, 2)
+            else
+                at = ptr_add(at, utf8_put(at, 0, cp))
+            end if
+            i = raw_add(i, 1)
+        end while
+        store_byte(at, 34)
+        return ptr_add(at, 1)
+    end floor_json_text
+
+    function floor_number(out: @Byte, value: Count) return @Byte is
+        at: @Byte = out
+        n: Count = value
+        if n < 0
+            store_byte(at, 45)
+            at = ptr_add(at, 1)
+        end if
+        divisor: Count = 1
+        tail: Count = raw_quotient(n, 10)
+        while tail <> 0
+            divisor = raw_mul(divisor, 10)
+            tail = raw_quotient(tail, 10)
+        end while
+        while divisor > 0
+            digit: Count = raw_quotient(n, divisor)
+            if digit < 0
+                digit = raw_sub(0, digit)
+            end if
+            store_i64(at, raw_add(digit, 48))
+            at = ptr_add(at, 1)
+            n = raw_remainder(n, divisor)
+            divisor = raw_quotient(divisor, 10)
+        end while
+        return at
+    end floor_number
+
+    function floor_comma(out: @Byte, index: Count) return @Byte is
+        if index == 0
+            return out
+        end if
+        store_byte(out, 44)
+        return ptr_add(out, 1)
+    end floor_comma
+
+    function floor_json_info(out: @Byte, info: @Byte) return @Byte is
+        at: @Byte = floor_copy_text(out, "{""source"":")
+        at = floor_json_text(at, load_ptr(info))
+        at = floor_copy_text(at, ",""line"":")
+        at = floor_number(at, load_i64(ptr_add(info, 8)))
+        at = floor_copy_text(at, ",""utc_microseconds"":")
+        at = floor_number(at, load_i64(ptr_add(info, 24)))
+        at = floor_copy_text(at, ",""stack"":[")
+        frames: @Byte = load_ptr(ptr_add(info, 16))
+        i: Count = 0
+        while i < seq_length(frames)
+            at = floor_json_text(floor_comma(at, i), int_to_ptr(seq_slot(frames, i)))
+            i = raw_add(i, 1)
+        end while
+        at = floor_copy_text(at, "],""suppressed"":[")
+        entries: @Byte = load_ptr(ptr_add(info, 32))
+        i = 0
+        while i < seq_length(entries)
+            entry: @Byte = int_to_ptr(seq_slot(entries, i))
+            at = floor_copy_text(floor_comma(at, i), "{""source"":")
+            at = floor_json_text(at, load_ptr(entry))
+            at = floor_copy_text(at, ",""line"":")
+            at = floor_number(at, load_i64(ptr_add(entry, 8)))
+            at = floor_copy_text(at, ",""payload_image"":")
+            at = floor_json_text(at, load_ptr(ptr_add(entry, 16)))
+            at = floor_copy_text(at, "}")
+            i = raw_add(i, 1)
+        end while
+        return floor_copy_text(at, "]}")
+    end floor_json_info
+
+end Runtime.RtPanicFloorL0

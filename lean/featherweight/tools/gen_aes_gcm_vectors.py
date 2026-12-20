@@ -1,0 +1,173 @@
+"""Generate NetCrypto/AesGcmVectors.lean: FIPS 197 and McGrew-Viega GCM
+known answers for the AES and GCM spec models and for the Brava models,
+each cross-checked here against Python's `cryptography` package before it
+is written.
+
+Vectors:
+  FIPS 197 Appendix C.1 (AES-128 cipher example), Appendix B (cipher
+  example) and Appendix A.1 (key expansion: the last round key, w[40..43]);
+  The Galois/Counter Mode of Operation (McGrew, Viega), test cases 1-4
+  (AES-128): GCM-AE gives (C, T), GCM-AD gives P back, and GCM-AD with the
+  first tag bit flipped fails; the Brava `seal`/`open_record` (with the
+  `aes128_key` round keys) on test cases 1, 2 and 4.
+
+Usage (from lean/featherweight): python tools/gen_aes_gcm_vectors.py NetCrypto/AesGcmVectors.lean
+"""
+import sys
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+
+
+def H(s): return bytes.fromhex(s.replace(' ', ''))
+def L(b): return '[' + ', '.join(str(x) for x in b) + ']'
+
+
+def aes(key, block):
+    e = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return e.update(block) + e.finalize()
+
+
+BLOCKS = [
+    ('fips197_c1', '000102030405060708090a0b0c0d0e0f', '00112233445566778899aabbccddeeff',
+     '69c4e0d86a7b0430d8cdb78070b4c55a'),
+    ('fips197_b', '2b7e151628aed2a6abf7158809cf4f3c', '3243f6a8885a308d313198a2e0370734',
+     '3925841d02dc09fbdc118597196a0b32'),
+]
+# FIPS 197 A.1: the cipher key and its last round key w[40..43].
+A1_KEY, A1_LAST = '2b7e151628aed2a6abf7158809cf4f3c', 'd014f9a8c9ee2589e13f0cc8b6630ca6'
+
+K3 = 'feffe9928665731c6d6a8f9467308308'
+IV3 = 'cafebabefacedbaddecaf888'
+P3 = ('d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72'
+      '1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255')
+C3 = ('42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e'
+      '21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985')
+GCM = [
+    ('gcm_tc1', '00' * 16, '00' * 12, '', '', '', '58e2fccefa7e3061367f1d57a4e7455a'),
+    ('gcm_tc2', '00' * 16, '00' * 12, '00' * 16, '', '0388dace60b6a392f328c2b971b2fe78',
+     'ab6e47d42cec13bdf53a67b21257bddf'),
+    ('gcm_tc3', K3, IV3, P3, '', C3, '4d5c2af327cd64a62cf35abd2ba6fab4'),
+    ('gcm_tc4', K3, IV3, P3[:120], 'feedfacedeadbeeffeedfacedeadbeefabaddad2', C3[:120],
+     '5bc94fbc3221a5db94fae95ae7121a47'),
+]
+
+# The Brava models run on test cases 1, 2 and 4 (4 has associated data and a
+# partial last block); test case 3 is checked on the spec models only, which
+# GcmImpl proves the Brava models equal. Kernel times (one thread):
+# spec 1-4.5 s per theorem; Brava seal/open 8-26 s (25 s for test case 4).
+IMPL_GCM = {'gcm_tc1', 'gcm_tc2', 'gcm_tc4'}
+
+
+def check():
+    for name, k, p, c in BLOCKS:
+        if aes(H(k), H(p)) != H(c):
+            sys.exit(f'{name}: published vector != cryptography')
+    # A.1: the last round key, from the AES-128 key schedule in Python (independent of Lean).
+    sbox = [0] * 256  # FIPS 197 5.1.1: multiplicative inverse, then the affine map
+    w = [list(H(A1_KEY)[4 * i:4 * i + 4]) for i in range(4)]
+    inv = {}
+    for x in range(1, 256):
+        for y in range(1, 256):
+            a, b, r = x, y, 0
+            while b:
+                if b & 1:
+                    r ^= a
+                a = ((a << 1) ^ (0x11b if a & 0x80 else 0)) & 0xff
+                b >>= 1
+            if r == 1:
+                inv[x] = y
+                break
+    for x in range(256):
+        b = inv.get(x, 0)
+        s = b
+        for i in range(1, 5):
+            s ^= ((b << i) | (b >> (8 - i))) & 0xff
+        sbox[x] = s ^ 0x63
+    rc = 1
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = [sbox[v] for v in t[1:] + t[:1]]
+            t[0] ^= rc
+            rc = ((rc << 1) ^ (0x11b if rc & 0x80 else 0)) & 0xff
+        w.append([a ^ b for a, b in zip(w[i - 4], t)])
+    if bytes(sum(w[40:44], [])) != H(A1_LAST):
+        sys.exit('A.1: published last round key != Python key schedule')
+    for name, k, iv, p, a, c, t in GCM:
+        got = AESGCM(H(k)).encrypt(H(iv), H(p), H(a) if a else None)
+        if got != H(c) + H(t):
+            sys.exit(f'{name}: published vector != cryptography')
+        bad = bytearray(H(t))
+        bad[0] ^= 0x80
+        try:
+            AESGCM(H(k)).decrypt(H(iv), H(c) + bytes(bad), H(a) if a else None)
+            sys.exit(f'{name}: cryptography accepted a flipped tag')
+        except InvalidTag:
+            pass
+
+
+def main():
+    check()
+    out = ["import NetCrypto.AesGcmSource", "",
+           "/-!", "# Known answers for AES-128 and AES-128-GCM", "",
+           "FIPS 197 (Appendices A.1, B, C.1) and McGrew-Viega GCM test cases 1-4,",
+           "checked by the kernel (`decide +kernel`) against the spec models (`AesSpec`,",
+           "`GcmSpec`) and the Brava models (`AesImpl`, `GcmImpl`). Generated by",
+           "`tools/gen_aes_gcm_vectors.py`, which first checks every published value against",
+           "Python's `cryptography` package (and A.1 against a Python key schedule).", "-/",
+           "namespace NetCrypto.AesGcmVectors", "open NetCrypto.AesSpec NetCrypto.GcmSpec", ""]
+    names = []
+    for name, k, p, c in BLOCKS:
+        out += [f"/-- FIPS 197 AES-128 example, spec model. -/", f"theorem {name} :",
+                f"    aes128 {L(H(k))} {L(H(p))} = {L(H(c))} := by", "  decide +kernel", "",
+                f"/-- FIPS 197 AES-128 example, Brava model (`aes128_key`, `encrypt_block`). -/",
+                f"theorem {name}_impl :",
+                f"    ((AesImpl.aes128Key {L(H(k))}).bind fun keys => AesImpl.encryptBlock keys {L(H(p))}) =",
+                f"      some {L(H(c))} := by", "  decide +kernel", ""]
+        names += [name, f"{name}_impl"]
+    out += ["/-- FIPS 197 A.1: the last round key `w[40..43]` of the spec key expansion. -/",
+            "theorem fips197_a1 :", f"    roundKey (keyExpansion 4 10 {L(H(A1_KEY))}) 10 = {L(H(A1_LAST))} := by",
+            "  decide +kernel", "",
+            "/-- FIPS 197 A.1: the eleventh round key from the Brava `aes128_key`. -/",
+            "theorem fips197_a1_impl :",
+            f"    (AesImpl.aes128Key {L(H(A1_KEY))}).map (·.getD 10 []) = some {L(H(A1_LAST))} := by",
+            "  decide +kernel", ""]
+    names += ["fips197_a1", "fips197_a1_impl"]
+    for name, k, iv, p, a, c, t in GCM:
+        K, IV, P, A, C, T = (L(H(x)) for x in (k, iv, p, a, c, t))
+        bad = bytearray(H(t))
+        bad[0] ^= 0x80
+        out += [f"/-- GCM test case {name[-1]}, GCM-AE (spec). -/", f"theorem {name}_encrypt :",
+                f"    encrypt (aes128 {K}) {IV} {P} {A} =", f"      ({C}, {T}) := by", "  decide +kernel", "",
+                f"/-- GCM test case {name[-1]}, GCM-AD (spec). -/", f"theorem {name}_decrypt :",
+                f"    decrypt (aes128 {K}) {IV} {C} {A} {T} = some {P} := by", "  decide +kernel", "",
+                f"/-- GCM test case {name[-1]}, GCM-AD with the first tag bit flipped fails (spec). -/",
+                f"theorem {name}_flipped :",
+                f"    decrypt (aes128 {K}) {IV} {C} {A} {L(bad)} = none := by", "  decide +kernel", ""]
+        names += [f"{name}_encrypt", f"{name}_decrypt", f"{name}_flipped"]
+        if name not in IMPL_GCM:
+            continue
+        out += [f"/-- GCM test case {name[-1]}, Brava `seal` with the `aes128_key` round keys. -/",
+                f"theorem {name}_seal :",
+                f"    ((AesImpl.aes128Key {K}).bind fun keys => GcmImpl.gcmSeal keys {IV} {P} {A}) =",
+                f"      some {L(H(c) + H(t))} := by", "  decide +kernel", "",
+                f"/-- GCM test case {name[-1]}, Brava `open_record`; with the first tag bit flipped it fails. -/",
+                f"theorem {name}_open :",
+                f"    ((AesImpl.aes128Key {K}).bind fun keys => GcmImpl.openRecord keys {IV} {L(H(c) + H(t))} {A}) =",
+                f"      some {P} ∧",
+                f"    ((AesImpl.aes128Key {K}).bind fun keys => GcmImpl.openRecord keys {IV} {L(H(c) + bytes(bad))} {A}) =",
+                "      none := by", "  decide +kernel", ""]
+        names += [f"{name}_seal", f"{name}_open"]
+    for name in names:
+        out += [f"/-- info: 'NetCrypto.AesGcmVectors.{name}' depends on axioms: [propext] -/",
+                "#guard_msgs in", f"#print axioms {name}", ""]
+    out += ["end NetCrypto.AesGcmVectors", ""]
+    with open(sys.argv[1], 'w', encoding='utf-8', newline='\n') as f:
+        f.write("\n".join(out))
+    print(f"wrote {sys.argv[1]}")
+
+
+if __name__ == '__main__':
+    main()

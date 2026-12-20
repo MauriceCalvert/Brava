@@ -1,0 +1,110 @@
+# DemandAggregation — pure reductions over meter readings.
+#
+# All functions here are pure. No I/O.
+# Demand aggregation is a fold / reduce over meter readings.
+
+package DemandAggregation is
+
+    use Math
+    use Query
+    use GridTypes
+
+public
+
+    # Aggregate a list of meter readings into a demand summary.
+    # Uses reduce for the total power calculation.
+    # The totals are sized for MeterCount meters; a total saturates at
+    # its type's bound, and the averages are kept in their types.
+    function aggregate(readings: List(MeterReading),
+                       timestamp: TimestampMs) return DemandSummary
+        require count(readings) >= 1
+        require count(readings) <= MeterCount'last
+    is
+        value_n: MeterCount = count(readings)
+
+        # Total power via reduce.
+        total_power: PowerTotal = readings.from(reading)
+            .select(reading.power)
+            .reduce(PowerTotal(0.0), add_power)
+
+        # Average voltage via reduce.
+        total_voltage: VoltageTotal = readings.from(reading)
+            .select(reading.voltage)
+            .reduce(VoltageTotal(0.0), add_voltage)
+
+        # Average frequency via reduce.
+        total_freq: FrequencyTotal = readings.from(reading)
+            .select(reading.frequency)
+            .reduce(FrequencyTotal(0.0), add_frequency)
+
+        mean_voltage: VoltageTotal = total_voltage / VoltageTotal(value_n)
+        if mean_voltage > 500.0
+            mean_voltage = 500.0
+        end if
+        mean_freq: FrequencyTotal = total_freq / FrequencyTotal(value_n)
+        if mean_freq > 65.0
+            mean_freq = 65.0
+        end if
+        if mean_freq < 45.0
+            mean_freq = 45.0
+        end if
+        return DemandSummary(
+            total_power = total_power,
+            avg_voltage = round(mean_voltage, to = Voltage, mode = HalfEven),
+            avg_frequency = round(mean_freq, to = Frequency, mode = HalfEven),
+            meter_count = value_n,
+            timestamp_ms = timestamp)
+    end aggregate
+
+    # Check for voltage anomalies.
+    function has_low_voltage(readings: List(MeterReading))
+        return Boolean is
+        for r in readings
+            if r.voltage < LOW_VOLTAGE
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_low_voltage
+
+    # Check for frequency anomalies.
+    function has_low_frequency(readings: List(MeterReading))
+        return Boolean is
+        for r in readings
+            if r.frequency < LOW_FREQUENCY
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_low_frequency
+
+private
+
+    # One step of a total: it saturates at its type's bound (each
+    # reading is at most one Power, Voltage, Frequency).
+    function add_power(acc: PowerTotal, p: Power) return PowerTotal is
+        if acc > 99_900_000.0
+            return 100_000_000.0
+        end if
+        if acc < -99_900_000.0
+            return -100_000_000.0
+        end if
+        return acc + PowerTotal(p)
+    end add_power
+
+    function add_voltage(acc: VoltageTotal, v: Voltage) return VoltageTotal is
+        if acc > 499_999_500.0
+            return 500_000_000.0
+        end if
+        return acc + VoltageTotal(v)
+    end add_voltage
+
+    function add_frequency(acc: FrequencyTotal, f: Frequency)
+        return FrequencyTotal is
+        if acc > 64_999_935.0
+            return 65_000_000.0
+        end if
+        return acc + FrequencyTotal(f)
+    end add_frequency
+
+end DemandAggregation

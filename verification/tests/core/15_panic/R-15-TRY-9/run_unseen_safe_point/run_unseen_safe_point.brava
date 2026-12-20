@@ -1,0 +1,90 @@
+#@test_id:           T-15-TRY-9-run_unseen_safe_point
+#@spec:              R-15-TRY-9, R-15-TRY-1, R-13-KILL-4, R-13-SCHED-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     cancelled
+#@requires-backend:  llvm
+#@prove:             off
+
+# Finding #2156: the checker reads TaskCancelled into a try union off the
+# safe points it sees in the body (R-15-TRY-1). A user operator called by
+# operator syntax (`a + b`) is a call it does not see, so the union of
+# compare's try is {Refused} alone and its case names only that. The
+# operator spins, and its loop back-edges are preemption points
+# (R-13-SCHED-3): the worker is killed there, and TaskCancelled reaches a
+# handler whose case has no arm for it. It goes on unchanged (R-15-TRY-9)
+# to the worker's own handler, which returns "cancelled": it does not
+# fall through the handler into an AssertError.
+use Io
+use Panic
+use Task
+use Concurrent
+use Clock
+use Time
+
+type Spin is 0..1_000_000
+
+group Weight is
+    grams: Spin
+end Weight
+
+group Refused is Formattable
+    reason: String
+end Refused
+
+# Spins far longer than the test runs before it adds.
+function "+"(a: Weight, b: Weight) return Weight require none ensure none is
+    turns: Spin = 0
+    rounds: Spin = 0
+    while rounds < 1_000_000
+        turns = turns + 1
+        if turns == 1_000_000
+            turns = 0
+            rounds = rounds + 1
+        end if
+    end while
+    return Weight(grams = a.grams)
+end "+"
+
+function compare(a: Weight, b: Weight, strict: Boolean) return String require none ensure none is
+    try
+        if not strict
+            panic Refused(reason = "loose")
+        end if
+        total: Weight = a + b
+        if total.grams == 0
+            return "empty"
+        end if
+        return "weighed"
+    when panic(failure)
+        case failure is
+            when Refused
+                return "refused"
+        end case
+    end try
+end compare
+
+function worker() return String require none ensure none is
+    try
+        return compare(Weight(grams = 1), Weight(grams = 2), TRUE)
+    when panic(failure)
+        case failure is
+            when TaskCancelled
+                return "cancelled"
+            when others
+                return "other"
+        end case
+    end try
+end worker
+
+function main() require none ensure none is
+    with root: TaskScope = Task.scope()
+        handle: Task(String) = Task.start(root, worker)
+        sleep(milliseconds(50))
+        Concurrent.kill(handle)
+        Io.print_line(Task.join(handle))
+    end with
+end main

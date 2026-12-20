@@ -1,0 +1,802 @@
+# Port of Richards.java and richards/*.java (Are-We-Fast-Yet).
+#
+# Java links tasks and packets into object graphs it mutates in place
+# (task list, packet queues). Brava references are immutable and acyclic,
+# so tasks and packets live in two lists, and every reference is an ID
+# (PORTING.md): a task is named by its identity, its position in the task
+# table being identity + 1; a packet by its position in the packet list.
+# NO_TASK and NO_WORK are the sentinels -1 and 0 rather than NONE: the
+# prover loses the range of an ID held in an optional.
+
+package RichardsBenchmark is
+
+    use Bits
+    use Collections
+    use Io
+    use Math
+    use Memory
+    use Som
+
+public
+
+    # Benchmark.innerBenchmarkLoop.
+    function inner_benchmark_loop(inner_iterations: Iterations) return Boolean
+        require none
+        ensure  none
+    is
+        for _ in 1..inner_iterations
+            if not verify_result(benchmark())
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end inner_benchmark_loop
+
+private
+
+    function benchmark() return Boolean
+        require none
+        ensure  none
+    is
+        return start()
+    end benchmark
+
+    function verify_result(result: Boolean) return Boolean
+        require none
+        ensure  none
+    is
+        return result
+    end verify_result
+
+    # ---- RBObject: the constants -------------------------------------------
+
+    IDLER = 0
+    WORKER = 1
+    HANDLER_A = 2
+    HANDLER_B = 3
+    DEVICE_A = 4
+    DEVICE_B = 5
+    NUM_TYPES = 6
+
+    NO_TASK = -1
+    NO_WORK = 0
+
+    DEVICE_PACKET_KIND = 0
+    WORK_PACKET_KIND = 1
+
+    # Packet.DATA_SIZE.
+    DATA_SIZE = 4
+
+    TRACING: Boolean = FALSE
+
+    # A task reference: an identity or NO_TASK.
+    type TaskRef is NO_TASK..NUM_TYPES - 1
+    type Identity is TaskRef 0..NUM_TYPES - 1
+    type Priority is 0..5_000
+    type PacketKind is 0..1
+    # A packet reference: a position in the packet list or NO_WORK. The
+    # packet functions take a PacketRef and panic on NO_WORK, as Java
+    # throws on a null packet.
+    type PacketRef is NO_WORK..MAX_LENGTH
+    # A packet's datum: a data index (0..DATA_SIZE) or a data letter code.
+    type Datum is 0..90
+    type Control is 0..131_071
+    type IdleCount is 0..10_000
+    type WorkerCount is 0..26
+    type EventCount is 0..1_000_000_000
+    type Layout is 0..50
+    type LayoutStep is -1..50
+
+    # ---- Packet ------------------------------------------------------------
+
+    group Packet is
+        link: PacketRef
+        identity: Identity
+        kind: PacketKind
+        datum: Datum
+        data: List(Datum)
+    end Packet
+
+    # The packet getters. Each returns one scalar field: a function that
+    # returned the whole Packet would hold part of the packet list, which
+    # its callers lend `mutable` (R-00-MUTABLE-21).
+    function link_of(packets: List(Packet), packet: PacketRef) return PacketRef
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        return packets[position].link
+    end link_of
+
+    function identity_of(packets: List(Packet), packet: PacketRef) return Identity
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        return packets[position].identity
+    end identity_of
+
+    function kind_of(packets: List(Packet), packet: PacketRef) return PacketKind
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        return packets[position].kind
+    end kind_of
+
+    function datum_of(packets: List(Packet), packet: PacketRef) return Datum
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        return packets[position].datum
+    end datum_of
+
+    # The packet setters.
+    function set_link(mutable packets: List(Packet), packet: PacketRef, link: PacketRef)
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        packets[position] = Packet(from packets[position], link = link)
+    end set_link
+
+    function set_identity(mutable packets: List(Packet), packet: PacketRef, identity: Identity)
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        packets[position] = Packet(from packets[position], identity = identity)
+    end set_identity
+
+    function set_datum(mutable packets: List(Packet), packet: PacketRef, datum: Datum)
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        packets[position] = Packet(from packets[position], datum = datum)
+    end set_datum
+
+    # Java's getData()[index - 1] = datum.
+    function set_data(mutable packets: List(Packet), packet: PacketRef, index: Datum, datum: Datum)
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        mutable data: List(Datum) = packets[position].data
+        slot: @Position(data) = Position(data)'try(index)
+        if not slot?
+            panic "packet data index out of range"
+        end if
+        data[slot] = datum
+        updated: List(Datum) = data
+        packets[position] = Packet(from packets[position], data = updated)
+    end set_data
+
+    # Java's getData()[index - 1].
+    function data_at(packets: List(Packet), packet: PacketRef, index: Datum) return Datum
+        require none
+        ensure  none
+    is
+        position: @Position(packets) = Position(packets)'try(packet)
+        if not position?
+            panic "no such packet"
+        end if
+        data: List(Datum) = packets[position].data
+        slot: @Position(data) = Position(data)'try(index)
+        if not slot?
+            panic "packet data index out of range"
+        end if
+        return data[slot]
+    end data_at
+
+    # RBObject.append: the queue with packet added at its end. Named
+    # append_packet: `append` would hide List's append in this package.
+    function append_packet(mutable packets: List(Packet), packet: PacketRef, queue_head: PacketRef) return PacketRef
+        require none
+        ensure  none
+    is
+        set_link(mutable packets, packet, NO_WORK)
+        if NO_WORK == queue_head
+            return packet
+        end if
+        mouse: PacketRef = queue_head
+        link: PacketRef = link_of(packets, mouse)
+        while NO_WORK <> link
+            mouse = link
+            link = link_of(packets, mouse)
+        end while
+        set_link(mutable packets, mouse, packet)
+        return queue_head
+    end append_packet
+
+    # ---- TaskState ---------------------------------------------------------
+
+    group TaskState is
+        packet_pending: Boolean
+        task_waiting: Boolean
+        task_holding: Boolean
+    end TaskState
+
+    function packet_pending() return TaskState
+        require none
+        ensure  none
+    is
+        return TaskState(packet_pending = TRUE, task_waiting = FALSE, task_holding = FALSE)
+    end packet_pending
+
+    function running() return TaskState
+        require none
+        ensure  none
+    is
+        return TaskState(packet_pending = FALSE, task_waiting = FALSE, task_holding = FALSE)
+    end running
+
+    function waiting() return TaskState
+        require none
+        ensure  none
+    is
+        return TaskState(packet_pending = FALSE, task_waiting = TRUE, task_holding = FALSE)
+    end waiting
+
+    function waiting_with_packet() return TaskState
+        require none
+        ensure  none
+    is
+        return TaskState(packet_pending = TRUE, task_waiting = TRUE, task_holding = FALSE)
+    end waiting_with_packet
+
+    function is_task_holding_or_waiting(state: TaskState) return Boolean
+        require none
+        ensure  none
+    is
+        return state.task_holding or ((not state.packet_pending) and state.task_waiting)
+    end is_task_holding_or_waiting
+
+    function is_waiting_with_packet(state: TaskState) return Boolean
+        require none
+        ensure  none
+    is
+        return state.packet_pending and state.task_waiting and (not state.task_holding)
+    end is_waiting_with_packet
+
+    function create_running() return TaskState
+        require none
+        ensure  none
+    is
+        return running()
+    end create_running
+
+    function create_waiting() return TaskState
+        require none
+        ensure  none
+    is
+        return waiting()
+    end create_waiting
+
+    function create_waiting_with_packet() return TaskState
+        require none
+        ensure  none
+    is
+        return waiting_with_packet()
+    end create_waiting_with_packet
+
+    # ---- The task data records ---------------------------------------------
+
+    # Java's four RBObject data records, one variant each. The variant
+    # also selects the task's process function (Java's lambda).
+    type TaskData is
+        (DeviceTaskDataRecord(pending: PacketRef),
+         HandlerTaskDataRecord(work_in: PacketRef, device_in: PacketRef),
+         IdleTaskDataRecord(control: Control, idle_count: IdleCount),
+         WorkerTaskDataRecord(destination: Identity, worker_count: WorkerCount))
+
+    # ---- TaskControlBlock --------------------------------------------------
+
+    # Java's TaskControlBlock extends TaskState; here it holds one.
+    group TaskControlBlock is
+        link: TaskRef
+        identity: Identity
+        priority: Priority
+        input: PacketRef
+        state: TaskState
+        handle: TaskData
+    end TaskControlBlock
+
+    # Scheduler.findTask: the task table entry, which must be filled (the
+    # table holds only the tasks created so far, in identity order).
+    function find_task(tasks: List(TaskControlBlock), identity: TaskRef) return TaskControlBlock
+        require none
+        ensure  none
+    is
+        position: @Position(tasks) = Position(tasks)'try(identity + 1)
+        if not position?
+            panic "findTask failed"
+        end if
+        return tasks[position]
+    end find_task
+
+    function store_task(mutable tasks: List(TaskControlBlock), task: TaskControlBlock)
+        require none
+        ensure  none
+    is
+        position: @Position(tasks) = Position(tasks)'try(task.identity + 1)
+        if not position?
+            panic "no such task"
+        end if
+        tasks[position] = task
+    end store_task
+
+    function set_task_state(mutable tasks: List(TaskControlBlock), identity: Identity, state: TaskState)
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity)
+        store_task(mutable tasks, TaskControlBlock(from task, state = state))
+    end set_task_state
+
+    function set_handle(mutable tasks: List(TaskControlBlock), identity: Identity, handle: TaskData)
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity)
+        store_task(mutable tasks, TaskControlBlock(from task, handle = handle))
+    end set_handle
+
+    # TaskControlBlock.addInputAndCheckPriority: the task to run next.
+    function add_input_and_check_priority(mutable tasks: List(TaskControlBlock),
+                                          mutable packets: List(Packet),
+                                          identity: Identity, packet: PacketRef,
+                                          old_task: Identity) return TaskRef
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity)
+        if NO_WORK == task.input
+            store_task(mutable tasks, TaskControlBlock(from task, input = packet,
+                state = TaskState(from task.state, packet_pending = TRUE)))
+            if task.priority > find_task(tasks, old_task).priority
+                return identity
+            end if
+        else
+            input: PacketRef = append_packet(mutable packets, packet, task.input)
+            store_task(mutable tasks, TaskControlBlock(from task, input = input))
+        end if
+        return old_task
+    end add_input_and_check_priority
+
+    # TaskControlBlock.runTask.
+    function run_task(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                      mutable packets: List(Packet), identity: Identity) return TaskRef
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity)
+        message: PacketRef = NO_WORK
+        if is_waiting_with_packet(task.state)
+            message = task.input
+            input: PacketRef = link_of(packets, message)
+            state: TaskState = packet_pending()
+            if NO_WORK == input
+                state = running()
+            end if
+            store_task(mutable tasks, TaskControlBlock(from task, input = input, state = state))
+        end if
+
+        handle: TaskData = task.handle
+        case handle is
+            when DeviceTaskDataRecord
+                return device_function(mutable scheduler, mutable tasks, mutable packets,
+                                       identity, message, handle.pending)
+            when HandlerTaskDataRecord
+                return handler_function(mutable scheduler, mutable tasks, mutable packets,
+                                        identity, message, handle.work_in, handle.device_in)
+            when IdleTaskDataRecord
+                return idle_function(mutable scheduler, mutable tasks,
+                                     identity, handle.control, handle.idle_count)
+            when WorkerTaskDataRecord
+                return worker_function(mutable scheduler, mutable tasks, mutable packets,
+                                       identity, message, handle.destination, handle.worker_count)
+        end case
+    end run_task
+
+    # ---- Scheduler ---------------------------------------------------------
+
+    # Scheduler's fields but the task table (tasks) and the packets, which
+    # the functions take as their own mutable parameters.
+    group Scheduler is
+        task_list: TaskRef
+        current_task: TaskRef
+        current_task_identity: Identity
+        queue_packet_count: EventCount
+        hold_count: EventCount
+        layout_count: Layout
+    end Scheduler
+
+    function new_scheduler() return Scheduler
+        require none
+        ensure  none
+    is
+        # init tracing, init scheduler (Java's layout: `layout` is a Brava keyword)
+        return Scheduler(task_list = NO_TASK, current_task = NO_TASK, current_task_identity = 0,
+                         queue_packet_count = 0, hold_count = 0, layout_count = 0)
+    end new_scheduler
+
+    function increment(count: EventCount) return EventCount
+        require none
+        ensure  none
+    is
+        next: @EventCount = EventCount'try(count + 1)
+        if not next?
+            panic "event count out of range"
+        end if
+        return next
+    end increment
+
+    function current_task(scheduler: Scheduler) return Identity
+        require none
+        ensure  none
+    is
+        current: @Identity = Identity'try(scheduler.current_task)
+        if not current?
+            panic "no current task"
+        end if
+        return current
+    end current_task
+
+    function create_device(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                           identity: Identity, priority: Priority, work_packet: PacketRef,
+                           state: TaskState)
+        require none
+        ensure  none
+    is
+        create_task(mutable scheduler, mutable tasks, identity, priority, work_packet, state,
+                    DeviceTaskDataRecord(pending = NO_WORK))
+    end create_device
+
+    # The device task's process function.
+    function device_function(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                             mutable packets: List(Packet), identity: Identity,
+                             work_arg: PacketRef, pending: PacketRef) return TaskRef
+        require none
+        ensure  none
+    is
+        function_work: PacketRef = work_arg
+        if NO_WORK == function_work
+            function_work = pending
+            if NO_WORK == function_work
+                return mark_waiting(scheduler, mutable tasks)
+            else
+                set_handle(mutable tasks, identity, DeviceTaskDataRecord(pending = NO_WORK))
+                return queue_packet(mutable scheduler, mutable tasks, mutable packets, function_work)
+            end if
+        else
+            set_handle(mutable tasks, identity, DeviceTaskDataRecord(pending = function_work))
+            if TRACING
+                trace(mutable scheduler, datum_of(packets, function_work))
+            end if
+            return hold_self(mutable scheduler, mutable tasks)
+        end if
+    end device_function
+
+    function create_handler(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                            identity: Identity, priority: Priority, work_paket: PacketRef,
+                            state: TaskState)
+        require none
+        ensure  none
+    is
+        create_task(mutable scheduler, mutable tasks, identity, priority, work_paket, state,
+                    HandlerTaskDataRecord(work_in = NO_WORK, device_in = NO_WORK))
+    end create_handler
+
+    # The handler task's process function.
+    function handler_function(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                              mutable packets: List(Packet), identity: Identity,
+                              work: PacketRef, work_in_value: PacketRef,
+                              device_in_value: PacketRef) return TaskRef
+        require none
+        ensure  none
+    is
+        work_in: PacketRef = work_in_value
+        device_in: PacketRef = device_in_value
+        if NO_WORK <> work
+            if WORK_PACKET_KIND == kind_of(packets, work)
+                work_in = append_packet(mutable packets, work, work_in)
+            else
+                device_in = append_packet(mutable packets, work, device_in)
+            end if
+            set_handle(mutable tasks, identity,
+                       HandlerTaskDataRecord(work_in = work_in, device_in = device_in))
+        end if
+        work_packet: PacketRef = work_in
+        if NO_WORK == work_packet
+            return mark_waiting(scheduler, mutable tasks)
+        else
+            count: Datum = datum_of(packets, work_packet)
+            if count >= DATA_SIZE
+                set_handle(mutable tasks, identity,
+                           HandlerTaskDataRecord(work_in = link_of(packets, work_packet),
+                                                 device_in = device_in))
+                return queue_packet(mutable scheduler, mutable tasks, mutable packets, work_packet)
+            else
+                device_packet: PacketRef = device_in
+                if NO_WORK == device_packet
+                    return mark_waiting(scheduler, mutable tasks)
+                else
+                    set_handle(mutable tasks, identity,
+                               HandlerTaskDataRecord(work_in = work_in,
+                                                     device_in = link_of(packets, device_packet)))
+                    datum: Datum = data_at(packets, work_packet, count + 1)
+                    set_datum(mutable packets, device_packet, datum)
+                    set_datum(mutable packets, work_packet, count + 1)
+                    return queue_packet(mutable scheduler, mutable tasks, mutable packets, device_packet)
+                end if
+            end if
+        end if
+    end handler_function
+
+    function create_idler(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                          identity: Identity, priority: Priority, work: PacketRef,
+                          state: TaskState)
+        require none
+        ensure  none
+    is
+        # IdleTaskDataRecord(): control 1, count 10000.
+        create_task(mutable scheduler, mutable tasks, identity, priority, work, state,
+                    IdleTaskDataRecord(control = 1, idle_count = 10_000))
+    end create_idler
+
+    # The idle task's process function.
+    function idle_function(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                           identity: Identity, control: Control, idle_count: IdleCount) return TaskRef
+        require none
+        ensure  none
+    is
+        count: @IdleCount = IdleCount'try(idle_count - 1)
+        if not count?
+            panic "idle count out of range"
+        end if
+        if 0 == count
+            set_handle(mutable tasks, identity, IdleTaskDataRecord(control = control, idle_count = count))
+            return hold_self(mutable scheduler, mutable tasks)
+        else
+            if 0 == bit_and(control, 1)
+                set_handle(mutable tasks, identity,
+                           IdleTaskDataRecord(control = quotient(control, 2), idle_count = count))
+                return release(scheduler, mutable tasks, DEVICE_A)
+            else
+                set_handle(mutable tasks, identity,
+                           IdleTaskDataRecord(control = bit_xor(quotient(control, 2), 53_256),
+                                              idle_count = count))
+                return release(scheduler, mutable tasks, DEVICE_B)
+            end if
+        end if
+    end idle_function
+
+    # Scheduler.createPacket: the new packet's ID.
+    function create_packet(mutable packets: List(Packet), link: PacketRef, identity: Identity,
+                           kind: PacketKind) return PacketRef
+        require none
+        ensure  none
+    is
+        data: List(Datum) = repeat(List(0), DATA_SIZE)
+        packets = append(packets, Packet(link = link, identity = identity, kind = kind,
+                                         datum = 0, data = data))
+        packet: @PacketRef = PacketRef'try(count(packets))
+        if not packet?
+            panic "packet list out of range"
+        end if
+        return packet
+    end create_packet
+
+    function create_task(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                         identity: Identity, priority: Priority, work: PacketRef,
+                         state: TaskState, data: TaskData)
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = TaskControlBlock(link = scheduler.task_list, identity = identity,
+                                                  priority = priority, input = work,
+                                                  state = state, handle = data)
+        scheduler = Scheduler(from scheduler, task_list = identity)
+        # taskTable[identity] = t: start creates the tasks in identity
+        # order, so each one is the table's next entry.
+        if count(tasks) <> identity
+            panic "tasks are created in identity order"
+        end if
+        tasks = append(tasks, task)
+    end create_task
+
+    function create_worker(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                           identity: Identity, priority: Priority, work_paket: PacketRef,
+                           state: TaskState)
+        require none
+        ensure  none
+    is
+        # WorkerTaskDataRecord(): destination HANDLER_A, count 0.
+        create_task(mutable scheduler, mutable tasks, identity, priority, work_paket, state,
+                    WorkerTaskDataRecord(destination = HANDLER_A, worker_count = 0))
+    end create_worker
+
+    # The worker task's process function.
+    function worker_function(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                             mutable packets: List(Packet), identity: Identity,
+                             work: PacketRef, destination_value: Identity,
+                             count_value: WorkerCount) return TaskRef
+        require none
+        ensure  none
+    is
+        if NO_WORK == work
+            return mark_waiting(scheduler, mutable tasks)
+        else
+            destination: Identity = HANDLER_A
+            if HANDLER_A == destination_value
+                destination = HANDLER_B
+            end if
+            set_identity(mutable packets, work, destination)
+            set_datum(mutable packets, work, 0)
+            count: WorkerCount = count_value
+            for i in 1..DATA_SIZE
+                next_count: WorkerStep = count + 1
+                if next_count > 26
+                    next_count = 1
+                end if
+                count = WorkerCount(next_count)
+                set_data(mutable packets, work, i, 65 + count - 1)
+            end for
+            set_handle(mutable tasks, identity,
+                       WorkerTaskDataRecord(destination = destination, worker_count = count))
+            return queue_packet(mutable scheduler, mutable tasks, mutable packets, work)
+        end if
+    end worker_function
+
+    type WorkerStep is 0..27
+
+    # Scheduler.start: run the tasks; TRUE when the counts are right.
+    function start() return Boolean
+        require none
+        ensure  none
+    is
+        mutable scheduler: Scheduler = new_scheduler()
+        # taskTable = new TaskControlBlock[NUM_TYPES], filled with NO_TASK:
+        # here empty, and filled in identity order by create_task.
+        mutable tasks: List(TaskControlBlock) = List()
+        mutable packets: List(Packet) = List()
+
+        work_q: PacketRef = NO_WORK
+        create_idler(mutable scheduler, mutable tasks, IDLER, 0, NO_WORK, create_running())
+        work_q = create_packet(mutable packets, NO_WORK, WORKER, WORK_PACKET_KIND)
+        work_q = create_packet(mutable packets, work_q, WORKER, WORK_PACKET_KIND)
+        create_worker(mutable scheduler, mutable tasks, WORKER, 1_000, work_q,
+                      create_waiting_with_packet())
+        work_q = create_packet(mutable packets, NO_WORK, DEVICE_A, DEVICE_PACKET_KIND)
+        work_q = create_packet(mutable packets, work_q, DEVICE_A, DEVICE_PACKET_KIND)
+        work_q = create_packet(mutable packets, work_q, DEVICE_A, DEVICE_PACKET_KIND)
+        create_handler(mutable scheduler, mutable tasks, HANDLER_A, 2_000, work_q,
+                       create_waiting_with_packet())
+        work_q = create_packet(mutable packets, NO_WORK, DEVICE_B, DEVICE_PACKET_KIND)
+        work_q = create_packet(mutable packets, work_q, DEVICE_B, DEVICE_PACKET_KIND)
+        work_q = create_packet(mutable packets, work_q, DEVICE_B, DEVICE_PACKET_KIND)
+        create_handler(mutable scheduler, mutable tasks, HANDLER_B, 3_000, work_q,
+                       create_waiting_with_packet())
+        create_device(mutable scheduler, mutable tasks, DEVICE_A, 4_000, NO_WORK, create_waiting())
+        create_device(mutable scheduler, mutable tasks, DEVICE_B, 5_000, NO_WORK, create_waiting())
+
+        schedule(mutable scheduler, mutable tasks, mutable packets)
+
+        return scheduler.queue_packet_count == 23_246 and scheduler.hold_count == 9_297
+    end start
+
+    function hold_self(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock)) return TaskRef
+        require none
+        ensure  none
+    is
+        scheduler = Scheduler(from scheduler, hold_count = increment(scheduler.hold_count))
+        current: TaskControlBlock = find_task(tasks, current_task(scheduler))
+        set_task_state(mutable tasks, current.identity,
+                       TaskState(from current.state, task_holding = TRUE))
+        return current.link
+    end hold_self
+
+    # Scheduler.queuePacket. Java's NO_TASK test after findTask is not
+    # written: find_task returns a task or panics, as findTask does.
+    function queue_packet(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                          mutable packets: List(Packet), packet: PacketRef) return TaskRef
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity_of(packets, packet))
+        scheduler = Scheduler(from scheduler,
+                              queue_packet_count = increment(scheduler.queue_packet_count))
+        set_link(mutable packets, packet, NO_WORK)
+        set_identity(mutable packets, packet, scheduler.current_task_identity)
+        return add_input_and_check_priority(mutable tasks, mutable packets, task.identity, packet,
+                                            current_task(scheduler))
+    end queue_packet
+
+    # Scheduler.release (the NO_TASK test as in queue_packet).
+    function release(scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                     identity: Identity) return TaskRef
+        require none
+        ensure  none
+    is
+        task: TaskControlBlock = find_task(tasks, identity)
+        set_task_state(mutable tasks, identity, TaskState(from task.state, task_holding = FALSE))
+        current: Identity = current_task(scheduler)
+        if task.priority > find_task(tasks, current).priority
+            return identity
+        else
+            return current
+        end if
+    end release
+
+    function trace(mutable scheduler: Scheduler, id: Datum)
+        require none
+        ensure  none
+    is
+        layout_count: LayoutStep = scheduler.layout_count - 1
+        if 0 >= layout_count
+            print_line("")
+            layout_count = 50
+        end if
+        scheduler = Scheduler(from scheduler, layout_count = Layout(layout_count))
+        print(f"{id}")
+    end trace
+
+    function mark_waiting(scheduler: Scheduler, mutable tasks: List(TaskControlBlock)) return TaskRef
+        require none
+        ensure  none
+    is
+        current: TaskControlBlock = find_task(tasks, current_task(scheduler))
+        set_task_state(mutable tasks, current.identity,
+                       TaskState(from current.state, task_waiting = TRUE))
+        return current.identity
+    end mark_waiting
+
+    function schedule(mutable scheduler: Scheduler, mutable tasks: List(TaskControlBlock),
+                      mutable packets: List(Packet))
+        require none
+        ensure  none
+    is
+        current: TaskRef = scheduler.task_list
+        scheduler = Scheduler(from scheduler, current_task = current)
+        while NO_TASK <> current
+            task: TaskControlBlock = find_task(tasks, current)
+            if is_task_holding_or_waiting(task.state)
+                current = task.link
+            else
+                scheduler = Scheduler(from scheduler, current_task_identity = task.identity)
+                if TRACING
+                    trace(mutable scheduler, Datum(scheduler.current_task_identity))
+                end if
+                current = run_task(mutable scheduler, mutable tasks, mutable packets, task.identity)
+            end if
+            scheduler = Scheduler(from scheduler, current_task = current)
+        end while
+    end schedule
+
+end RichardsBenchmark

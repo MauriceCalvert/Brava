@@ -1,0 +1,375 @@
+# Incremental HTTP body framing. Consumers append only the decoded bytes.
+package NetHttpBody is
+    use Collections
+    use Memory
+    use NetHttpLimits
+    use NetHttpResponse
+    use NetHttpRequest
+
+public
+    type BodyStep is (BodyPending(state: BodyReader, bytes: List(Byte)),
+                      BodyReady(bytes: List(Byte)), BodyMalformed, BodyLimitExceeded)
+
+    class BodyReader is
+    public
+        function new_body(framing: HttpFraming) return BodyReader require none ensure none is
+            case framing is
+                when NoBody
+                    return BodyReader(Complete, 0, 0, List(), FALSE, 0, 0)
+                when FixedLength
+                    if framing.size == 0
+                        return BodyReader(Complete, 0, 0, List(), FALSE, 0, 0)
+                    end if
+                    return BodyReader(FixedPayload, framing.size, 0, List(), FALSE, 0, 0)
+                when Chunked
+                    return BodyReader(ChunkSizeLine, 0, 0, List(), FALSE, 0, 0)
+                when UntilClose
+                    return BodyReader(ClosePayload, 0, 0, List(), FALSE, 0, 0)
+            end case
+        end new_body
+
+        function read_body(reader: BodyReader, input: List(Byte), eof: Boolean) return BodyStep
+            require none ensure none is
+            stage: BodyStage = reader.stage
+            remaining: HttpBodyCount = reader.remaining
+            total: HttpBodyCount = reader.total
+            line: List(Byte) = reader.line
+            have_cr: Boolean = reader.have_cr
+            protocol_bytes: MetadataCount = reader.protocol_bytes
+            trailers: TrailerCount = reader.trailers
+            mutable output: List(Byte) = List()
+            cursor: Cursor = 1
+
+            while cursor <= count(input) and stage <> Complete
+                case stage is
+                    when FixedPayload | ClosePayload | ChunkPayload
+                        available: Cursor = Cursor(count(input) - cursor + 1)
+                        wanted: @HttpBodyCount = HttpBodyCount'try(available)
+                        if stage <> ClosePayload and available >= remaining
+                            wanted = remaining
+                        end if
+                        if not wanted?
+                            return BodyLimitExceeded
+                        end if
+                        size: HttpBodyCount = wanted
+                        next_total: @HttpBodyCount = HttpBodyCount'try(total + size)
+                        if not next_total?
+                            return BodyLimitExceeded
+                        end if
+                        total = next_total
+                        through: @Cursor = Cursor'try(cursor + size - 1)
+                        if not through?
+                            return BodyMalformed
+                        end if
+                        last: Cursor = through
+                        if last < cursor or last > count(input)
+                            return BodyMalformed
+                        end if
+                        output = output & slice(input, cursor..last)
+                        cursor = Cursor(last + 1)
+                        if stage <> ClosePayload
+                            next_remaining: @HttpBodyCount = HttpBodyCount'try(remaining - size)
+                            if not next_remaining?
+                                return BodyMalformed
+                            end if
+                            remaining = next_remaining
+                            if remaining == 0
+                                if stage == FixedPayload
+                                    stage = Complete
+                                else
+                                    stage = ChunkDataCr
+                                end if
+                            end if
+                        end if
+                    when ChunkDataCr | ChunkDataLf
+                        delimiter: Byte = input[cursor]
+                        cursor = Cursor(cursor + 1)
+                        if stage == ChunkDataCr
+                            if delimiter <> CR
+                                return BodyMalformed
+                            end if
+                            stage = ChunkDataLf
+                        else
+                            if delimiter <> LF
+                                return BodyMalformed
+                            end if
+                            stage = ChunkSizeLine
+                        end if
+                    when ChunkSizeLine | TrailerLine
+                        if protocol_bytes == MetadataCount'last
+                            return BodyLimitExceeded
+                        end if
+                        protocol_bytes = MetadataCount(protocol_bytes + 1)
+                        octet: Byte = input[cursor]
+                        cursor = Cursor(cursor + 1)
+                        if not have_cr
+                            if octet == CR
+                                have_cr = TRUE
+                            else
+                                if octet == LF
+                                    return BodyMalformed
+                                end if
+                                if stage == ChunkSizeLine
+                                    if count(line) == MAX_CHUNK_LINE_BYTES
+                                        return BodyLimitExceeded
+                                    end if
+                                else
+                                    if count(line) == MAX_HTTP_FIELD_LINE_BYTES
+                                        return BodyLimitExceeded
+                                    end if
+                                    if count(line) == 0
+                                        if trailers == TrailerCount'last
+                                            return BodyLimitExceeded
+                                        end if
+                                        trailers = TrailerCount(trailers + 1)
+                                    end if
+                                end if
+                                line = append(line, octet)
+                            end if
+                        else
+                            if octet <> LF
+                                return BodyMalformed
+                            end if
+                            if stage == ChunkSizeLine
+                                chunk: ChunkSize = decode_chunk_size(line)
+                                case chunk is
+                                    when ChunkSizeInvalid
+                                        return BodyMalformed
+                                    when ChunkSizeExcessive
+                                        return BodyLimitExceeded
+                                    when ChunkSizeValid
+                                        remaining = chunk.size
+                                        if total + remaining > HttpBodyCount'last
+                                            return BodyLimitExceeded
+                                        end if
+                                        if remaining == 0
+                                            stage = TrailerLine
+                                        else
+                                            stage = ChunkPayload
+                                        end if
+                                end case
+                                protocol_bytes = 0
+                            else
+                                if count(line) == 0
+                                    stage = Complete
+                                else
+                                    field: @HttpField = parse_field(line)
+                                    if not field? or forbidden_trailer(field.name)
+                                        return BodyMalformed
+                                    end if
+                                end if
+                            end if
+                            line = List()
+                            have_cr = FALSE
+                        end if
+                    when Complete
+                end case
+            end while
+            decoded: List(Byte) = output
+            if stage == Complete or (stage == ClosePayload and eof)
+                return BodyReady(bytes = decoded)
+            end if
+            if eof
+                return BodyMalformed
+            end if
+            state: BodyReader = BodyReader(stage, remaining, total, line, have_cr, protocol_bytes, trailers)
+            return BodyPending(state = state, bytes = decoded)
+        end read_body
+
+    private
+        constructor BodyReader(phase: BodyStage, left: HttpBodyCount, decoded: HttpBodyCount,
+                               partial: List(Byte), saw_cr: Boolean, metadata: MetadataCount,
+                               trailer_fields: TrailerCount)
+            require none is
+            stage = phase
+            remaining = left
+            total = decoded
+            line = partial
+            have_cr = saw_cr
+            protocol_bytes = metadata
+            trailers = trailer_fields
+        end BodyReader
+
+        stage: BodyStage
+        remaining: HttpBodyCount
+        total: HttpBodyCount
+        line: List(Byte)
+        have_cr: Boolean
+        protocol_bytes: MetadataCount
+        trailers: TrailerCount
+    end BodyReader
+
+private
+    type Cursor is 1..MAX_LENGTH + 1
+    MAX_CHUNK_LINE_BYTES = MAX_HTTP_CHUNK_SIZE_DIGITS + MAX_HTTP_CHUNK_EXTENSION_BYTES
+    type ChunkDigits is 0..MAX_HTTP_CHUNK_SIZE_DIGITS
+    type TrailerCount is 0..MAX_HTTP_TRAILER_FIELDS
+    type MetadataCount is 0..MAX_HTTP_HEAD_BYTES
+    type BodyStage is (FixedPayload, ClosePayload, ChunkSizeLine, ChunkPayload, ChunkDataCr,
+                       ChunkDataLf, TrailerLine, Complete)
+    type ChunkSize is (ChunkSizeValid(size: HttpBodyCount), ChunkSizeInvalid, ChunkSizeExcessive)
+    type ExtensionStage is (BeforeSeparator, BeforeName, InName, AfterName, BeforeValue, InToken,
+                            InQuotes, EscapedQuote, AfterValue)
+    type HexDigit is 0..15
+
+    HTAB: Byte = 0x09
+    LF: Byte = 0x0A
+    CR: Byte = 0x0D
+    SPACE: Byte = 0x20
+    QUOTE: Byte = 0x22
+    SEMICOLON: Byte = 0x3B
+    EQUALS: Byte = 0x3D
+    BACKSLASH: Byte = 0x5C
+    DEL: Byte = 0x7F
+    UPPER_A: Byte = 0x41
+    UPPER_F: Byte = 0x46
+    LOWER_A: Byte = 0x61
+    LOWER_F: Byte = 0x66
+    ZERO: Byte = 0x30
+    NINE: Byte = 0x39
+    FIRST_HEX_LETTER: HexDigit = 10
+    HEX_RADIX = 16
+
+    function decode_chunk_size(line: List(Byte)) return ChunkSize require none ensure none is
+        size: HttpBodyCount = 0
+        digit_count: ChunkDigits = 0
+        excessive: Boolean = FALSE
+        for octet in line
+            digit: @HexDigit = hex_value(octet)
+            exit when not digit?
+            if digit_count == ChunkDigits'last
+                return ChunkSizeExcessive
+            end if
+            digit_count = ChunkDigits(digit_count + 1)
+            next: @HttpBodyCount = HttpBodyCount'try(size * HEX_RADIX + digit)
+            if next?
+                size = next
+            else
+                excessive = TRUE
+            end if
+        end for
+        extension_bytes: @ElementCount = ElementCount'try(count(line) - digit_count)
+        if not extension_bytes?
+            return ChunkSizeInvalid
+        end if
+        if extension_bytes > MAX_HTTP_CHUNK_EXTENSION_BYTES
+            return ChunkSizeExcessive
+        end if
+        if digit_count == 0 or not valid_extensions(right(line, extension_bytes))
+            return ChunkSizeInvalid
+        end if
+        if excessive
+            return ChunkSizeExcessive
+        end if
+        return ChunkSizeValid(size = size)
+    end decode_chunk_size
+
+    function hex_value(octet: Byte) return @HexDigit require none ensure none is
+        if octet >= ZERO and octet <= NINE
+            return HexDigit(octet - ZERO)
+        end if
+        if octet >= UPPER_A and octet <= UPPER_F
+            return HexDigit(octet - UPPER_A + FIRST_HEX_LETTER)
+        end if
+        if octet >= LOWER_A and octet <= LOWER_F
+            return HexDigit(octet - LOWER_A + FIRST_HEX_LETTER)
+        end if
+        return NONE
+    end hex_value
+
+    function valid_extensions(suffix: List(Byte)) return Boolean require none ensure none is
+        if count(suffix) == 0
+            return TRUE
+        end if
+        stage: ExtensionStage = BeforeSeparator
+        for octet in suffix
+            white: Boolean = octet == SPACE or octet == HTAB
+            token: Boolean = token_octet(octet)
+            case stage is
+                when BeforeSeparator | AfterValue
+                    if octet == SEMICOLON
+                        stage = BeforeName
+                    else
+                        if not white
+                            return FALSE
+                        end if
+                        stage = BeforeSeparator
+                    end if
+                when BeforeName
+                    if token
+                        stage = InName
+                    else
+                        if not white
+                            return FALSE
+                        end if
+                    end if
+                when InName | AfterName
+                    case octet is
+                        when EQUALS
+                            stage = BeforeValue
+                        when SEMICOLON
+                            stage = BeforeName
+                        when others
+                            if white
+                                stage = AfterName
+                            elsif stage <> InName or not token
+                                return FALSE
+                            else
+                                stage = InName
+                            end if
+                    end case
+                when BeforeValue
+                    if octet == QUOTE
+                        stage = InQuotes
+                    elsif token
+                        stage = InToken
+                    else
+                        if not white
+                            return FALSE
+                        end if
+                    end if
+                when InToken
+                    if octet == SEMICOLON
+                        stage = BeforeName
+                    elsif white
+                        stage = BeforeSeparator
+                    else
+                        if not token
+                            return FALSE
+                        end if
+                    end if
+                when InQuotes
+                    case octet is
+                        when QUOTE
+                            stage = AfterValue
+                        when BACKSLASH
+                            stage = EscapedQuote
+                        when others
+                            if not quoted_octet(octet)
+                                return FALSE
+                            end if
+                    end case
+                when EscapedQuote
+                    if not quoted_octet(octet)
+                        return FALSE
+                    end if
+                    stage = InQuotes
+            end case
+        end for
+        return stage == InName or stage == InToken or stage == AfterValue
+    end valid_extensions
+
+    function token_octet(octet: Byte) return Boolean require none ensure none is
+        glyph: @CodePoint = CodePoint'code(octet)
+        return glyph? and http_token_character(glyph)
+    end token_octet
+
+    function quoted_octet(octet: Byte) return Boolean require none ensure none is
+        return octet == HTAB or (octet >= SPACE and octet <> DEL)
+    end quoted_octet
+
+    function forbidden_trailer(name: String) return Boolean require none ensure none is
+        return name == "content-length" or name == "transfer-encoding" or name == "host" or
+               name == "connection" or name == "trailer" or name == "upgrade"
+    end forbidden_trailer
+end NetHttpBody

@@ -1,0 +1,187 @@
+# ArincBusMocked — the deterministic provider for ArincBus's slots
+# (§12.14, R-12-IMPL-1), bound by ../manifest.brava.
+#
+# It stands in for receive channel 1 of an ARINC 429 card wired to an
+# air data computer that has, conveniently, just flown a short circuit:
+# taxi, take-off, climb to 11_000 ft, cruise, descent, approach,
+# landing, roll-out. Every other channel fails to open.
+#
+# The channel delivers the six recorded labels in a fixed rotation
+# (altitude, airspeed, heading, vertical speed, gear, flaps), so word
+# number `serial` carries sample (serial - 1) / 6 + 1 of the flight.
+# Each word is encoded with the pure A429.encode, parity and all. Two
+# vertical-speed words arrive damaged — one with bad parity, one
+# flagged No Computed Data — each claiming a 3_000 fpm dive in the
+# middle of the cruise; the recorder is expected not to believe them.
+#
+# Its public surface is exactly ArincBus's separate set (R-12-IMPL-2);
+# it is never `use`d directly (R-12-IMPL-4). A real build binds instead
+# a provider that talks to the vendor's driver running in a separate
+# process (R-16-CIF-1).
+
+package ArincBusMocked provides ArincBus is
+
+    use A429
+    use ArincBus
+    use FlightTypes
+    use Math       # Math.quotient(), Math.remainder()
+
+public
+
+    function open_channel(channel: ChannelNumber) return BusHandle
+        require none
+        ensure  none
+    is
+        if channel == 1
+            return BusHandle(1)
+        end if
+        return INVALID_BUS
+    end open_channel
+
+    function read_word(handle: BusHandle, serial: WordSerial) return BusWord
+        require none
+        ensure  none
+    is
+        sample: Sample = Sample(Math.quotient(serial - 1, 6) + 1)
+        index: LabelIndex = LabelIndex(Math.remainder(serial - 1, 6))
+        word_w: Word = word_for(index, profile(sample))
+        if index == 3 and sample == 40
+            word_w = Word(from word_w, data = BnrData(-3000), parity_valid = FALSE)
+        end if
+        if index == 3 and sample == 45
+            word_w = Word(from word_w, data = BnrData(-3000), ssm = NoComputedData)
+        end if
+        return BusWord(encode(word_w))
+    end read_word
+
+    function close_channel(handle: BusHandle)
+        require none
+        ensure  none
+    is
+    end close_channel
+
+private
+
+    # A word's place in the six-label rotation.
+    type LabelIndex is 0..5
+
+    # One sample is one turn of the rotation.
+    type Sample is 1..715_827_883
+
+    # The recorded flight, sample by sample.
+    function profile(t: Sample) return FlightParams
+        require none ensure none
+    is
+        if t <= 5                                     # at the gate
+            return FlightParams(altitude = 0, airspeed = 0, heading = 45,
+                                vertical_speed = 0, gear = Down, flaps = 15)
+        end if
+        if t <= 12                                    # take-off roll
+            return FlightParams(altitude = 0, airspeed = Airspeed(20 * (t - 5)),
+                                heading = 45, vertical_speed = 0,
+                                gear = Down, flaps = 15)
+        end if
+        if t <= 30                                    # climb
+            gear: GearState = Up
+            if t == 13
+                gear = InTransit
+            end if
+            return FlightParams(altitude = Altitude(600 * (t - 12)),
+                                airspeed = 180, heading = 45,
+                                vertical_speed = 2400, gear = gear, flaps = 5)
+        end if
+        if t <= 50                                    # cruise
+            return FlightParams(altitude = 11_000, airspeed = 280, heading = 90,
+                                vertical_speed = 0, gear = Up, flaps = 0)
+        end if
+        if t <= 75                                    # descent
+            gear: GearState = Up
+            flaps: FlapAngle = 0
+            if t == 67
+                gear = InTransit
+            end if
+            if t >= 68
+                gear = Down
+                flaps = 20
+            end if
+            return FlightParams(altitude = Altitude(11_000 - 400 * (t - 50)),
+                                airspeed = 250, heading = 225,
+                                vertical_speed = -1500, gear = gear, flaps = flaps)
+        end if
+        if t <= 85                                    # final approach
+            return FlightParams(altitude = Altitude(1000 - 100 * (t - 75)),
+                                airspeed = 140, heading = 225,
+                                vertical_speed = -600, gear = Down, flaps = 30)
+        end if
+        if t <= 94                                    # roll-out
+            return FlightParams(altitude = 0, airspeed = Airspeed(140 - 15 * (t - 85)),
+                                heading = 225, vertical_speed = 0,
+                                gear = Down, flaps = 30)
+        end if
+        return FlightParams(altitude = 0, airspeed = 0, heading = 225,
+                            vertical_speed = 0, gear = Down, flaps = 0)
+    end profile
+
+    # The word for the label at `index` in the rotation, carrying p's
+    # value in that label's BNR scaling (FlightTypes' decoders invert
+    # these).
+    function word_for(index: LabelIndex, p: FlightParams) return Word
+        require none ensure none
+    is
+        case index is
+            when 0
+                return valid_word(LABEL_ALTITUDE, BnrData(p.altitude))
+            when 1
+                return valid_word(LABEL_AIRSPEED, BnrData(p.airspeed * 16))
+            when 2
+                return valid_word(LABEL_HEADING, heading_data(p.heading))
+            when 3
+                return valid_word(LABEL_VERT_SPEED, BnrData(p.vertical_speed))
+            when 4
+                return valid_word(LABEL_GEAR_POSITION, gear_data(p.gear))
+            when 5
+                return valid_word(LABEL_FLAP_POSITION, BnrData(p.flaps * 10))
+        end case
+    end word_for
+
+    function valid_word(label: Label, data: BnrData) return Word
+        require none ensure none
+    is
+        return Word(label = label, sdi = 0, data = data,
+                    ssm = Normal, parity_valid = TRUE)
+    end valid_word
+
+    # A heading as a signed angle -180..179 at 180 / 2**18 degrees per
+    # bit, rounded up so decode_heading's truncation gives it back.
+    function heading_data(h: Heading) return BnrData
+        require none ensure none
+    is
+        if h >= 180
+            return scaled_degrees(SignedDegrees(h - 360))
+        end if
+        return scaled_degrees(SignedDegrees(h))
+    end heading_data
+
+    function scaled_degrees(signed_degrees: SignedDegrees) return BnrData
+        require none ensure none
+    is
+        return BnrData(-Math.quotient(-signed_degrees * 262_144, 180))
+    end scaled_degrees
+
+    # The gear discrete: bit 0 weight on wheels, bit 1 gear locked.
+    function gear_data(g: GearState) return BnrData
+        require none ensure none
+    is
+        case g is
+            when Down
+                return 3
+            when Up
+                return 0
+            when InTransit
+                return 1
+        end case
+    end gear_data
+
+    type SignedDegrees is -180..179
+
+end ArincBusMocked

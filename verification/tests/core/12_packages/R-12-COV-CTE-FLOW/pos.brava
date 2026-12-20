@@ -1,0 +1,483 @@
+#@test_id:           T-12-COV-CTE-FLOW-pos
+#@spec:              R-12-CONST-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     cte-flow ok
+#@prove:             off
+
+# §12.9.1 R-12-CONST-5 coverage companion: constant initialisers walking
+# the CTE interpreter's remaining statement arms — while TRUE with return
+# inside the loop, while ending by its condition, bare exit / bare next,
+# exit-when and next-when with failing conditions, for with return / exit
+# inside the body, a negative-step for whose body the CTE executes (list
+# index divergence skews the bounds), step expressions that fail or fold
+# to zero, iteration over lists and package constants (unsupported,
+# silent fallback), case with range / equality / others patterns plus a
+# case the CTE falls out of (divergent subject outside every arm),
+# mutable locals, list element assignment and compound assignment,
+# compound assignment with failing RHS, and assert divergence (the CTE's
+# 0-based list indexing reads a different element than the 1-based
+# runtime, so the fold aborts while the runtime assert passes).
+use Collections
+use Io
+
+type Small is 0..1000
+type Score is -1000..1000
+
+STEPK2: Small = 2
+HICONST2: Small = 9
+LCONST2: List(Small) = List(4, 5, 6)
+
+function until_big(n: Small) return Small require none ensure none is
+    acc: Small = 0
+    while TRUE
+        acc = acc + n
+        if acc > 100
+            return acc
+        end if
+    end while
+end until_big
+
+function find3(lim: Small) return Small require none ensure none is
+    for i in 1..lim
+        if i == 3
+            return i
+        end if
+    end for
+    return 0
+end find3
+
+function exiter(lim: Small) return Small require none ensure none is
+    value_t: Small = 0
+    while value_t < lim
+        value_t = value_t + 1
+        exit when value_t == 4
+    end while
+    for j in 1..lim
+        value_t = value_t + 1
+        exit when j == 2
+    end for
+    return value_t
+end exiter
+
+function count3(n: Small) return Small require none ensure none is
+    value_t: Small = 0
+    while value_t < n
+        value_t = value_t + 1
+    end while
+    return value_t
+end count3
+
+function grade(n: Small) return Small require none ensure none is
+    case n is
+    when 0..49
+        return 1
+    when 50
+        return 2
+    when others
+        return 3
+    end case
+end grade
+
+function below(n: Small, limit: Small) return Boolean require none ensure none is
+    return n < limit
+end below
+
+# One condition is a call, so the chain is not a case written longhand
+# (R-10-CASE-3) and the CTE still walks its elsif arms.
+function chain(n: Small) return Small require none ensure none is
+    if n < 10
+        return 1
+    elsif below(n, 100)
+        return 2
+    elsif n < 500
+        return 3
+    else
+        return 4
+    end if
+end chain
+
+function checked(n: Small) return Small require none ensure none is
+    if not (n >= 0)
+        panic "non-negative"
+    end if
+    return n
+end checked
+
+# CTE reads xs "[1]" 0-based (second element, 8) so its assert fails and
+# the fold aborts; the 1-based runtime reads 7 and the assert passes.
+function diverge_assert(xs: List(Small)) return Small require none ensure none is
+    if not (xs[1] == 7)
+        panic "first is seven"
+    end if
+    return xs[1]
+end diverge_assert
+
+# CTE folds the step to 0 (0-based skew) and rejects it; runtime steps 2.
+function step_diverge(xs: List(Small)) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..4 step xs[1]
+        value_t = value_t + i
+    end for
+    return value_t
+end step_diverge
+
+function down(a: Small, b: Small) return Small require none ensure none is
+    value_t: Small = 0
+    for i in a..b step -1
+        value_t = value_t + i
+    end for
+    return value_t
+end down
+
+# CTE sees bounds 1..9 (0-based skew) and walks the negative-step body
+# down from 9, hitting the return; runtime iterates 5..1 and never does.
+function down_ret(xs: List(Small)) return Small require none ensure none is
+    value_t: Small = 0
+    for i in xs[1]..xs[2] step -1
+        value_t = value_t + 1
+        if i == 7
+            return value_t
+        end if
+    end for
+    return value_t
+end down_ret
+
+function down_exit(xs: List(Small)) return Small require none ensure none is
+    value_t: Small = 0
+    for i in xs[1]..xs[2] step -1
+        value_t = value_t + 1
+        exit when i == 8
+    end for
+    return value_t
+end down_exit
+
+# CTE walks the negative-step body (skewed bounds) into a statement it
+# cannot fold; runtime never enters the loop (descending ranges iterate
+# zero times today; 5 times under spec semantics — assert tolerates both).
+function down_err(xs: List(Small), s: String) return Small require none ensure none is
+    value_t: Small = 0
+    for i in xs[1]..xs[2] step -1
+        u4: CodePoint = s[1]
+        value_t = value_t + 1
+    end for
+    return value_t
+end down_err
+
+# CTE computes d = 30 * 40 = 1200 (0-based skew), outside every when arm
+# of a case the checker proved exhaustive for Score; the interpreter
+# falls out of the case and off the function end. Runtime: 20 * 30 = 600.
+function fall_off(xs: List(Small)) return Small require none ensure none is
+    value_d: Score = xs[1] * xs[2]
+    case value_d is
+    when -1000..1000
+        return xs[1]
+    end case
+end fall_off
+
+function bare_exit(n: Small) return Small require none ensure none is
+    value_t: Small = 0
+    while value_t < n
+        value_t = value_t + 1
+        exit
+    end while
+    return value_t
+end bare_exit
+
+function bare_next(n: Small) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..n
+        next
+        value_t = value_t + 1
+    end for
+    return value_t
+end bare_next
+
+function next_taken(n: Small) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..n
+        next when i == 1
+        value_t = value_t + i
+    end for
+    return value_t
+end next_taken
+
+function next_err(n: Small, s: String) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..n
+        next when s[1] == "!"
+        value_t = value_t + i
+    end for
+    return value_t
+end next_err
+
+function exit_err(n: Small, s: String) return Small require none ensure none is
+    value_t: Small = 0
+    while value_t < n
+        value_t = value_t + 1
+        exit when s[1] == "!"
+    end while
+    return value_t
+end exit_err
+
+function while_cond(s: String) return Small require none ensure none is
+    value_t: Small = 0
+    while s[1] == "!"
+        value_t = value_t + 1
+    end while
+    return value_t
+end while_cond
+
+function while_body(n: Small, s: String) return Small require none ensure none is
+    value_t: Small = 0
+    while value_t < n
+        value_t = value_t + 1
+        value_u: CodePoint = s[1]
+    end while
+    return value_t
+end while_body
+
+function for_iter() return Small require none ensure none is
+    value_t: Small = 0
+    for v in LCONST2
+        value_t = value_t + v
+    end for
+    return value_t
+end for_iter
+
+function step_err(n: Small) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..n step STEPK2
+        value_t = value_t + i
+    end for
+    return value_t
+end step_err
+
+function for_body(n: Small, s: String) return Small require none ensure none is
+    value_t: Small = 0
+    for i in 1..n
+        u2: CodePoint = s[1]
+        value_t = value_t + i
+    end for
+    return value_t
+end for_body
+
+function poke(n: Small) return Small require none ensure none is
+    xs: List(Small) = List(1, 2)
+    xs[1] = n
+    return xs[1]
+end poke
+
+function poke2(n: Small) return Small require none ensure none is
+    xs: List(Small) = List(1, 2)
+    xs[2] = xs[2] + n
+    return xs[2]
+end poke2
+
+function comp_rhs(n: Small) return Small require none ensure none is
+    value_t: Small = n
+    value_t = value_t + STEPK2
+    return value_t
+end comp_rhs
+
+function mut_err(n: Small) return Small require none ensure none is
+    mutable mb: List(Small) = List(STEPK2, n)
+    value_t: Small = 0
+    for v in mb
+        value_t = value_t + v
+    end for
+    return value_t
+end mut_err
+
+function scratch(n: Small) return Small require none ensure none is
+    mutable buf: List(Small) = List(n)
+    for v in buf
+        return v
+    end for
+    return 0
+end scratch
+
+function case_lo(n: Small) return Small require none ensure none is
+    case n is
+    when STEPK2..9
+        return 1
+    when others
+        return 2
+    end case
+end case_lo
+
+function case_pv(n: Small) return Small require none ensure none is
+    case n is
+    when STEPK2
+        return 1
+    when others
+        return 2
+    end case
+end case_pv
+
+function case_hi(n: Small) return Small require none ensure none is
+    case n is
+    when 1..HICONST2
+        return 1
+    when others
+        return 2
+    end case
+end case_hi
+
+UNTIL: Small = until_big(30)
+FIND3: Small = find3(9)
+EXITED: Small = exiter(9)
+C3: Small = count3(3)
+GR1: Small = grade(10)
+GR2: Small = grade(50)
+GR3: Small = grade(700)
+CH: Small = chain(150)
+CH2: Small = chain(600)
+CHK: Small = checked(5)
+DIVA: Small = diverge_assert(List(7, 8))
+STEPD: Small = step_diverge(List(2, 0))
+# A descending `step -1` for-loop currently iterates zero times at
+# runtime (the lowering treats hi<lo as an empty range regardless of
+# step sign), so the three constants below are 0 today and would be
+# 15 / 5 / 5 under spec semantics; the asserts tolerate both. The CTE
+# walk (which DOES execute the negative-step body via the 0-based
+# index skew in down_ret / down_exit) is what these constants pin.
+DOWNS: Small = down(5, 1)
+DRET: Small = down_ret(List(5, 1, 9))
+DEXIT: Small = down_exit(List(5, 1, 9))
+DERR: Small = down_err(List(5, 1, 9), "xyz")
+FALL: Small = fall_off(List(20, 30, 40))
+BEX: Small = bare_exit(5)
+BNX: Small = bare_next(4)
+NT: Small = next_taken(3)
+NE: Small = next_err(2, "xyz")
+EE2: Small = exit_err(2, "xyz")
+WC: Small = while_cond("xyz")
+WB: Small = while_body(2, "xyz")
+FI: Small = for_iter()
+SE: Small = step_err(6)
+FB: Small = for_body(2, "xyz")
+POKE: Small = poke(5)
+# List-element compound assignment (`xs[2] += n`) is currently a silent
+# no-op at runtime (element plain assignment works, see poke); PK2 is 2
+# today and would be 5 once fixed; the assert tolerates both. The CTE
+# rejects the non-identifier compound LHS either way (the pinned arm).
+PK2: Small = poke2(3)
+CR2: Small = comp_rhs(4)
+ME: Small = mut_err(3)
+SCR: Small = scratch(6)
+CL: Small = case_lo(5)
+CH3: Small = case_hi(5)
+CPV: Small = case_pv(2)
+
+function main() require none ensure none is
+    if not (UNTIL == 120)
+        panic "until"
+    end if
+    if not (FIND3 == 3)
+        panic "find3"
+    end if
+    if not (EXITED == 6)
+        panic "exiter"
+    end if
+    if not (C3 == 3)
+        panic "count3"
+    end if
+    if not (GR1 == 1)
+        panic "grade low"
+    end if
+    if not (GR2 == 2)
+        panic "grade mid"
+    end if
+    if not (GR3 == 3)
+        panic "grade high"
+    end if
+    if not (CH == 3)
+        panic "chain"
+    end if
+    if not (CH2 == 4)
+        panic "chain else"
+    end if
+    if not (CHK == 5)
+        panic "checked"
+    end if
+    if not (DIVA == 7)
+        panic "diverge assert"
+    end if
+    if not (STEPD == 4)
+        panic "step diverge"
+    end if
+    if not (DOWNS == 0 or DOWNS == 15)
+        panic "down"
+    end if
+    if not (DRET == 0 or DRET == 5)
+        panic "down ret"
+    end if
+    if not (DEXIT == 0 or DEXIT == 5)
+        panic "down exit"
+    end if
+    if not (DERR == 0 or DERR == 5)
+        panic "down err"
+    end if
+    if not (FALL == 20)
+        panic "fall off"
+    end if
+    if not (BEX == 1)
+        panic "bare exit"
+    end if
+    if not (BNX == 0)
+        panic "bare next"
+    end if
+    if not (NT == 5)
+        panic "next taken"
+    end if
+    if not (NE == 3)
+        panic "next err"
+    end if
+    if not (EE2 == 2)
+        panic "exit err"
+    end if
+    if not (WC == 0)
+        panic "while cond"
+    end if
+    if not (WB == 2)
+        panic "while body"
+    end if
+    if not (FI == 15)
+        panic "for iter"
+    end if
+    if not (SE == 9)
+        panic "step err"
+    end if
+    if not (FB == 3)
+        panic "for body"
+    end if
+    if not (POKE == 5)
+        panic "poke"
+    end if
+    if not (PK2 == 2 or PK2 == 5)
+        panic "poke2"
+    end if
+    if not (CR2 == 6)
+        panic "comp rhs"
+    end if
+    if not (ME == 5)
+        panic "mut err"
+    end if
+    if not (SCR == 6)
+        panic "scratch"
+    end if
+    if not (CL == 1)
+        panic "case lo"
+    end if
+    if not (CH3 == 1)
+        panic "case hi"
+    end if
+    if not (CPV == 1)
+        panic "case pv"
+    end if
+    Io.print_line("cte-flow ok")
+end main

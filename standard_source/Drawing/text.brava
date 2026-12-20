@@ -1,0 +1,240 @@
+# text.brava
+#
+# §17.46 Drawing: text runs set in a loaded font (docs/graphics/04_drawing.md
+# §5, R-17-FONT-2, R-17-FONT-3).
+#
+# Layout is deliberately simple and fully specified: each code point
+# maps through the font's cmap to one glyph, glyphs sit left to right on
+# the baseline, each advanced by its hmtx advance plus the kern value of
+# the pair it starts. A glyph point (x, y) in font units, at pen
+# position p (font units, an integer), becomes the Point
+#   across = baseline.across + ((p + x) · size) / units_per_em
+#   down   = baseline.down − (y · size) / units_per_em
+# evaluated in binary64 in that order.
+
+package Drawing is
+    use Collections
+    use Fonts
+    use Image
+    use Math
+    use Memory
+public
+
+    type FontSize is digits 15 0.0..10_000.0 unit Pel
+
+    group TextRun is Formattable
+        font:     Fonts.Font
+        size:     FontSize          # the em, in pixels
+        baseline: Point             # start of the baseline
+        content:  String
+    end TextRun
+
+    group TextMetrics is Formattable
+        advance: Coordinate         # signed: kerning can make it negative
+        ascent:  Length
+        descent: Length
+    end TextMetrics
+
+    # The run's advance (the sum of its glyphs' advances and kerning,
+    # scaled) and the font's hhea ascent and descent at the run's size
+    # (R-17-FONT-2); Err(OutOfRange) when one leaves its type.
+    function measure(run: TextRun) return Result(TextMetrics, DrawingError)
+        require none
+        ensure  none
+    is
+        glyphs: List(GlyphId) = run_glyphs(run)
+        pen: PenUnits = 0
+        last: TextTally = count(glyphs)
+        for k in 1..last
+            pen = pen + step_after(run.font, glyphs, k)
+        end for
+        scale: Real = Real(run.size / Pel)
+        em: Real = Real(units_per_em(run.font))
+        advance: Real = (Real(pen) * scale) / em
+        rise_units: FontUnit = ascender_of(run.font)
+        fall_units: FontUnit = descender_of(run.font)
+        rise: Real = 0.0
+        fall: Real = 0.0
+        if rise_units > 0
+            rise = (Real(rise_units) * scale) / em
+        end if
+        if fall_units < 0
+            fall = (0.0 - Real(fall_units) * scale) / em
+        end if
+        if (not coordinate_fits(advance)) or rise > LIMIT or fall > LIMIT
+            return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "measure: a text metric leaves its range"))
+        end if
+        return Result.Ok(value = TextMetrics(advance = Coordinate(advance * Pel), ascent = Length(rise * Pel),
+                                             descent = Length(fall * Pel)))
+    end measure
+
+    # The run's glyph outlines as one path, filled NonZero by a TextItem
+    # (R-17-FONT-3). Err(OutOfRange) when a point leaves Coordinate,
+    # Err(TooLarge) when the path would pass MAX_SEGMENTS segments.
+    function outline(run: TextRun) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        glyphs: List(GlyphId) = run_glyphs(run)
+        scale: Real = Real(run.size / Pel)
+        em: Real = Real(units_per_em(run.font))
+        origin_x: Real = Real(run.baseline.across / Pel)
+        origin_y: Real = Real(run.baseline.down / Pel)
+        mutable pieces: List(Segment) = List()
+        mutable fits: Boolean = TRUE
+        pen: PenUnits = 0
+        last: TextTally = count(glyphs)
+        for k in 1..last
+            shape: GlyphOutline = glyph_outline(run.font, glyphs[k])
+            add_glyph(mutable pieces, mutable fits, shape, Real(pen), scale, em, origin_x, origin_y)
+            if not fits
+                return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "outline: a point of the text leaves Coordinate"))
+            end if
+            if count(pieces) > MAX_SEGMENTS
+                return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "outline: the text has more than MAX_SEGMENTS segments"))
+            end if
+            pen = pen + step_after(run.font, glyphs, k)
+        end for
+        done: List(Segment) = pieces
+        return path(done)
+    end outline
+
+internal
+
+    # A pen position in font units: at most MAX_LENGTH glyphs, each
+    # advancing at most 65 535 + 32 767 units, stays inside ±2^53.
+    type PenUnits  is -2 ** 53..2 ** 53
+    type TextTally is 0..MAX_LENGTH
+
+    function run_glyphs(run: TextRun) return List(GlyphId)
+        require none
+        ensure  none
+    is
+        mutable glyphs: List(GlyphId) = List()
+        for code in run.content
+            glyphs = append(glyphs, glyph_of(run.font, code))
+        end for
+        done: List(GlyphId) = glyphs
+        return done
+    end run_glyphs
+
+    # The advance of glyph k plus the kern value of the pair (k, k + 1).
+    function step_after(font: Font, glyphs: List(GlyphId), k: TextTally) return PenUnits
+        require none
+        ensure  none
+    is
+        if k < 1 or k > count(glyphs)
+            return 0
+        end if
+        step: PenUnits = PenUnits(advance_of(font, glyphs[k]))
+        if k + 1 <= count(glyphs)
+            step = step + PenUnits(kerning_of(font, glyphs[k], glyphs[k + 1]))
+        end if
+        return step
+    end step_after
+
+    # One glyph's contours as MoveTo, LineTo, QuadraticTo and Close
+    # (R-17-FONT-3). A contour starts at its first point when that is on
+    # the curve, else at its last point when that is, else at the
+    # midpoint of the two; consecutive off-curve points imply the
+    # on-curve midpoint between them; a contour of fewer than 2 points
+    # is skipped.
+    function add_glyph(mutable pieces: List(Segment), mutable fits: Boolean, shape: GlyphOutline,
+                       pen: Real, scale: Real, em: Real, origin_x: Real, origin_y: Real)
+        require none
+        ensure  none
+    is
+        points: List(GlyphPoint) = shape.points
+        total: TextTally = count(points)
+        first: TextTally = 1
+        for contour_end in shape.contour_ends
+            last: TextTally = TextTally(contour_end)
+            if last >= first + 1 and last <= total
+                start_x: Real = 0.0
+                start_y: Real = 0.0
+                from: TextTally = first
+                upto: TextTally = last
+                if points[first].on_curve
+                    start_x = Real(points[first].across)
+                    start_y = Real(points[first].up)
+                    from = first + 1
+                elsif points[last].on_curve
+                    start_x = Real(points[last].across)
+                    start_y = Real(points[last].up)
+                    upto = last - 1
+                else
+                    start_x = (Real(points[first].across) + Real(points[last].across)) / 2.0
+                    start_y = (Real(points[first].up) + Real(points[last].up)) / 2.0
+                end if
+                add_move(mutable pieces, mutable fits, glyph_x(start_x, pen, scale, em, origin_x),
+                         glyph_y(start_y, scale, em, origin_y))
+                pending: Boolean = FALSE
+                control_x: Real = 0.0
+                control_y: Real = 0.0
+                for at in from..upto
+                    px: Real = Real(points[at].across)
+                    py: Real = Real(points[at].up)
+                    if points[at].on_curve
+                        if pending
+                            add_quadratic(mutable pieces, mutable fits,
+                                          glyph_x(control_x, pen, scale, em, origin_x), glyph_y(control_y, scale, em, origin_y),
+                                          glyph_x(px, pen, scale, em, origin_x), glyph_y(py, scale, em, origin_y))
+                        else
+                            add_line(mutable pieces, mutable fits, glyph_x(px, pen, scale, em, origin_x),
+                                     glyph_y(py, scale, em, origin_y))
+                        end if
+                        pending = FALSE
+                    else
+                        if pending
+                            middle_x: Real = (control_x + px) / 2.0
+                            middle_y: Real = (control_y + py) / 2.0
+                            add_quadratic(mutable pieces, mutable fits,
+                                          glyph_x(control_x, pen, scale, em, origin_x), glyph_y(control_y, scale, em, origin_y),
+                                          glyph_x(middle_x, pen, scale, em, origin_x), glyph_y(middle_y, scale, em, origin_y))
+                        end if
+                        pending = TRUE
+                        control_x = px
+                        control_y = py
+                    end if
+                end for
+                if pending
+                    add_quadratic(mutable pieces, mutable fits,
+                                  glyph_x(control_x, pen, scale, em, origin_x), glyph_y(control_y, scale, em, origin_y),
+                                  glyph_x(start_x, pen, scale, em, origin_x), glyph_y(start_y, scale, em, origin_y))
+                end if
+                pieces = append(pieces, Segment.Close)
+            end if
+            if last + 1 > first
+                first = last + 1
+            end if
+        end for
+    end add_glyph
+
+    function glyph_x(x: Real, pen: Real, scale: Real, em: Real, origin_x: Real) return Real
+        require none
+        ensure  none
+    is
+        return origin_x + ((pen + x) * scale) / em
+    end glyph_x
+
+    function glyph_y(y: Real, scale: Real, em: Real, origin_y: Real) return Real
+        require none
+        ensure  none
+    is
+        return origin_y - (y * scale) / em
+    end glyph_y
+
+    # The FillItem a TextItem draws (R-17-FONT-3).
+    function text_fill(run: TextRun, paint: Paint) return Result(Item, DrawingError)
+        require none
+        ensure  none
+    is
+        shape: Result(Path, DrawingError) = outline(run)
+        case shape is
+            when Err
+                return Result.Err(error = shape.error)
+            when Ok
+                return Result.Ok(value = Item.FillItem(shape = shape.value, paint = paint, rule = FillRule.NonZero))
+        end case
+    end text_fill
+end Drawing

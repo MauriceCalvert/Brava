@@ -1,0 +1,756 @@
+-- runtime/sched_l4.brava -- a layer of sched.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSchedL4 is
+    use Runtime.RtChannelsL0
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRelease
+    use Runtime.RtReleaseL1
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL2
+    use Runtime.RtSchedL3
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Runtime.RtTasksL0
+    use Memory
+
+public
+
+    -- Release after a change that may let a task run: wake the idle
+    -- workers.
+    function sched_unlock() is
+        sched_notify()
+        sched_unlock_quiet()
+    end sched_unlock
+
+    -- Release after a read-only visit; then the records whose last
+    -- reference went while the lock was held are reclaimed.
+    function sched_unlock_quiet() is
+        s: @Sched = sched_s()
+        r: @Byte = s.reclaim
+        if r?
+            s.reclaim = NONE
+        end if
+        Kernel32.release_srw_lock_exclusive(sched_s().lock)
+        if r?
+            sched_reclaim(r)
+        end if
+    end sched_unlock_quiet
+
+    -- The lock is held: sleep up to ms milliseconds (-1: until woken), on
+    -- the worker's own condition variable (finding #695). The worker joins
+    -- the sleepers (and counts as idle) first; an indefinite sleep in a
+    -- pool then spins briefly with the lock released, watching its claimed
+    -- word, so a hand-off that arrives within the spin costs no thread
+    -- wake-up. Only a waker that claims this worker ends the spin: the
+    -- other sleepers stay put.
+    function sched_cv_sleep(ms: Count) is
+        s: @Sched = sched_s()
+        -- Records whose last reference went under the lock are reclaimed
+        -- first, with the lock released (sched_reclaim may take it); the
+        -- caller then decides again instead of sleeping (an early return
+        -- is a spurious wake-up, which every caller already loops over).
+        r: @Byte = s.reclaim
+        if r?
+            s.reclaim = NONE
+            Kernel32.release_srw_lock_exclusive(sched_s().lock)
+            sched_reclaim(r)
+            Kernel32.acquire_srw_lock_exclusive(sched_s().lock)
+            return
+        end if
+        -- A worker going idle first drains its thread's release queue
+        -- (R-00-PERF-4, release.brava), with the lock released (a release
+        -- may take it); then the caller decides again, as above.
+        if release_pending()
+            Kernel32.release_srw_lock_exclusive(sched_s().lock)
+            release_drain_all()
+            Kernel32.acquire_srw_lock_exclusive(sched_s().lock)
+            return
+        end if
+        w: @Byte = sched_w()
+        claimed: @Byte = ptr_add(w, WB_CLAIMED)
+        atomic_store(claimed, 0)
+        fence()
+        wrp(w, WB_NEXT, s.sleepers)
+        s.sleepers = w
+        s.idle_n = raw_add(s.idle_n, 1)
+        if ms == -1 and s.pool > 1
+            Kernel32.release_srw_lock_exclusive(sched_s().lock)
+            t0: Count = cycle_counter()
+            spinning: Boolean = TRUE
+            while spinning
+                cpu_pause()
+                if atomic_load(claimed) <> 0
+                    spinning = FALSE
+                elsif not raw_ult(raw_sub(cycle_counter(), t0), 200_000)
+                    spinning = FALSE
+                end if
+            end while
+            Kernel32.acquire_srw_lock_exclusive(sched_s().lock)
+            fence()
+            if atomic_load(claimed) <> 0
+                return
+            end if
+        end if
+        _ = Kernel32.sleep_condition_variable_srw(ptr_add(w, WB_CV), sched_s().lock, ms, 0)
+        fence()
+        if atomic_load(claimed) == 0
+            -- timed out (or woke spuriously): still on the stack
+            sched_unsleep(w)
+        end if
+    end sched_cv_sleep
+
+    -- The program-root task (main), created at the first runtime call.
+    -- The lock is held.
+    function sched_init() return @Byte is
+        cur: @Byte = sched_cur()
+        if cur?
+            return cur
+        end if
+        s: @Sched = sched_s()
+        pool: Count = sched_workers_setting()
+        if pool == 0
+            pool = raw_bit_and(Kernel32.get_active_processor_count(0xFFFF), 0xFFFF_FFFF)
+        end if
+        if pool < 1
+            pool = 1
+        end if
+        s.pool = pool
+        -- the dead record: an ended task that is never ready
+        wr(sched_dead(), TASK_STATE, TASK_ENDED)
+        -- the program's own task: the process's, never reclaimed (it lives
+        -- to the process's end like a worker's block, so it is a
+        -- STORE_WORKER block: the debug heap's exit report leaves both out)
+        t: @Byte = sched_alloc(STORE_WORKER, sched_task_bytes())
+        wr(t, T_STARTED, 1)
+        wr(t, T_ACTIVE, 1)
+        sched_link(t)
+        sched_set_cur(t)
+        wb: @Byte = sched_w()
+        wr(wb, WB_WORKER, 1)
+        if pool > 1
+            sched_q_register(wb)
+        end if
+        return t
+    end sched_init
+
+    -- The first runtime call of a thread that may not hold the lock.
+    function sched_init_locked() return @Byte is
+        sched_lock()
+        c: @Byte = sched_init()
+        sched_unlock_quiet()
+        return c
+    end sched_init_locked
+
+    -- ── Per-task context: the panic state of the worker block ──────────
+
+    -- The test-only permuted pick (bravac --sched-seed): the program runs on
+    -- one worker, and each pick chooses uniformly among the tasks that are
+    -- ready at that point, by a linear congruential generator started from
+    -- the seed. A Core program has one result on every such choice
+    -- sequence (R-13-DET-2). The lock is held.
+    function sched_pick_seeded(cur: @Byte) return @Byte is
+        h: @Byte = sched_s().head
+        pass: Count = 0
+        n: Count = 0
+        chosen: Count = 0
+        t: @Byte = NONE
+        while pass < 2
+            t = h
+            seen: Count = 0
+            while t?
+                consider: Boolean = TRUE
+                if not same(t, cur)
+                    if rd(t, T_ACTIVE) <> 0 or (not sched_home_ok(t))
+                        consider = FALSE
+                    elsif pass == 0 and sched_escalation_due(t)
+                        sched_terminate(t)
+                    end if
+                end if
+                if consider and sched_ready(t)
+                    if pass == 1 and seen == chosen
+                        return t
+                    end if
+                    seen = raw_add(seen, 1)
+                end if
+                t = rdp(t, T_NEXT)
+            end while
+            if pass == 0
+                n = seen
+                if n == 0
+                    return NONE
+                end if
+                s: @Sched = sched_s()
+                st: Count = s.seed_state
+                if st == 0
+                    st = raw_add(sched_seed_setting(), 0x1E37_79B9_7F4A_7C15)
+                end if
+                st = raw_add(raw_mul(st, 0x5851_F42D_4C95_7F2D), 1442695040888963407)
+                s.seed_state = st
+                chosen = raw_remainder(raw_bit_and(raw_shift_right(st, 33), 0x7FFF_FFFF), n)
+            end if
+            pass = raw_add(pass, 1)
+        end while
+        return NONE
+    end sched_pick_seeded
+
+    -- The first ready task after the current one, round robin; the current
+    -- task itself last; NONE when none is ready. A task whose fiber
+    -- executes on another worker is skipped. A worker's own record is not
+    -- in the list: its scan starts at the head. The lock is held.
+    function sched_pick() return @Byte is
+        cur: @Byte = sched_cur()
+        if sched_seed_setting() <> 0
+            return sched_pick_seeded(cur)
+        end if
+        -- A pool worker takes from the run queues first (finding #695);
+        -- every 16th pick scans first.
+        ring: @Byte = rdp(sched_w(), WB_RING)
+        if ring?
+            picks: Count = raw_add(rd(ring, RING_PICKS), 1)
+            wr(ring, RING_PICKS, picks)
+            if raw_bit_and(picks, 15) <> 0
+                qt: @Byte = sched_q_pick(cur, ring)
+                if qt?
+                    return qt
+                end if
+            end if
+        end if
+        h: @Byte = sched_s().head
+        start: @Byte = rdp(cur, T_NEXT)
+        if rd(cur, T_IS_WORKER) <> 0 or (not start?)
+            start = h
+        end if
+        t: @Byte = start
+        while TRUE
+            consider: Boolean = TRUE
+            if not same(t, cur)
+                if rd(t, T_ACTIVE) <> 0 or (not sched_home_ok(t))
+                    consider = FALSE
+                elsif sched_escalation_due(t)
+                    sched_terminate(t)
+                end if
+            end if
+            if consider and sched_ready(t)
+                return t
+            end if
+            nx: @Byte = rdp(t, T_NEXT)
+            if not nx?
+                nx = h
+            end if
+            if same(nx, start)
+                return NONE
+            end if
+            t = nx
+        end while
+        return NONE
+    end sched_pick
+
+    -- Nothing can run: advance mock time, sleep to the next real deadline,
+    -- or wake a deadlocked task (see the header).
+    function sched_idle() is
+        me: @Byte = sched_cur()
+        has_mock: Boolean = FALSE
+        min_mock: Count = 0
+        has_real: Boolean = FALSE
+        min_real: Count = 0
+        victim: @Byte = NONE
+        any_blocked: @Byte = NONE
+        any_foreign: Boolean = FALSE
+        any_deadline: Boolean = FALSE
+        any_ready: Boolean = FALSE
+        any_missed: Boolean = FALSE
+        t: @Byte = sched_s().head
+        while t?
+            blocked: Boolean = rd(t, TASK_STATE) == TASK_BLOCKED
+            -- A task whose fiber idles on another worker: that worker keeps
+            -- its deadlines (it sleeps until them itself).
+            mine: Boolean = (rd(t, T_ACTIVE) == 0 and sched_home_ok(t)) or same(t, me)
+            dk: Count = rd(t, T_DL_KIND)
+            if blocked and mine
+                if dk == 2
+                    md: Count = rd(t, T_MOCK_DL)
+                    if (not has_mock) or raw_ult(md, min_mock)
+                        min_mock = md
+                    end if
+                    has_mock = TRUE
+                end if
+                if dk == 1
+                    rdl: Count = rd(t, T_REAL_DL)
+                    if (not has_real) or raw_ult(rdl, min_real)
+                        min_real = rdl
+                    end if
+                    has_real = TRUE
+                end if
+                -- A blocked task whose kill was requested: its grace period
+                -- ends at a real deadline too (R-13-KILL-5).
+                gd: Count = rd(t, T_GRACE_DL)
+                if gd <> 0
+                    if (not has_real) or raw_ult(gd, min_real)
+                        min_real = gd
+                    end if
+                    has_real = TRUE
+                end if
+            end if
+            if blocked
+                if rd(t, T_WAIT_KIND) <> WAIT_SCOPE
+                    victim = t
+                end if
+                any_blocked = t
+                -- A deadline another worker sleeps on: not a deadlock.
+                if dk <> 0 or rd(t, T_GRACE_DL) <> 0
+                    any_deadline = TRUE
+                end if
+            end if
+            if sched_foreign_wait(t)
+                any_foreign = TRUE
+            end if
+            -- A ready task whose fiber idles on another worker: wake that
+            -- worker (finding #695).
+            if blocked and not mine
+                if sched_ready(t)
+                    any_ready = TRUE
+                    if not sched_wake_worker(rdp(t, T_ON_WORKER))
+                        any_missed = TRUE
+                    end if
+                end if
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        -- Another worker still runs a task: its progress may end these
+        -- waits.
+        alone: Boolean = sched_others_idle()
+        if has_mock and alone
+            mock_clock_advance_to(min_mock)
+            sched_notify()
+            return
+        end if
+        if has_real
+            now: Count = Kernel32.get_tick_count_64()
+            if raw_ult(now, min_real)
+                gap: Count = raw_sub(min_real, now)
+                if raw_ult(2_000_000_000, gap)
+                    gap = 2_000_000_000
+                end if
+                sched_cv_sleep(gap)
+            end if
+            return
+        end if
+        if any_ready
+            -- The workers those tasks idle on were woken in the scan; when
+            -- one of them was awake, one sleeper re-decides as well.
+            if any_missed
+                sched_notify_one()
+            end if
+            sched_cv_sleep(-1)
+            return
+        end if
+        -- An external wait can progress independently of Brava tasks.
+        -- The completion signals the idle workers under the runtime lock.
+        if any_foreign or has_mock or any_deadline or (not alone)
+            sched_cv_sleep(-1)
+            return
+        end if
+        -- Every blocked task waits in join, send or receive (a scope wait
+        -- ends with its children), and nothing Concurrent or external is
+        -- pending: no schedule can proceed. Each blocked call raises
+        -- Deadlock (R-13-DET-7); T_CLOSED holds 10 + the wait kind.
+        if sched_deadlock_all()
+            sched_notify()
+            return
+        end if
+        v: @Byte = victim
+        if not v?
+            v = any_blocked
+        end if
+        if v?
+            wr(v, T_CLOSED, 1)
+            sched_notify()
+            return
+        end if
+        -- No blocked task at all: only reachable through a runtime fault.
+        fatal(0, "ChannelClosed: no running task can complete this wait (deadlock, §13.8)")
+    end sched_idle
+
+    -- ── Kill grace period (R-13-KILL-5) ────────────────────────────────
+
+    -- Run task `to` on this worker. Returns when a worker resumes the
+    -- current task (perhaps another worker: the code after the switch reads
+    -- its worker block afresh, #1259).
+    function sched_switch_to(to: @Byte) is
+        from: @Byte = sched_cur()
+        if sched_capture_task_stacks()
+            frames: Count = Kernel32.rtl_capture_stack_back_trace(1, DEBUG_STACK_FRAMES, ptr_add(from, T_DEBUG_STACK_PCS), NONE)
+            wr(from, T_DEBUG_STACK_COUNT, raw_bit_and(frames, 65535))
+            sched_capture_task_registers(ptr_add(from, T_DEBUG_STACK_REGISTERS))
+        end if
+        sched_ctx_save(from)
+        wr(from, T_ACTIVE, 0)
+        sched_ctx_load(to)
+        wr(to, T_ACTIVE, 1)
+        wrp(to, T_ON_WORKER, sched_w())
+        sched_set_cur(to)
+        Kernel32.switch_to_fiber(rdp(from, T_FIBER), rdp(to, T_FIBER))
+        sched_reap()
+    end sched_switch_to
+
+    -- The current task waits: its state and wait fields are set. Returns
+    -- once a worker resumes it (its condition may then hold, or its kill /
+    -- closed flag is set).
+    function sched_block() is
+        while TRUE
+            -- A wait is a safe point: a task past its kill grace period
+            -- ends here.
+            me: @Byte = sched_cur()
+            if sched_escalation_due(me)
+                sched_terminate(me)
+            end if
+            t: @Byte = sched_pick()
+            if t?
+                wr(t, TASK_STATE, TASK_READY)
+                if not same(t, sched_cur())
+                    sched_switch_to(t)
+                end if
+                return
+            end if
+            sched_idle()
+        end while
+    end sched_block
+
+    -- sched_after_wait's half that raises nothing: the wait cleared; 1 when
+    -- TaskCancelled is to be delivered, 2 ChannelClosed (the lock is then
+    -- released), 0 none (the lock is still held).
+    function sched_after_wait_code(cur: @Byte, closable: Boolean) return Count is
+        wr(cur, TASK_STATE, TASK_READY)
+        wr(cur, T_WAIT_KIND, 0)
+        wrp(cur, T_WAIT_OBJ, NONE)
+        wr(cur, T_DL_KIND, 0)
+        -- A Deadlock mark (T_CLOSED >= 11) was set while every task was
+        -- blocked: it is delivered even when a kill from an exiting scope
+        -- arrived before this task ran (R-13-DET-7, every schedule alike).
+        if closable and rd(cur, T_CLOSED) >= 11
+            cl0: Count = rd(cur, T_CLOSED)
+            wr(cur, T_CLOSED, 0)
+            wr(cur, T_SEL_N, 0)
+            sched_unlock()
+            return cl0
+        end if
+        if rd(cur, T_KILL) <> 0
+            sched_mark_cancelled(cur)
+            wr(cur, T_SEL_N, 0)
+            sched_unlock()
+            return 1
+        end if
+        if closable and rd(cur, T_CLOSED) <> 0
+            cl: Count = rd(cur, T_CLOSED)
+            wr(cur, T_CLOSED, 0)
+            wr(cur, T_SEL_N, 0)
+            sched_unlock()
+            if cl >= 11
+                return cl
+            end if
+            return 2
+        end if
+        return 0
+    end sched_after_wait_code
+
+    -- The current task waits for kind / obj; returns the current task once
+    -- resumed (perhaps on another worker). The lock is held.
+    function sched_wait(kind: Count, obj: @Byte) return @Byte is
+        cur: @Byte = sched_init()
+        wr(cur, TASK_STATE, TASK_BLOCKED)
+        wr(cur, T_WAIT_KIND, kind)
+        wrp(cur, T_WAIT_OBJ, obj)
+        sched_wl_add(cur, kind, obj)
+        sched_block()
+        me: @Byte = sched_cur()
+        sched_wl_del(me)
+        return me
+    end sched_wait
+
+    -- ── Hand-off: waiter lists and run queues (finding #695) ────────────
+    --
+    -- A task blocked on one channel (a receive or a send) is linked into
+    -- the channel's waiter list. A change that may let a waiter proceed
+    -- (chan_changed) walks the list instead of waking every worker: a
+    -- ready waiter whose fiber idles on a worker wakes that worker; a
+    -- parked one goes on the waking worker's run queue, and one sleeping
+    -- worker is woken to steal it should the waker not block first. A
+    -- channel with waiters outside the list (a select, a task between its
+    -- count and its wait) wakes every worker, as before. Each worker of a
+    -- pool owns a run queue; sched_pick takes from its own queue, then
+    -- steals from the others, then scans the task list (every 16th pick
+    -- scans first, so a task readied any other way is never starved).
+    -- With one worker there are no queues: scheduling stays round robin.
+
+    -- A change on ch may let a waiter proceed (the lock is held): wake the
+    -- worker that will run each ready waiter.
+    function sched_chan_wake(ch: @Byte) is
+        if sched_s().pool <= 1
+            sched_notify()
+            return
+        end if
+        if atomic_load(ptr_add(ch, CH_WAITERS)) > rd(ch, CH_WL_COUNT)
+            sched_notify()
+            return
+        end if
+        me: @Byte = sched_cur()
+        t: @Byte = rdp(ch, CH_WL_HEAD)
+        while t?
+            if rd(t, TASK_STATE) == TASK_BLOCKED and not same(t, me)
+                if sched_ready(t)
+                    if not sched_wake_for(t)
+                        return
+                    end if
+                end if
+            end if
+            t = rdp(t, T_WNEXT)
+        end while
+    end sched_chan_wake
+
+    -- The blocked task t is ready (the lock is held): wake the one worker
+    -- that will run it. FALSE when that worker cannot be named, after every
+    -- idle worker was woken instead (the caller stops: nothing is left to
+    -- wake).
+    function sched_wake_for(t: @Byte) return Boolean is
+        if rd(t, T_ACTIVE) <> 0
+            -- Its fiber idles on a worker: only that worker may resume it.
+            _ = sched_wake_worker(rdp(t, T_ON_WORKER))
+            return TRUE
+        end if
+        if rd(t, T_HOME) == 0 and sched_q_push(t)
+            sched_notify_one()
+            return TRUE
+        end if
+        sched_notify()
+        return FALSE
+    end sched_wake_for
+
+    -- May this worker run t, taken off a run queue, now? cur is the running
+    -- task. The lock is held.
+    function sched_q_ok(t: @Byte, cur: @Byte) return Boolean is
+        if not same(t, cur)
+            if rd(t, T_ACTIVE) <> 0 or (not sched_home_ok(t))
+                return FALSE
+            end if
+            if sched_escalation_due(t)
+                sched_terminate(t)
+            end if
+        end if
+        return sched_ready(t)
+    end sched_q_ok
+
+    -- A runnable task from the run queues: this worker's own (mine), then
+    -- the others' (stealing); NONE when none holds one. The lock is held.
+    function sched_q_pick(cur: @Byte, mine: @Byte) return @Byte is
+        t: @Byte = sched_q_take(mine)
+        while t?
+            if sched_q_ok(t, cur)
+                return t
+            end if
+            t = sched_q_take(mine)
+        end while
+        n: Count = sched_s().nqueues
+        queues: @Byte = ptr_add(static_block(), STATIC_SCHED_QUEUES)
+        i: Count = 0
+        while i < n
+            ring: @Byte = rdp(rdp(queues, raw_shift_left(i, 3)), WB_RING)
+            if same(ring, mine)
+                i = raw_add(i, 1)
+            else
+                s: @Byte = sched_q_take(ring)
+                if not s?
+                    i = raw_add(i, 1)
+                elsif sched_q_ok(s, cur)
+                    return s
+                end if
+            end if
+        end while
+        return NONE
+    end sched_q_pick
+
+    -- ── Workers (R-13-SCHED-1) ──────────────────────────────────────────
+
+    -- A worker thread (the platform's thread start routine): its own record
+    -- (never linked, never resumed) stands for it until it picks a task;
+    -- from then on its fibers are tasks'.
+    function worker_main(arg: @Byte) return Count is
+        w: @Byte = sched_w()
+        wr(w, WB_WORKER, 1)
+        t: @Byte = sched_alloc(STORE_WORKER, sched_task_bytes())
+        wr(t, T_IS_WORKER, 1)
+        wr(t, TASK_STATE, TASK_BLOCKED)
+        wr(t, T_ACTIVE, 1)
+        sched_set_cur(t)
+        wrp(w, WB_STANDIN, t)
+        wrp(t, T_FIBER, Kernel32.fiber_adopt(sched_alloc(STORE_WORKER, FIBER_RECORD_BYTES)))
+        thread_start()
+        sched_lock()
+        s: @Sched = sched_s()
+        s.extra = raw_add(s.extra, 1)
+        s.starting = 0
+        sched_q_register(sched_w())
+        while TRUE
+            p: @Byte = sched_pick()
+            if p?
+                wr(p, TASK_STATE, TASK_READY)
+                sched_switch_to(p)
+            else
+                sched_idle()
+            end if
+        end while
+        return 0
+    end worker_main
+
+    -- The lock is held.
+    function sched_interrupted() return Boolean is
+        cur: @Byte = sched_cur()
+        if not cur?
+            return FALSE
+        end if
+        n: Count = rd(cur, T_SEL_N)
+        if n <= 0
+            return FALSE
+        end if
+        return sched_any_ready(rdp(cur, T_SEL_ARR), n)
+    end sched_interrupted
+
+public
+
+    -- sched_current_task(): the task the running thread runs, or NONE.
+    function sched_current_task() return @Byte is
+        return sched_cur()
+    end sched_current_task
+
+public
+
+    -- task_keep_box(box): the running task keeps the heap box of its
+    -- result (a value too wide for the slot; the task entry allocates it,
+    -- lower/concurrency.go taskThunk) until its record is freed.
+    function task_keep_box(box: @Byte) is
+        wrp(sched_cur(), T_RESULT_BOX, box)
+    end task_keep_box
+
+    -- ── Select ──────────────────────────────────────────────────────────
+
+public
+
+    -- A select with a timeout arms its channels for the duration of the
+    -- Clock wait: a value arriving wakes the wait early
+    -- (sched_wait_interrupted).
+    function sched_select_arm(arr: @Byte, n: Count) is
+        sched_lock()
+        cur: @Byte = sched_init()
+        wr(cur, T_SEL_N, n)
+        wrp(cur, T_SEL_ARR, arr)
+        chan_waiters_add_all(arr, n, 1)
+        sched_unlock_quiet()
+    end sched_select_arm
+
+public
+
+    function sched_select_disarm() return Boolean is
+        sched_lock()
+        r: Boolean = sched_interrupted()
+        cur: @Byte = sched_init()
+        chan_waiters_add_all(rdp(cur, T_SEL_ARR), rd(cur, T_SEL_N), -1)
+        wr(cur, T_SEL_N, 0)
+        sched_unlock_quiet()
+        return r
+    end sched_select_disarm
+
+public
+
+    -- Clock's sleep_until stops waiting once an armed select can proceed.
+    function sched_wait_interrupted() return Boolean is
+        if not sched_cur()?
+            return FALSE
+        end if
+        sched_lock()
+        r: Boolean = sched_interrupted()
+        sched_unlock_quiet()
+        return r
+    end sched_wait_interrupted
+
+public
+
+    -- The completion source can call this from a foreign thread. The
+    -- scheduler lock orders recording readiness with parking the waiter.
+    -- Only the worker that will run the waiting task is woken (a wake of
+    -- every idle worker per completion made each pipe transfer contend
+    -- the runtime lock with the whole pool); with one worker, or when the
+    -- waiter's worker cannot be named, every idle worker is woken.
+    function sched_external_signal(completion: @Byte) is
+        sched_lock()
+        wr(completion, 0, 1)
+        if sched_s().pool <= 1
+            sched_unlock()
+            return
+        end if
+        t: @Byte = sched_s().head
+        while t?
+            if rd(t, TASK_STATE) == TASK_BLOCKED and rd(t, T_WAIT_KIND) == WAIT_EXTERNAL
+                if same(rdp(t, T_WAIT_OBJ), completion) and sched_ready(t)
+                    if not sched_wake_for(t)
+                        sched_unlock_quiet()
+                        return
+                    end if
+                end if
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        sched_unlock_quiet()
+    end sched_external_signal
+
+public
+
+    -- Negative timeout means no deadline. Return 0 for readiness, 1 for
+    -- timeout, or 2 for cancellation. Return cancellation to the gateway
+    -- so it can disarm the OS registration before raising TaskCancelled.
+    function sched_external_wait(completion: @Byte, timeout_ms: Count) return Count is
+        sched_lock()
+        cur: @Byte = sched_init()
+        if timeout_ms >= 0
+            wr(cur, T_REAL_DL, raw_add(Kernel32.get_tick_count_64(), timeout_ms))
+            wr(cur, T_DL_KIND, 1)
+        end if
+        waiter: @Byte = sched_wait(WAIT_EXTERNAL, completion)
+        ready: Boolean = rd(completion, 0) <> 0
+        if sched_after_wait_code(waiter, FALSE) <> 0
+            return EXTERNAL_WAIT_CANCELLED
+        end if
+        sched_unlock_quiet()
+        if ready
+            return EXTERNAL_WAIT_READY
+        end if
+        return EXTERNAL_WAIT_TIMED_OUT
+    end sched_external_wait
+
+    -- ── Clock waits (the providers' wait_until) ────────────────────────
+
+public
+
+    -- Give other tasks time to run while releasing a resource. A pending
+    -- kill ends the pause early and stays pending for delivery after cleanup.
+    function sched_pause_cleanup(milliseconds: Count) return Boolean is
+        sched_lock()
+        current: @Byte = sched_init()
+        if rd(current, T_KILL) <> 0
+            sched_unlock_quiet()
+            return FALSE
+        end if
+        wr(current, T_REAL_DL, raw_add(Kernel32.get_tick_count_64(), milliseconds))
+        wr(current, T_DL_KIND, 1)
+        waiter: @Byte = sched_wait(WAIT_TIMER, NONE)
+        wr(waiter, TASK_STATE, TASK_READY)
+        wr(waiter, T_WAIT_KIND, 0)
+        wrp(waiter, T_WAIT_OBJ, NONE)
+        wr(waiter, T_DL_KIND, 0)
+        resumed: Boolean = rd(waiter, T_KILL) == 0
+        sched_unlock_quiet()
+        return resumed
+    end sched_pause_cleanup
+
+end Runtime.RtSchedL4

@@ -1,0 +1,90 @@
+package Service is
+    use Clock
+    use Collections
+    use Dos
+    use Memory
+    use Protobuf
+    use Streams
+    use Time
+
+public
+    group WorkerProgram is
+        arguments: List(String)
+        environment: EnvMode
+        shutdown_grace: @Duration = NONE
+        contain_process_tree: Boolean = FALSE
+    end WorkerProgram
+
+    type ExchangeFailure is (LaunchFailed, PipeFailed, AdmissionFailed, RequestNotSent, ReplyUncertain)
+
+    function exchange_framed_worker(worker: WorkerProgram, greeting: List(Byte), request: List(Byte),
+                                    maximum: FrameSize, deadline: Instant)
+        return Result(List(Byte), ExchangeFailure)
+        require none ensure none
+    is
+        if count(request) > maximum or count(greeting) > maximum
+            return Err(error = RequestNotSent)
+        end if
+        options: SpawnOptions = SpawnOptions(stdin_mode = Pipe, stdout_mode = Pipe,
+            env = worker.environment, restrict_inheritance = TRUE,
+            contain_process_tree = worker.contain_process_tree, shutdown_grace = worker.shutdown_grace)
+        with process: Process = start_process_bounded(worker.arguments, options, deadline, deadline)
+            with mutable input: PipeWriter = take_stdin(process)
+                with mutable output: PipeReader = take_stdout(process)
+                    return exchange_frames(mutable input, mutable output, greeting, request, maximum)
+                when Err(failure)
+                    return Err(error = PipeFailed)
+                end with
+            when Err(failure)
+                return Err(error = PipeFailed)
+            end with
+        when Err(failure)
+            return Err(error = LaunchFailed)
+        end with
+    end exchange_framed_worker
+
+private
+    function exchange_frames(mutable input: PipeWriter, mutable output: PipeReader,
+                             greeting: List(Byte), request: List(Byte), maximum: FrameSize)
+        return Result(List(Byte), ExchangeFailure)
+        require none ensure none
+    is
+        first: Result(FrameStep, FrameError) = read_delimited(mutable output, maximum)
+        case first is
+            when Ok
+                handshake: FrameStep = first.value
+                case handshake is
+                    when EndOfFrames
+                        return Err(error = AdmissionFailed)
+                    when Message
+                        if handshake.bytes <> greeting
+                            return Err(error = AdmissionFailed)
+                        end if
+                end case
+            when Err
+                return Err(error = AdmissionFailed)
+        end case
+        written: Result(Streams.ByteOffset, FrameError) = write_delimited(mutable input, request, maximum)
+        case written is
+            when Err
+                # A timed or cancelled native write can have reached the peer
+                # even when it cannot report how many bytes it transferred.
+                return Err(error = ReplyUncertain)
+            when Ok
+                _ = written.value
+        end case
+        response: Result(FrameStep, FrameError) = read_delimited(mutable output, maximum)
+        case response is
+            when Err
+                return Err(error = ReplyUncertain)
+            when Ok
+                reply: FrameStep = response.value
+                case reply is
+                    when Message
+                        return Ok(value = reply.bytes)
+                    when EndOfFrames
+                        return Err(error = ReplyUncertain)
+                end case
+        end case
+    end exchange_frames
+end Service

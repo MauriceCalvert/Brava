@@ -1,0 +1,172 @@
+#@test_id:           T-07-COLL-4-tree-mode-stress
+#@spec:              R-07-COLL-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     lookups=TRUE
+#@expect-stdout:     removed=TRUE
+#@expect-stdout:     ascending=TRUE count=TRUE
+#@expect-stdout:     again=TRUE
+#@expect-stdout:     copy=TRUE
+#@requires-backend:  llvm
+#@prove:             off
+
+# A large Map with word keys is indexed by a B+ tree while it is put to and
+# looked up in scrambled key order (Runtime/mapindex.brava). This fixture
+# drives a Map past the size at which the tree is built (8192 pairs) with
+# scrambled puts (some replace), probes it in tree mode, removes keys,
+# reads it in ascending order (the tree is given back and the pairs laid out
+# in key order), puts again (the tree is rebuilt), and puts into a copy
+# shared with another holder. A List indexed by key is the oracle.
+use Collections
+use Io
+use Math
+use Memory
+
+type Key is 0..39999
+type Idx is 0..1_000_000
+type Big is 0..1_000_000_000_000_000
+
+function bool_text(b: Boolean) return String require none ensure none is
+    if b
+        return "TRUE"
+    end if
+    return "FALSE"
+end bool_text
+
+function extra_count(m: Map(Key, Idx)) return Idx require none ensure none is
+    bigger: Map(Key, Idx) = put(m, 12345, 999)
+    return count(bigger)
+end extra_count
+
+function main() require none ensure none is
+    mutable oracle: List(Idx) = List(0)
+    fill: Idx = 1
+    while fill < 40000
+        oracle = append(oracle, 0)
+        fill = fill + 1
+    end while
+    mutable tbl: Map(Key, Idx) = Map()
+    seed: Big = 5
+    round: Idx = 1
+    distinct: Idx = 0
+    while round <= 30000
+        seed = Math.remainder(seed * 1103515245 + 12345, 2147483648)
+        slot: Key = Key(Math.remainder(Math.quotient(seed, 16), 40000))
+        if oracle[slot + 1] == 0
+            distinct = distinct + 1
+        end if
+        oracle[slot + 1] = round
+        tbl = put(tbl, slot, round)
+        round = round + 1
+    end while
+    -- lookups in tree mode: every key, present and absent
+    ok: Boolean = count(tbl) == distinct
+    probe: Key = 0
+    while probe < 39999
+        have: Boolean = oracle[probe + 1] <> 0
+        if contains_key(tbl, probe) <> have
+            ok = FALSE
+        end if
+        if have
+            got: @Idx = get(tbl, probe)
+            if got?
+                if got <> oracle[probe + 1]
+                    ok = FALSE
+                end if
+            else
+                ok = FALSE
+            end if
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"lookups={bool_text(ok)}")
+    -- removal of every third key (the last pair fills each hole)
+    probe = 0
+    while probe < 39999
+        if Math.remainder(probe, 3) == 0 and oracle[probe + 1] <> 0
+            tbl = remove(tbl, probe)
+            oracle[probe + 1] = 0
+            distinct = distinct - 1
+        end if
+        probe = probe + 1
+    end while
+    removed: Boolean = count(tbl) == distinct
+    probe = 0
+    while probe < 39999
+        if contains_key(tbl, probe) <> (oracle[probe + 1] <> 0)
+            removed = FALSE
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"removed={bool_text(removed)}")
+    -- ascending iteration
+    prev: Key = 0
+    at_start: Boolean = TRUE
+    asc: Boolean = TRUE
+    seen: Idx = 0
+    for k, v in tbl
+        if (not at_start) and k <= prev
+            asc = FALSE
+        end if
+        if oracle[k + 1] <> v
+            asc = FALSE
+        end if
+        prev = k
+        at_start = FALSE
+        seen = seen + 1
+    end for
+    Io.print_line(f"ascending={bool_text(asc)} count={bool_text(seen == distinct and count(tbl) == distinct)}")
+    -- puts after the read: the tree is built again
+    again: Boolean = TRUE
+    probe = 1
+    while probe < 39999
+        if oracle[probe + 1] == 0
+            tbl = put(tbl, probe, 7)
+            oracle[probe + 1] = 7
+            distinct = distinct + 1
+        end if
+        probe = probe + 7
+    end while
+    probe = 0
+    while probe < 39999
+        got2: @Idx = get(tbl, probe)
+        if oracle[probe + 1] <> 0
+            if got2?
+                if got2 <> oracle[probe + 1]
+                    again = FALSE
+                end if
+            else
+                again = FALSE
+            end if
+        else
+            if got2?
+                again = FALSE
+            end if
+        end if
+        probe = probe + 1
+    end while
+    ks: List(Key) = keys(tbl)
+    pos: Idx = 1
+    while pos < count(ks)
+        if ks[pos] >= ks[pos + 1]
+            again = FALSE
+        end if
+        pos = pos + 1
+    end while
+    if count(ks) <> distinct
+        again = FALSE
+    end if
+    Io.print_line(f"again={bool_text(again)}")
+    -- a Map held twice: a put to one leaves the other as it was
+    changed: Idx = extra_count(tbl)
+    same: Boolean = count(tbl) == distinct
+    if oracle[12346] == 0
+        same = same and changed == distinct + 1 and not contains_key(tbl, 12345)
+    else
+        same = same and changed == distinct
+    end if
+    Io.print_line(f"copy={bool_text(same)}")
+end main

@@ -1,0 +1,854 @@
+# TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer
+# the client uses (NetTlsSocket): the same record limits, alerts and
+# fail-closed rules apply with the roles swapped (R-17-NET-4). The
+# ClientHello codec and the server's choices are NetTlsServerHello.
+package NetTlsServer is
+    use Clock
+    use Time
+    use Collections
+    use Hash
+    use Memory
+    use NetEd25519
+    use NetP256
+    use NetPkcs8
+    use NetCertificateIdentity
+    use NetCertificateSignatures
+    use NetPkix
+    use NetServerIdentity
+    use NetSystem
+    use NetTlsClient
+    use NetTlsClientAuth
+    use NetTlsHandshakeWire
+    use NetTlsHello
+    use NetTlsKeys
+    use NetTlsProtection
+    use NetTlsRecord
+    use NetTlsServerHello
+    use NetTlsSocket
+    use NetX25519
+    use NetX509
+
+public
+    # A server identity as the handshake uses it: the key kind, the private
+    # key (Store secret storage, NetServerIdentity) and the certificate
+    # chain, leaf first. Net builds it from a ServerIdentity; it is never
+    # sent, logged or written.
+    group ServerCredential is
+        kind: PrivateKeyKind
+        key: List(Byte)
+        chain: List(List(Byte))
+    end ServerCredential
+
+    # What the handshake decided (R-17-NET-16): the record state of the
+    # connection, the client's server_name, the 1-based index of the
+    # identity used and the agreed ALPN protocol's index in the server's
+    # list (NONE: no ALPN). `client_chain` is the client's certificate
+    # chain, leaf first, validated against the anchors of a mutual-TLS
+    # handshake (R-17-NET-19); empty when the server asked for none.
+    group ServerHandshake is
+        session: TlsSession
+        server_name: @String
+        identity: Count
+        protocol: @Count
+        client_chain: List(List(Byte))
+    end ServerHandshake
+
+    # ServerCertificateRejected: the server rejected the client's
+    # certificate, or the client sent none (R-17-NET-11).
+    type ServerHandshakeFailure is (ServerTlsFailed, ServerTimedOut, ServerCertificateRejected)
+
+    # What a mutual-TLS server asks of the client (R-17-NET-19): a
+    # certificate whose chain leads to one of `anchors` (DER), checked at
+    # `utc` with no validity leeway.
+    group ClientAuthority is
+        anchors: List(List(Byte))
+        utc: Timestamp
+    end ClientAuthority
+
+    # A failed handshake fails the connection closed: after the alert the
+    # failure calls for, the transport is shut down (R-17-NET-4), and a
+    # panic (a cancellation among them) shuts it down and goes on.
+    function accept_handshake(lease: SocketLease, credentials: List(ServerCredential),
+                              protocols: List(List(Byte)), deadline: Instant)
+        return Result(ServerHandshake, ServerHandshakeFailure) require none ensure none is
+        return guarded_handshake(lease, credentials, protocols, NONE, deadline)
+    end accept_handshake
+
+    # The handshake of a link (R-17-NET-11, R-17-NET-19): one identity, no
+    # ALPN, and a CertificateRequest: the client must present a chain that
+    # `authority` vouches for and prove possession of its key.
+    function accept_mutual_handshake(lease: SocketLease, credential: ServerCredential, authority: ClientAuthority,
+                                     deadline: Instant)
+        return Result(ServerHandshake, ServerHandshakeFailure) require none ensure none is
+        no_protocols: List(List(Byte)) = List()
+        return guarded_handshake(lease, List(credential), no_protocols, authority, deadline)
+    end accept_mutual_handshake
+
+private
+    function guarded_handshake(lease: SocketLease, credentials: List(ServerCredential), protocols: List(List(Byte)),
+                               authority: @ClientAuthority, deadline: Instant)
+        return Result(ServerHandshake, ServerHandshakeFailure) require none ensure none is
+        try
+            outcome: Result(ServerHandshake, ServerHandshakeFailure) =
+                serve_handshake(lease, credentials, protocols, authority, deadline)
+            case outcome is
+                when Ok
+                    return outcome
+                when Err
+                    shut_down(lease)
+                    if outcome.error == ServerCertificateRejected
+                        return outcome
+                    end if
+                    if Clock.remaining(deadline) == Time.ZERO_DURATION
+                        return Result.Err(error = ServerTimedOut)
+                    end if
+                    return Result.Err(error = ServerTlsFailed)
+            end case
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end guarded_handshake
+
+    KEY_ATTEMPTS = 4
+    MAX_FLIGHT_RECORDS = MAX_HANDSHAKE_RECORDS + 2
+    ALERT_DESCRIPTION_INDEX = 2
+    CLOSE_NOTIFY_ALERT: Byte = 0
+    HANDSHAKE_FAILURE: Byte = 40
+    DECRYPT_ERROR: Byte = 51
+    PROTOCOL_VERSION: Byte = 70
+    INTERNAL_ERROR: Byte = 80
+    MISSING_EXTENSION: Byte = 109
+    NO_APPLICATION_PROTOCOL: Byte = 120
+    BAD_CERTIFICATE: Byte = 42
+    UNSUPPORTED_CERTIFICATE: Byte = 43
+    CERTIFICATE_EXPIRED: Byte = 45
+    CERTIFICATE_UNKNOWN: Byte = 46
+    UNKNOWN_CA: Byte = 48
+    UNSUPPORTED_EXTENSION: Byte = 110
+    CERTIFICATE_REQUIRED: Byte = 116
+    COMPATIBILITY_CCS: List(Byte) = List(1)
+
+    group ServerShare is
+        public_key: List(Byte)
+        secret: List(Byte)
+    end ServerShare
+
+    group ClientMessage is
+        message: HandshakeMessage
+        cursor: ClientCursor
+    end ClientMessage
+
+    group ClientCursor is
+        buffered: List(Byte)
+        protection: @RecordProtector
+    end ClientCursor
+
+    # The negotiation of the ClientHello (or the pair, after a
+    # HelloRetryRequest): the agreed share and suite, the identity and the
+    # protocol, and the transcript through the last ClientHello.
+    group Negotiated is
+        offer: ClientHelloOffer
+        cipher: RecordCipher
+        share: KeyShare
+        identity: Count
+        name_used: Boolean
+        protocol: @Count
+        transcript: List(Byte)
+        compatibility_sent: Boolean
+    end Negotiated
+
+    function serve_handshake(lease: SocketLease, credentials: List(ServerCredential), protocols: List(List(Byte)),
+                             authority: @ClientAuthority, deadline: Instant)
+        return Result(ServerHandshake, ServerHandshakeFailure) require none ensure none is
+        if count(credentials) == 0
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        negotiated: @Negotiated = negotiate(lease, credentials, protocols, deadline)
+        if not negotiated?
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        flight: @ServerFlight = send_server_flight(lease, credentials, protocols, negotiated, authority?, deadline)
+        if not flight?
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        empty: List(Byte) = List()
+        cursor: ClientCursor = ClientCursor(buffered = empty, protection = flight.incoming)
+        transcript: List(Byte) = flight.transcript
+        chain: List(List(Byte)) = List()
+        if authority?
+            proof: Result(ClientProof, ServerHandshakeFailure) =
+                authenticate_client(lease, cursor, flight.sent, transcript, authority, deadline)
+            case proof is
+                when Err
+                    return Result.Err(error = proof.error)
+                when Ok
+                    cursor = proof.value.cursor
+                    transcript = proof.value.transcript
+                    chain = proof.value.chain
+            end case
+        end if
+        finished: @ServerHandshake = finish_handshake(lease, flight, cursor, transcript, negotiated, chain, deadline)
+        if not finished?
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        return Result.Ok(value = finished)
+    end serve_handshake
+
+    # ClientHello, then at most one HelloRetryRequest and the second
+    # ClientHello. Suite, identity and protocol are decided on the first:
+    # the second may change only its key shares.
+    function negotiate(lease: SocketLease, credentials: List(ServerCredential), protocols: List(List(Byte)),
+                       deadline: Instant) return @Negotiated require none ensure none is
+        empty: List(Byte) = List()
+        start: ClientCursor = ClientCursor(buffered = empty, protection = NONE)
+        first: @ClientMessage = next_client_message(lease, start, NONE, CLIENT_HELLO, FALSE, deadline)
+        if not first?
+            return NONE
+        end if
+        offer: @ClientHelloOffer = read_hello(lease, first.message.body, deadline)
+        if not offer?
+            return NONE
+        end if
+        cipher: @RecordCipher = choose_suite(offer.suites)
+        if not cipher?
+            send_fatal_alert(lease, NONE, HANDSHAKE_FAILURE, deadline)
+            return NONE
+        end if
+        identity: @Count = select_identity(credentials, offer)
+        if not identity?
+            send_fatal_alert(lease, NONE, HANDSHAKE_FAILURE, deadline)
+            return NONE
+        end if
+        protocol_choice: ProtocolChoice = choose_protocol(protocols, offer.protocols)
+        protocol: @Count = NONE
+        case protocol_choice is
+            when NoProtocolOffered
+            when ProtocolAgreed
+                protocol = protocol_choice.index
+            when NoCommonProtocol
+                send_fatal_alert(lease, NONE, NO_APPLICATION_PROTOCOL, deadline)
+                return NONE
+        end case
+        name_used: Boolean = offer.server_name? and names_identity(credentials, identity, offer.server_name)
+        choice: ShareChoice = choose_share(offer)
+        case choice is
+            when NoCommonGroup
+                send_fatal_alert(lease, NONE, HANDSHAKE_FAILURE, deadline)
+                return NONE
+            when UseShare
+                return Negotiated(offer = offer, cipher = cipher, share = choice.share, identity = identity,
+                                  name_used = name_used, protocol = protocol, transcript = first.message.encoded,
+                                  compatibility_sent = FALSE)
+            when RetryGroup
+                return retry_hello(lease, offer, first.message.encoded, cipher, choice.requested, identity,
+                                   name_used, protocol, deadline)
+        end case
+    end negotiate
+
+    function retry_hello(lease: SocketLease, first: ClientHelloOffer, first_encoded: List(Byte), cipher: RecordCipher,
+                         requested: KeyGroup, identity: Count, name_used: Boolean, protocol: @Count, deadline: Instant)
+        return @Negotiated require none ensure none is
+        empty: List(Byte) = List()
+        retry: @List(Byte) = server_hello(HELLO_RANDOM_PLACEHOLDER, first.session_id, cipher, requested, empty, TRUE)
+        compressed: @List(Byte) = handshake_message(MESSAGE_HASH, sha_256(first_encoded).bytes)
+        if not retry? or not compressed?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        if not send_plain_handshake(lease, retry, deadline)
+            return NONE
+        end if
+        compatibility: Boolean = count(first.session_id) > 0
+        if compatibility and not send_compatibility(lease, deadline)
+            return NONE
+        end if
+        start: ClientCursor = ClientCursor(buffered = empty, protection = NONE)
+        second: @ClientMessage = next_client_message(lease, start, NONE, CLIENT_HELLO, TRUE, deadline)
+        if not second?
+            return NONE
+        end if
+        offer: @ClientHelloOffer = read_hello(lease, second.message.body, deadline)
+        if not offer?
+            return NONE
+        end if
+        share: @KeyShare = retried_share(first, offer, requested)
+        if not share?
+            send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+            return NONE
+        end if
+        transcript: List(Byte) = compressed & retry & second.message.encoded
+        return Negotiated(offer = offer, cipher = cipher, share = share, identity = identity, name_used = name_used,
+                          protocol = protocol, transcript = transcript, compatibility_sent = compatibility)
+    end retry_hello
+
+    # The 32 octets server_hello replaces with the HelloRetryRequest
+    # constant: a HelloRetryRequest carries no fresh random.
+    HELLO_RANDOM_PLACEHOLDER: List(Byte) = List(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    function read_hello(lease: SocketLease, body: List(Byte), deadline: Instant) return @ClientHelloOffer
+        require none ensure none is
+        decoded: Result(ClientHelloOffer, ClientHelloFailure) = decode_client_hello(body)
+        case decoded is
+            when Ok
+                return decoded.value
+            when Err
+                send_hello_failure(lease, decoded.error, deadline)
+                return NONE
+        end case
+    end read_hello
+
+    function send_hello_failure(lease: SocketLease, failure: ClientHelloFailure, deadline: Instant)
+        require none ensure none is
+        case failure is
+            when ClientDecodeError
+                send_record_alert(lease, NONE, RecordDecodeError, deadline)
+            when ClientIllegalParameter
+                send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+            when ClientProtocolVersion
+                send_fatal_alert(lease, NONE, PROTOCOL_VERSION, deadline)
+            when ClientMissingExtension
+                send_fatal_alert(lease, NONE, MISSING_EXTENSION, deadline)
+            when ClientHandshakeFailure
+                send_fatal_alert(lease, NONE, HANDSHAKE_FAILURE, deadline)
+            when ClientNoApplicationProtocol
+                send_fatal_alert(lease, NONE, NO_APPLICATION_PROTOCOL, deadline)
+        end case
+    end send_hello_failure
+
+    function select_identity(credentials: List(ServerCredential), offer: ClientHelloOffer) return @Count
+        require none ensure none is
+        kinds: List(PrivateKeyKind) = List()
+        named: List(Boolean) = List()
+        for credential in credentials
+            kinds = append(kinds, credential.kind)
+            matched: Boolean = FALSE
+            host: @String = offer.server_name
+            if host?
+                matched = leaf_names(credential, host)
+            end if
+            named = append(named, matched)
+        end for
+        return choose_identity(kinds, named, offer.schemes)
+    end select_identity
+
+    function names_identity(credentials: List(ServerCredential), identity: Count, host: String) return Boolean
+        require none ensure none is
+        credential: @ServerCredential = get(credentials, identity)
+        return credential? and leaf_names(credential, host)
+    end names_identity
+
+    # Whether the leaf names `host` under the RFC 9525 matching of the
+    # client (R-17-NET-4).
+    function leaf_names(credential: ServerCredential, host: String) return Boolean require none ensure none is
+        leaf_bytes: @List(Byte) = get(credential.chain, 1)
+        if not leaf_bytes?
+            return FALSE
+        end if
+        leaf: @Certificate = read_certificate(leaf_bytes)
+        return leaf? and matches_identity(leaf, host)
+    end leaf_names
+
+    # A fresh key share for `named`. NONE: the server's own entropy or
+    # arithmetic failed (internal_error).
+    function new_server_share(named: KeyGroup) return @ServerShare require none ensure none is
+        if named == X25519
+            secret: @List(Byte) = network_entropy()
+            if not secret?
+                return NONE
+            end if
+            key: @List(Byte) = x25519_public(secret)
+            if key?
+                return ServerShare(public_key = key, secret = secret)
+            end if
+            return NONE
+        end if
+        domain: @P256Domain = p256_domain()
+        if not domain?
+            return NONE
+        end if
+        for _ in 1..KEY_ATTEMPTS
+            secret: @List(Byte) = network_entropy()
+            if not secret?
+                return NONE
+            end if
+            key: @List(Byte) = p256_public(domain, secret)
+            if key?
+                return ServerShare(public_key = key, secret = secret)
+            end if
+        end for
+        return NONE
+    end new_server_share
+
+    # The client's share is validated as the client validates the server's
+    # (R-17-NET-17): a share of the wrong length or that yields no shared
+    # secret (an all-zero X25519 result, a P-256 value off the curve) is
+    # illegal_parameter; a failure of the server's own arithmetic is
+    # internal_error.
+    function agree(lease: SocketLease, local_share: ServerShare, peer: KeyShare, deadline: Instant) return @List(Byte)
+        require none ensure none is
+        case peer.named is
+            when X25519
+                if count(peer.public_key) <> X25519_SHARE_BYTES
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                shared: @List(Byte) = x25519_agree(local_share.secret, peer.public_key)
+                if not shared?
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                return shared
+            when P256
+                domain: @P256Domain = p256_domain()
+                if not domain?
+                    send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+                    return NONE
+                end if
+                if not valid_public_key(domain, peer.public_key)
+                    send_record_alert(lease, NONE, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                shared: @List(Byte) = p256_agree(domain, local_share.secret, peer.public_key)
+                if not shared?
+                    send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+                    return NONE
+                end if
+                return shared
+        end case
+    end agree
+
+    X25519_SHARE_BYTES = 32
+
+    # The server's side of the handshake once the ClientHello is decided:
+    # its transcript through the server Finished, the keys, and the record
+    # states to read the client's flight with and to answer it.
+    group ServerFlight is
+        transcript: List(Byte)
+        secrets: HandshakeSecrets
+        traffic: TrafficSecrets
+        incoming: RecordProtector
+        sent: RecordProtector
+        cipher: RecordCipher
+    end ServerFlight
+
+    # What the client's Certificate and CertificateVerify proved: its chain,
+    # validated, the transcript through its CertificateVerify and where its
+    # flight goes on.
+    group ClientProof is
+        chain: List(List(Byte))
+        transcript: List(Byte)
+        cursor: ClientCursor
+    end ClientProof
+
+    # ServerHello, then the server's encrypted flight: EncryptedExtensions,
+    # a CertificateRequest when the client must authenticate
+    # (`request_certificate`, R-17-NET-19), Certificate, CertificateVerify
+    # and Finished.
+    function send_server_flight(lease: SocketLease, credentials: List(ServerCredential), protocols: List(List(Byte)),
+                                negotiated: Negotiated, request_certificate: Boolean, deadline: Instant)
+        return @ServerFlight require none ensure none is
+        local_share: @ServerShare = new_server_share(negotiated.share.named)
+        random: @List(Byte) = network_entropy()
+        credential: @ServerCredential = get(credentials, negotiated.identity)
+        if not local_share? or not random? or not credential?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        shared: @List(Byte) = agree(lease, local_share, negotiated.share, deadline)
+        if not shared?
+            return NONE
+        end if
+        hello: @List(Byte) = server_hello(random, negotiated.offer.session_id, negotiated.cipher,
+                                          negotiated.share.named, local_share.public_key, FALSE)
+        if not hello?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        transcript: List(Byte) = negotiated.transcript & hello
+        secrets: @HandshakeSecrets = handshake_secrets(shared, sha_256(transcript))
+        if not secrets?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        if not send_plain_handshake(lease, hello, deadline)
+            return NONE
+        end if
+        if count(negotiated.offer.session_id) > 0 and not negotiated.compatibility_sent
+            if not send_compatibility(lease, deadline)
+                return NONE
+            end if
+        end if
+        outgoing: @RecordProtector = new_protection(secrets.traffic.server, negotiated.cipher)
+        incoming: @RecordProtector = new_protection(secrets.traffic.client, negotiated.cipher)
+        if not outgoing? or not incoming?
+            send_fatal_alert(lease, NONE, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        protocol_name: @List(Byte) = NONE
+        agreed: @Count = negotiated.protocol
+        if agreed?
+            protocol_name = get(protocols, agreed)
+        end if
+        extensions: @List(Byte) = encrypted_extensions(negotiated.name_used, protocol_name)
+        certificate: @List(Byte) = certificate_message(credential.chain)
+        if not extensions? or not certificate?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        empty: List(Byte) = List()
+        request: List(Byte) = empty
+        if request_certificate
+            encoded_request: @List(Byte) = certificate_request()
+            if not encoded_request?
+                send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+                return NONE
+            end if
+            request = encoded_request
+        end if
+        transcript = transcript & extensions & request & certificate
+        verify: @List(Byte) = sign_transcript(credential, sha_256(transcript))
+        if not verify?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        transcript = transcript & verify
+        server_mac: @Digest = finished_mac(secrets.traffic.server, sha_256(transcript))
+        if not server_mac?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        finished: @List(Byte) = handshake_message(FINISHED, server_mac.bytes)
+        if not finished?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        transcript = transcript & finished
+        traffic: @TrafficSecrets = application_secrets(secrets.handshake, sha_256(transcript))
+        if not traffic?
+            send_fatal_alert(lease, outgoing, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        flown: @RecordProtector = send_flight(lease, outgoing, extensions & request & certificate & verify & finished,
+                                              deadline)
+        if not flown?
+            return NONE
+        end if
+        # After its Finished the server writes under its application key
+        # (RFC 8446 section 7.3): an alert about the client's flight is read
+        # by a client that has switched its read key at that Finished.
+        sent: @RecordProtector = new_protection(traffic.server, negotiated.cipher)
+        if not sent?
+            send_fatal_alert(lease, flown, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        return ServerFlight(transcript = transcript, secrets = secrets, traffic = traffic, incoming = incoming,
+                            sent = sent, cipher = negotiated.cipher)
+    end send_server_flight
+
+    # The client's Finished, verified in constant time over the transcript
+    # through its last message, then the application keys.
+    function finish_handshake(lease: SocketLease, flight: ServerFlight, cursor: ClientCursor, transcript: List(Byte),
+                              negotiated: Negotiated, chain: List(List(Byte)), deadline: Instant)
+        return @ServerHandshake require none ensure none is
+        client_mac: @Digest = finished_mac(flight.secrets.traffic.client, sha_256(transcript))
+        if not client_mac?
+            send_fatal_alert(lease, flight.sent, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        client_finished: @ClientMessage = next_client_message(lease, cursor, flight.sent, FINISHED, TRUE, deadline)
+        if not client_finished?
+            return NONE
+        end if
+        if not constant_time_equal(client_mac, Digest(bytes = client_finished.message.body))
+            send_fatal_alert(lease, flight.sent, DECRYPT_ERROR, deadline)
+            return NONE
+        end if
+        receiving: @RecordProtector = new_protection(flight.traffic.client, flight.cipher)
+        if not receiving?
+            send_fatal_alert(lease, flight.sent, INTERNAL_ERROR, deadline)
+            return NONE
+        end if
+        session: TlsSession = TlsSession(receiving = receiving, sending = flight.sent, peer_updates = 0)
+        return ServerHandshake(session = session, server_name = negotiated.offer.server_name,
+                               identity = negotiated.identity, protocol = negotiated.protocol, client_chain = chain)
+    end finish_handshake
+
+    # The client's Certificate and CertificateVerify (RFC 8446 4.4.2,
+    # 4.4.3; R-17-NET-11): an empty certificate_list is certificate_required;
+    # the chain must lead to one of the authority's anchors at its time
+    # (NetPkix, clientAuth), with the alert the client sends for a server's
+    # chain; the CertificateVerify must use a scheme the request listed
+    # (illegal_parameter) and verify with the leaf's key over the client
+    # context and the transcript (decrypt_error). A rejected chain or a
+    # missing certificate is ServerCertificateRejected.
+    function authenticate_client(lease: SocketLease, cursor: ClientCursor, sending: RecordProtector,
+                                 transcript: List(Byte), authority: ClientAuthority, deadline: Instant)
+        return Result(ClientProof, ServerHandshakeFailure) require none ensure none is
+        certificate: @ClientMessage = next_client_message(lease, cursor, sending, CERTIFICATE, TRUE, deadline)
+        if not certificate?
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        read: ClientChain = client_certificate_chain(certificate.message.body)
+        chain: List(List(Byte)) = List()
+        case read is
+            when NoClientCertificate
+                send_fatal_alert(lease, sending, CERTIFICATE_REQUIRED, deadline)
+                return Result.Err(error = ServerCertificateRejected)
+            when ClientChainFailed
+                case read.failure is
+                    when ChainDecodeError
+                        send_record_alert(lease, sending, RecordDecodeError, deadline)
+                    when ChainIllegalParameter
+                        send_record_alert(lease, sending, RecordIllegalParameter, deadline)
+                    when ChainUnsupportedExtension
+                        send_fatal_alert(lease, sending, UNSUPPORTED_EXTENSION, deadline)
+                end case
+                return Result.Err(error = ServerTlsFailed)
+            when ClientChainOf
+                chain = read.chain
+        end case
+        decision: CertificateDecision = judge_client_chain(lease, sending, chain, authority, deadline)
+        case decision is
+            when CertificateAccepted
+            when ValidationTimedOut
+                abandon_connection(lease, WriteSide(sending = sending, during_handshake = TRUE))
+                return Result.Err(error = ServerTimedOut)
+            when UntrustedCertificate
+                send_fatal_alert(lease, sending, UNKNOWN_CA, deadline)
+                return Result.Err(error = ServerCertificateRejected)
+            when MalformedCertificate | RejectedIdentity
+                send_fatal_alert(lease, sending, BAD_CERTIFICATE, deadline)
+                return Result.Err(error = ServerCertificateRejected)
+            when RejectedCertificate
+                send_fatal_alert(lease, sending, client_rejection_alert(chain, authority.utc), deadline)
+                return Result.Err(error = ServerCertificateRejected)
+            when PathLimitReached
+                send_fatal_alert(lease, sending, CERTIFICATE_UNKNOWN, deadline)
+                return Result.Err(error = ServerCertificateRejected)
+        end case
+        leaf_bytes: @List(Byte) = get(chain, 1)
+        leaf: @Certificate = NONE
+        if leaf_bytes?
+            leaf = read_certificate(leaf_bytes)
+        end if
+        if not leaf?
+            send_fatal_alert(lease, sending, INTERNAL_ERROR, deadline)
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        # The server decides on the name the anchors vouched for
+        # (R-17-NET-12): a certificate that carries none is refused.
+        if not certificate_peer_name(leaf)?
+            send_fatal_alert(lease, sending, BAD_CERTIFICATE, deadline)
+            return Result.Err(error = ServerCertificateRejected)
+        end if
+        verify: @ClientMessage = next_client_message(lease, certificate.cursor, sending, CERTIFICATE_VERIFY, TRUE,
+                                                     deadline)
+        if not verify?
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        signed_transcript: List(Byte) = transcript & certificate.message.encoded
+        fields: @SignatureMessage = certificate_verify(verify.message.body)
+        if not fields?
+            send_record_alert(lease, sending, RecordDecodeError, deadline)
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        if not requested_scheme(fields.scheme)
+            send_record_alert(lease, sending, RecordIllegalParameter, deadline)
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        scheme: VerificationScheme = Ed25519
+        if fields.scheme == ECDSA_P256_SHA256
+            scheme = EcdsaP256Sha256
+        end if
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            abandon_connection(lease, WriteSide(sending = sending, during_handshake = TRUE))
+            return Result.Err(error = ServerTimedOut)
+        end if
+        authentic: Boolean = client_signature(lease, sending, leaf.public_key, scheme, fields.signature,
+                                              sha_256(signed_transcript))
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            abandon_connection(lease, WriteSide(sending = sending, during_handshake = TRUE))
+            return Result.Err(error = ServerTimedOut)
+        end if
+        if not authentic
+            send_fatal_alert(lease, sending, DECRYPT_ERROR, deadline)
+            return Result.Err(error = ServerTlsFailed)
+        end if
+        return Result.Ok(value = ClientProof(chain = chain, transcript = signed_transcript & verify.message.encoded,
+                                             cursor = verify.cursor))
+    end authenticate_client
+
+    # Path validation is a long computation during which the write side
+    # sits between records, so a cancellation there closes the connection
+    # as one during a read does (as the client's judge_chain).
+    function judge_client_chain(lease: SocketLease, sending: RecordProtector, chain: List(List(Byte)),
+                                authority: ClientAuthority, deadline: Instant) return CertificateDecision
+        require none ensure none is
+        try
+            return verify_client_chain_until(chain, authority.anchors, authority.utc, deadline)
+        when panic(failure)
+            abandon_connection(lease, WriteSide(sending = sending, during_handshake = TRUE))
+            panic failure
+        end try
+    end judge_client_chain
+
+    function client_signature(lease: SocketLease, sending: RecordProtector, key: CertificateKey,
+                              scheme: VerificationScheme, signature: List(Byte), transcript_hash: Digest) return Boolean
+        require none ensure none is
+        try
+            return verify_tls_signature(key, scheme, client_verify_content(transcript_hash.bytes), signature)
+        when panic(failure)
+            abandon_connection(lease, WriteSide(sending = sending, during_handshake = TRUE))
+            panic failure
+        end try
+    end client_signature
+
+    # The alert for a well-formed client chain that path validation
+    # rejected, chosen as the client chooses it for a server's chain
+    # (NetTlsClient.rejection_alert): certificate_expired outside the leaf's
+    # validity period, unsupported_certificate for a key no CertificateVerify
+    # can be checked with, certificate_unknown otherwise.
+    function client_rejection_alert(chain: List(List(Byte)), utc: Timestamp) return Byte require none ensure none is
+        leaf_bytes: @List(Byte) = get(chain, 1)
+        if not leaf_bytes?
+            return CERTIFICATE_UNKNOWN
+        end if
+        leaf: @Certificate = read_certificate(leaf_bytes)
+        if not leaf?
+            return BAD_CERTIFICATE
+        end if
+        if not current_at(leaf, utc)
+            return CERTIFICATE_EXPIRED
+        end if
+        if not usable_handshake_key(leaf.public_key)
+            return UNSUPPORTED_CERTIFICATE
+        end if
+        return CERTIFICATE_UNKNOWN
+    end client_rejection_alert
+
+    # The CertificateVerify message: the identity's signature over the
+    # server context and the transcript hash (RFC 8446 4.4.3). The signing
+    # functions verify each signature with the public key before they
+    # return it (R-17-NET-18); one that fails is never sent.
+    function sign_transcript(credential: ServerCredential, transcript_hash: Digest) return @List(Byte)
+        require none ensure none is
+        content: List(Byte) = server_verify_content(transcript_hash.bytes)
+        signed: Result(List(Byte), String) = Result.Err(error = "")
+        case credential.kind is
+            when P256PrivateKey
+                signed = sign_p256(credential.key, content)
+            when Ed25519PrivateKey
+                signed = sign_ed25519(credential.key, content)
+        end case
+        case signed is
+            when Err
+                return NONE
+            when Ok
+                return certificate_verify_message(scheme_for(credential.kind), signed.value)
+        end case
+    end sign_transcript
+
+    # The encrypted flight, in records of at most MAX_TLS_FRAGMENT octets.
+    function send_flight(lease: SocketLease, protection: RecordProtector, flight: List(Byte), deadline: Instant)
+        return @RecordProtector require none ensure none is
+        current: RecordProtector = protection
+        rest: List(Byte) = flight
+        while count(rest) > 0
+            part: List(Byte) = left(rest, MAX_TLS_FRAGMENT)
+            advanced: @RecordProtector = send_tls_record(lease, current, HandshakeRecord, part, deadline)
+            if not advanced?
+                return NONE
+            end if
+            current = advanced
+            rest = right(rest, count(rest) - count(part))
+        end while
+        return current
+    end send_flight
+
+    # A dummy change_cipher_spec after the server's first handshake message
+    # when the client asked for middlebox compatibility (RFC 8446 D.4).
+    function send_compatibility(lease: SocketLease, deadline: Instant) return Boolean require none ensure none is
+        size: @RecordLength = RecordLength'try(count(COMPATIBILITY_CCS))
+        if not size?
+            return FALSE
+        end if
+        header: @List(Byte) = encode_header(ChangeCipherSpec, size)
+        if not header?
+            return FALSE
+        end if
+        return write_all(lease, header & COMPATIBILITY_CCS, deadline)
+    end send_compatibility
+
+    # One client handshake message of type `expected`, as the client's
+    # next_message reads the server's: a frame error is decode_error, a
+    # message of another type unexpected_message, and no message may share
+    # a record with the one before a key change (`key_boundary`). A dummy
+    # change_cipher_spec is dropped between whole messages, but only after
+    # the first ClientHello (`after_first`, RFC 8446 section 5).
+    function next_client_message(lease: SocketLease, previous: ClientCursor, sending: @RecordProtector,
+                                 expected: Byte, after_first: Boolean, deadline: Instant)
+        return @ClientMessage require none ensure none is
+        reader: HandshakeReader = start_handshake()
+        fragment: List(Byte) = previous.buffered
+        protection: @RecordProtector = previous.protection
+        partial: Boolean = FALSE
+        for _ in 1..MAX_FLIGHT_RECORDS
+            state: HandshakeStep = read_handshake(reader, fragment)
+            case state is
+                when InvalidHandshakeFrame
+                    send_record_alert(lease, sending, RecordDecodeError, deadline)
+                    return NONE
+                when HandshakeReady
+                    # Certificate and CertificateVerify may share a record
+                    # with the message after them; a ClientHello and a
+                    # Finished end their record (RFC 8446 section 5.1).
+                    key_boundary: Boolean = expected == CLIENT_HELLO or expected == FINISHED
+                    if state.message.kind <> expected or (key_boundary and count(state.remainder) <> 0)
+                        send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                        return NONE
+                    end if
+                    cursor: ClientCursor = ClientCursor(buffered = state.remainder, protection = protection)
+                    return ClientMessage(message = state.message, cursor = cursor)
+                when HandshakeMore
+                    reader = state.next
+                    partial = partial or count(fragment) > 0
+            end case
+            received: TlsRecordRead = receive_or_abandon(lease, protection,
+                                                         WriteSide(sending = sending, during_handshake = TRUE), deadline)
+            case received is
+                when RecordAlertFailure
+                    send_record_alert(lease, sending, received.reason, deadline)
+                    return NONE
+                when RecordInputStopped
+                    return NONE
+                when RecordReceived
+                    incoming: TlsRecord = received.value
+                    case incoming.plaintext.content is
+                        when ChangeCipherSpec
+                            if partial or not after_first
+                                send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                                return NONE
+                            end if
+                            fragment = List()
+                        when HandshakeRecord
+                            protection = incoming.next
+                            fragment = incoming.plaintext.message
+                        when AlertRecord
+                            description: @Byte = get(incoming.plaintext.message, ALERT_DESCRIPTION_INDEX)
+                            if description? and description == CLOSE_NOTIFY_ALERT
+                                abandon_connection(lease, WriteSide(sending = sending, during_handshake = FALSE))
+                            end if
+                            return NONE
+                        when ApplicationRecord
+                            send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                            return NONE
+                    end case
+            end case
+        end for
+        send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+        return NONE
+    end next_client_message
+end NetTlsServer

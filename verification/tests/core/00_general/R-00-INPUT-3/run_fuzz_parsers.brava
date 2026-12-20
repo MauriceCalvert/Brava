@@ -1,0 +1,167 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-parsers
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     json: 2000 mutated inputs parsed
+#@expect-stdout:     xml: 2000 mutated inputs parsed
+#@expect-stdout:     html: 2000 mutated inputs parsed
+#@expect-stdout:     uuid: 2000 mutated inputs parsed
+
+# §0.10 R-00-INPUT-3, the shared deterministic fuzz driver (#2067): a
+# 31-bit linear-congruential generator with a fixed seed mutates a corpus
+# of valid inputs (flip a character, truncate, splice, repeat a piece) and
+# every parser answers every mutant (a value or recorded errors; no panic)
+# within the time of the run. The seed, the corpus and the count are fixed,
+# so the run is the same on every target.
+use Bits
+use Collections
+use Io
+use Json
+use Xml
+use Html
+use Uuid
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+DQ: String = """"
+ALPHABET: String = "{}[]<>=&;:,/ -0aeE.+" & DQ & "'"
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: String, from: Integral, stop: Integral) return String
+    require none
+    ensure none
+is
+    out: String = ""
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = out & source[walk]
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+# One mutation of text, chosen and placed by the state.
+function mutate(text: String, state: Seed) return String require none ensure none is
+    if count(text) == 0 or count(text) > 1_000_000
+        return text
+    end if
+    at: Place = place_in(state, count(text))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            glyph: Place = place_in(next_seed(next_seed(state)), count(ALPHABET))
+            return piece(text, 1, at) & piece(ALPHABET, glyph, glyph + 1) & piece(text, at + 1, count(text) + 1)
+        when 2
+            return piece(text, 1, at)
+        when 3
+            return piece(text, 1, at) & piece(text, 1, count(text) + 1) & piece(text, at, count(text) + 1)
+        when 4
+            return piece(text, at, count(text) + 1) & piece(text, 1, at)
+    end case
+end mutate
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant(corpus: String, state: Seed) return String require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: String = mutate(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: String = mutate(once, second_state)
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+
+function fuzz_json(seed: Seed) return Tally require none ensure none is
+    corpus: String = "{" & DQ & "a" & DQ & ":[1,2.5e3,true,null," & DQ & "x" & DQ & "]," & DQ & "b" & DQ & ":{" & DQ & "c" & DQ & ":" & DQ & "d" & DQ & "}}"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        text: String = mutant(corpus, state)
+        parsed: Json.ParseResult = Json.parse(text)
+        if count(parsed.errors) >= 0
+            done = done + 1
+        end if
+    end for
+    return done
+end fuzz_json
+
+function fuzz_xml(seed: Seed) return Tally require none ensure none is
+    corpus: String = "<a x=" & DQ & "1" & DQ & "><b>t&amp;u</b><c/></a>"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        text: String = mutant(corpus, state)
+        parsed: Xml.ParseResult = Xml.parse(text)
+        if count(parsed.errors) >= 0
+            done = done + 1
+        end if
+    end for
+    return done
+end fuzz_xml
+
+function fuzz_html(seed: Seed) return Tally require none ensure none is
+    corpus: String = "<p class=" & DQ & "a" & DQ & ">hi<br><b>x</b></p>"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        text: String = mutant(corpus, state)
+        parsed: Html.ParseResult = Html.parse(text)
+        if count(parsed.errors) >= 0
+            done = done + 1
+        end if
+    end for
+    return done
+end fuzz_html
+
+function fuzz_uuid(seed: Seed) return Tally require none ensure none is
+    corpus: String = "123e4567-e89b-12d3-a456-426614174000"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        text: String = mutant(corpus, state)
+        parsed: Result(Uuid.Uuid, String) = Uuid.parse(text)
+        case parsed is
+            when Ok
+                text_ok: Boolean = TRUE
+            when Err
+                text_err: Boolean = TRUE
+        end case
+        done = done + 1
+    end for
+    return done
+end fuzz_uuid
+
+function main() require none ensure none is
+    Io.print_line(f"json: {fuzz_json(20261214)} mutated inputs parsed")
+    Io.print_line(f"xml: {fuzz_xml(20261214)} mutated inputs parsed")
+    Io.print_line(f"html: {fuzz_html(20261214)} mutated inputs parsed")
+    Io.print_line(f"uuid: {fuzz_uuid(20261214)} mutated inputs parsed")
+end main

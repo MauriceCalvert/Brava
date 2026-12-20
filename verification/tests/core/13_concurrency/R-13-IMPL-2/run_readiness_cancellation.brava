@@ -1,0 +1,129 @@
+#@test_id:           T-13-IMPL-2-run-readiness-cancellation
+#@spec:              R-13-IMPL-2, R-13-KILL-1, R-17-NET-5
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     external wait passed
+#@heap-live-max:     0
+
+use Concurrent
+use Io
+use Task
+
+type Ticket is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+type WaitCode is 0..2
+type WaitTime is -1..1_000
+type Message is 0..1
+
+gateway Completion is
+    use Hardware
+
+    function make_cell() return Hardware.Pointer
+        is external "" "brava_rt_sched_external_new"
+    function signal_cell(cell: Hardware.Pointer)
+        is external "" "brava_rt_sched_external_signal"
+    function wait_cell(cell: Hardware.Pointer, timeout: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_sched_external_wait"
+    function free_cell(cell: Hardware.Pointer)
+        is external "" "brava_rt_free"
+    function address(cell: Hardware.Pointer) return Hardware.Int64
+        is intrinsic "brava.ptr_to_int"
+    function pointer(value: Hardware.Int64) return Hardware.Pointer
+        is intrinsic "brava.int_to_ptr"
+
+    function new_ticket() return Ticket require none ensure none is
+        return Ticket(address(make_cell()))
+    end new_ticket
+
+    function signal(ticket: Ticket) require none ensure none is
+        signal_cell(pointer(Hardware.Int64(ticket)))
+    end signal
+
+    function await_result(ticket: Ticket, timeout: WaitTime) return WaitCode require none ensure none is
+        result: Hardware.Int64 = wait_cell(pointer(Hardware.Int64(ticket)), Hardware.Int64(timeout))
+        if result == Hardware.Int64(0)
+            return 0
+        end if
+        if result == Hardware.Int64(1)
+            return 1
+        end if
+        if result == Hardware.Int64(2)
+            return 2
+        end if
+        panic "external wait returned an unknown status"
+    end await_result
+
+    function free_ticket(ticket: Ticket) require none ensure none is
+        free_cell(pointer(Hardware.Int64(ticket)))
+    end free_ticket
+end Completion
+
+class Event is Releasable
+public
+    function event() return Event require none ensure none is
+        return Event(Completion.new_ticket())
+    end event
+
+    function ticket(value: Event) return Ticket require none ensure none is
+        return value.token
+    end ticket
+
+    function release(value: Event) require none ensure none is
+        Completion.free_ticket(value.token)
+    end release
+private
+    constructor Event(value: Ticket)
+        require none
+    is
+        token = value
+    end Event
+
+    token: Ticket
+end Event
+
+function signal_when_scheduled(old_ticket: Ticket, current_ticket: Ticket) require none ensure none is
+    Completion.signal(old_ticket)
+    Completion.signal(current_ticket)
+end signal_when_scheduled
+
+function wait_to_cancel(token: Ticket, entered: SharedSender(Message)) return WaitCode
+    require none ensure none
+is
+    send(entered, Message(1))
+    return Completion.await_result(token, -1)
+end wait_to_cancel
+
+function main() require none ensure none is
+    with old_event: Event = event()
+        with current_event: Event = event()
+            Completion.signal(ticket(old_event))
+            if Completion.await_result(ticket(old_event), -1) <> WaitCode(0)
+                panic "preexisting readiness was lost"
+            end if
+            if Completion.await_result(ticket(current_event), 5) <> WaitCode(1)
+                panic "unrelated readiness woke a wait"
+            end if
+            with root: TaskScope = Task.scope()
+                Task.detach(root, signal_when_scheduled, ticket(old_event), ticket(current_event))
+                if Completion.await_result(ticket(current_event), 1_000) <> WaitCode(0)
+                    panic "the runnable task did not signal the current wait"
+                end if
+            end with
+        end with
+    end with
+
+    with pending: Event = event()
+        entered: SharedSender(Message), acknowledged: SharedReceiver(Message) = channel()
+        with root: TaskScope = Task.scope()
+            worker: Task(WaitCode) = Task.start(root, wait_to_cancel, ticket(pending), entered)
+            _ = receive(acknowledged)
+            Concurrent.kill(worker)
+            if Task.join(worker) <> WaitCode(2)
+                panic "cancellation did not return control to the registration owner"
+            end if
+        end with
+    end with
+    Io.print_line("external wait passed")
+end main

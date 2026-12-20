@@ -1,0 +1,124 @@
+package Process is
+    use Collections
+    use Environment
+    use File
+    use Memory
+    use ProcessHost
+
+public
+    function locate(program: File.OsName, plan: EnvironmentPlan)
+        return Result(File.OsName, ProcessError)
+        require none ensure none is
+        return resolve_program(program, NONE, plan)
+    end locate
+
+internal
+    function resolve_program(program: File.OsName, directory: @File.OsName, plan: EnvironmentPlan)
+        return Result(File.OsName, ProcessError)
+        require none ensure none is
+        search: Result(@File.OsName, ProcessError) = search_path(plan)
+        case search is
+            when Err
+                return Result.Err(error = search.error)
+            when Ok
+                case ProcessHost.path_shape(program) is
+                    when InvalidPath
+                        return Result.Err(error = ProcessError(kind = InvalidName, position = 0))
+                    when EmptyPath
+                        return Result.Err(error = ProcessError(kind = NotFound))
+                    when RelativePath | AbsolutePath
+                        resolved: @File.OsName = materialize_path(program, directory)
+                        if resolved?
+                            return inspected_program(resolved)
+                        end if
+                        return Result.Err(error = ProcessError(kind = InvalidName, position = 0))
+                    when BareName
+                        path: @File.OsName = search.value
+                        if path?
+                            return search_directories(program, path)
+                        end if
+                        return Result.Err(error = ProcessError(kind = NotFound))
+                end case
+        end case
+    end resolve_program
+
+private
+    function inspected_program(path: File.OsName) return Result(File.OsName, ProcessError)
+        require none ensure none is
+        case probe_program(path) is
+            when ExecutableFile
+                return Result.Ok(value = path)
+            when MissingFile
+                return Result.Err(error = ProcessError(kind = NotFound))
+            when NonExecutableFile
+                return Result.Err(error = ProcessError(kind = NotExecutable))
+            when InaccessibleFile
+                return Result.Err(error = ProcessError(kind = PermissionDenied))
+            when ProbeFailed
+                return Result.Err(error = ProcessError(kind = HostFailure))
+        end case
+    end inspected_program
+
+    function search_directories(program: File.OsName, path: File.OsName) return Result(File.OsName, ProcessError)
+        require none ensure none is
+        suffixes: List(String) = executable_suffixes()
+        for entry in path_entries(path)
+            if ProcessHost.path_shape(entry) == AbsolutePath
+                for suffix in suffixes
+                    name: File.OsName = append_suffix(program, suffix)
+                    candidate: @File.OsName = materialize_path(name, entry)
+                    if candidate?
+                        outcome: Result(File.OsName, ProcessError) = inspected_program(candidate)
+                        case outcome is
+                            when Ok
+                                return outcome
+                            when Err
+                                if outcome.error.kind <> NotFound
+                                    return outcome
+                                end if
+                        end case
+                    end if
+                end for
+            end if
+        end for
+        return Result.Err(error = ProcessError(kind = NotFound))
+    end search_directories
+
+    function search_path(plan: EnvironmentPlan) return Result(@File.OsName, ProcessError)
+        require none ensure none is
+        key: @File.OsName = from_string("PATH")
+        if not key?
+            return Result.Err(error = ProcessError(kind = HostFailure))
+        end if
+        case plan is
+            when Inherit
+                return Result.Ok(value = Environment.env(key))
+            when Extend
+                return planned_path(key, plan.entries, TRUE)
+            when Replace
+                return planned_path(key, plan.entries, FALSE)
+        end case
+    end search_path
+
+    function planned_path(key: File.OsName, entries: List(Environment.EnvEntry), inherit: Boolean)
+        return Result(@File.OsName, ProcessError)
+        require none ensure none is
+        mutable names: List(File.OsName) = List()
+        mutable selected: @File.OsName = NONE
+        for entry in entries
+            for previous in names
+                if same_environment_name(entry.name, previous)
+                    return Result.Err(error = ProcessError(kind = InvalidCommand))
+                end if
+            end for
+            names = append(names, entry.name)
+            if same_environment_name(entry.name, key)
+                selected = entry.value
+            end if
+        end for
+        if inherit and not selected?
+            return Result.Ok(value = Environment.env(key))
+        end if
+        return Result.Ok(value = selected)
+    end planned_path
+end Process

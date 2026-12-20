@@ -1,0 +1,310 @@
+-- runtime/realpow_l0.brava -- a layer of realpow.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtRealpowL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicL2
+
+public
+
+    -- The exponent as an integer when it is a whole number with
+    -- 1 <= value < 2^62, else 0. Read off the IEEE bit pattern: the
+    -- fraction bits below the binary point must be zero.
+    function real_pow_integral(value: Real64) return Count is
+        bits: Count = real_bits(value)
+        biased: Count = raw_bit_and(raw_shift_right(bits, 52), 2047)
+        -- Count is non-negative: test the biased exponent before
+        -- un-biasing (a value below 1.0 has biased < 1023).
+        if biased < 1023 or biased > 1084
+            return 0
+        end if
+        e: Count = biased - 1023
+        mantissa: Count = raw_bit_or(raw_bit_and(bits, 4_503_599_627_370_495), 4_503_599_627_370_496)
+        if e >= 52
+            return raw_shift_left(mantissa, e - 52)
+        end if
+        frac_mask: Count = raw_shift_left(1, 52 - e) - 1
+        if raw_bit_and(mantissa, frac_mask) <> 0
+            return 0
+        end if
+        return raw_shift_right(mantissa, 52 - e)
+    end real_pow_integral
+
+public
+
+    -- Exact error of a double sum: (a + b) - fl(a + b) (Knuth TwoSum).
+    -- The error is at most half an ulp of a + b (below 2^-53 |a + b|), so
+    -- each bound its ensure states is one the clamp never meets
+    -- (R-02-FLOAT-CEILING: the analysis does not know the theorem).
+    function real_pow_sum_err(a: Real64, b: Real64) return Real64
+        require a >= -1.0e300 and a <= 1.0e300 and b >= -1.0e300 and b <= 1.0e300
+        ensure real_pow_sum_err'result >= -1.0e290 and real_pow_sum_err'result <= 1.0e290
+    is
+        s: Real64 = a + b
+        bb: Real64 = s - a
+        err: Real64 = (a - (s - bb)) + (b - bb)
+        if err > 1.0e290
+            err = 1.0e290
+        end if
+        if err < -1.0e290
+            err = -1.0e290
+        end if
+        return err
+    end real_pow_sum_err
+
+public
+
+    -- real_pow_sum_err on operands within 1e4 (the error below 2.3e-12).
+    function dd_sum_err(a: Real64, b: Real64) return Real64
+        require a >= -1.0e4 and a <= 1.0e4 and b >= -1.0e4 and b <= 1.0e4
+        ensure dd_sum_err'result >= -1.0e-11 and dd_sum_err'result <= 1.0e-11
+    is
+        s: Real64 = a + b
+        bb: Real64 = s - a
+        err: Real64 = (a - (s - bb)) + (b - bb)
+        if err > 1.0e-11
+            err = 1.0e-11
+        end if
+        if err < -1.0e-11
+            err = -1.0e-11
+        end if
+        return err
+    end dd_sum_err
+
+public
+
+    -- Exact error of a double product: a * b - fl(a * b), one fused
+    -- multiply-add (exact whenever a * b does not underflow).
+    -- The error is at most half an ulp of a b, as for real_pow_sum_err.
+    function real_pow_prod_err(a: Real64, b: Real64) return Real64
+        require a >= -1.0e150 and a <= 1.0e150 and b >= -1.0e150 and b <= 1.0e150
+        ensure real_pow_prod_err'result >= -1.0e290 and real_pow_prod_err'result <= 1.0e290
+    is
+        p: Real64 = a * b
+        err: Real64 = real_fma(a, b, 0.0 - p)
+        if err > 1.0e290
+            err = 1.0e290
+        end if
+        if err < -1.0e290
+            err = -1.0e290
+        end if
+        return err
+    end real_pow_prod_err
+
+public
+
+    -- real_pow_prod_err on operands within 1e4 (the error below 1.2e-8).
+    function dd_prod_err(a: Real64, b: Real64) return Real64
+        require a >= -1.0e4 and a <= 1.0e4 and b >= -1.0e4 and b <= 1.0e4
+        ensure dd_prod_err'result >= -1.0e-7 and dd_prod_err'result <= 1.0e-7
+    is
+        p: Real64 = a * b
+        err: Real64 = real_fma(a, b, 0.0 - p)
+        if err > 1.0e-7
+            err = 1.0e-7
+        end if
+        if err < -1.0e-7
+            err = -1.0e-7
+        end if
+        return err
+    end dd_prod_err
+
+public
+
+    -- a ** n (or a ** -n when reciprocal) for a > 0, n >= 1, by
+    -- square-and-multiply in double-double, rounded once to the format
+    -- (p, emin) of real_round_dd; the caller guarantees every partial
+    -- power stays within 1e-256..1e256.
+    -- The relative error bound of real_pow_dd_int for the exponent
+    -- magnitude: below 2^-100 per double-double operation, a squaring
+    -- doubling the error it squares, (2 n + 140) 2^-100 in all.
+    function real_pow_int_eps(magnitude: Real64) return Real64
+        require magnitude >= 0.0 and magnitude <= 4.611686018427388e18
+        ensure real_pow_int_eps'result >= 0.0 and real_pow_int_eps'result <= 1.0e-10
+    is
+        return (2.0 * magnitude + 140.0) * 7.888609052210118e-31
+    end real_pow_int_eps
+
+public
+
+    -- The Count c (0 <= c <= 2^52) as an exact Real64.
+    function rm_real(c: Count) return Real64
+        require c >= 0 and c <= 4_503_599_627_370_496
+        ensure rm_real'result >= 0.0 and rm_real'result <= 4_503_599_627_370_496.0
+    is
+        -- 2^52 + c read as a double is exact (c <= 2^52): the guards
+        -- (R-02-FLOAT-CEILING) never act
+        w: Real64 = real_from_bits(raw_add(c, 4_841_369_599_423_283_200))
+        if w < 4_503_599_627_370_496.0
+            w = 4_503_599_627_370_496.0
+        end if
+        if w > 9_007_199_254_740_992.0
+            w = 9_007_199_254_740_992.0
+        end if
+        return w - 4_503_599_627_370_496.0
+    end rm_real
+
+public
+
+    -- The integral Real64 v (0 <= v < 2^52) as a Count.
+    function rm_count(v: Real64) return Count
+        require v >= 0.0 and v < 4_503_599_627_370_496.0
+        ensure rm_count'result >= 0 and rm_count'result <= 4_503_599_627_370_495
+    is
+        -- v + 2^52 has the exponent of 2^52, so v is its fraction field
+        return raw_bit_and(real_bits(v + 4_503_599_627_370_496.0), 4_503_599_627_370_495)
+    end rm_count
+
+public
+
+    -- The residual c + a b of a quotient or square root q = a: c is
+    -- the dividend (or radicand) and b the divisor (or q), all within
+    -- 1e4, so the result is the rounding error of q times b, below
+    -- 2^-52 1e4 (2.3e-12): the guards (R-02-FLOAT-CEILING) never act.
+    function dd_fma_rem(a: Real64, b: Real64, c: Real64) return Real64
+        require a >= -1.0e4 and a <= 1.0e4 and b >= -1.0e4 and b <= 1.0e4
+        require c >= -1.0e4 and c <= 1.0e4
+        ensure dd_fma_rem'result >= -1.0e-10 and dd_fma_rem'result <= 1.0e-10
+    is
+        r: Real64 = real_fma(a, b, c)
+        if r > 1.0e-10
+            r = 1.0e-10
+        end if
+        if r < -1.0e-10
+            r = -1.0e-10
+        end if
+        return r
+    end dd_fma_rem
+
+public
+
+    -- The biased exponent field (0..2047) of the bit pattern bits.
+    function rm_biased_exp(bits: Count) return Real64
+        ensure rm_biased_exp'result >= 0.0 and rm_biased_exp'result <= 2047.0
+    is
+        -- rm_real of a field below 2048 is that field: the guard never acts
+        e: Real64 = rm_real(raw_bit_and(raw_shift_right(bits, 52), 2047))
+        if e > 2047.0
+            e = 2047.0
+        end if
+        return e
+    end rm_biased_exp
+
+public
+
+    -- 2^e for an integer e in -1074..1023, exact (subnormal below -1022).
+    function rm_pow2(e: Real64) return Real64
+        require e >= -1074.0 and e <= 1023.0
+        ensure rm_pow2'result >= 0.0 and rm_pow2'result <= 8.98846567431158e307
+    is
+        -- the biased exponent 1..2046, or one fraction bit 0..51: a
+        -- finite non-negative double, so the guards never act
+        w: Real64 = 0.0
+        if e >= -1022.0
+            w = real_from_bits(raw_shift_left(rm_count(e + 1023.0), 52))
+        else
+            w = real_from_bits(raw_shift_left(1, raw_bit_and(rm_count(e + 1074.0), 63)))
+        end if
+        if w < 0.0
+            w = 0.0
+        end if
+        if w > 8.98846567431158e307
+            w = 8.98846567431158e307
+        end if
+        return w
+    end rm_pow2
+
+public
+
+    -- (h + l) * 2^j rounded once, to nearest with ties to even, to the
+    -- binary format of p significand bits and minimum normal exponent
+    -- emin (binary64: 53, -1022; binary32: 24, -126), subnormal results
+    -- included. h + l is a normalised double-double (h nearest h + l)
+    -- with h a normal double or zero, j an integer and the result
+    -- finite in binary64. No sign of zero is returned.
+    --
+    -- The bits of h below the target precision decide the rounding,
+    -- with l breaking an exact half: h + l cannot cross a boundary h
+    -- does not, as every boundary is a binary64 number and h is the
+    -- binary64 number nearest h + l. Cost: a fixed sequence of about
+    -- 30 integer and binary64 operations.
+    function real_round_dd(h: Real64, l: Real64, j: Real64, p: Real64, emin: Real64) return Real64
+        require h >= -1.0e300 and h <= 1.0e300 and l >= -1.0e300 and l <= 1.0e300
+        require j >= -4096.0 and j <= 4096.0
+        require p >= 1.0 and p <= 53.0 and emin >= -1022.0 and emin <= 0.0
+    is
+        if h == 0.0
+            return 0.0
+        end if
+        neg: Boolean = h < 0.0
+        a: Real64 = h
+        b: Real64 = l
+        if neg
+            a = 0.0 - h
+            b = 0.0 - l
+        end if
+        bits: Count = real_bits(a)
+        eb: Real64 = rm_biased_exp(bits)
+        e: Real64 = (eb - 1023.0) + j
+        s: Real64 = 53.0 - p
+        if e < emin
+            s = s + (emin - e)
+        end if
+        if s < 0.0
+            s = 0.0 -- (never: emin - e > 0 where it is added)
+        end if
+        if e > 1023.0
+            -- past the format: the callers' domains exclude it
+            -- (R-17-MATH-2..4), so this saturation is never returned
+            return 1.7976931348623157e308
+        end if
+        r: Real64 = 0.0
+        if s == 0.0
+            -- Normal binary64 result: h itself, scaled exactly.
+            -- h's own fraction under the biased exponent e + 1023 (1..2046
+            -- here: s == 0 is e >= emin, and e <= 1023), built exactly
+            biased: Real64 = e + 1023.0
+            if biased < 1.0
+                biased = 1.0
+            end if
+            if biased > 2046.0
+                biased = 2046.0
+            end if
+            field: Count = rm_count(biased)
+            r = real_from_bits(raw_bit_or(raw_shift_left(raw_bit_and(field, 2047), 52), raw_bit_and(bits, 4_503_599_627_370_495)))
+        else
+            if s <= 54.0
+                sc: Count = rm_count(s)
+                mant: Count = raw_bit_or(raw_bit_and(bits, 4_503_599_627_370_495), 4_503_599_627_370_496)
+                -- below 2^52: sc >= 1 here (s > 0)
+                q: Count = raw_bit_and(raw_shift_right(mant, sc), 4_503_599_627_370_495)
+                low_bits: Count = raw_bit_and(mant, raw_sub(raw_shift_left(1, sc), 1))
+                half: Count = raw_shift_left(1, sc - 1)
+                up: Boolean = low_bits > half
+                if low_bits == half
+                    up = b > 0.0 or (b == 0.0 and raw_bit_and(q, 1) == 1)
+                end if
+                if up
+                    q = q + 1
+                end if
+                if q > 0
+                    -- q 2^k, k the exponent of the result's last place
+                    -- (-1074..943 for a binary64 or binary32 result), in
+                    -- two exact steps no interval overflows: q 2^-60 < 2^-8
+                    k: Real64 = ((eb - 1075.0) + j) + s
+                    if k < -1074.0
+                        k = -1074.0
+                    end if
+                    if k > 943.0
+                        k = 943.0
+                    end if
+                    r = (rm_real(q) * 8.673617379884035e-19) * rm_pow2(k + 60.0)
+                end if
+            end if
+        end if
+        if neg and r > 0.0
+            return 0.0 - r
+        end if
+        return r
+    end real_round_dd
+
+end Runtime.RtRealpowL0

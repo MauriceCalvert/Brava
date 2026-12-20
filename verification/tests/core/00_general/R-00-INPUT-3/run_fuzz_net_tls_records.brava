@@ -1,0 +1,373 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-tls-records
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Finished: 20000 mutants, 1961 framed, 80 accepted
+#@run-seconds:       75
+#@expect-stdout:     protected records: 20000 mutants, 9550 header, 4122 short, 6162 forged, 0 inner, 166 opened
+#@expect-stdout:     inner plaintext: 20000 mutants, 7343 decoded, 12657 rejected
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the TLS 1.3
+# client's Finished check and record layer (finding #2218, gate B3): 20,000
+# mutants per family (flip a byte to a hostile value, truncate, splice,
+# rotate; one to three in a row) of a captured server flight. A Finished
+# mutant is framed by the handshake reader and compared with the seed MAC as
+# the client compares it; a protected-record mutant is decoded by
+# decode_header and opened by open_protected under its seed's key and
+# sequence number; an inner-plaintext mutant is decoded by decode_inner. No
+# changed Finished or record is ever accepted and no mutant panics.
+
+use Bits
+use Collections
+use Discrete
+use Hash
+use Io
+use Memory
+use NetTlsHandshakeWire
+use NetTlsKeys
+use NetTlsProtection
+use NetTlsRecord
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 20_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+
+# The seeds: verification/scenarios/net_tls/fuzz_flight_seeds.py (deterministic, reproducible).
+SERVER_HANDSHAKE_SECRET_HEX: String = "2991a6509748f608b295dfcc09694e3ce0384fc81ee97b0ea94e1ae533716f1d"
+FINISHED_HASH_HEX: String = "eddb48af00a76a704ef5c46f9b602b9f291a0994b67c0d66638cc0b8af832211"
+FINISHED_HEX: String = "14000020e86bb174ed7ca753047bd384b266f61957369b61fc867ef9528f7da5b03c077a"
+SERVER_APPLICATION_SECRET_HEX: String = "f9057fc19de91fca995f73c8ccf6287e901c80bee56366f2e9fb863665c14e0b"
+FLIGHT_RECORD_HEX: String = "17030301dd0341de737a9a50d32c8915b57b2dabd139d01fb20b0ca415711bdb451f621a07baaeaca2a382692742ff5412af3fa6ec08232d9e9c806de84755f0f44e7c91526885429eafb326fbaccee3fc32afb0e8e22b7cf1220172664572883a05a75e1324645e7fec80792fa7bc2dcbf06adbd04c9558a8ed5dc17c016f9b6c7daee28d867021ea60cfaaa6e5efbf79cc4d6e4ae989bd57452c496e8a52e28d42d48a842d24a6fd442b06278c55adc47813af7a6b1eb0a78c3b1d67f19f1751470f3d2bf8ab6945d2554ad4f57698616bd80ec1af3680c7dfe4366e45b844521efb551aa802b6ba8372a9112d8b2f93a8662b2e502822524c0a43298114c0a5f1ea8a4cf47269d9f51b8f71bb24ddcc9f24450df7e739f80aa09585a631d5ec5548a0537728a1717ad16bbaaa4f6a7b380e821ded6b4cd87f660bac5f88d69bc1485289343cf4526ebbe2bfc938390b94d4de437f1d29bb222496303afa88481e3bfc95647a261b001efad8e667417ada738d03933ecbf368dc23492bd041070177c85a4c13a7933cf1f8455c063f4f416d77506a4e5f800eda5e18311528ce1f5cdd8d512bb53c9cf69787edc1c0abf25cb2dce77928f846d542f36a14641187af89060b23d67aaf072ae4cb3bce61e0aaed22eaa240bc4db03df41c74da70df"
+DATA_RECORD_HEX: String = "170303002f4cedff679e0d5294190429d01e03d2e5279332876db6e95a25a3b5790c1fd8b744d02c32cced0f675fd715ecc6f04b"
+UPDATE_RECORD_HEX: String = "1703030016efb7d2cb9a262f52f341c495e3e1e251f7b37bd1cf85"
+ALERT_RECORD_HEX: String = "17030300138590d5bd9adc11fde43bb2e528f3315f15b89a"
+INNER_PLAINTEXT_HEX: String = "62726176612066757a7a20696e6e657220706c61696e74657874170000000000"
+
+# A hostile byte: a TLS boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 8)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when 5
+            return Byte(0x16)
+        when 6
+            return Byte(0x2B)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+function bump(tally: Tally) return Tally require none ensure none is
+    if tally < Tally'last
+        return tally + 1
+    end if
+    return tally
+end bump
+
+function protector(secret_hex: String) return RecordProtector require none ensure none is
+    made: @RecordProtector = new_protection(Digest(bytes = from_hex(secret_hex)), Aes128Gcm)
+    if not made?
+        panic "a seed traffic secret does not make a record key"
+    end if
+    return made
+end protector
+
+# Open one protected record as the client's record layer does: decode the
+# five-octet header, read exactly the announced length (a shorter stream
+# stops the input), and open those octets.
+function open_wire(session: RecordProtector, wire: List(Byte)) return Result(PlainRecord, RecordError)
+    require none ensure none is
+    header: List(Byte) = piece(wire, 1, 6)
+    checked: Result(RecordHeader, RecordAlert) = decode_header(header)
+    case checked is
+        when Err
+            return Result.Err(error = InvalidRecord)
+        when Ok
+            through: @Place = Place'try(6 + checked.value.size)
+            if not through? or count(wire) < 5 + checked.value.size
+                return Result.Err(error = RecordLimitReached)
+            end if
+            return open_protected(session, header, piece(wire, 6, through))
+    end case
+end open_wire
+
+function opened(session: RecordProtector, wire: List(Byte)) return RecordProtector require none ensure none is
+    result: Result(PlainRecord, RecordError) = open_wire(session, wire)
+    case result is
+        when Ok
+            return result.value.next
+        when Err
+            panic "a seed protected record does not open"
+    end case
+end opened
+
+group RecordTally is
+    framing: Tally
+    short: Tally
+    forged: Tally
+    inner: Tally
+    opened: Tally
+end RecordTally
+
+# Mutants of four captured protected records (the encrypted server flight,
+# application data, a KeyUpdate and close_notify), each opened with the key
+# and sequence number of its seed. Every mutant fails in the header, as a
+# short stream, in authentication or in the inner plaintext; a record that
+# opens is octet for octet its seed record.
+function fuzz_records(seed: Seed) return RecordTally require none ensure none is
+    flight: List(Byte) = from_hex(FLIGHT_RECORD_HEX)
+    data: List(Byte) = from_hex(DATA_RECORD_HEX)
+    update: List(Byte) = from_hex(UPDATE_RECORD_HEX)
+    closing: List(Byte) = from_hex(ALERT_RECORD_HEX)
+    handshake_key: RecordProtector = protector(SERVER_HANDSHAKE_SECRET_HEX)
+    first: RecordProtector = protector(SERVER_APPLICATION_SECRET_HEX)
+    second: RecordProtector = opened(first, data)
+    third: RecordProtector = opened(second, update)
+    _ = opened(third, closing)
+    _ = opened(handshake_key, flight)
+    mutable state: Seed = seed
+    mutable framing: Tally = 0
+    mutable short: Tally = 0
+    mutable forged: Tally = 0
+    mutable inner: Tally = 0
+    mutable accepted: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        pick: Place = place_in(bit_xor(state, 0x2A2A2A2A), 4)
+        corpus: List(Byte) = flight
+        session: RecordProtector = handshake_key
+        case pick is
+            when 1
+            when 2
+                corpus = data
+                session = first
+            when 3
+                corpus = update
+                session = second
+            when others
+                corpus = closing
+                session = third
+        end case
+        wire: List(Byte) = mutant(corpus, state)
+        result: Result(PlainRecord, RecordError) = open_wire(session, wire)
+        case result is
+            when Ok
+                # Octets after the announced length belong to the next record.
+                if piece(wire, 1, count(corpus) + 1) <> corpus
+                    panic "a changed protected record was opened"
+                end if
+                accepted = bump(accepted)
+            when Err
+                case result.error is
+                    when AuthenticationFailed
+                        forged = bump(forged)
+                    when InvalidInnerRecord | InnerRecordOverflow
+                        inner = bump(inner)
+                    when RecordLimitReached
+                        short = bump(short)
+                    when InvalidRecord
+                        framing = bump(framing)
+                end case
+        end case
+    end for
+    return RecordTally(framing = framing, short = short, forged = forged, inner = inner, opened = accepted)
+end fuzz_records
+
+# Mutants of one TLSInnerPlaintext: a decoded record is the content up to
+# the last nonzero octet, which names a content type, and zeros after it
+# (RFC 8446 section 5.4). A padding-only mutant never decodes.
+function fuzz_inner(seed: Seed) return Tally, Tally require none ensure none is
+    corpus: List(Byte) = from_hex(INNER_PLAINTEXT_HEX)
+    mutable state: Seed = seed
+    mutable decoded_count: Tally = 0
+    mutable rejected: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        decoded: @InnerRecord = decode_inner(wire)
+        if decoded?
+            size: Tally = count(decoded.message)
+            type_octet: @Byte = get(wire, size + 1)
+            if not type_octet? or type_octet == 0 or piece(wire, 1, size + 1) <> decoded.message
+                panic "a decoded inner plaintext lost its content or type"
+            end if
+            for position in size + 2..count(wire)
+                if wire[position] <> 0
+                    panic "a decoded inner plaintext kept nonzero padding"
+                end if
+            end for
+            decoded_count = bump(decoded_count)
+        else
+            rejected = bump(rejected)
+        end if
+    end for
+    return decoded_count, rejected
+end fuzz_inner
+
+# Mutants of the framed server Finished: only the seed message frames as a
+# Finished whose verify_data matches the MAC of the seed transcript.
+function fuzz_finished(seed: Seed) return Tally, Tally require none ensure none is
+    corpus: List(Byte) = from_hex(FINISHED_HEX)
+    expected: @Digest = finished_mac(Digest(bytes = from_hex(SERVER_HANDSHAKE_SECRET_HEX)),
+                                     Digest(bytes = from_hex(FINISHED_HASH_HEX)))
+    if not expected?
+        panic "the seed Finished key does not expand"
+    end if
+    mac: Digest = expected
+    mutable state: Seed = seed
+    mutable framed: Tally = 0
+    mutable accepted: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        step: HandshakeStep = read_handshake(start_handshake(), wire)
+        case step is
+            when HandshakeReady
+                if step.message.kind == FINISHED and count(step.remainder) == 0
+                    framed = bump(framed)
+                    if constant_time_equal(mac, Digest(bytes = step.message.body))
+                        if wire <> corpus
+                            panic "a changed Finished was accepted"
+                        end if
+                        accepted = bump(accepted)
+                    end if
+                end if
+            when HandshakeMore | InvalidHandshakeFrame
+        end case
+    end for
+    return framed, accepted
+end fuzz_finished
+
+function main() require none ensure none is
+    framed: Tally, accepted: Tally = fuzz_finished(20261223)
+    Io.print_line(f"Finished: {ROUNDS} mutants, {framed} framed, {accepted} accepted")
+    records: RecordTally = fuzz_records(20261224)
+    Io.print_line(f"protected records: {ROUNDS} mutants, {records.framing} header, {records.short} short, {records.forged} forged, {records.inner} inner, {records.opened} opened")
+    decoded: Tally, rejected: Tally = fuzz_inner(20261225)
+    Io.print_line(f"inner plaintext: {ROUNDS} mutants, {decoded} decoded, {rejected} rejected")
+end main

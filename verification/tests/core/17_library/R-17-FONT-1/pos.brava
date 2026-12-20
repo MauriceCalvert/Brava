@@ -1,0 +1,188 @@
+#@test_id:           T-17-FONT-1-pos
+#@spec:              R-17-FONT-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Tiny Test|1000|6|800|-200
+#@expect-stdout:     f12 ok
+#@expect-stdout:     TooLarge|Truncated|Truncated|Unrecognised
+#@expect-stdout:     Unsupported|Unsupported|Unsupported
+#@expect-stdout:     Malformed|Malformed|Malformed|Malformed
+#@expect-stdout:     prefixes ok 1 of 660
+#@expect-stdout:     flips ok 411 of 660
+#@requires-backend:  llvm
+#@prove:             off
+# Proof off: finding #2460 (a value of a bounded type from a source the
+# analysis does not model; `Count` is bounded since finding #2380).
+
+# §17.46 R-17-FONT-1: accepted fonts. The good test font loads with its
+# Windows English family name (preferred over the Mac Roman record before
+# it), units per em, glyph count, ascender and descender; its format 12
+# variant loads. A file over MAX_FONT_BYTES is TooLarge; a cut file is
+# Truncated; other bytes are Unrecognised; CFF ('OTTO'), collections
+# ('ttcf') and WOFF are Unsupported; a self-referencing composite, a
+# composite chain nested 9 deep, decreasing loca offsets and a bad head
+# magic are Malformed. Every proper prefix and every single-byte
+# inversion of the file gives a Font or an Err, never a panic.
+# The test fonts are built by verification/tools/fonts/make_test_font.py
+# (unitsPerEm 1000; glyph 1 'A', 2 'B', 3 'C' composite of 1 scaled 0.5
+# and 2, 4 'D' composite of 3, 5 'E' four off-curve points; advances 500,
+# 700, 300; kern (1, 2) = -100).
+use Fonts
+use Base64
+use Io
+use Collections
+
+# a 32-bit offset of the font file
+type Offset is 0..4_294_967_295
+
+GOOD: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAAPmdseWYAAAAAAAAA3AAAALxoZWFkAAAAAAAAAZgAAAA2aGhlYQAAAAAAAAHQ" &
+    "AAAAJGhtdHgAAAAAAAAB9AAAABJrZXJuAAAAAAAAAggAAAAYbG9jYQAAAAAAAAIgAAAAHG1heHAAAAAAAAACPAAAACBuYW1l" &
+    "AAAAAAAAAlwAAAA3AAAAAQADAAEAAAAMAAQAMgAAAAgABAABAAIAQwBEAEX//wAAAEEARABF////wAAA/8AAAQAAAAYAAAAA" &
+    "AAQAAAABAGQAAAH0ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA" &
+    "/agAAAABAAAAAADIAMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAKgABZAAgAAADAAIAAAPoAAD//wAA" &
+    "AAAAAAAAAAIAAwAAAAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAA" &
+    "AAAAAAAAAAAAAAAAAAD/OAPoA+gAAAAIAAIAAQAAAAAAAQAAAyD/OAAAArwAAAAAAlgAAQAAAAAAAAAAAAAAAAAAAAMB9ABk" &
+    "ArwAAAEsAAAAAAAAAAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAASAAAAGwAAACIAAAAmAAAALwAAQAA" &
+    "AAYAQAAEAEAABAADAAAAAAAAAAAAAAAAAAAAAwAAAAIAHgABAAAAAAABAAcAAAADAAEECQABABIAB01hY05hbWUAVABpAG4A" &
+    "eQAgAFQAZQBzAHQA"
+
+F12: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAANGdseWYAAAAAAAAA0AAAALxoZWFkAAAAAAAAAYwAAAA2aGhlYQAAAAAAAAHE" &
+    "AAAAJGhtdHgAAAAAAAAB6AAAABJrZXJuAAAAAAAAAfwAAAAYbG9jYQAAAAAAAAIUAAAAHG1heHAAAAAAAAACMAAAACBuYW1l" &
+    "AAAAAAAAAlAAAAA3AAAAAQADAAoAAAAMAAwAAAAAACgAAAAAAAAAAgAAAEEAAABEAAAAAQAB9gAAAfYAAAAABAABAGQAAAH0" &
+    "ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA/agAAAABAAAAAADI" &
+    "AMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAKgABZAAgAAADAAIAAAPoAAD//wAAAAAAAAAAAAIAAwAA" &
+    "AAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAAAAAAAAAAAAAAAAAA" &
+    "AAD/OAPoA+gAAAAIAAIAAQAAAAAAAQAAAyD/OAAAArwAAAAAAlgAAQAAAAAAAAAAAAAAAAAAAAMB9ABkArwAAAEsAAAAAAAA" &
+    "AAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAASAAAAGwAAACIAAAAmAAAALwAAQAAAAYAQAAEAEAABAAD" &
+    "AAAAAAAAAAAAAAAAAAAAAwAAAAIAHgABAAAAAAABAAcAAAADAAEECQABABIAB01hY05hbWUAVABpAG4AeQAgAFQAZQBzAHQA"
+
+SELFREF: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAAPmdseWYAAAAAAAAA3AAAALBoZWFkAAAAAAAAAYwAAAA2aGhlYQAAAAAAAAHE" &
+    "AAAAJGhtdHgAAAAAAAAB6AAAABJrZXJuAAAAAAAAAfwAAAAYbG9jYQAAAAAAAAIUAAAAHG1heHAAAAAAAAACMAAAACBuYW1l" &
+    "AAAAAAAAAlAAAAA3AAAAAQADAAEAAAAMAAQAMgAAAAgABAABAAIAQwBEAEX//wAAAEEARABF////wAAA/8AAAQAAAAYAAAAA" &
+    "AAQAAAABAGQAAAH0ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA" &
+    "/agAAAABAAAAAADIAMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAAgADAAD//wAAAAAAAAAAAAIAAwAA" &
+    "AAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAAAAAAAAAAAAAAAAAA" &
+    "AAD/OAPoA+gAAAAIAAIAAQAAAAAAAQAAAyD/OAAAArwAAAAAAlgAAQAAAAAAAAAAAAAAAAAAAAMB9ABkArwAAAEsAAAAAAAA" &
+    "AAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAASAAAAGwAAAB8AAAAjAAAALAAAQAAAAYAQAAEAEAABAAD" &
+    "AAAAAAAAAAAAAAAAAAAAAwAAAAIAHgABAAAAAAABAAcAAAADAAEECQABABIAB01hY05hbWUAVABpAG4AeQAgAFQAZQBzAHQA"
+
+DEEP: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAAPmdseWYAAAAAAAAA3AAAATxoZWFkAAAAAAAAAhgAAAA2aGhlYQAAAAAAAAJQ" &
+    "AAAAJGhtdHgAAAAAAAACdAAAACJrZXJuAAAAAAAAApgAAAAYbG9jYQAAAAAAAAKwAAAAPG1heHAAAAAAAAAC7AAAACBuYW1l" &
+    "AAAAAAAAAwwAAAA3AAAAAQADAAEAAAAMAAQAMgAAAAgABAABAAIAQwBEAEX//wAAAEEARABF////wAAA/8AAAQAAAAYAAAAA" &
+    "AAQAAAABAGQAAAH0ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA" &
+    "/agAAAABAAAAAADIAMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAKgABZAAgAAADAAIAAAPoAAD//wAA" &
+    "AAAAAAAAAAIABgAAAAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAA//8AAAAAAAAAAAACAAcAAP//AAAAAAAA" &
+    "AAAAAgAIAAD//wAAAAAAAAAAAAIACQAA//8AAAAAAAAAAAACAAoAAP//AAAAAAAAAAAAAgALAAD//wAAAAAAAAAAAAIADAAA" &
+    "//8AAAAAAAAAAAACAA0AAP//AAAAAAAAAAAAAgABAAAAAQAAAAEAAAAAAABfDzz1AAAD6AAAAAAAAAAAAAAAAAAAAAAAAP84" &
+    "A+gD6AAAAAgAAgABAAAAAAABAAADIP84AAACvAAAAAACWAABAAAAAAAAAAAAAAAAAAAAAwH0AGQCvAAAASwAAAAAAAAAAAAA" &
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAASAAAAGwAAACIAAAAmAAAALwAAADM" &
+    "AAAA3AAAAOwAAAD8AAABDAAAARwAAAEsAAABPAABAAAADgBAAAQAQAAEAAMAAAAAAAAAAAAAAAAAAAADAAAAAgAeAAEAAAAA" &
+    "AAEABwAAAAMAAQQJAAEAEgAHTWFjTmFtZQBUAGkAbgB5ACAAVABlAHMAdAA="
+
+BADLOCA: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAAPmdseWYAAAAAAAAA3AAAALxoZWFkAAAAAAAAAZgAAAA2aGhlYQAAAAAAAAHQ" &
+    "AAAAJGhtdHgAAAAAAAAB9AAAABJrZXJuAAAAAAAAAggAAAAYbG9jYQAAAAAAAAIgAAAAHG1heHAAAAAAAAACPAAAACBuYW1l" &
+    "AAAAAAAAAlwAAAA3AAAAAQADAAEAAAAMAAQAMgAAAAgABAABAAIAQwBEAEX//wAAAEEARABF////wAAA/8AAAQAAAAYAAAAA" &
+    "AAQAAAABAGQAAAH0ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA" &
+    "/agAAAABAAAAAADIAMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAKgABZAAgAAADAAIAAAPoAAD//wAA" &
+    "AAAAAAAAAAIAAwAAAAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAA" &
+    "AAAAAAAAAAAAAAAAAAD/OAPoA+gAAAAIAAIAAQAAAAAAAQAAAyD/OAAAArwAAAAAAlgAAQAAAAAAAAAAAAAAAAAAAAMB9ABk" &
+    "ArwAAAEsAAAAAAAAAAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAAbAAAAEgAAACIAAAAmAAAALwAAQAA" &
+    "AAYAQAAEAEAABAADAAAAAAAAAAAAAAAAAAAAAwAAAAIAHgABAAAAAAABAAcAAAADAAEECQABABIAB01hY05hbWUAVABpAG4A" &
+    "eQAgAFQAZQBzAHQA"
+
+function bytes_of(text: String) return List(Byte) require none ensure none is
+    decoded: Result(List(Byte), Base64.DecodeError) = Base64.decode(text)
+    case decoded is
+        when Ok
+            return decoded.value
+        when Err
+            panic "bad Base64"
+    end case
+end bytes_of
+
+function font_of(text: String) return Font require none ensure none is
+    loaded: Result(Font, FontError) = load(bytes_of(text))
+    case loaded is
+        when Err
+            panic "a test font failed to load"
+        when Ok
+            return loaded.value
+    end case
+end font_of
+
+function verdict(bytes: List(Byte)) return String require none ensure none is
+    loaded: Result(Font, FontError) = load(bytes)
+    case loaded is
+        when Err
+            return f"{loaded.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end verdict
+
+function with_word(bytes: List(Byte), at: Count, replacement: List(Byte)) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    for k in 1..count(bytes)
+        value: Byte = bytes[k]
+        if k > at and k - at <= count(replacement)
+            value = replacement[k - at]
+        end if
+        out = append(out, value)
+    end for
+    done: List(Byte) = out
+    return done
+end with_word
+
+function prefix(bytes: List(Byte), length: Count) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    for k in 1..length
+        if k <= count(bytes)
+            out = append(out, bytes[k])
+        end if
+    end for
+    done: List(Byte) = out
+    return done
+end prefix
+
+function word(first: Byte, second: Byte, third: Byte, fourth: Byte) return List(Byte) require none ensure none is
+    return List(first, second, third, fourth)
+end word
+
+function main() require none ensure none is
+    good: List(Byte) = bytes_of(GOOD)
+    font: Font = font_of(GOOD)
+    Io.print_line(f"{family_name(font)}|{units_per_em(font)}|{glyph_count(font)}|{ascender_of(font)}|{descender_of(font)}")
+    Io.print_line(f"f12 {verdict(bytes_of(F12))}")
+    huge: List(Byte) = repeat(List(Byte(0)), MAX_FONT_BYTES + 1)
+    Io.print_line(f"{verdict(huge)}|{verdict(prefix(good, 100))}|{verdict(prefix(good, 3))}|{verdict(word(1, 2, 3, 4) & word(5, 6, 7, 8) & word(9, 10, 11, 12))}")
+    Io.print_line(f"{verdict(with_word(good, 0, word(0x4F, 0x54, 0x54, 0x4F)))}|{verdict(with_word(good, 0, word(0x74, 0x74, 0x63, 0x66)))}|{verdict(with_word(good, 0, word(0x77, 0x4F, 0x46, 0x46)))}")
+    head_at: Offset = 0
+    for k in 1..9
+        record: Count = 12 + 16 * (k - 1)
+        if record + 12 <= count(good) and good[record + 1] == 0x68 and good[record + 2] == 0x65 and good[record + 3] == 0x61 and good[record + 4] == 0x64
+            head_at = (good[record + 9] * 256 + good[record + 10]) * 65_536 + good[record + 11] * 256 + good[record + 12]
+        end if
+    end for
+    bad_magic: List(Byte) = with_word(good, head_at + 12, word(0, 0, 0, 0))
+    Io.print_line(f"{verdict(bytes_of(SELFREF))}|{verdict(bytes_of(DEEP))}|{verdict(bytes_of(BADLOCA))}|{verdict(bad_magic)}")
+    loaded: Count = 0
+    for length in 0..count(good) - 1
+        if verdict(prefix(good, length)) == "ok"
+            loaded = loaded + 1
+        end if
+    end for
+    Io.print_line(f"prefixes ok {loaded} of {count(good)}")
+    survived: Count = 0
+    for at in 1..count(good)
+        mutable flipped: List(Byte) = good
+        flipped[at] = 255 - good[at]
+        changed: List(Byte) = flipped
+        if verdict(changed) == "ok"
+            survived = survived + 1
+        end if
+    end for
+    Io.print_line(f"flips ok {survived} of {count(good)}")
+end main

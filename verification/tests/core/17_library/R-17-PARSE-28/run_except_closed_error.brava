@@ -1,0 +1,79 @@
+#@test_id:           T-17-PARSE-28-run-except-closed-error
+#@spec:              R-17-PARSE-28, R-17-PARSEERR-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@prove:             off
+
+# R-17-PARSE-28 (§17.22.1), error position of a closed exclusion. A
+# comment's body is any text without "--": the excluded operand ends in
+# a repetition of a class holding every character the body reads, so
+# once the body has read "--" no longer body can finish. The error is
+# then at the second "-", whether the parser is rule-free or a grammar,
+# and even when an earlier section left an exclusion of the same shape
+# open (finding #2110). An exclusion that is not closable still reports
+# inside its first operand.
+
+use Parse
+
+type Letter is "a".."z"
+
+ANY_TEXT: Parser(Match) = zero_or_more(any_char_all())
+BODY: Parser(Match) = except(ANY_TEXT, ANY_TEXT & text("--") & ANY_TEXT)
+COMMENT: Parser(Match) = text("<!") & BODY & text("!>")
+
+function section() return Parser(Match) require none ensure none is
+    return text("[") & except(zero_or_more(none_of("]")), zero_or_more(none_of("]")) & char("#") &
+        zero_or_more(none_of("]"))) & char("]")
+end section
+
+function item() return Parser(Match) require none ensure none is
+    return either(rule(section), COMMENT)
+end item
+
+function items() return Parser(Match) require none ensure none is
+    return rule(item) & zero_or_more(char(" ") & rule(item))
+end items
+
+ITEMS: Parser(Match) = rule(items)
+
+# A name that is not a keyword: the excluded operand ends in no
+# repetition, so it is never closed.
+NAME: Parser(Match) = except(one_or_more(member_of(Letter)), text("end")) & char("=")
+
+function error_of(got: Result(Match, ParseError)) return String require none ensure none is
+    case got is
+        when Ok
+            return "ok"
+        when Err
+            return format_error(got.error)
+    end case
+end error_of
+
+function expect(label: String, got: String, wanted: String) require none ensure none is
+    if got <> wanted
+        panic label & ": got " & got & ", wanted " & wanted
+    end if
+end expect
+
+function main() require none ensure none is
+    expect("rule-free, valid", error_of(Parse.parse("<!a-b!>", COMMENT)), "ok")
+    expect("rule-free, --", error_of(Parse.parse("<!a--b!>", COMMENT)),
+        "1:5: Error: unexpected character U+002D ""-""")
+    expect("grammar, --", error_of(Parse.parse("[a] <!x--y!>", ITEMS)),
+        "1:9: Error: unexpected character U+002D ""-""")
+    # The section's exclusion is closed once it has read "#": its body
+    # reads no "]", and its tail repeats a class holding every other
+    # character. The error is at the "#".
+    expect("grammar, #", error_of(Parse.parse("[ab#c] <!x!>", ITEMS)),
+        "1:4: Error: unexpected character U+0023 ""#""")
+    # An exclusion left open earlier does not carry the error past the
+    # wrong character.
+    expect("open earlier", error_of(Parse.parse("<!ab!> <!x--y!>", ITEMS)),
+        "1:12: Error: unexpected character U+002D ""-""")
+    # Not closable: the error is read inside the first operand.
+    expect("keyword", error_of(Parse.parse("end=", NAME)),
+        "1:4: Error: unexpected character U+003D ""=""")
+end main

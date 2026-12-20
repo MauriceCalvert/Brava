@@ -1,0 +1,1153 @@
+# time.brava
+#
+# Time (§17.14): the pure half of the time library. Two time scales and
+# two difference types: `Instant` is the monotonic clock's reading, for
+# measuring and waiting; `Timestamp` counts TAI microseconds from
+# 0001-01-01 00:00:00 UTC, for recording when things happened.
+# `Duration` (unsigned microseconds) is the language's one duration type;
+# `SignedDuration` is the difference of two Timestamps. The civil
+# calendar (`Date`, `TimeOfDay`) is pure arithmetic on a Timestamp through the
+# leap-second table of the `LeapSeconds` package.
+#
+# Everything here is pure: Time holds no `is separate` slot and reads no
+# clock. A Zone is data (its rules are a snapshot), so offsets and zone
+# conversions are pure and live here too. Reading the clocks, waiting and
+# loading a zone from the system are the package Clock's (`use Clock`),
+# which builds its readings through `instant_at`.
+#
+# Usage:
+#   use Time
+#
+#   stamp: Timestamp = from_tai_seconds(63_885_585_627, 0)
+#   day: Date = date(stamp)
+#   tomorrow: Date = add_days(day, 1)
+#
+# Spans. R-17-CLOCK-10 sets the Duration, SignedDuration and
+# TimestampCount spans to the full Timestamp span: MICROSECOND_SPAN, about
+# 3.2 * 10**17 us (59 bits; Instant counts span twice that, 60 bits): every
+# count is a plain 64-bit integer. A Timestamp is held as whole TAI seconds
+# plus a microsecond part, and reads and builds that way exactly
+# (`tai_seconds`, `tai_subsecond`, `from_tai_seconds`) as well as by its TAI
+# microsecond count.
+
+package Time is
+
+    use Discrete
+    use Math
+    use LeapSeconds
+    use Memory
+    use Si
+
+public
+
+
+    # ===================================================================
+    # 1. Spans and counts
+    # ===================================================================
+
+    UTC_SECONDS_SPAN = 315_537_897_600  # 0001-01-01 .. 10000-01-01 UTC:
+                                        # 3_652_059 days of 86_400 s
+    LEAP_RESERVE     = 1_000            # seconds of TAI - UTC growth admitted
+    TAI_SECONDS_SPAN = 315_537_898_600  # UTC_SECONDS_SPAN + LEAP_RESERVE
+
+    # The full Timestamp span in microseconds: about 3.2 * 10**17, 59 bits.
+    MICROSECOND_SPAN = 315_537_898_600_000_000   # TAI_SECONDS_SPAN * 1_000_000
+
+    type DurationCount       is 0..MICROSECOND_SPAN
+    type SignedDurationCount is -MICROSECOND_SPAN..MICROSECOND_SPAN
+    type TimestampCount      is 0..MICROSECOND_SPAN
+    type InstantCount        is 0..2 * MICROSECOND_SPAN   # 60 bits
+    type RatePpm             is 0..1_000_000 unit PartPerMillion
+    # Whole TAI seconds of a Timestamp.
+    type TaiSecondCount      is 0..315_537_898_600
+
+    # The largest whole count of each unit that fits the span.
+    MAX_MICROSECONDS = MICROSECOND_SPAN
+    MAX_MILLISECONDS = TAI_SECONDS_SPAN * 1_000
+    MAX_SECONDS      = TAI_SECONDS_SPAN
+    MAX_MINUTES      = 5_258_964_976
+    MAX_HOURS        = 87_649_416
+    MAX_DAYS         = 3_652_059
+
+    # ===================================================================
+    # 2. Civil types (UTC, proleptic Gregorian)
+    # ===================================================================
+
+    type Year                is 1..9999
+    type Month               is 1..12
+    type DayOfMonth          is 1..31
+    type HourOfDay           is 0..23
+    type MinuteOfHour        is 0..59
+    type SecondOfMinute      is 0..60          # 60 only during a leap second
+    type MicrosecondOfSecond is 0..999_999
+
+    # A signed whole-day offset across the full Year range.
+    type DayOffset is -3_652_058..3_652_058
+
+    # UTC offset in minutes. Covers UTC-12:00 to UTC+14:00, including
+    # half-hour and quarter-hour offsets (e.g. India UTC+05:30 = 330).
+    type UtcOffset is -720..840
+
+    type DayOfWeek is (Monday, Tuesday, Wednesday, Thursday,
+                         Friday, Saturday, Sunday)
+
+    # Internal arithmetic type for the calendar computations: a signed
+    # range wide enough for second and day counts, and user-storable
+    # (bare `Count` is not storable as a local, parameter, or field).
+    # Finding #202.
+    type ClockInt is -9_000_000_000_000_000_000 .. 9_000_000_000_000_000_000
+
+    # The day-number helpers' ranges: a March-based year 0..9999, its
+    # month 3..14, and a day number of 0000-03-01 .. 9999-12-31
+    # (0..3_652_424), widened by the leap-day terms' separate bounds.
+    type CivilYear  is 0..9999
+    type CivilMonth is 1..14
+    type DayNumber  is -100..3_652_600
+
+    type OffsetMinutes is -840..840
+
+    # Time zone rules use whole seconds so historical offsets retain
+    # their precision. The coordinate is Gregorian seconds since 1970,
+    # without leap seconds and with room on both sides of the civil range.
+    type ZoneSecond is -63_000_000_000..254_000_000_000
+    type ZoneShift is -86_400..86_400
+
+    # A civil_day: days since 0001-01-01, a DayNumber less 306.
+    type CivilDay is -406..3_652_294
+
+    # A field pad_number formats (a year .. a microsecond count).
+    type PadValue  is 0..999_999_999
+    type Digit     is -1..9
+    type PadDigits is 1..10
+
+    group Date is Equatable, Comparable(year, month, day), Formattable
+
+        year:  Year
+        month: Month
+        day:   DayOfMonth
+    end Date
+
+    group TimeOfDay is Equatable, Comparable(hour, minute, second, microsecond), Formattable
+
+        hour:        HourOfDay
+        minute:      MinuteOfHour
+        second:      SecondOfMinute
+        microsecond: MicrosecondOfSecond
+    end TimeOfDay
+
+    # ===================================================================
+    # 3. Duration: unsigned microseconds (R-17-CLOCK-10, R-13-DURATION-1)
+    # ===================================================================
+
+    # The language's one duration type, taken by sleep, sleep_until and
+    # `select ... timeout`. Built exactly from whole units; months and
+    # years are calendar quantities, not Durations (use add_days on a
+    # Date). There is no negative Duration and no negation.
+    class Duration is Equatable, Comparable, Formattable
+    public
+
+        # Exact construction; each `require` is the range proof. The
+        # count is converted before it is scaled, so the product is
+        # computed in the span's 64-bit count.
+        function microseconds(n: Integral) return Duration
+            require n >= 0 and n <= MAX_MICROSECONDS ensure none is
+            return Duration(DurationCount(n))
+        end microseconds
+
+        function milliseconds(n: Integral) return Duration
+            require n >= 0 and n <= MAX_MILLISECONDS ensure none is
+            return Duration(DurationCount(DurationCount(n) * 1_000))
+        end milliseconds
+
+        function seconds(n: Integral) return Duration
+            require n >= 0 and n <= MAX_SECONDS ensure none is
+            return Duration(DurationCount(DurationCount(n) * 1_000_000))
+        end seconds
+
+        function minutes(n: Integral) return Duration
+            require n >= 0 and n <= MAX_MINUTES ensure none is
+            return Duration(DurationCount(DurationCount(n) * 60_000_000))
+        end minutes
+
+        function hours(n: Integral) return Duration
+            require n >= 0 and n <= MAX_HOURS ensure none is
+            return Duration(DurationCount(DurationCount(n) * 3_600_000_000))
+        end hours
+
+        # 86_400-second days.
+        function days(n: Integral) return Duration
+            require n >= 0 and n <= MAX_DAYS ensure none is
+            return Duration(DurationCount(DurationCount(n) * 86_400_000_000))
+        end days
+
+        # Reading back: exact, or whole units rounded towards zero.
+        function total_microseconds(d: Duration) return DurationCount
+            require none ensure none is
+            return d.us
+        end total_microseconds
+
+        function whole_milliseconds(d: Duration) return DurationCount
+            require none ensure none is
+            return Math.quotient(d.us, 1_000)
+        end whole_milliseconds
+
+        function whole_seconds(d: Duration) return DurationCount
+            require none ensure none is
+            return Math.quotient(d.us, 1_000_000)
+        end whole_seconds
+
+        # Arithmetic, exact and checked where the result is bound to the
+        # span.
+        function "+"(a: Duration, b: Duration) return Duration
+            require a.us + b.us <= MICROSECOND_SPAN ensure none is
+            return Duration(DurationCount(a.us + b.us))
+        end "+"
+
+        function "-"(a: Duration, b: Duration) return Duration
+            require a.us >= b.us ensure none is
+            return Duration(DurationCount(a.us - b.us))
+        end "-"
+
+        function "*"(d: Duration, n: Integral) return Duration
+            require n >= 0 and d.us * n <= MICROSECOND_SPAN ensure none is
+            return Duration(DurationCount(d.us * n))
+        end "*"
+
+        # Comparison.
+        # Equality and ordering derive from this key (R-06-HASH-3/4).
+        function order_key(d: Duration) return DurationCount require none ensure none is
+            return d.us
+        end order_key
+
+        # Formats as the exact count, e.g. "1500us".
+        function to_string(d: Duration) return String require none ensure none is
+            return f"{d.us}us"
+        end to_string
+
+    private
+        constructor Duration(us_value: DurationCount)
+            require none
+        is
+            us = us_value
+        end Duration
+
+        us: DurationCount
+
+    end Duration
+
+    # The empty span.
+    ZERO_DURATION: Duration = microseconds(0)
+
+    # From a fractional number of seconds, rounded in the named mode
+    # (R-17-CLOCK-10, R-02-CONV-8): from_seconds(1.25, HalfEven) is
+    # 1_250_000 us. x is non-negative by the require (Duration is
+    # unsigned); one past the span panics AssertError. Compiler-provided (lower/call_clock.go): x is converted
+    # at its own type, a delta value exactly and a digits value through
+    # its whole and fractional parts.
+    function from_seconds(x: T: Numeric, mode: Rounding) return Duration
+        require x >= 0 ensure none
+
+    # ===================================================================
+    # 4. Timestamp: TAI microseconds since 0001-01-01 00:00:00 UTC
+    #    (R-17-CLOCK-15)
+    # ===================================================================
+
+    # Unsigned TAI time from the start of UTC year 1 to the end of 9999
+    # UTC (plus LEAP_RESERVE). Held as whole TAI seconds and a microsecond
+    # part, so the full span is exact.
+    class Timestamp is Equatable, Comparable, Formattable
+    public
+
+        # Whole TAI seconds and the microseconds past them.
+        function tai_seconds(t: Timestamp) return TaiSecondCount require none ensure none is
+            return t.secs
+        end tai_seconds
+
+        function tai_subsecond(t: Timestamp) return MicrosecondOfSecond require none ensure none is
+            return t.micros
+        end tai_subsecond
+
+        # The Timestamp `s` TAI seconds and `n` microseconds after
+        # 0001-01-01 00:00:00 UTC. The last representable instant is
+        # TAI_SECONDS_SPAN seconds exactly.
+        function from_tai_seconds(s: TaiSecondCount, n: MicrosecondOfSecond) return Timestamp
+            require s < TAI_SECONDS_SPAN or n == 0 ensure none is
+            return Timestamp(s, n)
+        end from_tai_seconds
+
+        # The exact TAI microsecond count.
+        function tai_microseconds(t: Timestamp) return TimestampCount
+            require none ensure none is
+            total: InstantCount = InstantCount(t.secs * 1_000_000 + t.micros)
+            # A Timestamp at the last TAI second has no microsecond part.
+            if total > 315_537_898_600_000_000
+                return 315_537_898_600_000_000
+            end if
+            return TimestampCount(total)
+        end tai_microseconds
+
+        function from_tai_microseconds(n: TimestampCount) return Timestamp require none ensure none is
+            return Timestamp(TaiSecondCount(Math.quotient(n, 1_000_000)),
+                             MicrosecondOfSecond(Math.remainder(n, 1_000_000)))
+        end from_tai_microseconds
+
+        # t + d: the sum stays within the Timestamp span.
+        function "+"(t: Timestamp, d: Duration) return Timestamp
+            require tai_seconds(t) + whole_seconds(d) < TAI_SECONDS_SPAN ensure none is
+            span: DurationCount = total_microseconds(d)
+            part: ClockInt = ClockInt(t.micros) + ClockInt(Math.remainder(span, 1_000_000))
+            whole: ClockInt = ClockInt(t.secs) + ClockInt(Math.quotient(span, 1_000_000))
+            if part >= 1_000_000
+                part = part - 1_000_000
+                whole = whole + 1
+            end if
+            # The require keeps the sum within the span.
+            if whole > 315_537_898_600
+                return Timestamp(315_537_898_600, 0)
+            end if
+            return Timestamp(TaiSecondCount(whole), MicrosecondOfSecond(part))
+        end "+"
+
+        # t - d: d is at most t.
+        function "-"(t: Timestamp, d: Duration) return Timestamp
+            require tai_seconds(t) > whole_seconds(d) or (tai_seconds(t) == whole_seconds(d) and t.micros >= total_microseconds(d) - whole_seconds(d) * 1_000_000)
+            ensure none
+        is
+            span: DurationCount = total_microseconds(d)
+            part: ClockInt = ClockInt(t.micros) - ClockInt(Math.remainder(span, 1_000_000))
+            whole: ClockInt = ClockInt(t.secs) - ClockInt(Math.quotient(span, 1_000_000))
+            if part < 0
+                part = part + 1_000_000
+                whole = whole - 1
+            end if
+            # The require keeps d at most t.
+            if whole < 0
+                return Timestamp(0, 0)
+            end if
+            return Timestamp(TaiSecondCount(whole), MicrosecondOfSecond(part))
+        end "-"
+
+        # Equality and ordering derive from this key (R-06-HASH-3/4).
+        function order_key(t: Timestamp) return TimestampCount require none ensure none is
+            return tai_microseconds(t)
+        end order_key
+
+        # ISO 8601 in UTC, "2016-12-31T23:59:60Z", with six fractional
+        # digits when the microsecond part is not zero. A Timestamp past
+        # the civil range formats as its TAI count, "315537897627s TAI".
+        function to_string(t: Timestamp) return String require none ensure none is
+            if not in_civil_range(t)
+                return f"{t.secs}s TAI"
+            end if
+            date_part: Date = date(t)
+            time_part: TimeOfDay = time(t)
+            text: String = f"{pad_number(PadValue(date_part.year), 4)}-{pad_number(PadValue(date_part.month), 2)}-{pad_number(PadValue(date_part.day), 2)}T{pad_number(PadValue(time_part.hour), 2)}:{pad_number(PadValue(time_part.minute), 2)}:{pad_number(PadValue(time_part.second), 2)}"
+            if time_part.microsecond > 0
+                text = text & "." & pad_number(PadValue(time_part.microsecond), 6)
+            end if
+            return text & "Z"
+        end to_string
+
+    private
+        constructor Timestamp(s: TaiSecondCount, n: MicrosecondOfSecond)
+            require none
+        is
+            secs = s
+            micros = n
+        end Timestamp
+
+        secs:   TaiSecondCount
+        micros: MicrosecondOfSecond
+
+    end Timestamp
+
+    # ===================================================================
+    # 5. SignedDuration: Timestamp differences (R-17-CLOCK-11)
+    # ===================================================================
+
+    class SignedDuration is Equatable, Comparable, Formattable
+    public
+
+        function signed_microseconds(d: SignedDuration) return SignedDurationCount
+            require none ensure none is
+            return d.us
+        end signed_microseconds
+
+        function is_negative(d: SignedDuration) return Boolean require none ensure none is
+            return d.us < 0
+        end is_negative
+
+        function magnitude(d: SignedDuration) return Duration require none ensure none is
+            microsecond_count: SignedDurationCount = d.us
+            if microsecond_count < 0
+                return duration_of(DurationCount(-microsecond_count))
+            end if
+            return duration_of(DurationCount(microsecond_count))
+        end magnitude
+
+        # a - b: any two Timestamps lie within the span of each other.
+        function "-"(a: Timestamp, b: Timestamp) return SignedDuration
+            require none ensure none
+        is
+            whole: ClockInt = ClockInt(tai_seconds(a)) - ClockInt(tai_seconds(b))
+            part: ClockInt = ClockInt(tai_subsecond(a)) - ClockInt(tai_subsecond(b))
+            total: ClockInt = ClockInt(whole * 1_000_000 + part)
+            # A Timestamp at the last TAI second has no microsecond part,
+            # so the difference lies within the span.
+            if total > 315_537_898_600_000_000
+                return SignedDuration(315_537_898_600_000_000)
+            end if
+            if total < -315_537_898_600_000_000
+                return SignedDuration(-315_537_898_600_000_000)
+            end if
+            return SignedDuration(SignedDurationCount(total))
+        end "-"
+
+        # Equality and ordering derive from this key (R-06-HASH-3/4).
+        function order_key(d: SignedDuration) return SignedDurationCount require none ensure none is
+            return d.us
+        end order_key
+
+        # Formats as the exact signed count, e.g. "-1500us".
+        function to_string(d: SignedDuration) return String require none ensure none is
+            return f"{d.us}us"
+        end to_string
+
+    private
+        constructor SignedDuration(us_value: SignedDurationCount)
+            require none
+        is
+            us = us_value
+        end SignedDuration
+
+        us: SignedDurationCount
+
+    end SignedDuration
+
+    # ===================================================================
+    # 6. Instant: monotonic, no epoch, no layout (R-17-CLOCK-12)
+    # ===================================================================
+
+    # A reading of the monotonic clock. Meaningful only within one run of
+    # one program; sendable between its tasks; has no layout (a layout
+    # naming it is E_LAYOUT, R-17-CLOCK-17) and is not Formattable. Its
+    # count ranges over twice Duration's span; every reading Clock.mark()
+    # returns lies in the lower half (is_reading), so `mark() + d` is in
+    # range for every Duration d. There is no `Instant - Instant`:
+    # Clock's elapsed and remaining are the total forms.
+    class Instant is Equatable, Comparable
+    public
+
+        # TRUE for every Instant Clock.mark() can return.
+        function is_reading(i: Instant) return Boolean require none ensure none is
+            return i.count <= MICROSECOND_SPAN
+        end is_reading
+
+        function "+"(i: Instant, d: Duration) return Instant
+            require is_reading(i) ensure none is
+            return Instant(InstantCount(i.count + total_microseconds(d)))
+        end "+"
+
+        # The Instant of a monotonic count: the one way the package Clock
+        # builds a reading (mark(), R-17-CLOCK-12, R-17-CLOCK-20).
+        function instant_at(count_value: InstantCount) return Instant
+            require count_value <= MICROSECOND_SPAN
+            ensure is_reading(instant_at'result)
+        is
+            return Instant(count_value)
+        end instant_at
+
+        # Equality and ordering derive from this key (R-06-HASH-3/4).
+        function order_key(i: Instant) return InstantCount require none ensure none is
+            return i.count
+        end order_key
+
+    private
+        constructor Instant(count_value: InstantCount)
+            require none
+        is
+            count = count_value
+        end Instant
+
+        count: InstantCount
+
+    end Instant
+
+
+    # ===================================================================
+    # 7. Civil date and time (UTC, proleptic Gregorian; R-17-CLOCK-16)
+    # ===================================================================
+
+    # Breakdown and composition are pure, through the leap-second table
+    # (LeapSeconds, R-17-CLOCK-19). A leap second is second 60.
+
+    # TRUE for a Timestamp before 10000-01-01 00:00:00 UTC.
+    function in_civil_range(t: Timestamp) return Boolean require none ensure none is
+        secs: ClockInt = ClockInt(tai_seconds(t))
+        latest: ClockInt = ClockInt(latest_offset())
+        pre: ClockInt = ClockInt(PRE_1972_OFFSET)
+        return secs < UTC_SECONDS_SPAN + latest - pre
+    end in_civil_range
+
+    # The UTC date of t.
+    function date(t: Timestamp) return Date require in_civil_range(t) ensure none is
+        utc: ClockInt, leap: Boolean = utc_seconds(t)
+        return date_of_day(Math.quotient(utc, 86_400))
+    end date
+
+    # The UTC time of day of t; second 60 during a leap second.
+    function time(t: Timestamp) return TimeOfDay require in_civil_range(t) ensure none is
+        utc: ClockInt, leap: Boolean = utc_seconds(t)
+        of_day: ClockInt = Math.remainder(utc, 86_400)
+        sec: ClockInt = Math.remainder(of_day, 60)
+        if leap
+            sec = 60
+        end if
+        return TimeOfDay(hour:        HourOfDay(Math.quotient(of_day, 3_600)),
+                    minute:      MinuteOfHour(Math.remainder(Math.quotient(of_day, 60), 60)),
+                    second:      SecondOfMinute(sec),
+                    microsecond: tai_subsecond(t))
+    end time
+
+    # TRUE when (d, t) names a UTC instant: d exists in its month, and a
+    # second 60 is 23:59:60 on a day the leap-second table ends with one.
+    function is_valid_utc(d: Date, t: TimeOfDay) return Boolean require none ensure none is
+        day: ClockInt = ClockInt(d.day)
+        limit: ClockInt = ClockInt(days_in_month(d.year, d.month))
+        if day > limit
+            return FALSE
+        end if
+        if t.second == 60
+            utc_day: ClockInt = ClockInt(civil_day(d))
+            return t.hour == 23 and t.minute == 59 and ends_with_leap_second(utc_day)
+        end if
+        return TRUE
+    end is_valid_utc
+
+    # The Timestamp of the UTC date and time (d, t).
+    function timestamp(d: Date, t: TimeOfDay) return Timestamp require is_valid_utc(d, t) ensure none is
+        day: ClockInt = ClockInt(civil_day(d))
+        of_day: ClockInt = ClockInt(t.hour) * 3_600 + ClockInt(t.minute) * 60 + ClockInt(t.second)
+        tai: ClockInt = day * 86_400 + of_day + ClockInt(offset_on_day(day)) - ClockInt(PRE_1972_OFFSET)
+        # A valid UTC date and time lies within the TAI span.
+        if tai < 0
+            return from_tai_seconds(0, 0)
+        end if
+        if tai >= 315_537_898_600
+            return from_tai_seconds(315_537_898_600, 0)
+        end if
+        return from_tai_seconds(TaiSecondCount(tai), t.microsecond)
+    end timestamp
+
+    # The Timestamp of a UTC count of microseconds since 0001-01-01 00:00:00
+    # UTC, which counts every UTC day as 86_400 seconds (so it cannot name a
+    # leap second): the form PanicInfo.utc_microseconds holds. A count past
+    # the end of the civil range is the last instant.
+    function from_utc_microseconds(n: Integral) return Timestamp
+        require n >= 0 ensure none
+    is
+        count_us: ClockInt = ClockInt(0)
+        if n < UTC_SECONDS_SPAN * 1_000_000
+            count_us = ClockInt(n)
+        else
+            return from_tai_seconds(315_537_898_600, 0)
+        end if
+        whole: ClockInt = Math.quotient(count_us, 1_000_000)
+        micros: ClockInt = Math.remainder(count_us, 1_000_000)
+        day: ClockInt = Math.quotient(whole, 86_400)
+        tai: ClockInt = whole + ClockInt(offset_on_day(day)) - ClockInt(PRE_1972_OFFSET)
+        if tai < 0
+            return from_tai_seconds(0, 0)
+        end if
+        if tai >= 315_537_898_600
+            return from_tai_seconds(315_537_898_600, 0)
+        end if
+        return from_tai_seconds(TaiSecondCount(tai), MicrosecondOfSecond(micros))
+    end from_utc_microseconds
+
+    # ===================================================================
+    # 8. Calendar arithmetic — pure, in whole days (R-17-CLOCK-16)
+    # ===================================================================
+
+    # There is no Date ± Duration and no TimeOfDay ± Duration: a span on the
+    # time line is Timestamp arithmetic, a calendar span whole days on a
+    # Date.
+
+    # Shift a date by n whole days (either direction). Panics
+    # RangeOverflow if the result is outside Year 1..9999.
+    function add_days(d: Date, n: DayOffset) return Date require none ensure none is
+        return date_of_day(ClockInt(civil_day(d)) + ClockInt(n))
+    end add_days
+
+    # The signed number of days from a to b (b - a).
+    function days_between(a: Date, b: Date) return DayOffset require none ensure none is
+        between: ClockInt = date_day_number(b) - date_day_number(a)
+        # Two dates of Year 1..9999 lie at most 3_652_058 days apart.
+        if between > 3_652_058
+            return 3_652_058
+        end if
+        if between < -3_652_058
+            return -3_652_058
+        end if
+        return DayOffset(between)
+    end days_between
+
+    # Return the day of week for a date (Tomohiko Sakamoto's algorithm).
+    function day_of_week(d: Date) return DayOfWeek require none ensure none is
+        year_number: ClockInt = ClockInt(d.year)
+        month_number: ClockInt = ClockInt(d.month)
+        dy: ClockInt = ClockInt(d.day)
+        if month_number < 3
+            year_number = year_number - 1
+        end if
+        off: ClockInt = month_offset(d.month)
+        dow: ClockInt = Math.remainder((year_number + Math.quotient(year_number,4) - Math.quotient(year_number,100) + Math.quotient(year_number,400) + off + dy), 7)
+        if dow == 0
+            return Sunday
+        end if
+        return val(DayOfWeek, Count(dow))
+    end day_of_week
+
+    # Return TRUE if y is a leap year.
+    function is_leap_year(y: Year) return Boolean require none ensure none is
+        year_number: ClockInt = ClockInt(y)
+        if Math.remainder(year_number, 400) == 0
+            return TRUE
+        end if
+        if Math.remainder(year_number, 100) == 0
+            return FALSE
+        end if
+        return Math.remainder(year_number, 4) == 0
+    end is_leap_year
+
+    # Return the number of days in month m of year y.
+    function days_in_month(y: Year, m: Month) return DayOfMonth require none ensure none is
+        case m is
+            when 1 | 3 | 5 | 7 | 8 | 10 | 12
+                return DayOfMonth(31)
+            when 4 | 6 | 9 | 11
+                return DayOfMonth(30)
+            when 2
+                if is_leap_year(y)
+                    return DayOfMonth(29)
+                end if
+                return DayOfMonth(28)
+        end case
+    end days_in_month
+
+    # ===================================================================
+    # 9. Calendar interoperability
+    # ===================================================================
+
+    # Return the linear day number for a Gregorian date.
+    # Epoch: proleptic Gregorian 0000-03-01 = day 0.
+    # This is the sole interop hook between Time and all other
+    # calendar systems. Any calendar package converts to/from Gregorian
+    # via this function without knowing Time internals.
+    #
+    # Calendars explicitly supported by this design (each implementable
+    # as a simple package satisfying the Calendar contract):
+    #   Islamic (Hijri, astronomical and tabular variants)
+    #   Hebrew (lunisolar, 13-month leap years)
+    #   Persian / Solar Hijri (used in Iran and Afghanistan)
+    #   Chinese (lunisolar, intercalary months)
+    #   Hindu (multiple regional variants: Vikram Samvat, Saka, etc.)
+    #   Julian (solar, differs from Gregorian only in leap-year rule)
+    #   Coptic (solar, 13 months)
+    #   Ethiopian (solar, 13 months, ~7-8 years behind Gregorian)
+    #   Lunar Hijri (purely lunar, no intercalation)
+    #   Buddhist / Thai solar (Gregorian base + 543-year offset)
+    #   Taiwanese / Minguo (Gregorian base + 1911-year offset)
+    #   Japanese era (Gregorian base with named eras: Reiwa, Heisei, ...)
+    #   Any future or regional calendar not listed here.
+    #
+    # None of these require changes to this package. Each is a pure
+    # arithmetic package using Time types via "use Time".
+    function day_number(d: Date) return ClockInt require none
+        ensure day_number'result >= -100 and day_number'result <= 3_652_600 is
+        return ClockInt(date_day_number(d))
+    end day_number
+
+    # The Calendar contract. Implemented by external calendar packages.
+    # Published here as the standard interface; not used by Time itself.
+    contract Calendar is
+        # Convert a linear day number to this calendar's date fields.
+        function from_day_number(n: ClockInt) return List(Count) require none ensure none
+        # Convert this calendar's date fields to a linear day number.
+        function to_day_number(fields: List(Count)) return ClockInt require none ensure none
+        # Names of the fields in order (e.g. ["year", "month", "day"]).
+        function field_names() return List(String) require none ensure none
+    end Calendar
+
+    # Gregorian calendar period arithmetic.
+    # Documented as Gregorian-specific: month and year lengths vary.
+    # Equivalent functions for other calendars live in their own packages.
+    # add_months clamps to the last valid day when the source day does
+    # not exist in the target month (e.g. 31 Jan + 1 month = 28/29 Feb).
+    # Panics RangeOverflow if the result is outside Year 1..9999.
+    function add_months(d: Date, n: ClockInt) return Date require none ensure none is
+        if n < -119_988 or n > 119_988
+            panic "RangeOverflow: add_months past Year 1..9999"
+        end if
+        total:  ClockInt = (ClockInt(d.year) - 1) * 12 + (ClockInt(d.month) - 1) + n
+        if total < 0 or total > 119_987
+            panic "RangeOverflow: add_months past Year 1..9999"
+        end if
+        new_year:      Year = Year(Math.quotient(total, 12) + 1)
+        new_month:      Month = Month(Math.remainder(total, 12) + 1)
+        dim:    DayOfMonth = days_in_month(new_year, new_month)
+        dy:     DayOfMonth = d.day
+        if ClockInt(dy) > ClockInt(dim)
+            dy = dim
+        end if
+        return Date(year: new_year, month: new_month, day: dy)
+    end add_months
+
+    # Panics RangeOverflow if the result is outside Year 1..9999.
+    function add_years(d: Date, n: ClockInt) return Date require none ensure none is
+        if n < -9_999 or n > 9_999
+            panic "RangeOverflow: add_years past Year 1..9999"
+        end if
+        return add_months(d, n * 12)
+    end add_years
+
+    # ===================================================================
+    # 10. Parsing — pure, for untrusted input (ISO 8601)
+    # ===================================================================
+
+    # "2025-06-15": four-digit year, two-digit month and day.
+    function parse_date(s: String) return Result(Date, String) require none ensure none is
+        cs: List(String) = characters(s)
+        if count(cs) <> 10 or cs[5] <> "-" or cs[8] <> "-"
+            return Result.Err(error = f"parse_date: expected YYYY-MM-DD, got {s}")
+        end if
+        year_number: ClockInt = digits_at(cs, 1, 4)
+        month_number: ClockInt = digits_at(cs, 6, 2)
+        dy: ClockInt = digits_at(cs, 9, 2)
+        if year_number < 1 or year_number > 9999 or month_number < 1 or month_number > 12 or dy < 1 or dy > 31
+            return Result.Err(error = f"parse_date: no such date {s}")
+        end if
+        if dy > ClockInt(days_in_month(Year(year_number), Month(month_number)))
+            return Result.Err(error = f"parse_date: no such date {s}")
+        end if
+        return Result.Ok(value = Date(year: Year(year_number), month: Month(month_number), day: DayOfMonth(dy)))
+    end parse_date
+
+    # "14:30:00", optionally with 1 to 6 fractional digits
+    # ("14:30:00.25"); more than six digits is an error, since a TimeOfDay
+    # counts microseconds. Second 60 is accepted here; whether it names a
+    # leap second depends on the date (is_valid_utc).
+    function parse_time(s: String) return Result(TimeOfDay, String) require none ensure none is
+        cs: List(String) = characters(s)
+        char_total: ClockInt = ClockInt(count(cs))
+        if char_total < 8 or cs[3] <> ":" or cs[6] <> ":" or char_total == 9 or char_total > 15
+            return Result.Err(error = f"parse_time: expected HH:MM:SS[.ffffff], got {s}")
+        end if
+        hour_number: ClockInt = digits_at(cs, 1, 2)
+        mi: ClockInt = digits_at(cs, 4, 2)
+        sec: ClockInt = digits_at(cs, 7, 2)
+        frac: ClockInt = 0
+        if char_total > 8
+            if cs[9] <> "."
+                return Result.Err(error = f"parse_time: expected HH:MM:SS[.ffffff], got {s}")
+            end if
+            frac = digits_at(cs, 10, char_total - 9)
+            scale: ClockInt = char_total - 9
+            # frac has scale digits, so it is below 10 ** scale <= 10 ** 5
+            while scale < 6 and frac >= 0 and frac <= 99_999
+                frac = frac * 10
+                scale = scale + 1
+            end while
+        end if
+        if hour_number < 0 or hour_number > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 60 or frac < 0 or frac > 999_999
+            return Result.Err(error = f"parse_time: no such time {s}")
+        end if
+        return Result.Ok(value = TimeOfDay(hour: HourOfDay(hour_number), minute: MinuteOfHour(mi), second: SecondOfMinute(sec),
+                                      microsecond: MicrosecondOfSecond(frac)))
+    end parse_time
+
+    # "2016-12-31T23:59:60Z", "2025-06-15T12:00:00.5Z": a date, "T", a
+    # time, and "Z" (UTC). The date and time must name a UTC instant
+    # (is_valid_utc).
+    function parse_timestamp(s: String) return Result(Timestamp, String) require none ensure none is
+        cs: List(String) = characters(s)
+        char_total: ClockInt = ClockInt(count(cs))
+        if char_total < 20 or cs[11] <> "T" or cs[count(cs)] <> "Z"
+            return Result.Err(error = f"parse_timestamp: expected YYYY-MM-DDTHH:MM:SS[.ffffff]Z, got {s}")
+        end if
+        pd: Result(Date, String) = parse_date(joined(cs, 1, 10))
+        pt: Result(TimeOfDay, String) = parse_time(joined(cs, 12, char_total - 12))
+        case pd is
+            when Err
+                return Result.Err(error = pd.error)
+            when Ok
+                case pt is
+                    when Err
+                        return Result.Err(error = pt.error)
+                    when Ok
+                        date_part: Date = pd.value
+                        time_part: TimeOfDay = pt.value
+                        if not is_valid_utc(date_part, time_part)
+                            return Result.Err(error = f"parse_timestamp: not a UTC instant {s}")
+                        end if
+                        return Result.Ok(value = timestamp(date_part, time_part))
+                end case
+        end case
+    end parse_timestamp
+
+    # ===================================================================
+    # 11. Zones and conversion — pure, on the rules a Zone carries
+    # ===================================================================
+
+    # A timezone identified by its IANA name (e.g. "Europe/Zurich",
+    # "America/New_York", "Asia/Tokyo"). A provider snapshots the
+    # database rules in increasing UTC order. An empty snapshot is UTC.
+    # Clock's local_zone() and zone() load one from the system.
+    group ZoneRule is Equatable, Formattable
+        at: ZoneSecond
+        shift: ZoneShift
+        dst: Boolean
+    end ZoneRule
+
+    group Zone is Equatable, Formattable
+        name: String
+        database_version: String = ""
+        rules: @List(ZoneRule) = NONE
+    end Zone
+
+    # The UTC timezone.
+    function utc() return Zone require none ensure none is
+        return Zone(name: "UTC")
+    end utc
+
+    # UTC offset at local noon, truncated towards zero to whole minutes.
+    function offset(z: Zone, d: Date) return UtcOffset require none ensure none is
+        reading: ZoneRule = rule_at(z, zone_second(d, TimeOfDay(hour: 12, minute: 0, second: 0, microsecond: 0)), FALSE)
+        # Historical offsets can lie outside the public minute type.
+        if reading.shift < -43_200
+            return -720
+        end if
+        if reading.shift > 50_400
+            return 840
+        end if
+        if reading.shift < 0
+            return UtcOffset(-Math.quotient(ClockInt(-reading.shift), 60))
+        end if
+        return UtcOffset(Math.quotient(reading.shift, 60))
+    end offset
+
+    function is_dst(z: Zone, d: Date) return Boolean require none ensure none is
+        reading: ZoneRule = rule_at(z, zone_second(d, TimeOfDay(hour: 12, minute: 0, second: 0, microsecond: 0)), FALSE)
+        return reading.dst
+    end is_dst
+
+    # Convert a local (date, time) from one zone to another.
+    function convert(d: Date,
+                     t: TimeOfDay,
+                     from: Zone,
+                     to: Zone) return Date, TimeOfDay require none ensure none is
+        utc_d: Date, utc_t: TimeOfDay = to_utc(d, t, from)
+        return from_utc(utc_d, utc_t, to)
+    end convert
+
+    # Convert a local (date, time) to UTC by subtracting the zone offset.
+    function to_utc(d: Date,
+                    t: TimeOfDay,
+                    from: Zone) return Date, TimeOfDay require none ensure none is
+        reading: ZoneRule = rule_at(from, zone_second(d, t), FALSE)
+        return apply_offset(d, t, ZoneShift(-reading.shift))
+    end to_utc
+
+    # Convert a UTC (date, time) to a target zone by adding its offset.
+    function from_utc(d: Date,
+                      t: TimeOfDay,
+                      to: Zone) return Date, TimeOfDay require none ensure none is
+        reading: ZoneRule = rule_at(to, zone_second(d, t), TRUE)
+        return apply_offset(d, t, reading.shift)
+    end from_utc
+
+private
+
+    function zone_second(d: Date, t: TimeOfDay) return ZoneSecond require none ensure none is
+        second: SecondOfMinute = t.second
+        if second == 60
+            second = 59
+        end if
+        return ZoneSecond((date_day_number(d) - 719_468) * 86_400 +
+                          t.hour * 3600 + t.minute * 60 + second)
+    end zone_second
+
+    function rule_at(z: Zone, coordinate: ZoneSecond, universal: Boolean) return ZoneRule require none ensure none is
+        current: ZoneRule = ZoneRule(at: ZoneSecond'first, shift: 0, dst: FALSE)
+        rules: @List(ZoneRule) = z.rules
+        if rules?
+            entries: List(ZoneRule) = rules
+            for rule in entries
+                cutoff: ClockInt = ClockInt(rule.at)
+                if not universal
+                    # Use the pre-transition offset for a gap or fold.
+                    cutoff += Math.max(current.shift, rule.shift)
+                end if
+                exit when coordinate < cutoff
+                current = rule
+            end for
+        end if
+        return current
+    end rule_at
+
+    # Apply a signed offset in seconds to (date, time). A minute-aligned
+    # shift preserves a leap-second label along with the microseconds.
+    function apply_offset(d: Date,
+                          t: TimeOfDay,
+                          shift: ZoneShift) return Date, TimeOfDay require none ensure none is
+        second: SecondOfMinute = t.second
+        preserve_leap: Boolean = second == 60 and Math.remainder(shift, 60) == 0
+        if preserve_leap
+            second = 59
+        end if
+        shifted: ClockInt = t.hour * 3600 + t.minute * 60 + second + shift
+        day_delta: ClockInt = Math.quotient(shifted, 86_400)
+        rest: ClockInt = Math.remainder(shifted, 86_400)
+        shifted_second: SecondOfMinute = SecondOfMinute(Math.remainder(rest, 60))
+        if preserve_leap
+            shifted_second = 60
+        end if
+        return add_days(d, DayOffset(day_delta)),
+               TimeOfDay(hour:        HourOfDay(Math.quotient(rest, 3600)),
+                         minute:      MinuteOfHour(Math.remainder(Math.quotient(rest, 60), 60)),
+                         second:      shifted_second,
+                         microsecond: t.microsecond)
+    end apply_offset
+
+    # The Duration of n microseconds, for a count of any size in the span
+    # (the Integral parameter of `microseconds` passes it exactly, #563).
+    function duration_of(n: DurationCount) return Duration require none ensure none is
+        return microseconds(n)
+    end duration_of
+
+    # TAI - UTC after the table's last entry, in seconds.
+    function latest_offset() return TaiMinusUtc require none ensure none is
+        table: List(LeapEntry) = ENTRIES
+        if count(table) < 1
+            return PRE_1972_OFFSET
+        end if
+        return table[count(table)].offset
+    end latest_offset
+
+    # TAI - UTC in effect on UTC day `day` (days since 0001-01-01).
+    function offset_on_day(day: ClockInt) return TaiMinusUtc require none ensure none is
+        result_offset: TaiMinusUtc = PRE_1972_OFFSET
+        for e in ENTRIES
+            exit when ClockInt(e.effective_day) > day
+            result_offset = e.offset
+        end for
+        return result_offset
+    end offset_on_day
+
+    # TRUE when UTC day `day` ends with a leap second (23:59:60): the
+    # next day is a table entry one second above the offset before it.
+    function ends_with_leap_second(day: ClockInt) return Boolean require none ensure none is
+        before: ClockInt = ClockInt(PRE_1972_OFFSET)
+        table: List(LeapEntry) = ENTRIES
+        for k in 1..count(table)
+            table_entry: LeapEntry = table[k]
+            effective: ClockInt = ClockInt(table_entry.effective_day)
+            offset: ClockInt = ClockInt(table_entry.offset)
+            if effective == day + 1
+                return offset == before + 1
+            end if
+            before = offset
+        end for
+        return FALSE
+    end ends_with_leap_second
+
+    # The UTC seconds since 0001-01-01 00:00:00 UTC of t, and whether t
+    # lies in a leap second (the UTC seconds are then 23:59:59 of the
+    # day the leap second ends).
+    function utc_seconds(t: Timestamp) return ClockInt, Boolean require none ensure none is
+        tai: ClockInt = ClockInt(tai_seconds(t))
+        before: TaiMinusUtc = PRE_1972_OFFSET
+        utc: ClockInt = tai
+        leap: Boolean = FALSE
+        for e in ENTRIES
+            starts: ClockInt = ClockInt(e.effective_day) * 86_400 + ClockInt(e.offset) - ClockInt(PRE_1972_OFFSET)
+            inserted: ClockInt = ClockInt(e.offset) - ClockInt(before)
+            exit when tai < starts - inserted
+            if tai >= starts
+                utc = tai - (ClockInt(e.offset) - ClockInt(PRE_1972_OFFSET))
+                leap = FALSE
+            else
+                utc = ClockInt(e.effective_day) * 86_400 - 1
+                leap = TRUE
+            end if
+            before = e.offset
+        end for
+        return utc, leap
+    end utc_seconds
+
+    # Days since 0001-01-01 (day 0) of d.
+    function civil_day(d: Date) return CivilDay require none ensure none is
+        day: CivilDay = CivilDay(date_day_number(d) - 306)
+        return day
+    end civil_day
+
+    # The date of day `day` since 0001-01-01 (the inverse of civil_day).
+    # Panics RangeOverflow outside Year 1..9999.
+    function date_of_day(day: ClockInt) return Date require none ensure none is
+        # Day 3_652_058 is 9999-12-31.
+        if day < 0 or day > 3_652_058
+            panic "RangeOverflow: the date lies outside 0001-01-01 .. 9999-12-31"
+        end if
+        shifted_day: ClockInt = day + 306
+        era: ClockInt = Math.quotient(shifted_day, 146_097)
+        doe: ClockInt = shifted_day - era * 146_097
+        yoe: ClockInt = Math.quotient(doe - Math.quotient(doe, 1_460) + Math.quotient(doe, 36_524) - Math.quotient(doe, 146_096), 365)
+        doy: ClockInt = doe - (365 * yoe + Math.quotient(yoe, 4) - Math.quotient(yoe, 100))
+        mp: ClockInt = Math.quotient(5 * doy + 2, 153)
+        dy: ClockInt = doy - Math.quotient(153 * mp + 2, 5) + 1
+        month_number: ClockInt = mp + 3
+        if mp >= 10
+            month_number = mp - 9
+        end if
+        year_number: ClockInt = yoe + era * 400
+        if month_number <= 2
+            year_number = year_number + 1
+        end if
+        # Day 0 .. 3_652_058 is a date of Year 1..9999.
+        if year_number < 1 or year_number > 9999 or month_number < 1 or month_number > 12 or dy < 1 or dy > 31
+            panic "RangeOverflow: the date lies outside 0001-01-01 .. 9999-12-31"
+        end if
+        return Date(year: Year(year_number), month: Month(month_number), day: DayOfMonth(dy))
+    end date_of_day
+
+    # n in decimal, zero-padded on the left to `width` digits.
+    function pad_number(n: PadValue, width: PadDigits) return String require none ensure none is
+        text: String = f"{n}"
+        digits: PadDigits = 1
+        bound: ClockInt = 10
+        while bound <= n
+            invariant bound >= 10
+            invariant bound <= 10_000_000_000
+            # A PadValue has at most nine digits.
+            exit when digits == 10
+            digits = digits + 1
+            bound = bound * 10
+        end while
+        while digits < width
+            text = "0" & text
+            digits = digits + 1
+        end while
+        return text
+    end pad_number
+
+    # The characters of s, one one-character String each.
+    function characters(s: String) return List(String) require none ensure none is
+        mutable out: List(String) = List()
+        for c in s
+            out = append(out, "" & c)
+        end for
+        result: List(String) = out
+        return result
+    end characters
+
+    # The characters cs[first .. first + n - 1] joined.
+    function joined(cs: List(String), first: ClockInt, n: ClockInt) return String require none ensure none is
+        text: String = ""
+        char_offset: ClockInt = 0
+        while char_offset < n
+            glyph: @String = get(cs, first + char_offset)
+            # Callers join characters of cs.
+            if glyph?
+                text = text & glyph
+            end if
+            char_offset = char_offset + 1
+        end while
+        return text
+    end joined
+
+    # The decimal value of the n digits cs[first ..]; -1 when one of
+    # them is not a digit.
+    function digits_at(cs: List(String), first: ClockInt, n: ClockInt) return ClockInt require none ensure none is
+        total: ClockInt = 0
+        char_offset: ClockInt = 0
+        while char_offset < n
+            invariant total >= 0
+            invariant total <= 999_999_999
+            glyph: @String = get(cs, first + char_offset)
+            if not glyph?
+                return -1
+            end if
+            digit_number: Digit = digit_value(glyph)
+            if digit_number < 0
+                return -1
+            end if
+            # Callers read at most nine digits.
+            if total > 99_999_999
+                return -1
+            end if
+            total = total * 10 + digit_number
+            char_offset = char_offset + 1
+        end while
+        return total
+    end digits_at
+
+    # The value of one decimal digit; -1 for any other character.
+    function digit_value(c: String) return Digit require none ensure none is
+        digit_number: Digit = 0
+        for g in List("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+            invariant digit_number >= 0
+            if g == c
+                return digit_number
+            end if
+            exit when digit_number == 9
+            digit_number = digit_number + 1
+        end for
+        return -1
+    end digit_value
+
+    # Convert a date to a linear day number for date difference.
+    function date_day_number(d: Date) return DayNumber require none ensure none is
+        year_number: CivilYear = CivilYear(d.year)
+        month_number: CivilMonth = CivilMonth(d.month)
+        if month_number <= 2
+            year_number = year_number - 1
+            month_number = month_number + 12
+        end if
+        leap_days: ClockInt = Math.quotient(year_number, 4) - Math.quotient(year_number, 100) + Math.quotient(year_number, 400)
+        month_days: ClockInt = Math.quotient(153 * (month_number - 3) + 2, 5)
+        day_index: DayOfMonth = d.day
+        days_total: ClockInt = 365 * year_number + leap_days + month_days + day_index - 1
+        number: DayNumber = DayNumber(days_total)
+        return number
+    end date_day_number
+
+    function month_offset(m: Month) return ClockInt require none ensure none is
+        case m is
+            when 1
+                return 0
+            when 2
+                return 3
+            when 3
+                return 2
+            when 4
+                return 5
+            when 5
+                return 0
+            when 6
+                return 3
+            when 7
+                return 5
+            when 8
+                return 1
+            when 9
+                return 4
+            when 10
+                return 6
+            when 11
+                return 2
+            when 12
+                return 4
+        end case
+    end month_offset
+
+end Time

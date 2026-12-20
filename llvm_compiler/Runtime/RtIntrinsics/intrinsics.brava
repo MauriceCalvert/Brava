@@ -1,0 +1,242 @@
+-- runtime/intrinsics.brava — Brava memory intrinsics.
+--
+-- Each maps to exactly one LLVM instruction; the compiler emits no
+-- function call. These are the seven raw-memory primitives needed to
+-- implement the rest of the runtime in ordinary Brava:
+--
+--   is intrinsic "brava.load_i64"   → %r = load i64, ptr %p
+--   is intrinsic "brava.store_i64"  → store i64 %v, ptr %p
+--   is intrinsic "brava.load_byte"  → %r = load i8,  ptr %p
+--   is intrinsic "brava.store_byte" → store i8  %v, ptr %p
+--   is intrinsic "brava.ptr_add"    → %r = getelementptr inbounds i8, ptr %b, i64 %n
+--   is intrinsic "brava.load_ptr"   → %r = load ptr, ptr %p
+--   is intrinsic "brava.store_ptr"  → store ptr %v, ptr %p
+--
+-- Plus ptr_to_int which lowers to ptrtoint. Scoped `internal` so every
+-- sibling file in package Runtime may use them; not exported outside
+-- the package.
+
+package Runtime.RtIntrinsics is
+    use Memory
+
+public
+
+    function load_i64(p: @Byte) return Count
+        is intrinsic "brava.load_i64"
+
+    function store_i64(p: @Byte, v: Count)
+        is intrinsic "brava.store_i64"
+
+    function load_byte(p: @Byte) return Byte
+        is intrinsic "brava.load_byte"
+
+    function store_byte(p: @Byte, v: Byte)
+        is intrinsic "brava.store_byte"
+
+    -- Returns a pointer offset by n bytes (getelementptr inbounds i8).
+    function ptr_add(base: @Byte, n: Count) return @Byte
+        is intrinsic "brava.ptr_add"
+
+    -- Load and store a pointer-valued field.
+    function load_ptr(p: @Byte) return @Byte
+        is intrinsic "brava.load_ptr"
+
+    function store_ptr(p: @Byte, v: @Byte)
+        is intrinsic "brava.store_ptr"
+
+    -- Reinterpret a pointer as an integer (ptrtoint).
+    function ptr_to_int(p: @Byte) return Count
+        is intrinsic "brava.ptr_to_int"
+
+    -- Reinterpret an integer as a pointer (inttoptr). The inverse
+    -- of ptr_to_int. Used by Map String-key lookup to recover the
+    -- stored String pointer from its i64 storage in coll.
+    function int_to_ptr(n: Count) return @Byte
+        is intrinsic "brava.int_to_ptr"
+
+    -- Call the part function f of a collection's descriptor record
+    -- (store_kinds.brava, phase P3) on the slot `slot`: f takes or gives
+    -- back the reference the slot holds (a lowered `void (ptr)`).
+    function call_part(f: @Byte, slot: Count)
+        is intrinsic "brava.call_part"
+
+    -- Bit / arithmetic intrinsics (brief 72): i64-width counterparts of
+    -- the stdlib Bits / Math operations, scoped internal so the runtime
+    -- .brava sources can implement mod / shr / band / bor / shl idioms
+    -- after the F.b keyword removal without depending on Bits or Math
+    -- (which the runtime package cannot import).
+
+    function raw_shift_right(value: Count, amount: Count) return Count
+        is intrinsic "brava.lshr_i64"
+
+    function raw_shift_left(value: Count, amount: Count) return Count
+        is intrinsic "brava.shl_i64"
+
+    -- On a non-negative operand the result is non-negative and at most
+    -- that operand (Bits.bit_and's contract), so `raw_bit_and(v, 255)`
+    -- proves to fit a Byte. The mask's clause comes first: the prover
+    -- keeps only the first of two such clauses today (finding #2260).
+    function raw_bit_and(a: Count, b: Count) return Count
+        require none
+        ensure  b < 0 or (raw_bit_and'result >= 0 and raw_bit_and'result <= b)
+        ensure  a < 0 or (raw_bit_and'result >= 0 and raw_bit_and'result <= a)
+        is intrinsic "brava.and_i64"
+
+    function raw_bit_or(a: Count, b: Count) return Count
+        is intrinsic "brava.or_i64"
+
+    -- The truncated remainder: its magnitude is below the divisor's.
+    function raw_remainder(a: Count, b: Count) return Count
+        require none
+        ensure  b <= 0 or (raw_remainder'result > 0 - b and raw_remainder'result < b)
+        ensure  a < 0 or b <= 0 or raw_remainder'result >= 0
+        is intrinsic "brava.srem_i64"
+
+    function raw_quotient(a: Count, b: Count) return Count
+        is intrinsic "brava.sdiv_i64"
+
+    -- Unchecked i64 add/sub for the sort kernel's index arithmetic: plain
+    -- `+`/`-` on Count emit an overflow prologue + RangeOverflow branch;
+    -- these lower to a bare `add`/`sub i64`. The no-overflow obligation is
+    -- discharged by construction (indices <= length <= capacity).
+    function raw_add(a: Count, b: Count) return Count
+        is intrinsic "brava.add_i64"
+
+    function raw_sub(a: Count, b: Count) return Count
+        is intrinsic "brava.sub_i64"
+
+    -- Wrapping low 64 bits of the product (`mul i64`), no overflow check.
+    -- Ryū's mul_shift_64 needs the low half of a full-width product.
+    function raw_mul(a: Count, b: Count) return Count
+        is intrinsic "brava.mul_i64"
+
+    -- Real64 strict-less: reinterpret two i64 element slots as IEEE double
+    -- bit patterns and compare with `fcmp olt` (ordered: false if either is
+    -- NaN). Lets the sort kernel order Real keys without leaving Brava.
+    function raw_real_lt(a: Count, b: Count) return Boolean
+        is intrinsic "brava.real_lt"
+
+    -- Delta (i128) strict-less for the keyed sort (finding #248). A delta
+    -- key is a 128-bit scaled integer that does not fit the i64 keys-buffer
+    -- slot, so the lowerer boxes each key (16 bytes) and stores the box
+    -- pointer in the slot; both i64 args here are those box pointers. The
+    -- intrinsic loads the two i128 keys and compares them signed (`icmp slt
+    -- i128`), matching the delta `<` operator. Lets the keyed kernel order
+    -- delta keys without leaving Brava.
+    function raw_delta_lt(a: Count, b: Count) return Boolean
+        is intrinsic "brava.delta_lt"
+
+    -- Ryū float-to-string support (finding #266).
+    --
+    -- real_bits reinterprets an IEEE-754 double as its 64-bit pattern
+    -- (bitcast double -> i64); the Ryū decoder extracts sign / exponent /
+    -- mantissa from it. umul_hi is the high 64 bits of the unsigned 64×64
+    -- product — the one primitive the Hardware family lacks, used by
+    -- mul_shift_64. pow5_split_ptr / pow5_inv_split_ptr return base
+    -- pointers to the two static pow5 lookup-table globals; the algorithm
+    -- reads entry i as lo = load_i64(base + i*16), hi = load_i64(base +
+    -- i*16 + 8).
+
+    function real_bits(value: Real64) return Count
+        is intrinsic "brava.bitcast_f64_to_i64"
+
+    -- real_from_bits is the inverse reinterpretation (bitcast i64 ->
+    -- double), used by the correctly rounded maths (realmath32.brava).
+    function real_from_bits(bits: Count) return Real64
+        is intrinsic "brava.bitcast_i64_to_f64"
+
+    -- a * b + c rounded once (llvm.fma.f64; bravac targets +fma, so no
+    -- libm call): the exact product error of realpow.brava.
+    function real_fma(a: Real64, b: Real64, c: Real64) return Real64
+        is intrinsic "brava.math_fma"
+
+    -- The correctly rounded square root (llvm.sqrt.f64, one IEEE
+    -- operation): the double-double square root of realtrig32.brava.
+    function real_sqrt(a: Real64) return Real64
+        is intrinsic "brava.math_sqrt"
+
+    function umul_hi(a: Count, b: Count) return Count
+        is intrinsic "brava.umul_hi"
+
+    -- Unsigned 64-bit less-than (icmp ult): the carry test in
+    -- mul_shift_64 compares full-range bit patterns where the signed
+    -- `<` would misread a set high bit.
+    function raw_ult(a: Count, b: Count) return Boolean
+        is intrinsic "brava.ult_i64"
+
+    function pow5_split_ptr() return @Byte
+        is intrinsic "brava.pow5_split_ptr"
+
+    function pow5_inv_split_ptr() return @Byte
+        is intrinsic "brava.pow5_inv_split_ptr"
+
+    -- The runtime-only intrinsics (R-16-INTR-16, D-RC-19): no other unit
+    -- may bind them. static_block is the address of the runtime's static
+    -- block (static_block.brava lays it out). The atomics act on the 64-bit
+    -- word at p: atomic_add adds v and returns the word before (atomicrmw
+    -- add), atomic_load reads it (load atomic; also from read-only storage,
+    -- where an immortal count sits), atomic_store writes v (store atomic),
+    -- compare_swap writes replacement if the word equals expected and
+    -- returns the word before (cmpxchg; it succeeded when that equals
+    -- expected). Every atomic read is an acquire, every write a release,
+    -- every read-modify-write both; fence is the sequentially consistent
+    -- fence (fence seq_cst), for the places that need one total order.
+
+    function static_block() return @Byte
+        is intrinsic "brava.static_block"
+
+    -- The status ABI (docs/spec/design/p6_status_abi.md; D-RC-14): a function that may raise
+    -- returns its raise status with its result. raise_status() ends the
+    -- calling function's raise: the function returns at once with the
+    -- status that a panic travels back (its payload is the running task's
+    -- panic state, panic_state.brava). Only a raise entry's last act.
+    function raise_status()
+        is intrinsic "brava.raise"
+
+    -- call_status*(f, ...): calls the code at f with the status ABI and
+    -- returns its status (TRUE: a panic came back, its payload in the
+    -- running task's panic state), never propagating it; the caller
+    -- delivers or records it. The binding's metadata string names the
+    -- callee's result: "void" (the arguments follow f), or "i64" / "ptr"
+    -- (the result is stored at `out`, the arguments follow it).
+    function call_status_void2(f: @Byte, a: @Byte, b: @Byte) return Boolean
+        is intrinsic "brava.call_status" "void"
+
+    function call_status_word1(f: @Byte, out: @Byte, a: @Byte) return Boolean
+        is intrinsic "brava.call_status" "i64"
+
+    function call_status_ptr2(f: @Byte, out: @Byte, a: @Byte, b: @Byte) return Boolean
+        is intrinsic "brava.call_status" "ptr"
+
+    function atomic_add(p: @Byte, v: Count) return Count
+        is intrinsic "brava.atomic_add"
+
+    function atomic_load(p: @Byte) return Count
+        is intrinsic "brava.atomic_load"
+
+    function atomic_store(p: @Byte, v: Count)
+        is intrinsic "brava.atomic_store"
+
+    function compare_swap(p: @Byte, expected: Count, replacement: Count) return Count
+        is intrinsic "brava.cmpxchg"
+
+    function fence()
+        is intrinsic "brava.fence"
+
+    -- Slot i of the List data block p, whose slots have the width tag
+    -- `tag` (finding #1540; sequences.brava: 0 the 8-byte word, 1 / 2 / 3
+    -- the 4 / 2 / 1-byte slots read as unsigned, 5 / 6 / 7 as signed), read
+    -- as a word or written from the low bits of a word.
+    function slot_load(p: @Byte, i: Count, tag: Count) return Count
+        is intrinsic "brava.slot_load"
+
+    function slot_store(p: @Byte, i: Count, tag: Count, v: Count)
+        is intrinsic "brava.slot_store"
+
+    -- The key order of a Map whose keys no word compare orders (a group,
+    -- a class, a 128-bit or deeply nested key): `f` is the key type's `<`
+    -- as a function value, called with the two key words.
+    function raw_call_less(f: Count, a: Count, b: Count) return Boolean
+        is intrinsic "brava.call_less"
+
+end Runtime.RtIntrinsics

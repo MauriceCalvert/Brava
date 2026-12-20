@@ -1,0 +1,104 @@
+-- runtime/os_tree_l1.brava -- a layer of os_tree.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsTreeL1 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0
+    use Runtime.RtOsTreeL0
+    use Runtime.RtOsTreeL0Plat
+    use Runtime.RtPanicL2
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Memory
+
+public
+
+    function tree_component_is_dot(name: @Byte, count_units: Count) return Boolean is
+        return (count_units == 1 and tree_name_unit(name, 0) == 46) or
+            (count_units == 2 and tree_name_unit(name, 0) == 46 and tree_name_unit(name, 1) == 46)
+    end tree_component_is_dot
+
+    function tree_path_has_dot(path: @Byte) return Boolean is
+        units: @Byte = os_name_units(path)
+        size: Count = seq_length(units)
+        start: Count = 0
+        i: Count = 0
+        while i <= size
+            if i == size or tree_path_separator(seq_at(units, i))
+                width: Count = i - start
+                if width == 1 and seq_at(units, start) == 46
+                    return TRUE
+                end if
+                if width == 2 and seq_at(units, start) == 46 and seq_at(units, start + 1) == 46
+                    return TRUE
+                end if
+                start = i + 1
+            end if
+            i = i + 1
+        end while
+        return FALSE
+    end tree_path_has_dot
+
+    function tree_add_entry(state: @Byte, parent: @Byte, name: @Byte, count_units: Count) return Count is
+        if tree_component_is_dot(name, count_units)
+            return 0
+        end if
+        bytes: Count = tree_name_bytes(count_units)
+        if bytes <= 0 or bytes >= TREE_NAME_BYTES
+            return TREE_TOO_LARGE
+        end if
+        row: @Byte = tree_new_row(state, parent)
+        if not row?
+            return TREE_TOO_LARGE
+        end if
+        store_i64(ptr_add(row, TREE_NAME_LENGTH), count_units)
+        i: Count = 0
+        while i < bytes
+            store_byte(ptr_add(row, TREE_NAME + i), load_byte(ptr_add(name, i)))
+            i = i + 1
+        end while
+        store_ptr(ptr_add(state, TREE_FAILURE), row)
+        result: Count = tree_open_entry(state, load_i64(ptr_add(parent, TREE_HANDLE)), row)
+        if result == 0
+            store_ptr(ptr_add(state, TREE_FAILURE), parent)
+        end if
+        return result
+    end tree_add_entry
+
+    function tree_apply(state: @Byte, row: @Byte) return Count is
+        store_ptr(ptr_add(state, TREE_FAILURE), row)
+        code: Count = tree_claim(state, row)
+        if code <> 0
+            return code
+        end if
+        child: @Byte = load_ptr(ptr_add(row, TREE_CHILD))
+        while child? and code == 0
+            code = tree_apply(state, child)
+            child = load_ptr(ptr_add(child, TREE_NEXT))
+        end while
+        if code == 0
+            store_ptr(ptr_add(state, TREE_FAILURE), row)
+            code = tree_remove_claim(state, row)
+        end if
+        if code <> 0
+            return tree_restore_claim(state, row, code)
+        end if
+        return 0
+    end tree_apply
+
+    function tree_close_rows(state: @Byte) is
+        count_rows: Count = load_i64(ptr_add(state, TREE_ROWS_USED))
+        while count_rows > 0
+            count_rows = count_rows - 1
+            row: @Byte = ptr_add(state, TREE_ROWS + count_rows * TREE_ROW_BYTES)
+            handle: Count = load_i64(ptr_add(row, TREE_HANDLE))
+            if handle <> 0
+                tree_close_handle(handle)
+            end if
+        end while
+        parent: Count = load_i64(ptr_add(state, TREE_ROOT_PARENT))
+        if parent <> 0
+            tree_close_handle(parent)
+        end if
+    end tree_close_rows
+
+end Runtime.RtOsTreeL1

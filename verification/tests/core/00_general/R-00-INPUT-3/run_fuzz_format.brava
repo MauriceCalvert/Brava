@@ -1,0 +1,124 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-format
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     format: 2000 hostile values, places and modes formatted within bound
+#@expect-stdout:     format: places over 18 and widths over the limit are not representable
+
+# R-00-INPUT-3 / R-17-FORMAT-1 (#2068), the deterministic driver over
+# Format. Format has no format-spec language: the one data-reachable
+# parameter, `places`, is the typed range DecimalPlaces (0..18), so a
+# data-supplied spec is a narrowing (DecimalPlaces'try) that yields NONE
+# over the limit, never a huge allocation. For 2000 states of the
+# generator, `fixed` formats an integer and a digits value of any
+# magnitude in every rounding mode and every place count, and the text is
+# at most sign + 11 integer digits + point + places long, holds one
+# point exactly when places > 0, and is never empty.
+
+use Bits
+use Format
+use Io
+use Math
+use Memory
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+type Whole is -2_000_000_000..2_000_000_000
+type Coord is digits 15 -4.0e9..4.0e9
+type Mode is 1..7
+
+function mode_of(pick: Mode) return Math.Rounding require none ensure none is
+    case pick is
+        when 1
+            return Math.HalfEven
+        when 2
+            return Math.HalfUp
+        when 3
+            return Math.HalfDown
+        when 4
+            return Math.Floor
+        when 5
+            return Math.Ceiling
+        when 6
+            return Math.TowardZero
+        when 7
+            return Math.AwayFromZero
+    end case
+end mode_of
+
+function points_in(text: String) return Tally require none ensure none is
+    mutable found: Tally = 0
+    for glyph in text
+        if glyph == "."
+            found = found + 1
+        end if
+    end for
+    return found
+end points_in
+
+function fuzz_format(seed: Seed) return Tally require none ensure none is
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        magnitude: Wide = shift_right(Wide(state) * 2_000_000_001, 31)
+        mutable whole: Whole = Whole(magnitude)
+        if bit_and(shift_right(state, 3), 1) == 1
+            whole = Whole(0 - magnitude)
+        end if
+        places: DecimalPlaces = DecimalPlaces(shift_right(Wide(next_seed(state)) * 19, 31))
+        pick: Mode = Mode(shift_right(Wide(next_seed(next_seed(state))) * 7, 31) + 1)
+        integral_text: String = fixed(whole, places, mode_of(pick))
+        digits_value: Coord = Coord(whole) * 0.125
+        digits_text: String = fixed(digits_value, places, mode_of(pick))
+        bound: Wide = 1 + 11 + 1 + places
+        if count(integral_text) < 1 or count(integral_text) > bound
+            panic "fixed of an integer is outside its length bound"
+        end if
+        if count(digits_text) < 1 or count(digits_text) > bound + 1
+            panic "fixed of a digits value is outside its length bound"
+        end if
+        expected_points: Tally = 0
+        if places > 0
+            expected_points = 1
+        end if
+        if points_in(integral_text) <> expected_points or points_in(digits_text) <> expected_points
+            panic "fixed wrote the wrong number of decimal points"
+        end if
+        done = done + 1
+    end for
+    return done
+end fuzz_format
+
+function main() require none ensure none is
+    Io.print_line(f"format: {fuzz_format(20261214)} hostile values, places and modes formatted within bound")
+    over: @DecimalPlaces = DecimalPlaces'try(19)
+    wide: @DecimalPlaces = DecimalPlaces'try(2_147_483_648)
+    if not over? and not wide?
+        Io.print_line("format: places over 18 and widths over the limit are not representable")
+    end if
+end main

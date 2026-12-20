@@ -1,0 +1,186 @@
+-- runtime/remote_link_l0.brava -- a layer of remote_link.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtRemoteLinkL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    RL_LOCK: Count = 0
+
+    RL_OUT: Count = 8
+
+    RL_IN: Count = 16
+
+    RL_CLAIMED: Count = 24
+
+    RL_RELEASED: Count = 32
+
+    RL_PEER_ENDED: Count = 40
+
+    RL_LOST: Count = 48
+
+    RL_BAD_FRAME: Count = 56
+
+    RL_WAITERS: Count = 64
+
+    RL_SEALED: Count = 72
+
+    RL_BYTES: Count = 80
+
+    RL_SENDER: Count = 1
+
+    RL_RECEIVER: Count = 2
+
+    RL_WAITING: Count = 0
+
+    RL_ACCEPTED: Count = 1
+
+    RL_CLOSED: Count = -1
+
+    RL_LINK_LOST: Count = -2
+
+    RL_DECODE_FAILED: Count = -3
+
+    function link_lock(link: @Byte) is
+        Kernel32.acquire_srw_lock_exclusive(ptr_add(link, RL_LOCK))
+    end link_lock
+
+    function link_unlock(link: @Byte) is
+        Kernel32.release_srw_lock_exclusive(ptr_add(link, RL_LOCK))
+    end link_unlock
+
+public
+
+    function remote_link_new() return Count is
+        return ptr_to_int(try_acquire_zeroed(STORE_UNDESCRIBED, RL_BYTES))
+    end remote_link_new
+
+public
+
+    function remote_link_keep(token: Count) is
+        dup(int_to_ptr(token))
+    end remote_link_keep
+
+public
+
+    function remote_link_seal(token: Count) is
+        atomic_store(ptr_add(int_to_ptr(token), RL_SEALED), 1)
+    end remote_link_seal
+
+public
+
+    function remote_link_sealed(token: Count) return Boolean is
+        return atomic_load(ptr_add(int_to_ptr(token), RL_SEALED)) <> 0
+    end remote_link_sealed
+
+public
+
+    function remote_link_drop(token: Count) is
+        link: @Byte = int_to_ptr(token)
+        if drop(link)
+            seq_release(load_ptr(ptr_add(link, RL_OUT)))
+            seq_release(load_ptr(ptr_add(link, RL_IN)))
+            free(link)
+        end if
+    end remote_link_drop
+
+public
+
+    function remote_link_claim(token: Count, bit: Count) return Boolean is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        claimed: Count = load_i64(ptr_add(link, RL_CLAIMED))
+        if raw_bit_and(claimed, bit) <> 0
+            link_unlock(link)
+            return FALSE
+        end if
+        dup(link)
+        store_i64(ptr_add(link, RL_CLAIMED), raw_bit_or(claimed, bit))
+        link_unlock(link)
+        return TRUE
+    end remote_link_claim
+
+public
+
+    -- The Link drops only the ends it still owns. Closing the receive
+    -- end also gives back a queued value, so the reader can keep draining
+    -- the wire and observe an orderly close or a transport failure.
+    function remote_link_release(token: Count, unclaimed: Boolean, end_bit: Count) is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        mask: Count = end_bit
+        if unclaimed
+            mask = raw_sub(RL_SENDER + RL_RECEIVER, load_i64(ptr_add(link, RL_CLAIMED)))
+        end if
+        at: @Byte = ptr_add(link, RL_RELEASED)
+        store_i64(at, raw_bit_or(load_i64(at), mask))
+        discarded: @Byte = NONE
+        if raw_bit_and(mask, RL_RECEIVER) <> 0
+            discarded = load_ptr(ptr_add(link, RL_IN))
+            store_ptr(ptr_add(link, RL_IN), NONE)
+        end if
+        link_unlock(link)
+        seq_release(discarded)
+        remote_link_drop(token)
+    end remote_link_release
+
+public
+
+    function remote_link_poll(token: Count, outgoing: Boolean) return Count is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        status: Count = RL_WAITING
+        if load_i64(ptr_add(link, RL_LOST)) <> 0
+            status = RL_LINK_LOST
+            bad: @Byte = ptr_add(link, RL_BAD_FRAME)
+            if (not outgoing) and load_i64(bad) <> 0
+                store_i64(bad, 0)
+                status = RL_DECODE_FAILED
+            end if
+        else
+            offset: Count = RL_IN
+            if outgoing
+                offset = RL_OUT
+            end if
+            slot: @Byte = ptr_add(link, offset)
+            bytes: @Byte = load_ptr(slot)
+            if bytes?
+                store_ptr(slot, NONE)
+                status = ptr_to_int(bytes)
+            elsif outgoing
+                if raw_bit_and(load_i64(ptr_add(link, RL_RELEASED)), RL_SENDER) <> 0
+                    status = RL_CLOSED
+                end if
+            elsif load_i64(ptr_add(link, RL_PEER_ENDED)) <> 0
+                status = RL_CLOSED
+            end if
+        end if
+        link_unlock(link)
+        return status
+    end remote_link_poll
+
+public
+
+    function remote_link_lost(token: Count) return Boolean is
+        link: @Byte = int_to_ptr(token)
+        return atomic_load(ptr_add(link, RL_LOST)) <> 0
+    end remote_link_lost
+
+public
+
+    function remote_link_ready(token: Count) return Boolean is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        ready: Boolean = load_ptr(ptr_add(link, RL_IN))? or
+            load_i64(ptr_add(link, RL_PEER_ENDED)) <> 0 or load_i64(ptr_add(link, RL_LOST)) <> 0
+        link_unlock(link)
+        return ready
+    end remote_link_ready
+
+end Runtime.RtRemoteLinkL0

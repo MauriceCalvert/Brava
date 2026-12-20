@@ -1,0 +1,719 @@
+# Grammars package — context-free parsers written from named rules
+# (§17.22.3). See ../parsing.brava, which runs them.
+#
+#   evaluate          arithmetic with + - * and parentheses: left
+#                     recursion for left associativity, combine for the
+#                     values, rule layering for precedence
+#   json_values       a JSON text read into a typed count of its scalar
+#                     values, objects and arrays nested to any depth
+#   html_outline      HTML markup read into the outline of its element
+#                     tree, each end tag checked against its start tag
+#   xml_outline       an XML document read the same way, with names
+#                     compared as written
+#   toml_keys         a TOML document read into its keys, each with the
+#                     kind of its value
+#   expression_sample strings sample draws from the arithmetic grammar,
+#                     each with the value the same grammar gives it
+#
+# A rule is a top-level function with no parameters that returns a
+# parser; rule(f) refers to it, and a rule may refer to itself. Every
+# grammar here is a constant: the compiler links its rules and checks
+# the whole closure (no cyclic or unproductive rule) when the program is
+# compiled.
+
+package Grammars is
+
+    use Ascii
+    use Memory
+    use Pseudorandom
+    use Parse
+    use Glyphs
+
+public
+
+    # An arithmetic value: a natural number that saturates at its last
+    # value; subtraction stops at zero.
+    type Value is 0..1_000_000
+    type DigitValue is 0..9
+    type Wide is 0..1_000_000_000_000
+    type NonZeroDigit is "1".."9"
+
+    # ---- Arithmetic ----------------------------------------------------
+    #
+    #   sum     = sum "+" product | sum "-" product | product
+    #   product = product "*" factor | factor
+    #   factor  = number | "(" sum ")"
+
+    function digit_of(c: CodePoint) return DigitValue
+        require none
+        ensure  none
+    is
+        at: DigitValue = 0
+        for g in "0123456789"
+            if g == c
+                return at
+            end if
+            if at < 9
+                at = at + 1
+            end if
+        end for
+        return 0
+    end digit_of
+
+    function number_value(found: Match) return Value
+        require none
+        ensure  none
+    is
+        total: Value = 0
+        for c in matched(found)
+            if total > 99_999
+                return Value'last
+            end if
+            total = total * 10 + digit_of(c)
+        end for
+        return total
+    end number_value
+
+    function add(left: Value, right: Value) return Value
+        require none
+        ensure  none
+    is
+        if left > Value'last - right
+            return Value'last
+        end if
+        return left + right
+    end add
+
+    function subtract(left: Value, right: Value) return Value
+        require none
+        ensure  none
+    is
+        if right > left
+            return 0
+        end if
+        return left - right
+    end subtract
+
+    function multiply(left: Value, right: Value) return Value
+        require none
+        ensure  none
+    is
+        whole: Wide = left * right
+        if whole > Value'last
+            return Value'last
+        end if
+        return Value(whole)
+    end multiply
+
+    NUMBER: Parser(Value) = map(one_or_more(member_of(Digit)), number_value)
+
+    function sum() return Parser(Value)
+        require none
+        ensure  none
+    is
+        return either(combine(rule(sum), skip_left(char("+"), rule(product)), add),
+                      either(combine(rule(sum), skip_left(char("-"), rule(product)), subtract),
+                             rule(product)))
+    end sum
+
+    function product() return Parser(Value)
+        require none
+        ensure  none
+    is
+        return either(combine(rule(product), skip_left(char("*"), rule(factor)), multiply),
+                      rule(factor))
+    end product
+
+    function factor() return Parser(Value)
+        require none
+        ensure  none
+    is
+        return either(NUMBER, skip_left(char("("), skip_right(rule(sum), char(")"))))
+    end factor
+
+    EXPRESSION: Parser(Value) = rule(sum)
+
+    # The value of an expression, or the error parse reports: the first
+    # character no continuation of the grammar accepts.
+    function evaluate(text_in: String) return String
+        require none
+        ensure  none
+    is
+        got: Result(Value, ParseError) = Parse.parse(text_in, EXPRESSION)
+        case got is
+            when Ok
+                return f"{got.value}"
+            when Err
+                return format_error(got.error)
+        end case
+    end evaluate
+
+    # Expressions drawn from the grammar's own language, each shown with
+    # the value the grammar parses it to: a grammar checks itself.
+    function expression_sample(wanted: SampleCount, seed: Pseudorandom.Seed, longest: SampleLength)
+        return List(String)
+        require none
+        ensure  none
+    is
+        shown: List(String) = List()
+        for found in sample(EXPRESSION, wanted, seed, longest)
+            shown = append(shown, found & " = " & evaluate(found))
+        end for
+        return shown
+    end expression_sample
+
+    # ---- JSON, RFC 8259 --------------------------------------------------
+    #
+    #   value  = ws (object / array / string / number / literal) ws
+    #   object = "{" ws [ member *( "," member ) ] "}"
+    #   member = ws string ws ":" value
+    #   array  = "[" ws [ value *( "," value ) ] "]"
+    #
+    # The parser's value is the number of scalars (strings, numbers,
+    # true, false, null) the text holds.
+
+    type Scalars is 0..1_000_000
+
+    WS: Parser(Match) = zero_or_more(one_of(" " & Tab & CarriageReturn & LineFeed))
+    JSON_STRING: Parser(Match) = char("""") &
+        zero_or_more(either(none_of("""\"), char("\") & any_char())) & char("""")
+    JSON_NUMBER: Parser(Match) = optional(char("-")) &
+        either(char("0"), member_of(NonZeroDigit) & zero_or_more(member_of(Digit))) &
+        optional(char(".") & one_or_more(member_of(Digit))) &
+        optional(one_of("eE") & optional(one_of("+-")) & one_or_more(member_of(Digit)))
+    SCALAR: Parser(Match) = either(JSON_STRING, either(JSON_NUMBER,
+        either(text("true"), either(text("false"), text("null")))))
+
+    function one_scalar(found: Match) return Scalars
+        require none
+        ensure  none
+    is
+        _ = found
+        return 1
+    end one_scalar
+
+    function total(counts: List(Scalars)) return Scalars
+        require none
+        ensure  none
+    is
+        sum_so_far: Scalars = 0
+        for c in counts
+            if sum_so_far > Scalars'last - c
+                return Scalars'last
+            end if
+            sum_so_far = sum_so_far + c
+        end for
+        return sum_so_far
+    end total
+
+    function json_value() return Parser(Scalars)
+        require none
+        ensure  none
+    is
+        return skip_left(WS, skip_right(either(rule(json_object), either(rule(json_array),
+                                                     map(SCALAR, one_scalar))), WS))
+    end json_value
+
+    function json_member() return Parser(Scalars)
+        require none
+        ensure  none
+    is
+        return skip_left(WS & JSON_STRING & WS & char(":"), rule(json_value))
+    end json_member
+
+    function json_object() return Parser(Scalars)
+        require none
+        ensure  none
+    is
+        return skip_left(char("{") & WS,
+                         skip_right(map(separated_by(rule(json_member), char(",")), total), char("}")))
+    end json_object
+
+    function json_array() return Parser(Scalars)
+        require none
+        ensure  none
+    is
+        return skip_left(char("[") & WS,
+                         skip_right(map(separated_by(rule(json_value), char(",")), total), char("]")))
+    end json_array
+
+    JSON: Parser(Scalars) = rule(json_value)
+
+    function json_values(text_in: String) return String
+        require none
+        ensure  none
+    is
+        got: Result(Scalars, ParseError) = Parse.parse(text_in, JSON)
+        case got is
+            when Ok
+                return f"{got.value} scalars"
+            when Err
+                return format_error(got.error)
+        end case
+    end json_values
+
+    # ---- HTML elements ---------------------------------------------------
+    #
+    #   document  = [ doctype ] *node
+    #   node      = element / comment / text
+    #   element   = void-tag / start-tag *node end-tag
+    #   start-tag = "<" name *attribute ws ">"
+    #   void-tag  = "<" void-name *attribute ws [ "/" ] ">"
+    #   end-tag   = "</" name ws ">"
+    #   attribute = 1*space attr-name [ ws "=" ws attr-value ]
+    #   comment   = "<!--" text without "--" "-->"
+    #   text      = 1*( any character but "<" )
+    #
+    # The parser's value is the outline of the element tree: each
+    # element's name, with its child elements in parentheses. An end tag
+    # names any element, so no grammar of finite size can pair it with
+    # its start tag; combine compares the two names, the way recipe 21
+    # compares words after the match. Names compare case-insensitively,
+    # as HTML names do. This reads well-formed markup only: package Html
+    # (§17.23) follows HTML5, closing a <p> or <li> its sibling implies
+    # and recovering from errors.
+
+    # A start tag's name and the outline of the element so far.
+    group Opened is
+        name: String
+        outline: String
+    end Opened
+
+    SPACE: Parser(Match) = one_of(" " & Tab & CarriageReturn & LineFeed)
+    TAG_NAME: Parser(Match) = member_of(Letter) & zero_or_more(member_of(WordGlyph))
+    VOID_NAME: Parser(Match) = either(text("br"), either(text("hr"), either(text("img"),
+        either(text("input"), either(text("link"), text("meta"))))))
+    ATTRIBUTE_VALUE: Parser(Match) = either(char("""") & zero_or_more(none_of("""")) & char(""""),
+        either(char("'") & zero_or_more(none_of("'")) & char("'"),
+               one_or_more(none_of(" " & Tab & CarriageReturn & LineFeed & """'=<>`"))))
+    ATTRIBUTE: Parser(Match) = one_or_more(SPACE) &
+        one_or_more(either(member_of(WordGlyph), char("-"))) &
+        optional(WS & char("=") & WS & ATTRIBUTE_VALUE)
+    ATTRIBUTES: Parser(Match) = zero_or_more(ATTRIBUTE) & WS
+    COMMENT: Parser(Match) = text("<!--") &
+        zero_or_more(either(none_of("-"), char("-") & none_of("-"))) & text("-->")
+    TEXT: Parser(Match) = one_or_more(none_of("<"))
+    DOCTYPE: Parser(Match) = text("<!") & either(text("DOCTYPE"), text("doctype")) &
+        zero_or_more(none_of(">")) & char(">")
+
+    # A tag name in lower case. The name is ASCII by its grammar, so
+    # the Err case is a guard only.
+    function tag_name(found: Match) return String
+        require none
+        ensure  none
+    is
+        got: Result(Ascii.Ascii, NotAscii) = Ascii.parse(matched(found))
+        case got is
+            when Ok
+                lowered: String = lower(got.value)
+                return lowered
+            when Err
+                return matched(found)
+        end case
+    end tag_name
+
+    # The outline of comments and text: nothing.
+    function no_outline(found: Match) return String
+        require none
+        ensure  none
+    is
+        _ = found
+        return ""
+    end no_outline
+
+    # The children's outlines, comments and text left out.
+    function join_outlines(children: List(String)) return String
+        require none
+        ensure  none
+    is
+        joined: String = ""
+        for child in children
+            if child <> ""
+                if joined <> ""
+                    joined = joined & " "
+                end if
+                joined = joined & child
+            end if
+        end for
+        return joined
+    end join_outlines
+
+    function open_element(name: String, children: List(String)) return Opened
+        require none
+        ensure  none
+    is
+        inside: String = join_outlines(children)
+        if inside == ""
+            return Opened(name = name, outline = name)
+        end if
+        return Opened(name = name, outline = name & "(" & inside & ")")
+    end open_element
+
+    # The element's outline; an end tag that names another element is
+    # marked where it stands.
+    function close_element(opened: Opened, closing: String) return String
+        require none
+        ensure  none
+    is
+        if closing == opened.name
+            return opened.outline
+        end if
+        return opened.outline & " closed by /" & closing
+    end close_element
+
+    START_TAG: Parser(String) = skip_left(char("<"), skip_right(map(TAG_NAME, tag_name), ATTRIBUTES & char(">")))
+    VOID_TAG: Parser(String) = skip_left(char("<"),
+        skip_right(map(VOID_NAME, tag_name), ATTRIBUTES & optional(char("/")) & char(">")))
+    END_TAG: Parser(String) = skip_left(text("</"), skip_right(map(TAG_NAME, tag_name), WS & char(">")))
+
+    function html_element() return Parser(String)
+        require none
+        ensure  none
+    is
+        return either(VOID_TAG,
+                      combine(combine(START_TAG, separated_by(rule(html_node), text("")), open_element),
+                              END_TAG, close_element))
+    end html_element
+
+    function html_node() return Parser(String)
+        require none
+        ensure  none
+    is
+        return either(rule(html_element), either(map(COMMENT, no_outline), map(TEXT, no_outline)))
+    end html_node
+
+    HTML: Parser(String) = skip_left(optional(DOCTYPE),
+                                     map(separated_by(rule(html_node), text("")), join_outlines))
+
+    function html_outline(text_in: String) return String
+        require none
+        ensure  none
+    is
+        got: Result(String, ParseError) = Parse.parse(text_in, HTML)
+        case got is
+            when Ok
+                return got.value
+            when Err
+                return format_error(got.error)
+        end case
+    end html_outline
+
+    # ---- XML 1.0 -------------------------------------------------------
+    #
+    #   document  = prolog element *misc
+    #   prolog    = [ pi ] *misc                  ; the XML declaration is a pi
+    #   misc      = comment / pi / space
+    #   element   = empty-tag / start-tag content end-tag
+    #   content   = *( element / chardata / reference / cdata / pi / comment )
+    #   empty-tag = "<" name *attribute ws "/>"
+    #   start-tag = "<" name *attribute ws ">"
+    #   end-tag   = "</" name ws ">"
+    #   attribute = 1*space name ws "=" ws ( '"' *( char / reference ) '"'
+    #                                     / "'" *( char / reference ) "'" )
+    #   reference = "&" name ";" / "&#" 1*digit ";" / "&#x" 1*hexdig ";"
+    #   cdata     = "<![CDATA[" text without "]]>" "]]>"
+    #   pi        = "<?" name [ space text without "?>" ] "?>"
+    #
+    # Names are the ASCII subset of XML's: a letter, "_" or ":", then
+    # letters, digits and "_-.:". The value is the outline of the element
+    # tree, as for HTML, but every element has an end tag or is empty,
+    # and names compare as written: XML is case-sensitive.
+
+    type HexDigit is "0".."f" except (":".."@", "G".."`")
+
+    XML_NAME: Parser(Match) = either(member_of(Letter), one_of("_:")) &
+        zero_or_more(either(member_of(WordGlyph), one_of("-.:")))
+    REFERENCE: Parser(Match) = char("&") & either(XML_NAME,
+        char("#") & either(one_or_more(member_of(Digit)), char("x") & one_or_more(member_of(HexDigit)))) &
+        char(";")
+    XML_ATTRIBUTE: Parser(Match) = one_or_more(SPACE) & XML_NAME & WS & char("=") & WS &
+        either(char("""") & zero_or_more(either(none_of("<&"""), REFERENCE)) & char(""""),
+               char("'") & zero_or_more(either(none_of("<&'"), REFERENCE)) & char("'"))
+    XML_ATTRIBUTES: Parser(Match) = zero_or_more(XML_ATTRIBUTE) & WS
+    # Each piece of the body ends in a character that cannot start the
+    # terminator, so the body never holds "]]>" or "?>"; the brackets or
+    # question marks just before the terminator are matched apart.
+    CDATA: Parser(Match) = text("<![CDATA[") &
+        zero_or_more(either(none_of("]"), char("]") & either(none_of("]"), char("]") & none_of("]>")))) &
+        zero_or_more(char("]")) & text("]]>")
+    PI: Parser(Match) = text("<?") & XML_NAME &
+        optional(one_or_more(SPACE) & zero_or_more(either(none_of("?"), char("?") & none_of("?>")))) &
+        zero_or_more(char("?")) & text("?>")
+    CHARDATA: Parser(Match) = one_or_more(none_of("<&"))
+    MISC: Parser(Match) = zero_or_more(either(COMMENT, either(PI, SPACE)))
+
+    # A name as written.
+    function name_text(found: Match) return String
+        require none
+        ensure  none
+    is
+        return matched(found)
+    end name_text
+
+    XML_START_TAG: Parser(String) = skip_left(char("<"), skip_right(map(XML_NAME, name_text), XML_ATTRIBUTES & char(">")))
+    XML_EMPTY_TAG: Parser(String) = skip_left(char("<"), skip_right(map(XML_NAME, name_text), XML_ATTRIBUTES & text("/>")))
+    XML_END_TAG: Parser(String) = skip_left(text("</"), skip_right(map(XML_NAME, name_text), WS & char(">")))
+
+    function xml_element() return Parser(String)
+        require none
+        ensure  none
+    is
+        return either(XML_EMPTY_TAG,
+                      combine(combine(XML_START_TAG, separated_by(rule(xml_content), text("")), open_element),
+                              XML_END_TAG, close_element))
+    end xml_element
+
+    function xml_content() return Parser(String)
+        require none
+        ensure  none
+    is
+        return either(rule(xml_element),
+                      map(either(CHARDATA, either(REFERENCE, either(CDATA, either(PI, COMMENT)))), no_outline))
+    end xml_content
+
+    XML: Parser(String) = skip_left(optional(PI) & MISC, skip_right(rule(xml_element), MISC))
+
+    function xml_outline(text_in: String) return String
+        require none
+        ensure  none
+    is
+        got: Result(String, ParseError) = Parse.parse(text_in, XML)
+        case got is
+            when Ok
+                return got.value
+            when Err
+                return format_error(got.error)
+        end case
+    end xml_outline
+
+    # ---- TOML 1.0 ------------------------------------------------------
+    #
+    #   toml     = *keyval-line *( header-line *keyval-line ) *blank
+    #   keyval   = key ws "=" ws value
+    #   key      = simple *( ws "." ws simple )   ; simple = bare / quoted
+    #   header   = "[" ws key ws "]" / "[[" ws key ws "]]"
+    #   value    = string / boolean / date-time / float / integer
+    #            / array / inline-table
+    #   array    = "[" *( wsc value wsc "," ) [ wsc value wsc ] wsc "]"
+    #   inline-table = "{" ws [ keyval *( ws "," ws keyval ) ] ws "}"
+    #
+    # A line ends in an optional comment and a line feed. Strings are the
+    # one-line forms. The value is each key, with its table's name in
+    # front, and the kind of its value: an inline table gives one key
+    # per member. The grammar does not check that a key is defined only
+    # once; that is ordinary code over this list.
+
+    INLINE_SPACE: Parser(Match) = zero_or_more(one_of(" " & Tab))
+    TOML_COMMENT: Parser(Match) = char("#") & zero_or_more(none_of("" & CarriageReturn & LineFeed))
+    LINE_END: Parser(Match) = INLINE_SPACE & optional(TOML_COMMENT) & optional(one_of("" & CarriageReturn)) & one_of("" & LineFeed)
+    BLANK_LINES: Parser(Match) = zero_or_more(LINE_END)
+    # White space, line ends and comments, inside an array.
+    WSC: Parser(Match) = zero_or_more(either(SPACE, TOML_COMMENT))
+
+    BASIC_STRING: Parser(Match) = char("""") &
+        zero_or_more(either(none_of("""\" & LineFeed), char("\") & any_char())) & char("""")
+    LITERAL_STRING: Parser(Match) = char("'") & zero_or_more(none_of("'" & LineFeed)) & char("'")
+    SIMPLE_KEY: Parser(Match) = either(one_or_more(either(member_of(WordGlyph), char("-"))), BASIC_STRING)
+    KEY: Parser(Match) = SIMPLE_KEY & zero_or_more(INLINE_SPACE & char(".") & INLINE_SPACE & SIMPLE_KEY)
+    DIGIT_RUN: Parser(Match) = member_of(Digit) & zero_or_more(optional(char("_")) & member_of(Digit))
+    TOML_DECIMAL: Parser(Match) = optional(one_of("+-")) &
+        either(char("0"), member_of(NonZeroDigit) & zero_or_more(optional(char("_")) & member_of(Digit)))
+    TOML_INTEGER: Parser(Match) = either(TOML_DECIMAL,
+        text("0x") & member_of(HexDigit) & zero_or_more(optional(char("_")) & member_of(HexDigit)))
+    TOML_FLOAT: Parser(Match) = either(TOML_DECIMAL & either(char(".") & DIGIT_RUN & optional(one_of("eE") & optional(one_of("+-")) & DIGIT_RUN),
+                                                        one_of("eE") & optional(one_of("+-")) & DIGIT_RUN),
+                                       optional(one_of("+-")) & either(text("inf"), text("nan")))
+    TWO_DIGITS: Parser(Match) = repeat(member_of(Digit), 2)
+    LOCAL_TIME: Parser(Match) = TWO_DIGITS & char(":") & TWO_DIGITS & char(":") & TWO_DIGITS &
+        optional(char(".") & one_or_more(member_of(Digit)))
+    DATE_TIME: Parser(Match) = either(repeat(member_of(Digit), 4) & char("-") & TWO_DIGITS & char("-") & TWO_DIGITS &
+        optional(one_of("Tt ") & LOCAL_TIME & optional(either(one_of("Zz"), one_of("+-") & TWO_DIGITS & char(":") & TWO_DIGITS))),
+        LOCAL_TIME)
+
+    # One entry, for the key in front of it: "=" and the value's kind.
+    function kind_entry(kind: String) return List(String)
+        require none
+        ensure  none
+    is
+        entries: List(String) = List()
+        return append(entries, "=" & kind)
+    end kind_entry
+
+    function string_kind(found: Match) return List(String)
+        require none
+        ensure  none
+    is
+        _ = found
+        return kind_entry("string")
+    end string_kind
+
+    function integer_kind(found: Match) return List(String)
+        require none
+        ensure  none
+    is
+        _ = found
+        return kind_entry("integer")
+    end integer_kind
+
+    function float_kind(found: Match) return List(String)
+        require none
+        ensure  none
+    is
+        _ = found
+        return kind_entry("float")
+    end float_kind
+
+    function boolean_kind(found: Match) return List(String)
+        require none
+        ensure  none
+    is
+        _ = found
+        return kind_entry("boolean")
+    end boolean_kind
+
+    function date_time_kind(found: Match) return List(String)
+        require none
+        ensure  none
+    is
+        _ = found
+        return kind_entry("date-time")
+    end date_time_kind
+
+    function array_kind(items: List(List(String))) return List(String)
+        require none
+        ensure  none
+    is
+        return kind_entry(f"array of {count(items)}")
+    end array_kind
+
+    # The entries of each list, in order.
+    function all_entries(lists: List(List(String))) return List(String)
+        require none
+        ensure  none
+    is
+        entries: List(String) = List()
+        for one in lists
+            for entry in one
+                entries = append(entries, entry)
+            end for
+        end for
+        return entries
+    end all_entries
+
+    # Each entry with `prefix` in front.
+    function prefixed(prefix: String, entries: List(String)) return List(String)
+        require none
+        ensure  none
+    is
+        named: List(String) = List()
+        for entry in entries
+            named = append(named, prefix & entry)
+        end for
+        return named
+    end prefixed
+
+    # The members of an inline table, each as a key below its own.
+    function member_entries(members: List(List(String))) return List(String)
+        require none
+        ensure  none
+    is
+        return prefixed(".", all_entries(members))
+    end member_entries
+
+    # The entries with the key in front of each.
+    function keyed(key: Match, entries: List(String)) return List(String)
+        require none
+        ensure  none
+    is
+        return prefixed(matched(key), entries)
+    end keyed
+
+    function toml_value() return Parser(List(String))
+        require none
+        ensure  none
+    is
+        return choice(List(map(either(BASIC_STRING, LITERAL_STRING), string_kind),
+                           map(either(text("true"), text("false")), boolean_kind),
+                           map(DATE_TIME, date_time_kind),
+                           map(TOML_FLOAT, float_kind),
+                           map(TOML_INTEGER, integer_kind),
+                           rule(toml_array),
+                           rule(toml_inline_table)))
+    end toml_value
+
+    function toml_array() return Parser(List(String))
+        require none
+        ensure  none
+    is
+        return skip_left(char("["),
+                         skip_right(map(separated_by(skip_left(WSC, skip_right(rule(toml_value), WSC)), char(",")),
+                                        array_kind),
+                                    optional(char(",")) & WSC & char("]")))
+    end toml_array
+
+    function toml_keyval() return Parser(List(String))
+        require none
+        ensure  none
+    is
+        return combine(KEY, skip_left(INLINE_SPACE & char("=") & INLINE_SPACE, rule(toml_value)), keyed)
+    end toml_keyval
+
+    function toml_inline_table() return Parser(List(String))
+        require none
+        ensure  none
+    is
+        return skip_left(char("{") & INLINE_SPACE,
+                         skip_right(map(separated_by(skip_right(rule(toml_keyval), INLINE_SPACE),
+                                                     char(",") & INLINE_SPACE),
+                                        member_entries),
+                                    char("}")))
+    end toml_inline_table
+
+    # A table's entries, each with the table's name and a dot in front.
+    # The name of an array of tables ends in "[]".
+    function in_table(name: String, entries: List(String)) return List(String)
+        require none
+        ensure  none
+    is
+        return prefixed(name & ".", entries)
+    end in_table
+
+    function array_table_name(found: Match) return String
+        require none
+        ensure  none
+    is
+        return matched(found) & "[]"
+    end array_table_name
+
+    KEYVAL_LINES: Parser(List(String)) = map(separated_by(
+        skip_left(BLANK_LINES & INLINE_SPACE, skip_right(rule(toml_keyval), LINE_END)), text("")), all_entries)
+    HEADER: Parser(String) = skip_left(BLANK_LINES & INLINE_SPACE, skip_right(
+        either(skip_left(text("[[") & INLINE_SPACE, skip_right(map(KEY, array_table_name), INLINE_SPACE & text("]]"))),
+               skip_left(char("[") & INLINE_SPACE, skip_right(map(KEY, name_text), INLINE_SPACE & char("]")))),
+        LINE_END))
+    TABLES: Parser(List(String)) = map(separated_by(combine(HEADER, KEYVAL_LINES, in_table), text("")), all_entries)
+
+    function before_tables(top: List(String), tables: List(String)) return List(String)
+        require none
+        ensure  none
+    is
+        return all_entries(List(top, tables))
+    end before_tables
+
+    TOML: Parser(List(String)) = skip_right(combine(KEYVAL_LINES, TABLES, before_tables), BLANK_LINES)
+
+    function toml_keys(text_in: String) return List(String)
+        require none
+        ensure  none
+    is
+        got: Result(List(String), ParseError) = Parse.parse(text_in, TOML)
+        case got is
+            when Ok
+                return got.value
+            when Err
+                failed: List(String) = List()
+                return append(failed, format_error(got.error))
+        end case
+    end toml_keys
+
+end Grammars

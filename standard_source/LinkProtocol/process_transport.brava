@@ -1,0 +1,271 @@
+package LinkProtocol is
+    use Clock
+    use Collections
+    use Concurrent
+    use Information
+    use Memory
+    use Panic
+    use ProcessHost
+    use Streams
+    use Task
+    use Time
+
+public
+    function open_pipe_link(input: PipeLease, output: PipeLease, deadline: Instant)
+        return Result(Link(S, R), LinkError)
+        require none ensure none is
+        if remaining(deadline) == ZERO_DURATION
+            return Result.Err(error = LinkError(kind = LinkErrorKind.TimedOut))
+        end if
+        layouts: LayoutPair = LayoutPair(outgoing = fingerprint_of(S), incoming = fingerprint_of(R))
+        maximum_in: MessageSize = maximum_size_of(R)
+        maximum_out: MessageSize = maximum_size_of(S)
+        with link: Link(S, R) = new_remote_link()
+            with input_service: LinkService = link_service(link)
+                with output_service: LinkService = link_service(link)
+                    exchanged: Result(Boolean, LinkError) = exchange_pipe_hello(
+                        input, output, input_service, layouts, deadline)
+                    case exchanged is
+                        when Err
+                            return Result.Err(error = exchanged.error)
+                        when Ok
+                            with workers: TaskScope = Task.scope()
+                                with read_end: PipeLease = share_pipe(input)
+                                    with write_end: PipeLease = share_pipe(output)
+                                        Task.detach(workers, pipe_link_reader, read_end, input_service, maximum_in)
+                                        Task.detach(workers, pipe_link_writer, write_end, output_service, maximum_out)
+                                        if remaining(deadline) == ZERO_DURATION
+                                            return Result.Err(error = LinkError(kind = LinkErrorKind.TimedOut))
+                                        end if
+                                        keep_workers(workers)
+                                        seal_link(link)
+                                        return Result.Ok(value = link)
+                                    when Err(code)
+                                        return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+                                    end with
+                                when Err(code)
+                                    return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+                                end with
+                            end with
+                    end case
+                when Err(failure)
+                    return Result.Err(error = failure)
+                end with
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end open_pipe_link
+
+private
+    function exchange_pipe_hello(input: PipeLease, output: PipeLease, service: LinkService,
+                                 layouts: LayoutPair, deadline: Instant) return Result(Boolean, LinkError)
+        require none ensure none is
+        with mutable source: PipeWire = pipe_wire(input, service, deadline)
+            with mutable target: PipeWire = pipe_wire(output, service, deadline)
+                sent: Result(ByteOffset, LinkError) = write_hello(mutable target, layouts)
+                case sent is
+                    when Err
+                        return Result.Err(error = sent.error)
+                    when Ok
+                        return read_hello(mutable source, layouts)
+                end case
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end exchange_pipe_hello
+
+    function pipe_link_reader(input: PipeLease, service: LinkService, maximum: MessageSize)
+        require none ensure none is
+        try
+            with mutable source: PipeWire = pipe_wire(input, service, NONE)
+                while not service_lost(service)
+                    packet: Result(WireMessage, LinkError) = read_wire_message(mutable source, maximum)
+                    case packet is
+                        when Err
+                            lose_link(service, packet.error.kind == LinkErrorKind.DecodeFailed)
+                            return
+                        when Ok
+                            frame: WireMessage = packet.value
+                            case frame is
+                                when EndFrame
+                                    peer_ended(service)
+                                    return
+                                when ValueFrame
+                                    while (not service_lost(service)) and (not supply_encoded(service, frame.bytes))
+                                        sleep(milliseconds(1))
+                                    end while
+                            end case
+                    end case
+                end while
+            when Err(failure)
+                lose_link(service, FALSE)
+            end with
+        when panic(failure)
+            lose_link(service, FALSE)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected remote-link reader panic"
+            end case
+        end try
+    end pipe_link_reader
+
+    function pipe_link_writer(output: PipeLease, service: LinkService, maximum: MessageSize)
+        require none ensure none is
+        try
+            with mutable target: PipeWire = pipe_wire(output, service, NONE)
+                while not service_lost(service)
+                    pending: @Result(List(Byte), LinkError) = take_encoded(service)
+                    if pending?
+                        frame: Result(List(Byte), LinkError) = pending
+                        case frame is
+                            when Ok
+                                written: Result(ByteOffset, LinkError) = write_value(mutable target, frame.value, maximum)
+                                case written is
+                                    when Ok
+                                    when Err
+                                        lose_link(service, FALSE)
+                                        return
+                                end case
+                            when Err
+                                if frame.error.kind == LinkErrorKind.Closed
+                                    final: Result(ByteOffset, LinkError) = write_end(mutable target)
+                                    case final is
+                                        when Ok
+                                        when Err
+                                            lose_link(service, FALSE)
+                                    end case
+                                end if
+                                return
+                        end case
+                    else
+                        sleep(milliseconds(1))
+                    end if
+                end while
+            when Err(failure)
+                lose_link(service, FALSE)
+            end with
+        when panic(failure)
+            lose_link(service, FALSE)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected remote-link writer panic"
+            end case
+        end try
+    end pipe_link_writer
+
+    class PipeWire is ByteReader, ByteWriter, Releasable
+    public
+        function pipe_wire(pipe: PipeLease, link: LinkService, deadline: @Instant) return Result(PipeWire, LinkError)
+            require none ensure none is
+            with handle: PipeLease = share_pipe(pipe)
+                with service: LinkService = share_link_service(link)
+                    with wire: PipeWire = PipeWire(handle, service, deadline)
+                        return Result.Ok(value = wire)
+                    end with
+                when Err(failure)
+                    return Result.Err(error = failure)
+                end with
+            when Err(code)
+                return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+            end with
+        end pipe_wire
+
+        function read_bytes(mutable source: PipeWire, limit: ReadLimit) return Result(ReadStep, StreamError)
+            require none ensure none is
+            while not service_lost(source.service)
+                if not pipe_wire_waitable(source.deadline)
+                    return Result.Err(error = StreamError(kind = StreamTimedOut))
+                end if
+                step: PipeRead = read_pipe(source.pipe, limit)
+                case step is
+                    when PipeData
+                        return Result.Ok(value = Data(bytes = step.bytes))
+                    when PipeEof
+                        return Result.Ok(value = EndOfStream)
+                    when PipeReadFailed
+                        return Result.Err(error = StreamError(kind = IoFailure))
+                    when PipeReadWaiting
+                        pause_pipe_wire(source.deadline)
+                end case
+            end while
+            return Result.Err(error = StreamError(kind = StreamErrorKind.Closed))
+        end read_bytes
+
+        function write_bytes(mutable target: PipeWire, bytes: List(Byte)) return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES ensure none is
+            while not service_lost(target.service)
+                if not pipe_wire_waitable(target.deadline)
+                    return Result.Err(error = StreamError(kind = StreamTimedOut))
+                end if
+                step: PipeWrite = write_pipe_bytes(target.pipe, bytes, 0)
+                case step is
+                    when PipeProgress
+                        return Result.Ok(value = WriteCount(step.written * Octet))
+                    when PipeWriteClosed
+                        return Result.Err(error = StreamError(kind = BrokenPipe))
+                    when PipeWriteFailed
+                        return Result.Err(error = StreamError(kind = IoFailure, native_code = step.native_code))
+                    when PipeWriteWaiting
+                        pause_pipe_wire(target.deadline)
+                end case
+            end while
+            return Result.Err(error = StreamError(kind = StreamErrorKind.Closed))
+        end write_bytes
+
+        function release(wire: PipeWire)
+            require none ensure none is
+            ProcessHost.release(wire.pipe)
+            Concurrent.release(wire.service)
+        end release
+    private
+        constructor PipeWire(handle: PipeLease, link: LinkService, stop: @Instant)
+            require none is
+            pipe = handle
+            service = link
+            deadline = stop
+        end PipeWire
+        pipe: PipeLease
+        service: LinkService
+        deadline: @Instant
+    end PipeWire
+
+    function pipe_wire_waitable(deadline: @Instant) return Boolean
+        require none ensure none is
+        return (not deadline?) or remaining(deadline) > ZERO_DURATION
+    end pipe_wire_waitable
+
+    function pause_pipe_wire(deadline: @Instant)
+        require none ensure none is
+        tick: Duration = milliseconds(1)
+        if deadline?
+            left: Duration = remaining(deadline)
+            if left < tick
+                sleep(left)
+                return
+            end if
+        end if
+        sleep(tick)
+    end pause_pipe_wire
+
+internal
+    function keep_workers(scope: TaskScope)
+        require none ensure none is external "" "brava_rt_scope_keep_link_workers"
+end LinkProtocol

@@ -1,0 +1,1357 @@
+# Winsock bindings and socket acquisition on Windows x86-64.
+gateway NetWindowsNative is
+    use Clock
+    use Time
+    use NetAddress
+    use NetCertificateLimits
+    use NetDer
+    use NetResolverConfig
+    use Collections
+    use Hardware
+    use NetSystem
+    use Panic
+    use Math
+    use Utf8
+    use Memory
+    use NetSocketLayout
+
+    AF_INET: NativeIpFamily = 2
+    AF_INET6: NativeIpFamily = 23
+    WINSOCK_VERSION: Hardware.Uint16 = 0x0202
+    WSADATA_BYTES: Hardware.Int64 = 408
+    WSAEMFILE: Hardware.Int32 = 10_024
+    WSAEWOULDBLOCK: Hardware.Int32 = 10_035
+    WSA_SUCCESS: Hardware.Int32 = 0
+    OPTION_BYTES: NativeByteCount = 4
+    SOL_SOCKET: Hardware.Int32 = 0xFFFF
+    LENGTH_STORAGE_BYTES: NativeByteCount = 8
+    WSAENOBUFS: Hardware.Int32 = 10_055
+    WSAEMSGSIZE: Hardware.Int32 = 10_040
+    WSAECONNRESET: Hardware.Int32 = 10_054
+    WSAENOTCONN: Hardware.Int32 = 10_057
+    NO_IO_FLAGS: Hardware.Int32 = 0
+    type NativeByteCount is 0..512
+
+    MAX_ADAPTER_SNAPSHOT_BYTES = 1024 * 1024
+    type AdapterBytes is 1..MAX_ADAPTER_SNAPSHOT_BYTES
+    type AdapterNodeBudget is 0..MAX_ADAPTER_SNAPSHOT_BYTES
+    DWORD_RADIX: Hardware.Uint64 = 4_294_967_296
+    ADAPTER_LINK_OFFSET: Hardware.Size = 8
+    ADAPTER_DNS_OFFSET: Hardware.Size = 48
+    ADAPTER_ADDRESS_BYTES: Hardware.Uint64 = 56
+    DNS_NODE_BYTES: Hardware.Uint64 = 32
+    DNS_ADDRESS_OFFSET: Hardware.Size = 16
+    DNS_ADDRESS_LENGTH_OFFSET: Hardware.Size = 24
+
+    function get_adapters(family: Hardware.Uint32, flags: Hardware.Uint32, reserved: Hardware.Pointer,
+                         addresses: Hardware.Pointer, size: Hardware.Pointer) return Hardware.Uint32
+        is external "iphlpapi.dll" "GetAdaptersAddresses"
+
+    function get_system_directory(path: Hardware.Pointer, count: Hardware.Uint32) return Hardware.Uint32
+        is external "kernel32.dll" "GetSystemDirectoryW"
+
+    function encode_utf8(code_page: Hardware.Uint32, flags: Hardware.Uint32, wide: Hardware.Pointer,
+                         wide_count: Hardware.Int32, utf8: Hardware.Pointer, utf8_count: Hardware.Int32,
+                         default_char: Hardware.Pointer, default_used: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "WideCharToMultiByte"
+
+    MAX_INTERFACE_NAME_UNITS = MAX_IPV6_ZONE_CHARACTERS
+    MAX_UTF8_BYTES_PER_CHARACTER = 4
+    type EncodedNameSize is 1..MAX_INTERFACE_NAME_UNITS * MAX_UTF8_BYTES_PER_CHARACTER
+
+    CP_UTF8: Hardware.Uint32 = 65_001
+    UTF16_UNIT_BYTES: Hardware.Int64 = 2
+
+    function decode_utf8(code_page: Hardware.Uint32, flags: Hardware.Uint32, utf8: Hardware.Pointer,
+                         utf8_count: Hardware.Int32, wide: Hardware.Pointer, wide_count: Hardware.Int32)
+        return Hardware.Int32 is external "kernel32.dll" "MultiByteToWideChar"
+    function interface_name_to_luid(name: Hardware.Pointer, luid: Hardware.Pointer) return Hardware.Uint32
+        is external "iphlpapi.dll" "ConvertInterfaceNameToLuidW"
+    function interface_alias_to_luid(name: Hardware.Pointer, luid: Hardware.Pointer) return Hardware.Uint32
+        is external "iphlpapi.dll" "ConvertInterfaceAliasToLuid"
+    function interface_luid_to_index(luid: Hardware.Pointer, index: Hardware.Pointer) return Hardware.Uint32
+        is external "iphlpapi.dll" "ConvertInterfaceLuidToIndex"
+
+    function scope_index(name: String) return @IpScope require none ensure none is
+        LUID_BYTES: Hardware.Int64 = 8
+        INDEX_BUFFER_BYTES: Hardware.Int64 = 8
+
+        if count(name) == 0 or count(name) > MAX_INTERFACE_NAME_UNITS
+            return NONE
+        end if
+        bytes: List(Byte) = Utf8.encode(name)
+        size: @EncodedNameSize = EncodedNameSize'try(count(bytes))
+        if not size?
+            return NONE
+        end if
+        for octet in bytes
+            if octet == IP_ZERO_OCTET
+                return NONE
+            end if
+        end for
+        wide: List(Byte) = byte_buffer((MAX_INTERFACE_NAME_UNITS + 1) * UTF16_UNIT_BYTES)
+        uid: List(Byte) = byte_buffer(LUID_BYTES)
+        index_storage: List(Byte) = byte_buffer(INDEX_BUFFER_BYTES)
+        encoded_size: EncodedNameSize = size
+        return read_scope_index(bytes, Hardware.Int32(encoded_size), wide, uid, index_storage,
+                                Hardware.Int32(MAX_INTERFACE_NAME_UNITS))
+    end scope_index
+
+    # Borrow the buffers for all uses of their interior pointers.
+    function read_scope_index(bytes: List(Byte), byte_count: Hardware.Int32,
+                              wide: List(Byte), uid: List(Byte), index_storage: List(Byte),
+                              max_name_units: Hardware.Int32) return @IpScope require none ensure none is
+        UTF8_INVALID_CHARS_ARE_ERROR: Hardware.Uint32 = 0x08
+        NO_ERROR: Hardware.Uint32 = 0
+        EMPTY_INDEX_WORD: Hardware.Uint64 = 0
+
+        pointer: Hardware.Pointer = buffer_data(wide)
+        units: Hardware.Int32 = decode_utf8(CP_UTF8, UTF8_INVALID_CHARS_ARE_ERROR, buffer_data(bytes),
+                                            byte_count, pointer, max_name_units)
+        if units <= Hardware.Int32(0) or units > max_name_units
+            return NONE
+        end if
+        terminator: Hardware.Size = Hardware.Size(units * UTF16_UNIT_BYTES)
+        store_octet(pointer_offset(pointer, terminator), Hardware.Uint8(IP_ZERO_OCTET))
+        store_octet(pointer_offset(pointer, Hardware.Size(terminator + UTF16_UNIT_BYTES - 1)), Hardware.Uint8(IP_ZERO_OCTET))
+        luid: Hardware.Pointer = buffer_data(uid)
+        status: Hardware.Uint32 = interface_name_to_luid(pointer, luid)
+        if status <> NO_ERROR
+            status = interface_alias_to_luid(pointer, luid)
+        end if
+        if status <> NO_ERROR
+            return NONE
+        end if
+        index_pointer: Hardware.Pointer = buffer_data(index_storage)
+        store_word(index_pointer, EMPTY_INDEX_WORD)
+        if interface_luid_to_index(luid, index_pointer) <> NO_ERROR
+            return NONE
+        end if
+        index: Hardware.Uint64 = read_word(index_pointer)
+        if index == EMPTY_INDEX_WORD
+            return NONE
+        end if
+        return IpScope'try(index)
+    end read_scope_index
+
+    function pointer_word(address: Hardware.Pointer) return Hardware.Uint64
+        is intrinsic "brava.ptr_to_int"
+    function read_pointer(address: Hardware.Pointer) return Hardware.Pointer
+        is intrinsic "brava.load_ptr"
+
+    function startup(version: Hardware.Uint16, data: Hardware.Pointer) return Hardware.Int32
+        is external "ws2_32.dll" "WSAStartup"
+    function cleanup() return Hardware.Int32
+        is external "ws2_32.dll" "WSACleanup"
+    function create_native(family: Hardware.Int32, kind: Hardware.Int32,
+                           protocol: Hardware.Int32, info: Hardware.Pointer,
+                           group_id: Hardware.Uint32, flags: Hardware.Uint32) return Hardware.Int64
+        is external "ws2_32.dll" "WSASocketW"
+    function set_native_mode(endpoint: Hardware.Int64, request: Hardware.Int32,
+                             parameter: Hardware.Pointer) return Hardware.Int32
+        is external "ws2_32.dll" "ioctlsocket"
+    function create_socket_event() return Hardware.Pointer
+        is external "ws2_32.dll" "WSACreateEvent"
+    function open_certificate_store(provider: Hardware.Pointer, encoding: Hardware.Uint32,
+                                    crypt: Hardware.Pointer, flags: Hardware.Uint32, name: Hardware.Pointer)
+        return Hardware.Pointer is external "crypt32.dll" "CertOpenStore"
+    function next_certificate(store: Hardware.Pointer, previous: Hardware.Pointer)
+        return Hardware.Pointer is external "crypt32.dll" "CertEnumCertificatesInStore"
+    function free_certificate(context: Hardware.Pointer)
+        return Hardware.Int32 is external "crypt32.dll" "CertFreeCertificateContext"
+    function close_certificate_store(store: Hardware.Pointer, flags: Hardware.Uint32)
+        return Hardware.Int32 is external "crypt32.dll" "CertCloseStore"
+    function certificate_store_error() return Hardware.Uint32
+        is external "kernel32.dll" "GetLastError"
+
+    function certificate_entry(store: Hardware.Pointer, previous: Hardware.Pointer)
+        return Hardware.Pointer, Hardware.Uint32 require none ensure none is
+        context: Hardware.Pointer = next_certificate(store, previous)
+        if context == Hardware.Pointer(0)
+            return context, certificate_store_error()
+        end if
+        return context, Hardware.Uint32(0)
+    end certificate_entry
+
+    function get_certificate_property(context: Hardware.Pointer, property: Hardware.Uint32, data: Hardware.Pointer,
+                                      size: Hardware.Pointer) return Hardware.Int32
+        is external "crypt32.dll" "CertGetCertificateContextProperty"
+    function set_certificate_property(context: Hardware.Pointer, property: Hardware.Uint32, flags: Hardware.Uint32,
+                                      blob: Hardware.Pointer) return Hardware.Int32
+        is external "crypt32.dll" "CertSetCertificateContextProperty"
+    function add_encoded_certificate(store: Hardware.Pointer, encoding: Hardware.Uint32, data: Hardware.Pointer,
+                                     size: Hardware.Uint32, disposition: Hardware.Uint32, added: Hardware.Pointer)
+        return Hardware.Int32 is external "crypt32.dll" "CertAddEncodedCertificateToStore"
+
+    # The Root store gives the anchors and the Disallowed store the distrust
+    # list (R-17-NET-4). A Root entry restricted by its store properties is
+    # not an anchor for server authentication.
+    function trust_settings(deadline: Instant) return TrustSettings require none ensure none is
+        empty: List(List(Byte)) = List()
+        anchors: @List(List(Byte)) = certificates_in_store("Root", TRUE, deadline)
+        if not anchors? or count(anchors) == 0
+            return TrustSettings(anchors = empty, distrusted = empty)
+        end if
+        distrusted: @List(List(Byte)) = certificates_in_store("Disallowed", FALSE, deadline)
+        if not distrusted?
+            return TrustSettings(anchors = empty, distrusted = empty)
+        end if
+        return TrustSettings(anchors = anchors, distrusted = distrusted)
+    end trust_settings
+
+    function certificates_in_store(store_name: String, server_roots: Boolean, deadline: Instant)
+        return @List(List(Byte)) require none ensure none is
+        ascii_name: List(Byte) = Utf8.encode(store_name)
+        wide: List(Byte) = byte_buffer((Hardware.Int64(count(ascii_name)) + 1) * UTF16_UNIT_BYTES)
+        write_ascii_wide_name(wide, ascii_name)
+        return read_certificates(wide, server_roots, deadline)
+    end certificates_in_store
+
+    function write_ascii_wide_name(wide: List(Byte), ascii_name: List(Byte)) require none ensure none is
+        location: Hardware.Pointer = buffer_data(wide)
+        at: Hardware.Size = 0
+        for octet in ascii_name
+            store_octet(pointer_offset(location, at), Hardware.Uint8(octet))
+            store_octet(pointer_offset(location, Hardware.Size(at + UTF16_UNIT_BYTES - 1)), Hardware.Uint8(IP_ZERO_OCTET))
+            at = Hardware.Size(at + UTF16_UNIT_BYTES)
+        end for
+        store_octet(pointer_offset(location, at), Hardware.Uint8(IP_ZERO_OCTET))
+        store_octet(pointer_offset(location, Hardware.Size(at + UTF16_UNIT_BYTES - 1)), Hardware.Uint8(IP_ZERO_OCTET))
+    end write_ascii_wide_name
+
+    function read_certificates(wide_name: List(Byte), server_roots: Boolean, deadline: Instant)
+        return @List(List(Byte)) require none ensure none is
+        SYSTEM_STORE_PROVIDER: Hardware.Pointer = Hardware.Pointer(10)
+        CURRENT_USER_STORE: Hardware.Uint32 = 0x0001_0000
+        READ_ONLY_STORE: Hardware.Uint32 = 0x0000_8000
+        OPEN_EXISTING_STORE: Hardware.Uint32 = 0x0000_4000
+        PROVIDER_DEFAULT_ENCODING: Hardware.Uint32 = 0
+
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return NONE
+        end if
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        flags: Hardware.Uint32 = Hardware.Uint32(CURRENT_USER_STORE + READ_ONLY_STORE + OPEN_EXISTING_STORE)
+        store: Hardware.Pointer = open_certificate_store(SYSTEM_STORE_PROVIDER, PROVIDER_DEFAULT_ENCODING, null,
+                                                         flags, buffer_data(wide_name))
+        if store == null
+            return NONE
+        end if
+        return drain_store(store, server_roots, deadline)
+    end read_certificates
+
+    # Copy every certificate of an open store, then close it. A snapshot is
+    # returned only when enumeration ended normally within the deadline and
+    # the byte and count limits; anything less is NONE (fails closed).
+    function drain_store(opened: Hardware.Pointer, server_roots: Boolean, deadline: Instant)
+        return @List(List(Byte)) require none ensure none is
+        CLOSE_FLAGS: Hardware.Uint32 = 0
+        CERTIFICATES_EXHAUSTED: Hardware.Uint32 = 0x8009_2004
+        NO_MORE_FILES: Hardware.Uint32 = 18
+
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        store: Hardware.Pointer = opened
+        context: Hardware.Pointer = null
+        try
+            if Clock.remaining(deadline) == Time.ZERO_DURATION
+                _ = close_certificate_store(store, CLOSE_FLAGS)
+                store = null
+                return NONE
+            end if
+            mutable certs: List(List(Byte)) = List()
+            available: TrustStoreBytes = MAX_TRUST_BUNDLE_BYTES
+            reason: Hardware.Uint32 = 0
+            context, reason = certificate_entry(store, null)
+            while context <> null
+                exit when count(certs) == MAX_TRUST_STORE_CERTIFICATES or Clock.remaining(deadline) == Time.ZERO_DURATION
+                if (not server_roots) or trusted_for_server(context)
+                    certificate: @List(Byte) = copy_certificate(context, available)
+                    if not certificate?
+                        exit
+                    end if
+                    bytes: List(Byte) = certificate
+                    size: ElementCount = count(bytes)
+                    if size > available
+                        exit
+                    end if
+                    available = TrustStoreBytes(available - size)
+                    certs = append(certs, bytes)
+                end if
+                exit when Clock.remaining(deadline) == Time.ZERO_DURATION
+                # Enumeration consumes the current context even on error.
+                context, reason = certificate_entry(store, context)
+            end while
+            complete: Boolean = context == null
+            if not complete
+                _ = free_certificate(context)
+            end if
+            context = null
+            closed: Hardware.Int32 = close_certificate_store(store, CLOSE_FLAGS)
+            store = null
+            if complete and closed <> Hardware.Int32(0) and
+               (reason == CERTIFICATES_EXHAUSTED or reason == NO_MORE_FILES) and
+               Clock.remaining(deadline) > Time.ZERO_DURATION
+                result: List(List(Byte)) = certs
+                return result
+            end if
+            return NONE
+        when panic(failure)
+            if context <> null
+                _ = free_certificate(context)
+            end if
+            if store <> null
+                _ = close_certificate_store(store, CLOSE_FLAGS)
+            end if
+            case failure is
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when TaskCancelled
+                    panic failure
+            end case
+        end try
+    end drain_store
+
+    # The store properties Windows uses to restrict a root (certmgr's
+    # "Disable all purposes" and "Enable only the following purposes", and
+    # the root program's distrust of a root's issuance by date: the
+    # disallowed-after date, and the NotBefore date with its usage list).
+    # A root is an anchor for server authentication only if its
+    # allowed-usage property is absent or names server authentication, its
+    # disallowed-usage property is absent or omits it, it has no
+    # disallowed-after date, and no NotBefore restriction covers server
+    # authentication. Microsoft defines the NotBefore pair as a date (126)
+    # that applies to the purposes listed in 127, or to every purpose when
+    # 127 is absent; a restriction of other purposes only leaves the root
+    # trusted for TLS, as Windows treats it. A date cannot be applied to a
+    # path here, so a restriction that covers server authentication refuses
+    # the whole root. A 127 list naming server authentication refuses the
+    # root even without a date, and an empty list (it names no purpose, so
+    # its scope is unclear) refuses it with one. A property that cannot be
+    # read or decoded also fails closed.
+    ALLOWED_USAGE_PROPERTY: Hardware.Uint32 = 9
+    DISALLOWED_AFTER_PROPERTY: Hardware.Uint32 = 104
+    DISALLOWED_USAGE_PROPERTY: Hardware.Uint32 = 122
+    NOT_BEFORE_DATE_PROPERTY: Hardware.Uint32 = 126
+    NOT_BEFORE_USAGE_PROPERTY: Hardware.Uint32 = 127
+    PROPERTY_NOT_FOUND: Hardware.Uint32 = 0x8009_2004
+    MAX_STORE_PROPERTY_BYTES = 4_096
+    type StorePropertyBytes is 1..MAX_STORE_PROPERTY_BYTES
+    # id-kp-serverAuth, 1.3.6.1.5.5.7.3.1 (RFC 5280 4.2.1.12).
+    SERVER_AUTHENTICATION_OID: List(Byte) = List(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01)
+
+    type PropertyState is (PropertyAbsent, PropertyPresent, PropertyUnreadable)
+
+    function trusted_for_server(context: Hardware.Pointer) return Boolean require none ensure none is
+        allowed: PropertyState, allowed_data: List(Byte) = certificate_property(context, ALLOWED_USAGE_PROPERTY)
+        if allowed == PropertyUnreadable
+            return FALSE
+        end if
+        if allowed == PropertyPresent
+            listed: @Boolean = names_server_authentication(allowed_data)
+            if not listed? or not listed
+                return FALSE
+            end if
+        end if
+        denied: PropertyState, denied_data: List(Byte) = certificate_property(context, DISALLOWED_USAGE_PROPERTY)
+        if denied == PropertyUnreadable
+            return FALSE
+        end if
+        if denied == PropertyPresent
+            excluded: @Boolean = names_server_authentication(denied_data)
+            if not excluded? or excluded
+                return FALSE
+            end if
+        end if
+        after: PropertyState, after_data: List(Byte) = certificate_property(context, DISALLOWED_AFTER_PROPERTY)
+        if after <> PropertyAbsent
+            return FALSE
+        end if
+        dated: PropertyState, date_data: List(Byte) = certificate_property(context, NOT_BEFORE_DATE_PROPERTY)
+        if dated == PropertyUnreadable
+            return FALSE
+        end if
+        scoped: PropertyState, scope_data: List(Byte) = certificate_property(context, NOT_BEFORE_USAGE_PROPERTY)
+        if scoped == PropertyUnreadable
+            return FALSE
+        end if
+        if scoped == PropertyAbsent
+            # A NotBefore date without a usage list covers every purpose.
+            return dated == PropertyAbsent
+        end if
+        covered: @Boolean = names_server_authentication(scope_data)
+        if not covered? or covered
+            return FALSE
+        end if
+        if dated == PropertyPresent and names_no_purpose(scope_data)
+            return FALSE
+        end if
+        return TRUE
+    end trusted_for_server
+
+    # An encoded usage list that is an empty SEQUENCE.
+    function names_no_purpose(encoded: List(Byte)) return Boolean require none ensure none is
+        return count(encoded) == 2 and encoded[1] == 0x30 and encoded[2] == 0
+    end names_no_purpose
+
+    # An encoded usage list is a DER SEQUENCE OF OBJECT IDENTIFIER (the
+    # X509_ENHANCED_KEY_USAGE form). NONE when it is not exactly that.
+    function names_server_authentication(encoded: List(Byte)) return @Boolean require none ensure none is
+        top: @DerItem = read_der(encoded)
+        if not top? or not universal(top, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        members: @List(DerItem) = bounded_children(encoded, top, MAX_STORE_PROPERTY_BYTES)
+        if not members?
+            return NONE
+        end if
+        found: Boolean = FALSE
+        for member in members
+            oid: @List(Byte) = object_identifier(encoded, member)
+            if not oid?
+                return NONE
+            end if
+            if oid == SERVER_AUTHENTICATION_OID
+                found = TRUE
+            end if
+        end for
+        return found
+    end names_server_authentication
+
+    # Read one store property into a Brava list. crypt32 writes the length
+    # cell and the value straight into packed byte buffers; each stays live
+    # to the end of the block whose binding holds it (R-16-ADDR-1).
+    function certificate_property(context: Hardware.Pointer, property: Hardware.Uint32) return PropertyState, List(Byte)
+        require none ensure none is
+        DWORD_CELL_BYTES: Hardware.Int64 = 8
+        none_read: List(Byte) = List()
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        cell: List(Byte) = byte_buffer(DWORD_CELL_BYTES)
+        length: Hardware.Pointer = buffer_data(cell)
+        store_word(length, Hardware.Uint64(0))
+        if get_certificate_property(context, property, null, length) == Hardware.Int32(0)
+            if certificate_store_error() == PROPERTY_NOT_FOUND
+                return PropertyAbsent, none_read
+            end if
+            return PropertyUnreadable, none_read
+        end if
+        wanted: @StorePropertyBytes = StorePropertyBytes'try(Math.remainder(read_word(length), DWORD_RADIX))
+        if not wanted?
+            return PropertyUnreadable, none_read
+        end if
+        capacity: StorePropertyBytes = wanted
+        # One spare byte: a buffer of no bytes has no address to write to.
+        data: List(Byte) = byte_buffer(Hardware.Int64(capacity) + 1)
+        store_word(length, Hardware.Uint64(capacity))
+        fetched: Hardware.Int32 = get_certificate_property(context, property, buffer_data(data), length)
+        written: @StorePropertyBytes = StorePropertyBytes'try(Math.remainder(read_word(length), DWORD_RADIX))
+        if fetched == Hardware.Int32(0) or not written? or written > capacity
+            return PropertyUnreadable, none_read
+        end if
+        size: StorePropertyBytes = written
+        limit_buffer(data, Hardware.Int64(size))
+        return PropertyPresent, data
+    end certificate_property
+
+    # Test-only store abstraction: an in-process memory store (never a
+    # system store) filled with the given certificates and store properties,
+    # read back through the same drain_store and restriction checks as the
+    # system Root and Disallowed stores.
+    # NotBeforePair sets 126 to NOT_BEFORE_PROBE_DATE and 127 to the value.
+    type StoreRestriction is (NoRestriction, AllowedUsage, DisallowedUsage, DisallowedAfter, NotBeforeDate,
+                              NotBeforeUsage, NotBeforePair)
+    # A FILETIME (2023-01-01 00:00 UTC).
+    NOT_BEFORE_PROBE_DATE: List(Byte) = List(0x00, 0x80, 0x3E, 0xB8, 0x67, 0x1D, 0xD9, 0x01)
+
+    # Entry i is certificates[i] with restrictions[i] set to values[i].
+    function memory_store_snapshot(certificates: List(List(Byte)), restrictions: List(StoreRestriction),
+                                   values: List(List(Byte)), server_roots: Boolean, deadline: Instant)
+        return @List(List(Byte)) require none ensure none is
+        MEMORY_STORE_PROVIDER: Hardware.Pointer = Hardware.Pointer(2)
+        CLOSE_FLAGS: Hardware.Uint32 = 0
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        store: Hardware.Pointer = open_certificate_store(MEMORY_STORE_PROVIDER, Hardware.Uint32(0), null,
+                                                         Hardware.Uint32(0), null)
+        if store == null
+            return NONE
+        end if
+        if count(restrictions) <> count(certificates) or count(values) <> count(certificates)
+            _ = close_certificate_store(store, CLOSE_FLAGS)
+            return NONE
+        end if
+        for position in certificates'range
+            at: @ElementCount = ElementCount'try(position)
+            if not at?
+                _ = close_certificate_store(store, CLOSE_FLAGS)
+                return NONE
+            end if
+            restriction: @StoreRestriction = get(restrictions, at)
+            value: @List(Byte) = get(values, at)
+            if not restriction? or not value? or not add_probe_entry(store, certificates[position], restriction, value)
+                _ = close_certificate_store(store, CLOSE_FLAGS)
+                return NONE
+            end if
+        end for
+        return drain_store(store, server_roots, deadline)
+    end memory_store_snapshot
+
+    # crypt32 reads the certificate and the property value from packed byte
+    # buffers; each stays live to the end of the block whose binding holds
+    # it (R-16-ADDR-1).
+    function add_probe_entry(store: Hardware.Pointer, certificate: List(Byte), restriction: StoreRestriction,
+                             property_value: List(Byte)) return Boolean require none ensure none is
+        CERTIFICATE_ENCODING: Hardware.Uint32 = 0x0001_0001
+        ADD_ALWAYS: Hardware.Uint32 = 4
+        POINTER_CELL_BYTES: Hardware.Int64 = 8
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        MAX_NATIVE_CERTIFICATE_BYTES: ElementCount = 0xFFFF_FFFF
+        size: ElementCount = count(certificate)
+        if size > MAX_NATIVE_CERTIFICATE_BYTES
+            return FALSE
+        end if
+        encoded: List(Byte) = native_copy(certificate)
+        cell: List(Byte) = byte_buffer(POINTER_CELL_BYTES)
+        store_word(buffer_data(cell), Hardware.Uint64(0))
+        added: Hardware.Int32 = add_encoded_certificate(store, CERTIFICATE_ENCODING, buffer_data(encoded),
+                                                         Hardware.Uint32(size), ADD_ALWAYS, buffer_data(cell))
+        context: Hardware.Pointer = read_pointer(buffer_data(cell))
+        if added == Hardware.Int32(0) or context == null
+            return FALSE
+        end if
+        property: Hardware.Uint32 = 0
+        case restriction is
+            when NoRestriction
+                _ = free_certificate(context)
+                return TRUE
+            when AllowedUsage
+                property = ALLOWED_USAGE_PROPERTY
+            when DisallowedUsage
+                property = DISALLOWED_USAGE_PROPERTY
+            when DisallowedAfter
+                property = DISALLOWED_AFTER_PROPERTY
+            when NotBeforeDate
+                property = NOT_BEFORE_DATE_PROPERTY
+            when NotBeforeUsage
+                property = NOT_BEFORE_USAGE_PROPERTY
+            when NotBeforePair
+                if not set_probe_property(context, NOT_BEFORE_DATE_PROPERTY, NOT_BEFORE_PROBE_DATE)
+                    _ = free_certificate(context)
+                    return FALSE
+                end if
+                property = NOT_BEFORE_USAGE_PROPERTY
+        end case
+        stored: Boolean = set_probe_property(context, property, property_value)
+        _ = free_certificate(context)
+        return stored
+    end add_probe_entry
+
+    function set_probe_property(context: Hardware.Pointer, property: Hardware.Uint32, property_value: List(Byte))
+        return Boolean require none ensure none is
+        BLOB_BYTES: Hardware.Int64 = 16
+        BLOB_DATA_OFFSET: Hardware.Size = 8
+        payload: List(Byte) = native_copy(property_value)
+        blob: List(Byte) = byte_buffer(BLOB_BYTES)
+        store_word(buffer_data(blob), Hardware.Uint64(count(property_value)))
+        store_word(pointer_offset(buffer_data(blob), BLOB_DATA_OFFSET), pointer_word(buffer_data(payload)))
+        stored: Hardware.Int32 = set_certificate_property(context, property, Hardware.Uint32(0), buffer_data(blob))
+        return stored <> Hardware.Int32(0)
+    end set_probe_property
+
+    # A packed byte buffer holding bytes, for native code to read. One
+    # spare byte: a buffer of no bytes has no address to read from.
+    function native_copy(bytes: List(Byte)) return List(Byte) require none ensure none is
+        copy: List(Byte) = byte_buffer(Hardware.Int64(count(bytes)) + 1)
+        raw: Hardware.Pointer = buffer_data(copy)
+        at: Hardware.Size = 0
+        for octet in bytes
+            store_octet(pointer_offset(raw, at), Hardware.Uint8(octet))
+            at = Hardware.Size(at + 1)
+        end for
+        limit_buffer(copy, Hardware.Int64(count(bytes)))
+        return copy
+    end native_copy
+
+    function copy_certificate(context: Hardware.Pointer, available: TrustStoreBytes)
+        return @List(Byte) require none ensure none is
+        CERTIFICATE_POINTER: Hardware.Size = 8
+        CERTIFICATE_LENGTH: Hardware.Size = 16
+        raw: Hardware.Pointer = read_pointer(pointer_offset(context, CERTIFICATE_POINTER))
+        native_size: Hardware.Uint64 = Math.remainder(read_word(pointer_offset(context, CERTIFICATE_LENGTH)), DWORD_RADIX)
+        size: @TrustCertificateBytes = TrustCertificateBytes'try(native_size)
+        if raw == Hardware.Pointer(0) or not size? or size > available
+            return NONE
+        end if
+        checked_size: TrustCertificateBytes = size
+        copy: List(Byte) = byte_buffer(Hardware.Int64(checked_size))
+        fill_certificate(copy, raw, checked_size)
+        return copy
+    end copy_certificate
+
+    function fill_certificate(destination: List(Byte), source: Hardware.Pointer, size: TrustCertificateBytes)
+        require none ensure none is
+        raw: Hardware.Pointer = buffer_data(destination)
+        at: Hardware.Size = 0
+        while at < size
+            store_octet(pointer_offset(raw, at), read_octet(pointer_offset(source, at)))
+            at = Hardware.Size(at + 1)
+        end while
+        limit_buffer(destination, Hardware.Int64(size))
+    end fill_certificate
+
+    function close_socket_event(event: Hardware.Pointer) return Hardware.Int32
+        is external "ws2_32.dll" "WSACloseEvent"
+    function subscribe_socket_event(endpoint: Hardware.Int64, event: Hardware.Pointer,
+                                    flags: Hardware.Int32) return Hardware.Int32
+        is external "ws2_32.dll" "WSAEventSelect"
+
+    function create_threadpool_wait(callback_code: Hardware.Pointer, context: Hardware.Pointer,
+                                    environment: Hardware.Pointer) return Hardware.Pointer
+        is external "kernel32.dll" "CreateThreadpoolWait"
+    function set_threadpool_wait(wait: Hardware.Pointer, event: Hardware.Pointer, deadline: Hardware.Pointer)
+        is external "kernel32.dll" "SetThreadpoolWait"
+    function join_threadpool_wait(wait: Hardware.Pointer, cancel: Hardware.Int32)
+        is external "kernel32.dll" "WaitForThreadpoolWaitCallbacks"
+    function close_threadpool_wait(wait: Hardware.Pointer)
+        is external "kernel32.dll" "CloseThreadpoolWait"
+
+    function completion_cell() return Hardware.Pointer
+        is external "" "brava_rt_sched_external_new"
+    function completion_callback() return Hardware.Pointer
+        is external "" "brava_rt_sched_external_callback_address"
+    function scheduler_wait(completion: Hardware.Pointer, timeout: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_sched_external_wait"
+
+    function accept_os(endpoint: Hardware.Int64, address: Hardware.Pointer, length: Hardware.Pointer)
+        return Hardware.Int64 is external "ws2_32.dll" "accept"
+    function inspect_handle(endpoint: Hardware.Pointer, flags: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "GetHandleInformation"
+    function socket_handle(endpoint: Hardware.Int64) return Hardware.Pointer
+        is intrinsic "brava.int_to_ptr"
+
+    function connect_os(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Int32)
+        return Hardware.Int32 is external "ws2_32.dll" "connect"
+
+    function shutdown_os(endpoint: Hardware.Int64, direction: Hardware.Int32)
+        return Hardware.Int32 is external "ws2_32.dll" "shutdown"
+
+    function shutdown_output(endpoint: NativeSocket) return Boolean
+        require none ensure none is
+        return shutdown_os(Hardware.Int64(endpoint), 1) == 0
+    end shutdown_output
+
+    function reset_on_close(endpoint: NativeSocket)
+        require none ensure none is
+        SO_LINGER: Hardware.Int32 = 128
+        LINGER_BYTES: Hardware.Int32 = 4
+        option: Hardware.Pointer = scratch(Hardware.Int64(LENGTH_STORAGE_BYTES))
+        # The two little-endian unsigned shorts are l_onoff = 1, l_linger = 0.
+        store_word(option, 1)
+        _ = set_option(Hardware.Int64(endpoint), SOL_SOCKET, SO_LINGER, option, LINGER_BYTES)
+        free_scratch(option)
+    end reset_on_close
+
+    function query_os_peer(endpoint: Hardware.Int64, address: Hardware.Pointer, length: Hardware.Pointer)
+        return Hardware.Int32 is external "ws2_32.dll" "getpeername"
+
+    function get_option(endpoint: Hardware.Int64, level: Hardware.Int32, option: Hardware.Int32,
+                        value: Hardware.Pointer, size: Hardware.Pointer) return Hardware.Int32
+        is external "ws2_32.dll" "getsockopt"
+
+    function bind_native(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Int32)
+        return Hardware.Int32 is external "ws2_32.dll" "bind"
+
+    function set_option(endpoint: Hardware.Int64, level: Hardware.Int32, option: Hardware.Int32,
+                        value: Hardware.Pointer, size: Hardware.Int32) return Hardware.Int32
+        is external "ws2_32.dll" "setsockopt"
+
+    function pointer_offset(buffer: Hardware.Pointer, bytes: Hardware.Size) return Hardware.Pointer
+        is intrinsic "brava.ptr_add"
+    function store_octet(buffer: Hardware.Pointer, value: Hardware.Uint8)
+        is intrinsic "brava.store_byte"
+
+    function byte_buffer(capacity: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_new"
+    function byte_prefix(data: List(Byte), size: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_prefix"
+    function buffer_data(data: List(Byte)) return Hardware.Pointer
+        is external "" "brava_rt_net_bytes_data"
+    function limit_buffer(data: List(Byte), size: Hardware.Int64)
+        is external "" "brava_rt_net_bytes_set_length"
+
+    function send_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int32,
+                     flags: Hardware.Int32) return Hardware.Int32 is external "ws2_32.dll" "send"
+    function receive_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int32,
+                        flags: Hardware.Int32) return Hardware.Int32 is external "ws2_32.dll" "recv"
+
+    function send_datagram_os(endpoint: Hardware.Int64, data: Hardware.Pointer, size: Hardware.Int32,
+                              flags: Hardware.Int32, address: Hardware.Pointer,
+                              address_size: Hardware.Int32) return Hardware.Int32
+        is external "ws2_32.dll" "sendto"
+
+    function receive_datagram_os(endpoint: Hardware.Int64, data: Hardware.Pointer, size: Hardware.Int32,
+                                 flags: Hardware.Int32, address: Hardware.Pointer,
+                                 address_size: Hardware.Pointer) return Hardware.Int32
+        is external "ws2_32.dll" "recvfrom"
+
+    function listen_os(endpoint: Hardware.Int64, backlog: Hardware.Int32) return Hardware.Int32
+        is external "ws2_32.dll" "listen"
+
+    function query_os_name(endpoint: Hardware.Int64, address: Hardware.Pointer, length: Hardware.Pointer)
+        return Hardware.Int32 is external "ws2_32.dll" "getsockname"
+
+    function read_word(buffer: Hardware.Pointer) return Hardware.Uint64
+        is intrinsic "brava.load_i64"
+
+    function read_octet(buffer: Hardware.Pointer) return Hardware.Uint8
+        is intrinsic "brava.load_byte"
+
+    function close_native(endpoint: Hardware.Int64) return Hardware.Int32
+        is external "ws2_32.dll" "closesocket"
+    function shutdown_native(endpoint: Hardware.Int64, how: Hardware.Int32) return Hardware.Int32
+        is external "ws2_32.dll" "shutdown"
+    function last_error() return Hardware.Int32
+        is external "ws2_32.dll" "WSAGetLastError"
+    function scratch(bytes: Hardware.Int64) return Hardware.Pointer
+        is external "" "brava_rt_alloc"
+    function free_scratch(buffer: Hardware.Pointer)
+        is external "" "brava_rt_free"
+    function store_word(buffer: Hardware.Pointer, value: Hardware.Uint64)
+        is intrinsic "brava.store_i64"
+
+    function set_nonblocking(endpoint: Hardware.Int64, data: Hardware.Pointer)
+        return Hardware.Int32
+        require none ensure none is
+        FIONBIO: Hardware.Int32 = -2_147_195_266
+        NONBLOCKING_ENABLED: Hardware.Uint64 = 1
+        store_word(data, NONBLOCKING_ENABLED)
+        # FIONBIO = 0x8004667e, passed as the signed Winsock LONG.
+        return set_native_mode(endpoint, FIONBIO, data)
+    end set_nonblocking
+
+    function open_socket(family: SocketFamily, kind: SocketKind)
+        return NativeSocket, SocketStatus
+        require none ensure none is
+        SOCK_STREAM: Hardware.Int32 = 1
+        SOCK_DGRAM: Hardware.Int32 = 2
+        DEFAULT_PROTOCOL: Hardware.Int32 = 0
+        UNGROUPED_SOCKET: Hardware.Uint32 = 0
+        WSA_FLAG_OVERLAPPED: Hardware.Uint32 = 0x01
+        WSA_FLAG_NO_HANDLE_INHERIT: Hardware.Uint32 = 0x80
+        IPPROTO_IPV6: Hardware.Int32 = 41
+        IPV6_V6ONLY: Hardware.Int32 = 27
+        IPV6_ONLY_DISABLED: Hardware.Uint64 = 0
+        WSAEPROTONOSUPPORT: Hardware.Int32 = 10_043
+        WSAESOCKTNOSUPPORT: Hardware.Int32 = 10_044
+        WSAEAFNOSUPPORT: Hardware.Int32 = 10_047
+
+        domain: NativeIpFamily = AF_INET
+        if family == SocketIpv6
+            domain = AF_INET6
+        end if
+        native_kind: Hardware.Int32 = SOCK_STREAM
+        if kind == DatagramSocket
+            native_kind = SOCK_DGRAM
+        end if
+        # The same aligned scratch block fits WSADATA and the mode word.
+        data: Hardware.Pointer = scratch(WSADATA_BYTES)
+        startup_status: Hardware.Int32 = startup(WINSOCK_VERSION, data)
+        if startup_status <> WSA_SUCCESS
+            free_scratch(data)
+            return NO_SOCKET, SocketFailed
+        end if
+        creation_flags: Hardware.Uint32 = WSA_FLAG_OVERLAPPED + WSA_FLAG_NO_HANDLE_INHERIT
+        endpoint: Hardware.Int64 = create_native(Hardware.Int32(domain), native_kind, DEFAULT_PROTOCOL,
+                                                  Hardware.Pointer(0), UNGROUPED_SOCKET, creation_flags)
+        if endpoint == Hardware.Int64(NO_SOCKET)
+            failure: Hardware.Int32 = last_error()
+            free_scratch(data)
+            _ = cleanup()
+            if failure == WSAEPROTONOSUPPORT or failure == WSAESOCKTNOSUPPORT or failure == WSAEAFNOSUPPORT
+                return NO_SOCKET, FamilyUnavailable
+            end if
+            if failure == WSAEMFILE or failure == WSAENOBUFS
+                return NO_SOCKET, SocketExhausted
+            end if
+            return NO_SOCKET, SocketFailed
+        end if
+        mode_status: Hardware.Int32 = set_nonblocking(endpoint, data)
+        if mode_status <> WSA_SUCCESS
+            free_scratch(data)
+            _ = close_native(endpoint)
+            _ = cleanup()
+            return NO_SOCKET, SocketFailed
+        end if
+        if family == SocketIpv6
+            store_word(data, IPV6_ONLY_DISABLED)
+            if set_option(endpoint, IPPROTO_IPV6, IPV6_V6ONLY, data, Hardware.Int32(OPTION_BYTES)) <> WSA_SUCCESS
+                free_scratch(data)
+                _ = close_native(endpoint)
+                _ = cleanup()
+                return NO_SOCKET, FamilyUnavailable
+            end if
+        end if
+        free_scratch(data)
+        return NativeSocket(endpoint), SocketReady
+    end open_socket
+
+    function accept_native_socket(endpoint: NativeSocket) return NativeSocket, SocketStatus
+        require none ensure none is
+        NO_HANDLE_FLAGS: Hardware.Uint64 = 0
+        HANDLE_QUERY_FAILED: Hardware.Int32 = 0
+        null: Hardware.Pointer = Hardware.Pointer(0)
+
+        # A successfully accepted socket owns its own Winsock reference.
+        data: Hardware.Pointer = scratch(WSADATA_BYTES)
+        if startup(WINSOCK_VERSION, data) <> WSA_SUCCESS
+            free_scratch(data)
+            return NO_SOCKET, SocketFailed
+        end if
+        accepted: Hardware.Int64 = accept_os(Hardware.Int64(endpoint), null, null)
+        if accepted == Hardware.Int64(NO_SOCKET)
+            failure: Hardware.Int32 = last_error()
+            free_scratch(data)
+            _ = cleanup()
+            if failure == WSAEWOULDBLOCK or failure == WSAECONNRESET
+                return NO_SOCKET, SocketPending
+            end if
+            if failure == WSAEMFILE or failure == WSAENOBUFS
+                return NO_SOCKET, SocketExhausted
+            end if
+            return NO_SOCKET, SocketFailed
+        end if
+
+        # Winsock accept inherits the listener's properties. Check the
+        # new handle before handing it to the lease.
+        store_word(data, NO_HANDLE_FLAGS)
+        inspection: Hardware.Int32 = inspect_handle(socket_handle(accepted), data)
+        flags: Hardware.Uint64 = read_word(data)
+        if inspection == HANDLE_QUERY_FAILED or flags <> NO_HANDLE_FLAGS or set_nonblocking(accepted, data) <> WSA_SUCCESS
+            free_scratch(data)
+            _ = close_native(accepted)
+            _ = cleanup()
+            return NO_SOCKET, SocketFailed
+        end if
+        free_scratch(data)
+        return NativeSocket(accepted), SocketReady
+    end accept_native_socket
+
+    function apply_address(endpoint: NativeSocket, destination: List(Byte), connecting: Boolean)
+        return Hardware.Int32
+        require none ensure none is
+        WSAEFAULT: Hardware.Int32 = 10_014
+        address_size: @NativeAddressSize = NativeAddressSize'try(count(destination))
+        if not address_size?
+            return WSAEFAULT
+        end if
+        checked_size: NativeAddressSize = address_size
+        raw: Hardware.Pointer = buffer_data(destination)
+        size: Hardware.Int32 = Hardware.Int32(checked_size)
+        status: Hardware.Int32 = WSA_SUCCESS
+        if connecting
+            status = connect_os(Hardware.Int64(endpoint), raw, size)
+        else
+            status = bind_native(Hardware.Int64(endpoint), raw, size)
+        end if
+        if status <> WSA_SUCCESS
+            return last_error()
+        end if
+        return WSA_SUCCESS
+    end apply_address
+
+    function read_endpoint(buffer: List(Byte), native_length: Hardware.Uint64)
+        return @SocketEndpoint
+        require none ensure none is
+        size: @NativeAddressSize = NativeAddressSize'try(native_length)
+        if not size?
+            return NONE
+        end if
+        checked_size: NativeAddressSize = size
+        limit_buffer(buffer, Hardware.Int64(checked_size))
+        return decode_address(buffer, AF_INET, AF_INET6)
+    end read_endpoint
+
+    function bind_native_address(endpoint: NativeSocket, address: SocketEndpoint)
+        return SocketStatus
+        require none ensure none is
+        SO_EXCLUSIVEADDRUSE: Hardware.Int32 = -5
+        EXCLUSIVE_ENABLED: Hardware.Uint64 = 1
+        WSAEACCES: Hardware.Int32 = 10_013
+        WSAEADDRINUSE: Hardware.Int32 = 10_048
+
+        destination: List(Byte) = encode_address(address, AF_INET, AF_INET6)
+        option: Hardware.Pointer = scratch(Hardware.Int64(LENGTH_STORAGE_BYTES))
+        store_word(option, EXCLUSIVE_ENABLED)
+        configured: Hardware.Int32 = set_option(Hardware.Int64(endpoint), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                                                 option, Hardware.Int32(OPTION_BYTES))
+        free_scratch(option)
+        if configured <> WSA_SUCCESS
+            return SocketFailed
+        end if
+        error: Hardware.Int32 = apply_address(endpoint, destination, false)
+        if error == WSA_SUCCESS
+            return SocketReady
+        end if
+        if error == WSAEADDRINUSE or error == WSAEACCES
+            return SocketAddressInUse
+        end if
+        return SocketFailed
+    end bind_native_address
+
+    function connect_status(status: Hardware.Int32) return ConnectStatus require none ensure none is
+        WSAEINPROGRESS: Hardware.Int32 = 10_036
+        WSAEALREADY: Hardware.Int32 = 10_037
+        WSAENETUNREACH: Hardware.Int32 = 10_051
+        WSAEISCONN: Hardware.Int32 = 10_056
+        WSAETIMEDOUT: Hardware.Int32 = 10_060
+        WSAECONNREFUSED: Hardware.Int32 = 10_061
+        WSAEHOSTUNREACH: Hardware.Int32 = 10_065
+        if status == WSA_SUCCESS or status == WSAEISCONN
+            return ConnectReady
+        end if
+        if status == WSAEWOULDBLOCK or status == WSAEINPROGRESS or status == WSAEALREADY or status == WSAENOTCONN
+            return ConnectPending
+        end if
+        if status == WSAEHOSTUNREACH or status == WSAENETUNREACH
+            return ConnectUnreachable
+        end if
+        if status == WSAECONNREFUSED
+            return ConnectRefused
+        end if
+        if status == WSAETIMEDOUT
+            return ConnectTimedOut
+        end if
+        if status == WSAENOBUFS
+            return ConnectExhausted
+        end if
+        return ConnectFailed
+    end connect_status
+
+    function start_native_connect(endpoint: NativeSocket, destination: SocketEndpoint)
+        return ConnectStatus
+        require none ensure none is
+        encoded: List(Byte) = encode_address(destination, AF_INET, AF_INET6)
+        return connect_status(apply_address(endpoint, encoded, true))
+    end start_native_connect
+
+    type SocketErrorCode is 0..2_147_483_647
+
+    function finish_native_connect(endpoint: NativeSocket) return ConnectStatus
+        require none ensure none is
+        SO_ERROR: Hardware.Int32 = 0x1007
+        EMPTY_NATIVE_FIELD: Hardware.Uint64 = 0
+        socket: Hardware.Int64 = Hardware.Int64(endpoint)
+        buffer: Hardware.Pointer = scratch(Hardware.Int64(SOCKET_ADDRESS_STORAGE_BYTES + LENGTH_STORAGE_BYTES))
+        length: Hardware.Pointer = pointer_offset(buffer, Hardware.Size(SOCKET_ADDRESS_STORAGE_BYTES))
+        store_word(buffer, EMPTY_NATIVE_FIELD)
+        store_word(length, Hardware.Uint64(OPTION_BYTES))
+        status: Hardware.Int32 = get_option(socket, SOL_SOCKET, SO_ERROR, buffer, length)
+        if status <> WSA_SUCCESS
+            status = last_error()
+            free_scratch(buffer)
+            return connect_status(status)
+        end if
+        option_size: Hardware.Uint64 = read_word(length)
+        if option_size <> Hardware.Uint64(OPTION_BYTES)
+            free_scratch(buffer)
+            return ConnectFailed
+        end if
+        socket_error: @SocketErrorCode = SocketErrorCode'try(read_word(buffer))
+        if not socket_error?
+            free_scratch(buffer)
+            return ConnectFailed
+        end if
+        checked_error: SocketErrorCode = socket_error
+        status = Hardware.Int32(checked_error)
+        if status == WSA_SUCCESS
+            # A zero SO_ERROR can also describe an in-flight connection.
+            store_word(length, Hardware.Uint64(SOCKET_ADDRESS_STORAGE_BYTES))
+            status = query_os_peer(socket, buffer, length)
+            if status <> WSA_SUCCESS
+                status = last_error()
+            end if
+        end if
+        free_scratch(buffer)
+        return connect_status(status)
+    end finish_native_connect
+
+    function socket_event_mask(interest: Readiness) return Hardware.Int32 require none ensure none is
+        FD_READ: Hardware.Int32 = 0x01
+        FD_WRITE: Hardware.Int32 = 0x02
+        FD_ACCEPT: Hardware.Int32 = 0x08
+        FD_CONNECT: Hardware.Int32 = 0x10
+        FD_CLOSE: Hardware.Int32 = 0x20
+        case interest is
+            when ReadReady
+                return FD_READ + FD_CLOSE
+            when WriteReady
+                return FD_WRITE + FD_CLOSE
+            when AcceptReady
+                return FD_ACCEPT
+            when ConnectCompletion
+                return FD_CONNECT
+        end case
+    end socket_event_mask
+
+    function wait_native(endpoint: NativeSocket, interest: Readiness, timeout: WaitMilliseconds)
+        return NativeWaitCode
+        require none ensure none is
+        NO_EVENTS: Hardware.Int32 = 0
+        CANCEL_QUEUED_CALLBACKS: Hardware.Int32 = 1
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        mask: Hardware.Int32 = socket_event_mask(interest)
+        socket: Hardware.Int64 = Hardware.Int64(endpoint)
+        completion: Hardware.Pointer = completion_cell()
+        event: Hardware.Pointer = create_socket_event()
+        if event == null
+            free_scratch(completion)
+            return WAIT_NATIVE_FAILED
+        end if
+        registration: Hardware.Pointer = create_threadpool_wait(completion_callback(), completion, null)
+        if registration == null
+            _ = close_socket_event(event)
+            free_scratch(completion)
+            return WAIT_NATIVE_FAILED
+        end if
+        status: NativeWaitCode = WAIT_NATIVE_FAILED
+        if subscribe_socket_event(socket, event, mask) == WSA_SUCCESS
+            set_threadpool_wait(registration, event, null)
+            outcome: Hardware.Int64 = scheduler_wait(completion, Hardware.Int64(timeout))
+            set_threadpool_wait(registration, null, null)
+            join_threadpool_wait(registration, CANCEL_QUEUED_CALLBACKS)
+            removed: Hardware.Int32 = subscribe_socket_event(socket, null, NO_EVENTS)
+            if removed == WSA_SUCCESS or outcome == Hardware.Int64(WAIT_NATIVE_CANCELLED)
+                if outcome >= Hardware.Int64(NativeWaitCode'first) and outcome <= Hardware.Int64(NativeWaitCode'last)
+                    status = NativeWaitCode(outcome)
+                end if
+            end if
+        end if
+        close_threadpool_wait(registration)
+        _ = close_socket_event(event)
+        free_scratch(completion)
+        return status
+    end wait_native
+
+    function stream_error(status: Hardware.Int32) return TransferStatus require none ensure none is
+        WSAECONNABORTED: Hardware.Int32 = 10_053
+        WSAESHUTDOWN: Hardware.Int32 = 10_058
+        if status == WSAEWOULDBLOCK
+            return TransferPending
+        end if
+        if status == WSAECONNRESET or status == WSAECONNABORTED or status == WSAENOTCONN or status == WSAESHUTDOWN
+            return TransferClosed
+        end if
+        if status == WSAENOBUFS
+            return TransferExhausted
+        end if
+        return TransferFailed
+    end stream_error
+
+    function send_native_stream(endpoint: NativeSocket, data: List(Byte), limit: SocketTransferCount)
+        return SocketTransferCount, TransferStatus
+        require none ensure none is
+        bytes: List(Byte) = byte_prefix(data, Hardware.Int64(limit))
+        got: Hardware.Int32 = send_os(Hardware.Int64(endpoint), buffer_data(bytes), Hardware.Int32(limit), NO_IO_FLAGS)
+        if got < Hardware.Int32(0)
+            failure: Hardware.Int32 = last_error()
+            return 0, stream_error(failure)
+        end if
+        if got == Hardware.Int32(0)
+            return 0, TransferClosed
+        end if
+        # Use the owned buffer after the call as well as validating the
+        # native length, so the raw pointer never outlives its list.
+        if got > Hardware.Int32(limit) or count(bytes) <> limit
+            return 0, TransferFailed
+        end if
+        return SocketTransferCount(got), TransferProgress
+    end send_native_stream
+
+    function receive_native_stream(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(List(Byte), TransferStatus)
+        require none ensure none is
+        bytes: List(Byte) = byte_buffer(Hardware.Int64(limit))
+        got: Hardware.Int32 = receive_os(Hardware.Int64(endpoint), buffer_data(bytes), Hardware.Int32(limit), NO_IO_FLAGS)
+        if got < Hardware.Int32(0)
+            failure: Hardware.Int32 = last_error()
+            return Result.Err(error = stream_error(failure))
+        end if
+        if got > Hardware.Int32(limit)
+            return Result.Err(error = TransferFailed)
+        end if
+        limit_buffer(bytes, Hardware.Int64(got))
+        return Result.Ok(value = bytes)
+    end receive_native_stream
+
+    function datagram_status(status: Hardware.Int32) return TransferStatus require none ensure none is
+        if status == WSAEMSGSIZE
+            return TransferTruncated
+        end if
+        if status == WSAECONNRESET
+            # UDP delivers unreachable-port errors through the socket.
+            return TransferFailed
+        end if
+        return stream_error(status)
+    end datagram_status
+
+    function write_datagram(endpoint: NativeSocket, data: List(Byte), size: SocketTransferCount,
+                            address: List(Byte)) return TransferStatus
+        require none ensure none is
+        address_size: @NativeAddressSize = NativeAddressSize'try(count(address))
+        if not address_size?
+            return TransferFailed
+        end if
+        checked_size: NativeAddressSize = address_size
+        written: Hardware.Int32 = send_datagram_os(Hardware.Int64(endpoint), buffer_data(data), Hardware.Int32(size),
+                                                   NO_IO_FLAGS, buffer_data(address), Hardware.Int32(checked_size))
+        if written < Hardware.Int32(0)
+            return datagram_status(last_error())
+        end if
+        if written == Hardware.Int32(size)
+            return TransferProgress
+        end if
+        return TransferFailed
+    end write_datagram
+
+    function send_native_datagram(endpoint: NativeSocket, destination: SocketEndpoint,
+                                  data: List(Byte), size: SocketTransferCount)
+        return TransferStatus
+        require none ensure none is
+        payload: List(Byte) = byte_prefix(data, Hardware.Int64(size))
+        address: List(Byte) = encode_address(destination, AF_INET, AF_INET6)
+        return write_datagram(endpoint, payload, size, address)
+    end send_native_datagram
+
+    function receive_native_datagram(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(SocketDatagram, TransferStatus)
+        require none ensure none is
+        capacity: SocketTransferCount = datagram_buffer_capacity(limit)
+        payload: List(Byte) = byte_buffer(Hardware.Int64(capacity))
+        source_buffer: List(Byte) = byte_buffer(Hardware.Int64(SOCKET_ADDRESS_STORAGE_BYTES + LENGTH_STORAGE_BYTES))
+        address: Hardware.Pointer = buffer_data(source_buffer)
+        length: Hardware.Pointer = pointer_offset(address, Hardware.Size(SOCKET_ADDRESS_STORAGE_BYTES))
+        store_word(length, Hardware.Uint64(SOCKET_ADDRESS_STORAGE_BYTES))
+        got: Hardware.Int32 = receive_datagram_os(Hardware.Int64(endpoint), buffer_data(payload),
+                                                  Hardware.Int32(capacity), NO_IO_FLAGS, address, length)
+        if got < Hardware.Int32(0)
+            failure: Hardware.Int32 = last_error()
+            return Result.Err(error = datagram_status(failure))
+        end if
+        if got > Hardware.Int32(limit)
+            return Result.Err(error = TransferTruncated)
+        end if
+        sender: @SocketEndpoint = read_endpoint(source_buffer, read_word(length))
+        if not sender?
+            return Result.Err(error = TransferFailed)
+        end if
+        peer: SocketEndpoint = sender
+        limit_buffer(payload, Hardware.Int64(got))
+        return Result.Ok(value = SocketDatagram(data = payload, sender = peer))
+    end receive_native_datagram
+
+    function listen_native(endpoint: NativeSocket) return SocketStatus
+        require none ensure none is
+        SOMAXCONN: Hardware.Int32 = 2_147_483_647
+        if listen_os(Hardware.Int64(endpoint), SOMAXCONN) == WSA_SUCCESS
+            return SocketReady
+        end if
+        return SocketFailed
+    end listen_native
+
+    function query_native_port(endpoint: NativeSocket) return SocketPort, SocketStatus
+        require none ensure none is
+        buffer: List(Byte) = byte_buffer(Hardware.Int64(SOCKET_ADDRESS_STORAGE_BYTES + LENGTH_STORAGE_BYTES))
+        address: Hardware.Pointer = buffer_data(buffer)
+        length: Hardware.Pointer = pointer_offset(address, Hardware.Size(SOCKET_ADDRESS_STORAGE_BYTES))
+        store_word(length, Hardware.Uint64(SOCKET_ADDRESS_STORAGE_BYTES))
+        if query_os_name(Hardware.Int64(endpoint), address, length) <> WSA_SUCCESS
+            return SocketPort'first, SocketFailed
+        end if
+        source: @SocketEndpoint = read_endpoint(buffer, read_word(length))
+        if source?
+            local: SocketEndpoint = source
+            return local.port, SocketReady
+        end if
+        return SocketPort'first, SocketFailed
+    end query_native_port
+
+    function snapshot_contains(base: Hardware.Pointer, size: Hardware.Uint64, at: Hardware.Pointer,
+                               width: Hardware.Uint64) return Boolean
+        require none ensure none is
+        first: Hardware.Uint64 = pointer_word(base)
+        start: Hardware.Uint64 = pointer_word(at)
+        if width > size or start < first
+            return false
+        end if
+        return start - first <= size - width
+    end snapshot_contains
+
+    function copy_address(address: Hardware.Pointer, size: NativeAddressSize) return List(Byte)
+        require none ensure none is
+        bytes: List(Byte) = List()
+        for index in 0..size - 1
+            bytes = append(bytes, Byte(read_octet(pointer_offset(address, Hardware.Size(index)))))
+        end for
+        return bytes
+    end copy_address
+
+    function nameservers_in_snapshot(snapshot: List(Byte), capacity: AdapterBytes,
+                                     deadline: Instant) return List(IpLiteral)
+        require none ensure none is
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        base: Hardware.Pointer = pointer_offset(buffer_data(snapshot), Hardware.Size(LENGTH_STORAGE_BYTES))
+        size: Hardware.Uint64 = Hardware.Uint64(capacity)
+
+        # Each distinct node takes at least a DNS entry's worth of space.
+        # The bound also stops a malformed cyclic list.
+        nameservers: List(IpLiteral) = List()
+        remaining: AdapterNodeBudget = Math.quotient(AdapterNodeBudget(capacity), AdapterNodeBudget(DNS_NODE_BYTES))
+        node: Hardware.Pointer = base
+        while node <> null and remaining > 0
+            exit when Clock.remaining(deadline) == Time.ZERO_DURATION
+            if not snapshot_contains(base, size, node, ADAPTER_ADDRESS_BYTES)
+                return nameservers
+            end if
+            remaining = remaining - 1
+            entry: Hardware.Pointer = read_pointer(pointer_offset(node, ADAPTER_DNS_OFFSET))
+            while entry <> null and remaining > 0
+                exit when Clock.remaining(deadline) == Time.ZERO_DURATION
+                if not snapshot_contains(base, size, entry, DNS_NODE_BYTES)
+                    return nameservers
+                end if
+                remaining = remaining - 1
+                address: Hardware.Pointer = read_pointer(pointer_offset(entry, DNS_ADDRESS_OFFSET))
+                native_size: Hardware.Uint64 = Math.remainder(
+                    read_word(pointer_offset(entry, DNS_ADDRESS_LENGTH_OFFSET)), DWORD_RADIX)
+                address_size: @NativeAddressSize = NativeAddressSize'try(native_size)
+                if address_size? and snapshot_contains(base, size, address, native_size)
+                    checked_size: NativeAddressSize = address_size
+                    bytes: List(Byte) = copy_address(address, checked_size)
+                    endpoint: @SocketEndpoint = decode_address(bytes, AF_INET, AF_INET6)
+                    if endpoint?
+                        server: SocketEndpoint = endpoint
+                        nameservers = append(nameservers, IpLiteral(address = server.address, zone = NONE))
+                        if count(nameservers) == MAX_NAMESERVERS
+                            return nameservers
+                        end if
+                    end if
+                end if
+                entry = read_pointer(pointer_offset(entry, ADAPTER_LINK_OFFSET))
+            end while
+            node = read_pointer(pointer_offset(node, ADAPTER_LINK_OFFSET))
+        end while
+        return nameservers
+    end nameservers_in_snapshot
+
+    function configured_nameservers(deadline: Instant) return List(IpLiteral) require none ensure none is
+        AF_UNSPEC: Hardware.Uint32 = 0
+        SKIP_UNICAST: Hardware.Uint32 = 0x01
+        SKIP_ANYCAST: Hardware.Uint32 = 0x02
+        SKIP_MULTICAST: Hardware.Uint32 = 0x04
+        SKIP_FRIENDLY_NAME: Hardware.Uint32 = 0x20
+        SUCCESS: Hardware.Uint32 = 0
+        ERROR_BUFFER_OVERFLOW: Hardware.Uint32 = 111
+        RECOMMENDED_SNAPSHOT_BYTES: AdapterBytes = 15_000
+        SNAPSHOT_ATTEMPTS: NativeAddressSize = 3
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        none_found: List(IpLiteral) = List()
+        capacity: AdapterBytes = RECOMMENDED_SNAPSHOT_BYTES
+        flags: Hardware.Uint32 = SKIP_UNICAST + SKIP_ANYCAST + SKIP_MULTICAST + SKIP_FRIENDLY_NAME
+        for attempt in 1..SNAPSHOT_ATTEMPTS
+            exit when Clock.remaining(deadline) == Time.ZERO_DURATION
+            snapshot: List(Byte) = byte_buffer(Hardware.Int64(capacity + LENGTH_STORAGE_BYTES))
+            length: Hardware.Pointer = buffer_data(snapshot)
+            base: Hardware.Pointer = pointer_offset(length, Hardware.Size(LENGTH_STORAGE_BYTES))
+            store_word(length, Hardware.Uint64(capacity))
+            result: Hardware.Uint32 = get_adapters(AF_UNSPEC, flags, null, base, length)
+            requested: Hardware.Uint64 = read_word(length)
+            requested_size: @AdapterBytes = AdapterBytes'try(requested)
+            if result == SUCCESS
+                if not requested_size? or requested_size > capacity
+                    return none_found
+                end if
+                actual: AdapterBytes = requested_size
+                if Clock.remaining(deadline) == Time.ZERO_DURATION
+                    return none_found
+                end if
+                nameservers: List(IpLiteral) = nameservers_in_snapshot(snapshot, actual, deadline)
+                if Clock.remaining(deadline) == Time.ZERO_DURATION
+                    return none_found
+                end if
+                return nameservers
+            end if
+            if result <> ERROR_BUFFER_OVERFLOW or requested <= Hardware.Uint64(capacity) or not requested_size?
+                return none_found
+            end if
+            capacity = requested_size
+        end for
+        return none_found
+    end configured_nameservers
+
+    function directory_text(wide: List(Byte), chars: Hardware.Int32) return @String
+        require none ensure none is
+        INVALID_CHARS_ARE_ERROR: Hardware.Uint32 = 0x80
+        QUERY_OUTPUT_SIZE: Hardware.Int32 = 0
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        raw: Hardware.Pointer = buffer_data(wide)
+        needed: Hardware.Int32 = encode_utf8(CP_UTF8, INVALID_CHARS_ARE_ERROR, raw, chars,
+                                            null, QUERY_OUTPUT_SIZE, null, null)
+        if needed <= Hardware.Int32(0)
+            return NONE
+        end if
+        bytes: List(Byte) = byte_buffer(Hardware.Int64(needed))
+        written: Hardware.Int32 = encode_utf8(CP_UTF8, INVALID_CHARS_ARE_ERROR, raw, chars,
+                                             buffer_data(bytes), needed, null, null)
+        if written <> needed
+            return NONE
+        end if
+        limit_buffer(bytes, Hardware.Int64(written))
+        decoded: Result(String, DecodeError) = Utf8.decode(bytes)
+        case decoded is
+            when Ok
+                return decoded.value
+            when Err
+                return NONE
+        end case
+    end directory_text
+
+    function system_directory() return @String require none ensure none is
+        QUERY_UNIT_COUNT: Hardware.Uint32 = 0
+        MAX_PATH_CODE_UNITS: Hardware.Uint32 = 32_768
+        null: Hardware.Pointer = Hardware.Pointer(0)
+        needed: Hardware.Uint32 = get_system_directory(null, QUERY_UNIT_COUNT)
+        if needed == QUERY_UNIT_COUNT or needed > MAX_PATH_CODE_UNITS
+            return NONE
+        end if
+        wide: List(Byte) = byte_buffer(Hardware.Int64(needed) * UTF16_UNIT_BYTES)
+        written: Hardware.Uint32 = get_system_directory(buffer_data(wide), needed)
+        if written == QUERY_UNIT_COUNT or written >= needed
+            return NONE
+        end if
+        return directory_text(wide, Hardware.Int32(written))
+    end system_directory
+
+    # SD_BOTH disallows every later send and receive on the socket: recv
+    # fails with WSAESHUTDOWN, and data arriving afterwards resets the
+    # connection. Bytes already queued would reset it at once, which can
+    # destroy a final alert before the peer reads it, so they are read and
+    # discarded first (the socket does not block) and the shutdown sends a
+    # FIN after the bytes already written.
+    function shut_down_socket(endpoint: NativeSocket) require none ensure none is
+        SD_BOTH: Hardware.Int32 = 2
+        DRAIN_BYTES: Hardware.Int32 = 65_536
+        sink: List(Byte) = byte_buffer(Hardware.Int64(DRAIN_BYTES))
+        for _ in 1..256
+            got: Hardware.Int32 = receive_os(Hardware.Int64(endpoint), buffer_data(sink), DRAIN_BYTES, NO_IO_FLAGS)
+            if got <= Hardware.Int32(0)
+                exit
+            end if
+        end for
+        _ = shutdown_native(Hardware.Int64(endpoint), SD_BOTH)
+    end shut_down_socket
+
+    function close_socket(endpoint: NativeSocket) require none ensure none is
+        _ = close_native(Hardware.Int64(endpoint))
+        _ = cleanup()
+    end close_socket
+end NetWindowsNative

@@ -1,0 +1,97 @@
+# TcpMocked — the simulated PLC that provides Tcp's slots (§12.14,
+# R-12-IMPL-1), bound by ../manifest.brava.
+#
+# One device answers at 192.168.1.100:502, as Modbus unit 3; every other
+# unit ID times out (an empty reply). A read of holding registers
+# returns, from address 0: the temperature in tenths of a degree
+# (215 + 3 x transaction), the pressure in tenths of a bar (45) and the
+# flow rate in tenths of a litre per hour (1_200 + 25 x transaction), so
+# each poll reads a little more. The reply echoes the request's MBAP
+# header, as a Modbus server does. Its public surface is exactly Tcp's
+# separate set (R-12-IMPL-2).
+
+package TcpMocked provides Tcp is
+
+    use Collections
+    use Math
+    use Tcp
+
+public
+
+    function connect(host: String, port: PortNumber) return Socket
+        require none
+        ensure  none
+    is
+        if host == "192.168.1.100" and port == 502
+            return Socket(7)
+        end if
+        return INVALID_SOCKET
+    end connect
+
+    function transact(sock: Socket,
+                      request: List(Byte),
+                      max_length: ByteCount,
+                      timeout_ms: TimeoutMs) return List(Byte)
+        require none
+        ensure  none
+    is
+        reply: List(Byte) = List()
+        if count(request) < 12 or request[7] <> PLC_UNIT
+            return reply
+        end if
+        quantity_high: Byte = request[11]
+        quantity_low: Byte = request[12]
+        if quantity_high > 0 or quantity_low > 3
+            return reply              # the mock serves at most three registers
+        end if
+        txn: Word = Word(request[1] * 256 + request[2])
+        quantity: Quantity = Quantity(quantity_high * 256 + quantity_low)
+        # MBAP header: transaction and protocol echoed, then the length
+        # of unit ID + function code + byte count + the register data.
+        reply = append(reply, request[1])
+        reply = append(reply, request[2])
+        reply = append(reply, Byte(0))
+        reply = append(reply, Byte(0))
+        reply = append(reply, Byte(0))
+        reply = append(reply, Byte(3 + 2 * quantity))
+        reply = append(reply, request[7])
+        reply = append(reply, Byte(3))
+        reply = append(reply, Byte(2 * quantity))
+        for i in 1..quantity
+            value_v: Word = register(txn, i)
+            reply = append(reply, Byte(Math.quotient(value_v, 256)))
+            reply = append(reply, Byte(Math.remainder(value_v, 256)))
+        end for
+        return reply
+    end transact
+
+    function close(sock: Socket)
+        require none
+        ensure  none
+    is
+    end close
+
+private
+
+    type Word is 0..65_535
+    type Quantity is 0..3
+
+    PLC_UNIT: Byte = 3
+
+    # The value of register i (1-based from address 0) at transaction txn.
+    function register(txn: Word, i: Quantity) return Word
+        require none
+        ensure  none
+    is
+        step: Word = Word(Math.remainder(txn, 100))
+        case i is
+            when 1
+                return Word(215 + 3 * step)
+            when 2
+                return Word(45)
+            when others
+                return Word(1_200 + 25 * step)
+        end case
+    end register
+
+end TcpMocked

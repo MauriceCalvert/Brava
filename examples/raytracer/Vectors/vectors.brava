@@ -1,0 +1,295 @@
+# Vectors: points, unit directions, rays and colours, and the arithmetic
+# the ray tracer does on them. Every function is pure.
+#
+# The scene lives in a cube 555 units on a side, so a coordinate is a
+# number of moderate size and a direction has components in -1..1. The
+# prover knows a value by the interval of its type, so the functions
+# that build a direction from arithmetic end by clamping each component
+# into -1..1: for the exact result the clamp changes nothing (a unit
+# vector's components lie in that interval), and for the rounded one it
+# removes at most the last bit. The clamps are what lets every binding
+# be proven without a single unproven obligation.
+
+package Vectors is
+    use Math
+    use Memory
+public
+
+    # ---- Scalars ------------------------------------------------------
+
+    # A coordinate of the scene, in the Cornell units (the box is 555 on
+    # a side; the camera stands 800 in front of it).
+    type Coordinate is digits 15 -1.0e4..1.0e4
+    # A difference of two coordinates.
+    type Span is digits 15 -2.0e4..2.0e4
+    # A component of a unit direction.
+    type Axis is digits 15 -1.0..1.0
+    # A distance along a ray.
+    type Distance is digits 15 0.0..1.0e5
+    # The square of a span, and a sum of three of them.
+    type SpanSquare is digits 15 0.0..1.0e9
+    type Square is digits 15 0.0..1.0e10
+    # A coordinate in a turned block's own frame.
+    type Local is digits 15 -1.0e5..1.0e5
+    # A wide intermediate: a quotient by a small divisor, before it is
+    # compared or clamped.
+    type Wide is digits 15 -1.0e20..1.0e20
+    # A fraction in 0..1.
+    type Fraction is digits 15 0.0..1.0
+
+    # A direction whose squared length is under this is no direction.
+    SHORTEST_SQUARE = 1.0e-12
+
+    # ---- Points and directions ------------------------------------------
+
+    group Point is Formattable
+        px: Coordinate
+        py: Coordinate
+        pz: Coordinate
+    end Point
+
+    # The difference of two points.
+    group Displacement is Formattable
+        sx: Span
+        sy: Span
+        sz: Span
+    end Displacement
+
+    # A unit vector (to rounding); built only by `normalised` and
+    # `combine`, whose components are clamped into -1..1.
+    group Direction is Formattable
+        dx: Axis
+        dy: Axis
+        dz: Axis
+    end Direction
+
+    group Ray is Formattable
+        origin:  Point
+        heading: Direction
+    end Ray
+
+    UP:      Direction = Direction(dx = 0.0, dy = 1.0, dz = 0.0)
+    DOWN:    Direction = Direction(dx = 0.0, dy = -1.0, dz = 0.0)
+    EAST:    Direction = Direction(dx = 1.0, dy = 0.0, dz = 0.0)
+    FORWARD: Direction = Direction(dx = 0.0, dy = 0.0, dz = 1.0)
+
+    # `value` held to -1..1: a no-op on the component of a unit vector,
+    # whose rounding it keeps in range.
+    function to_axis(value: Wide) return Axis
+        require none
+        ensure  to_axis'result >= -1.0 and to_axis'result <= 1.0
+    is
+        if value < -1.0
+            return -1.0
+        end if
+        if value > 1.0
+            return 1.0
+        end if
+        return Axis(value)
+    end to_axis
+
+    # `value` held to the scene's coordinates.
+    function to_coordinate(value: Wide) return Coordinate
+        require none
+        ensure  to_coordinate'result >= -1.0e4 and to_coordinate'result <= 1.0e4
+    is
+        if value < -1.0e4
+            return -1.0e4
+        end if
+        if value > 1.0e4
+            return 1.0e4
+        end if
+        return Coordinate(value)
+    end to_coordinate
+
+    # `value` held to 0..1.
+    function to_fraction(value: Wide) return Fraction
+        require none
+        ensure  to_fraction'result >= 0.0 and to_fraction'result <= 1.0
+    is
+        if value < 0.0
+            return 0.0
+        end if
+        if value > 1.0
+            return 1.0
+        end if
+        return Fraction(value)
+    end to_fraction
+
+    # The square of a span, which the prover sees is not negative.
+    function square(value: Span) return SpanSquare
+        require none
+        ensure  square'result >= 0.0
+    is
+        size: Span = Math.abs(value)
+        product: SpanSquare = size * size
+        return product
+    end square
+
+    function point(across: Wide, up: Wide, deep: Wide) return Point
+        require none
+        ensure  none
+    is
+        return Point(px = to_coordinate(across), py = to_coordinate(up), pz = to_coordinate(deep))
+    end point
+
+    # `to` minus `from`.
+    function offset(from_point: Point, to_point: Point) return Displacement
+        require none
+        ensure  none
+    is
+        return Displacement(sx = Span(to_point.px) - from_point.px, sy = Span(to_point.py) - from_point.py,
+                            sz = Span(to_point.pz) - from_point.pz)
+    end offset
+
+    function length_squared(v: Displacement) return Square
+        require none
+        ensure  length_squared'result >= 0.0
+    is
+        total: Square = square(v.sx) + square(v.sy) + square(v.sz)
+        return total
+    end length_squared
+
+    # `v` scaled to unit length; NONE when `v` is (nearly) zero, where a
+    # direction has no meaning.
+    function normalised(v: Displacement) return @Direction
+        require none
+        ensure  none
+    is
+        squared: Square = length_squared(v)
+        if squared < SHORTEST_SQUARE
+            return NONE
+        end if
+        size: Square = Math.sqrt(squared)
+        if size < 1.0e-6
+            return NONE
+        end if
+        return Direction(dx = to_axis(Wide(v.sx) / size), dy = to_axis(Wide(v.sy) / size), dz = to_axis(Wide(v.sz) / size))
+    end normalised
+
+    # The cosine of the angle between two directions: their dot product,
+    # which lies in -1..1 for unit vectors.
+    function cosine(a: Direction, b: Direction) return Axis
+        require none
+        ensure  cosine'result >= -1.0 and cosine'result <= 1.0
+    is
+        return to_axis(Wide(a.dx) * b.dx + a.dy * b.dy + a.dz * b.dz)
+    end cosine
+
+    # The dot product of a direction and a displacement: how far the
+    # displacement reaches along the direction.
+    function reach(d: Direction, v: Displacement) return Wide
+        require none
+        ensure  none
+    is
+        along: Wide = d.dx * v.sx + d.dy * v.sy + d.dz * v.sz
+        return along
+    end reach
+
+    function reversed(d: Direction) return Direction
+        require none
+        ensure  none
+    is
+        return Direction(dx = -d.dx, dy = -d.dy, dz = -d.dz)
+    end reversed
+
+    # The cross product of two directions, as a displacement (its length
+    # is the sine of their angle, so it is no direction until normalised).
+    function cross(a: Direction, b: Direction) return Displacement
+        require none
+        ensure  none
+    is
+        return Displacement(sx = Span(a.dy) * b.dz - a.dz * b.dy, sy = Span(a.dz) * b.dx - a.dx * b.dz,
+                            sz = Span(a.dx) * b.dy - a.dy * b.dx)
+    end cross
+
+    # `across * first + up * second + out * third` for three orthonormal
+    # directions and the components of a unit vector in their frame:
+    # a unit vector again, its components clamped.
+    function combine(first: Direction, second: Direction, third: Direction,
+                     across: Axis, up: Axis, out: Axis) return Direction
+        require none
+        ensure  none
+    is
+        return Direction(dx = to_axis(Wide(across) * first.dx + up * second.dx + out * third.dx),
+                         dy = to_axis(Wide(across) * first.dy + up * second.dy + out * third.dy),
+                         dz = to_axis(Wide(across) * first.dz + up * second.dz + out * third.dz))
+    end combine
+
+    # The point `distance` along `ray`.
+    function along(ray: Ray, distance: Distance) return Point
+        require none
+        ensure  none
+    is
+        return point(Wide(ray.origin.px) + distance * ray.heading.dx, Wide(ray.origin.py) + distance * ray.heading.dy,
+                     Wide(ray.origin.pz) + distance * ray.heading.dz)
+    end along
+
+    # `p` moved `distance` along `d`.
+    function moved(p: Point, d: Direction, distance: Axis) return Point
+        require none
+        ensure  none
+    is
+        return point(Wide(p.px) + distance * d.dx, Wide(p.py) + distance * d.dy, Wide(p.pz) + distance * d.dz)
+    end moved
+
+    # ---- Colours --------------------------------------------------------
+
+    # Linear radiance carried by a path, per channel. A path collects at
+    # most its bounce count times the brightest direct-light term (see
+    # PathTracer), far below the bound.
+    type Level is digits 15 0.0..1.0e7
+    # A sum of radiance over many samples.
+    type LevelSum is digits 15 0.0..1.0e13
+    # A reflectance (albedo) or a path's throughput: a fraction.
+    type Reflectance is digits 15 0.0..1.0
+
+    group Colour is Formattable
+        red:   Level
+        green: Level
+        blue:  Level
+    end Colour
+
+    group Albedo is Formattable
+        red:   Reflectance
+        green: Reflectance
+        blue:  Reflectance
+    end Albedo
+
+    BLACK: Colour = Colour(red = 0.0, green = 0.0, blue = 0.0)
+    WHOLE: Albedo = Albedo(red = 1.0, green = 1.0, blue = 1.0)
+
+    # `value` held to the radiance range.
+    function to_level(value: Wide) return Level
+        require none
+        ensure  to_level'result >= 0.0 and to_level'result <= 1.0e7
+    is
+        if value < 0.0
+            return 0.0
+        end if
+        if value > 1.0e7
+            return 1.0e7
+        end if
+        return Level(value)
+    end to_level
+
+    # The component-wise product of two albedos: the throughput after a
+    # second reflection, still a fraction.
+    function filtered(a: Albedo, b: Albedo) return Albedo
+        require none
+        ensure  none
+    is
+        return Albedo(red = a.red * b.red, green = a.green * b.green, blue = a.blue * b.blue)
+    end filtered
+
+    # `base` plus `light` seen through `filter` and scaled by `weight`.
+    function added(base: Colour, filter: Albedo, light: Colour, weight: Distance) return Colour
+        require none
+        ensure  none
+    is
+        return Colour(red = to_level(Wide(base.red) + filter.red * light.red * weight),
+                      green = to_level(Wide(base.green) + filter.green * light.green * weight),
+                      blue = to_level(Wide(base.blue) + filter.blue * light.blue * weight))
+    end added
+
+end Vectors

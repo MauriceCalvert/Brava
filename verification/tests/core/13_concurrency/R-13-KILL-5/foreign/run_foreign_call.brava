@@ -1,0 +1,54 @@
+#@test_id:           T-13-KILL-5-foreign-run_foreign_call
+#@spec:              R-13-KILL-5, R-15-CAT-9, R-15-EXIT-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      windows
+#@expect:            run-fail
+#@expect-exit:       137
+#@expect-panic:      KillTimeout
+#@expect-stdout:     worker in a foreign call
+#@requires-backend:  llvm
+
+# Sec. 13.5.2 R-13-KILL-5: a killed task inside a foreign call (a
+# one-minute Sleep) cannot be reached by the scheduler, and it is still
+# there when the grace period after its kill (250 ms here) is over. The
+# kill watchdog ends the process with the fatal KillTimeout, exit code
+# 137 (R-15-EXIT-4), long before the call returns: the verifier's run
+# limit (15 s) is far shorter than the minute.
+use Io
+use Concurrent
+use Clock
+use Time
+use Task
+
+type Num is 0..9
+
+gateway Pause is
+    use Hardware
+
+    function sleep_milliseconds(milliseconds: Hardware.Uint32)
+        is external "kernel32.dll" "Sleep"
+
+    function pause_one_minute() require none ensure none is
+        sleep_milliseconds(Hardware.Uint32(60_000))
+    end pause_one_minute
+end Pause
+
+function sleeper(ready: SharedSender(Num)) require none ensure none is
+    send(ready, Num(1))
+    Pause.pause_one_minute()
+end sleeper
+
+function main() require none ensure none is
+    ready_out: SharedSender(Num), ready: SharedReceiver(Num) = channel()
+    with root: TaskScope = Task.scope()
+        worker: Task() = Task.start(root, sleeper, ready_out)
+        value_r: Num = receive(ready)
+        sleep(milliseconds(300))
+        Io.print_line("worker in a foreign call")
+        Concurrent.kill(worker)
+    end with
+    Io.print_line("not reached")
+end main

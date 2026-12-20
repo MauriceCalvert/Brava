@@ -1,0 +1,165 @@
+#@test_id:           T-13-CLIFE-1-run_holder_copies
+#@spec:              R-13-CLIFE-1, R-13-CLIFE-2
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     copy sent
+#@expect-stdout:     copy sent
+#@expect-stdout:     group copies send: ChannelClosed
+#@expect-stdout:     replaced send: ChannelClosed
+#@expect-stdout:     replacement sent
+#@expect-stdout:     list replaced send: ChannelClosed
+#@expect-stdout:     env sent
+#@expect-stdout:     env send: ChannelClosed
+#@expect-stdout:     carried sent
+#@expect-stdout:     carried send: ChannelClosed
+#@expect-stdout:     kept by list sent
+#@expect-stdout:     kept by list sent
+#@expect-stdout:     appended send: ChannelClosed
+#@expect-stdout:     map send: ChannelClosed
+#@expect-stdout:     map replaced send: ChannelClosed
+#@expect-stdout:     map kept sent
+#@expect-stdout:     done
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.8 (finding #727): every copy of a value that holds a channel
+# end holds its own reference, and drops it when the copy is gone. A
+# group copied into further bindings, a List whose element is replaced,
+# a holder reassigned, a holder captured by a nested function and a
+# holder sent through a channel each keep the receive end exactly while
+# some copy is alive (a List that is returned keeps its copies): a send succeeds while one is, and panics
+# ChannelClosed once the last is gone.
+use Io
+use Panic
+use Collections
+use Concurrent
+
+type Item is 0..9
+
+group Both is
+    out: SharedSender(Item)
+    inp: SharedReceiver(Item)
+end Both
+
+function attempt(out: SharedSender(Item), label: String) require none ensure none is
+    try
+        send(out, Item(1))
+        Io.print_line(label & " sent")
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(label & " send: ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end attempt
+
+function both() return Both require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    return Both(out = out, inp = inp)
+end both
+
+# Copies of a group: each dies with its block, the receive end with the
+# last of them.
+function group_copies() return SharedSender(Item) require none ensure none is
+    value_b: Both = both()
+    value_c: Both = value_b
+    for k in 1..2
+        value_d: Both = value_c
+        attempt(value_d.out, "copy")
+    end for
+    return value_b.out
+end group_copies
+
+# A List element replaced drops the end it held; a reassigned holder
+# drops its old value's ends.
+function list_replaced() return SharedSender(Item) require none ensure none is
+    value_b: Both = both()
+    xs: List(SharedReceiver(Item)) = List(value_b.inp)
+    first: SharedSender(Item) = value_b.out
+    value_b = both()
+    xs[1] = value_b.inp
+    attempt(first, "replaced")
+    attempt(value_b.out, "replacement")
+    return value_b.out
+end list_replaced
+
+# A holder in a nested function's environment.
+function in_env() return SharedSender(Item) require none ensure none is
+    value_b: Both = both()
+    function poke() require none ensure none is
+        attempt(value_b.out, "env")
+    end poke
+    poke()
+    return value_b.out
+end in_env
+
+# A holder sent through a channel: the message carries its references
+# to the binding that receives it.
+function carried() return SharedSender(Item) require none ensure none is
+    hand_out: SharedSender(Both), hand_in: SharedReceiver(Both) = channel()
+    value_b: Both = both()
+    send(hand_out, value_b)
+    got: Both = receive(hand_in)
+    attempt(got.out, "carried")
+    return got.out
+end carried
+
+# Copies a List keeps stay held while the List does: appending a copy
+# and returning the List keeps both channels open.
+function kept_by_list() return List(Both) require none ensure none is
+    value_a: Both = both()
+    value_b: Both = both()
+    ys: List(Both) = List(value_a)
+    ys = append(ys, value_b)
+    return ys
+end kept_by_list
+
+# A List that dies drops the copies appended to it.
+function appended() return SharedSender(Item) require none ensure none is
+    value_a: Both = both()
+    ys: List(Both) = List(both())
+    ys = append(ys, value_a)
+    return ys[2].out
+end appended
+
+# A Map holds the ends among its values while it lives.
+function in_map() return SharedSender(Item) require none ensure none is
+    value_b: Both = both()
+    value_m: Map(Item, SharedReceiver(Item)) = Map(Item(1) = value_b.inp)
+    return value_b.out
+end in_map
+
+# A Map updated by a library operation keeps exactly its entries' ends.
+function map_replaced() return SharedSender(Item) require none ensure none is
+    value_b: Both = both()
+    value_c: Both = both()
+    value_m: Map(Item, Both) = Map(Item(1) = value_b)
+    value_m = put(value_m, Item(2), value_c)
+    return value_c.out
+end map_replaced
+
+function map_kept() return Map(Item, Both) require none ensure none is
+    value_m: Map(Item, Both) = Map(Item(1) = both())
+    return value_m
+end map_kept
+
+function main() require none ensure none is
+    attempt(group_copies(), "group copies")
+    attempt(list_replaced(), "list replaced")
+    attempt(in_env(), "env")
+    attempt(carried(), "carried")
+    zs: List(Both) = kept_by_list()
+    attempt(zs[1].out, "kept by list")
+    attempt(zs[2].out, "kept by list")
+    attempt(appended(), "appended")
+    attempt(in_map(), "map")
+    attempt(map_replaced(), "map replaced")
+    value_k: Map(Item, Both) = map_kept()
+    attempt(value_k[Item(1)].out, "map kept")
+    Io.print_line("done")
+end main

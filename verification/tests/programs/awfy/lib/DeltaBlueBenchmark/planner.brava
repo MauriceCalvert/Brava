@@ -1,0 +1,353 @@
+# Port of deltablue/Planner.java and Plan.java (Are-We-Fast-Yet).
+#
+# The Planner also holds the arena of variables and constraints (ID
+# pattern, PORTING.md); Java's planner is lent `mutable` as the Java
+# objects are mutated through it. Lambdas that change state are `for`
+# loops over the Vector they walked.
+
+package DeltaBlueBenchmark is
+
+    use Collections
+    use Memory
+    use Som
+
+internal
+
+    group Planner is
+        current_mark: Mark
+        variables: List(Variable)
+        constraints: List(Constraint)
+    end Planner
+
+    # Plan extends Vector<AbstractConstraint> and adds only execute: a
+    # plan is a Vector(ConstraintId) (a one-name type would declare
+    # nothing, E_TYPE_ALIAS).
+
+    function new_planner() return Planner
+        require none
+        ensure  none
+    is
+        variables: List(Variable) = List()
+        constraints: List(Constraint) = List()
+        return Planner(current_mark = 1, variables = variables, constraints = constraints)
+    end new_planner
+
+    function incremental_add(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        mark: Mark = new_mark(mutable planner)
+        overridden: ConstraintRef = satisfy(mutable planner, c, mark)
+        # while (overridden != null)
+        while TRUE
+            overridden_id: @ConstraintId = ConstraintId'try(overridden)
+            exit when not overridden_id?
+            overridden = satisfy(mutable planner, overridden_id, mark)
+        end while
+    end incremental_add
+
+    function incremental_remove(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        out: VariableId = get_output(planner, c)
+        mark_unsatisfied(mutable planner, c)
+        remove_from_graph(mutable planner, c)
+        unsatisfied: Vector(ConstraintId) = remove_propagate_from(mutable planner, out)
+        for u in elements(unsatisfied)
+            incremental_add(mutable planner, u)
+        end for
+    end incremental_remove
+
+    # Plan.execute.
+    function execute_plan(mutable planner: Planner, plan: Vector(ConstraintId))
+        require none
+        ensure  none
+    is
+        for c in elements(plan)
+            execute(mutable planner, c)
+        end for
+    end execute_plan
+
+    function chain_test(n: Iterations)
+        require none
+        ensure  none
+    is
+        mutable planner: Planner = new_planner()
+        vars: List(VariableId) = List()
+        for _ in 0..n
+            vars = append(vars, new_variable(mutable planner))
+        end for
+        for i in 0..n - 1
+            v1: VariableId = variable_in(vars, i)
+            v2: VariableId = variable_in(vars, i + 1)
+            _ = new_equality_constraint(mutable planner, v1, v2, Sym.Required)
+        end for
+        _ = new_unary_constraint(mutable planner, ConstraintKind.Stay, variable_in(vars, ChainIndex(n)),
+                                 Sym.StrongDefault)
+        edit_c: ConstraintId = new_unary_constraint(mutable planner, ConstraintKind.Edit,
+                                                    variable_in(vars, 0), Sym.Preferred)
+        edit_v: Vector(ConstraintId) = vector_with(edit_c)
+        plan: Vector(ConstraintId) = extract_plan_from_constraints(mutable planner, edit_v)
+        for i in 0..99
+            set_value(mutable planner, variable_in(vars, 0), i)
+            execute_plan(mutable planner, plan)
+            if get_value(planner, variable_in(vars, ChainIndex(n))) <> i
+                panic "Chain test failed!"
+            end if
+        end for
+        destroy_constraint(mutable planner, edit_c)
+    end chain_test
+
+    function projection_test(n: Iterations)
+        require none
+        ensure  none
+    is
+        mutable planner: Planner = new_planner()
+        dests: Vector(VariableId) = Vector()
+        scale: VariableId = variable_value(mutable planner, 10)
+        offset: VariableId = variable_value(mutable planner, 1000)
+        # Java starts src and dst at null; the loop runs at least once.
+        src: VariableId = scale
+        dst: VariableId = scale
+        for i in 1..n
+            src = variable_value(mutable planner, i)
+            dst = variable_value(mutable planner, i)
+            dests = append(dests, dst)
+            _ = new_unary_constraint(mutable planner, ConstraintKind.Stay, src, Sym.Default)
+            _ = new_scale_constraint(mutable planner, src, scale, offset, dst, Sym.Required)
+        end for
+        change(mutable planner, src, 17)
+        if get_value(planner, dst) <> 1170
+            panic "Projection test 1 failed!"
+        end if
+        change(mutable planner, dst, 1050)
+        if get_value(planner, src) <> 5
+            panic "Projection test 2 failed!"
+        end if
+        change(mutable planner, scale, 5)
+        for i in 0..n - 2
+            if dest_value(planner, dests, i) <> (i + 1) * 5 + 1000
+                panic "Projection test 3 failed!"
+            end if
+        end for
+        change(mutable planner, offset, 2000)
+        for i in 0..n - 2
+            if dest_value(planner, dests, i) <> (i + 1) * 5 + 2000
+                panic "Projection test 4 failed!"
+            end if
+        end for
+    end projection_test
+
+    function add_propagate(mutable planner: Planner, c: ConstraintId, mark: Mark) return Boolean
+        require none
+        ensure  none
+    is
+        todo: Vector(ConstraintId) = vector_with(c)
+        while not is_empty(todo)
+            head: @ConstraintId = first(todo)
+            todo = remove_first(todo)
+            if not head?
+                panic "empty todo"
+            end if
+            current: ConstraintId = head
+            if get_mark(planner, get_output(planner, current)) == mark
+                incremental_remove(mutable planner, c)
+                return FALSE
+            end if
+            recalculate(mutable planner, current)
+            todo = add_constraints_consuming_to(planner, get_output(planner, current), todo)
+        end while
+        return TRUE
+    end add_propagate
+
+private
+
+    # chainTest's indices into vars, 0..n.
+    type ChainIndex is 0..1_000_000
+
+    function extract_plan_from_constraints(mutable planner: Planner,
+                                           constraints: Vector(ConstraintId)) return Vector(ConstraintId)
+        require none
+        ensure  none
+    is
+        sources: Vector(ConstraintId) = Vector()
+        for c in elements(constraints)
+            if is_input(planner, c) and is_satisfied(planner, c)
+                sources = append(sources, c)
+            end if
+        end for
+        return make_plan(mutable planner, sources)
+    end extract_plan_from_constraints
+
+    function make_plan(mutable planner: Planner, sources: Vector(ConstraintId)) return Vector(ConstraintId)
+        require none
+        ensure  none
+    is
+        mark: Mark = new_mark(mutable planner)
+        plan: Vector(ConstraintId) = Vector(15)
+        todo: Vector(ConstraintId) = sources
+        while not is_empty(todo)
+            head: @ConstraintId = first(todo)
+            todo = remove_first(todo)
+            if not head?
+                panic "empty todo"
+            end if
+            constraint: ConstraintId = head
+            if get_mark(planner, get_output(planner, constraint)) <> mark
+               and inputs_known(planner, constraint, mark)
+                plan = append(plan, constraint)
+                set_mark(mutable planner, get_output(planner, constraint), mark)
+                todo = add_constraints_consuming_to(planner, get_output(planner, constraint), todo)
+            end if
+        end while
+        return plan
+    end make_plan
+
+    function propagate_from(mutable planner: Planner, v: VariableId)
+        require none
+        ensure  none
+    is
+        todo: Vector(ConstraintId) = Vector()
+        todo = add_constraints_consuming_to(planner, v, todo)
+        while not is_empty(todo)
+            head: @ConstraintId = first(todo)
+            todo = remove_first(todo)
+            if not head?
+                panic "empty todo"
+            end if
+            execute(mutable planner, head)
+            todo = add_constraints_consuming_to(planner, get_output(planner, head), todo)
+        end while
+    end propagate_from
+
+    # Java appends to the caller's Vector; the port returns it.
+    function add_constraints_consuming_to(planner: Planner, v: VariableId,
+                                          coll: Vector(ConstraintId)) return Vector(ConstraintId)
+        require none
+        ensure  none
+    is
+        determining_c: ConstraintRef = get_determined_by(planner, v)
+        result: Vector(ConstraintId) = coll
+        for c in elements(get_constraints(planner, v))
+            if c <> determining_c and is_satisfied(planner, c)
+                result = append(result, c)
+            end if
+        end for
+        return result
+    end add_constraints_consuming_to
+
+    function change(mutable planner: Planner, var: VariableId, new_value: VariableValue)
+        require none
+        ensure  none
+    is
+        edit_c: ConstraintId = new_unary_constraint(mutable planner, ConstraintKind.Edit, var,
+                                                    Sym.Preferred)
+        edit_v: Vector(ConstraintId) = vector_with(edit_c)
+        plan: Vector(ConstraintId) = extract_plan_from_constraints(mutable planner, edit_v)
+        for _ in 0..9
+            set_value(mutable planner, var, new_value)
+            execute_plan(mutable planner, plan)
+        end for
+        destroy_constraint(mutable planner, edit_c)
+    end change
+
+    # constraintsConsuming: the constraints Java hands the lambda.
+    function constraints_consuming(planner: Planner, v: VariableId) return Vector(ConstraintId)
+        require none
+        ensure  none
+    is
+        consuming: Vector(ConstraintId) = Vector()
+        return add_constraints_consuming_to(planner, v, consuming)
+    end constraints_consuming
+
+    function new_mark(mutable planner: Planner) return Mark
+        require none
+        ensure  none
+    is
+        mark: @Mark = Mark'try(planner.current_mark + 1)
+        if not mark?
+            panic "mark overflows a Java int"
+        end if
+        planner = Planner(from planner, current_mark = mark)
+        return mark
+    end new_mark
+
+    # A constraint and its strength: the sort's comparator reads the
+    # strength from the element, as Java's reads it from the object.
+    group Ranked is
+        constraint: ConstraintId
+        strength: Strength
+    end Ranked
+
+    function remove_propagate_from(mutable planner: Planner, out: VariableId) return Vector(ConstraintId)
+        require none
+        ensure  none
+    is
+        unsatisfied: Vector(Ranked) = Vector()
+        set_determined_by(mutable planner, out, NO_CONSTRAINT)
+        set_walk_strength(mutable planner, out, absolute_weakest())
+        set_stay(mutable planner, out, TRUE)
+        todo: Vector(VariableId) = vector_with(out)
+        while not is_empty(todo)
+            head: @VariableId = first(todo)
+            todo = remove_first(todo)
+            if not head?
+                panic "empty todo"
+            end if
+            variable: VariableId = head
+            for c in elements(get_constraints(planner, variable))
+                if not is_satisfied(planner, c)
+                    unsatisfied = append(unsatisfied,
+                                         Ranked(constraint = c, strength = get_strength(planner, c)))
+                end if
+            end for
+            for c in elements(constraints_consuming(planner, variable))
+                recalculate(mutable planner, c)
+                todo = append(todo, get_output(planner, c))
+            end for
+        end while
+        unsatisfied = sort(unsatisfied, stronger_first)
+        sorted: Vector(ConstraintId) = Vector()
+        for ranked in elements(unsatisfied)
+            sorted = append(sorted, ranked.constraint)
+        end for
+        return sorted
+    end remove_propagate_from
+
+    # (c1, c2) -> c1.getStrength().stronger(c2.getStrength()) ? -1 : 1
+    function stronger_first(c1: Ranked, c2: Ranked) return Comparison
+        require none
+        ensure  none
+    is
+        if stronger(c1.strength, c2.strength)
+            return -1
+        end if
+        return 1
+    end stronger_first
+
+    # vars[i] of chainTest's Variable[].
+    function variable_in(vars: List(VariableId), i: ChainIndex) return VariableId
+        require none
+        ensure  none
+    is
+        position: @Position(vars) = Position(vars)'try(i + 1)
+        if not position?
+            panic "chain index out of range"
+        end if
+        return vars[position]
+    end variable_in
+
+    # dests.at(i).getValue()
+    function dest_value(planner: Planner, dests: Vector(VariableId), i: VectorIndex) return VariableValue
+        require none
+        ensure  none
+    is
+        dest: @VariableId = at(dests, i)
+        if not dest?
+            panic "projection index out of range"
+        end if
+        return get_value(planner, dest)
+    end dest_value
+
+end DeltaBlueBenchmark

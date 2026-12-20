@@ -1,0 +1,422 @@
+# BinaryTree package — AVL-balanced persistent binary search tree
+# (see ../binary_tree.brava for the walkthrough and the demo).
+
+package BinaryTree is
+
+    use Memory      # @T references, NONE
+
+public
+
+    # Subtree height (leaf = 1, empty = 0) and element count.
+    type Height is 0..999_999
+    type Size is 0..999_999
+
+    # ===================================================================
+    # TREE CLASS
+    # ===================================================================
+
+    # An AVL-balanced binary search tree with unique elements.
+    # Duplicates are silently ignored (inserting an existing element
+    # returns the same tree). Elements must satisfy Comparable for
+    # ordering. Comparable does not extend Equatable (§6.4.3), so
+    # equality of two elements is derived from the ordering:
+    # neither is less than the other.
+    #
+    # All operations are O(log n). The AVL invariant (subtree heights
+    # differ by at most one) is maintained automatically by
+    # rebalancing after every insert and remove.
+
+    class Tree(T: Comparable) is Iterable, Formattable
+
+    # #-------------------------------------------------------------
+    # Public API
+    # #-------------------------------------------------------------
+
+    public
+
+        # #-------------------------------------------------------------
+        # Construction
+        # #-------------------------------------------------------------
+
+        # Return an empty tree.
+        function tree() return Tree(T) is
+            return Tree(NONE)
+        end tree
+
+        # #-------------------------------------------------------------
+        # Size
+        # #-------------------------------------------------------------
+
+        # Return the number of elements in the tree. O(n).
+        # (Production code might store a count field for O(1).)
+        function count(t: Tree(T)) return Size is
+            return count_at(t.root)
+        end count
+
+        # Return TRUE if the tree has no elements.
+        function is_empty(t: Tree(T)) return Boolean is
+            return not t.root?
+        end is_empty
+
+        # #-------------------------------------------------------------
+        # Search
+        # #-------------------------------------------------------------
+
+        # Return TRUE if the tree contains an element equal to e.
+        # O(log n).
+        function contains(t: Tree(T), e: T) return Boolean is
+            return search(t.root, e)
+        end contains
+
+        # Return the smallest element. Panics if the tree is empty.
+        function min(t: Tree(T)) return T is
+            return find_min(t.root)
+        end min
+
+        # Return the largest element. Panics if the tree is empty.
+        function max(t: Tree(T)) return T is
+            return find_max(t.root)
+        end max
+
+        # #-------------------------------------------------------------
+        # Modification (persistent — returns new tree)
+        # #-------------------------------------------------------------
+        #
+        # Mutation is rebinding: `t = insert(t, e)`. On a `mutable`
+        # binding every such rebinding is guaranteed in place
+        # (§0.3.1), so one function serves both styles — there are
+        # no paired persistent/mutating overloads.
+
+        # Return a new tree with e added. If e is already present,
+        # returns the same tree (no duplicates, no panic). O(log n).
+        # Unchanged subtrees are shared with the original.
+        function insert(t: Tree(T), e: T) return Tree(T) is
+            return Tree(insert_at(t.root, e))
+        end insert
+
+        # Return a new tree with e removed. If e is not present,
+        # returns the same tree (no panic). O(log n).
+        function remove(t: Tree(T), e: T) return Tree(T) is
+            return Tree(remove_at(t.root, e))
+        end remove
+
+        # #-------------------------------------------------------------
+        # Iteration
+        # #-------------------------------------------------------------
+
+        # Yield elements in ascending order (in-order: left, node,
+        # right). The compiler generates the iterator state machine
+        # from yield. No separate iterator class needed.
+        function iterator(t: Tree(T)) yield T is
+            yield from traverse(t.root)
+        end iterator
+
+        # #-------------------------------------------------------------
+        # Formatting
+        # #-------------------------------------------------------------
+
+        # Format: "Tree(3, 5, 7)" with elements in sorted order.
+        # Formatting needs Formattable elements as well, so these two
+        # functions constrain T further (R-07-PARAM-4).
+        function format(t: Tree(T: Formattable), pattern: String)
+            return String is
+            result: String = "Tree("
+            first_element: Boolean = TRUE
+            for e in t
+                if not first_element
+                    result = result & ", "
+                end if
+                result = result & f"{e}"
+                first_element = FALSE
+            end for
+            return result & ")"
+        end format
+
+        # Default string representation (Formattable contract).
+        function to_string(t: Tree(T: Formattable)) return String is
+            return format(t, "")
+        end to_string
+
+    # #-------------------------------------------------------------
+    # Private representation and helpers
+    # #-------------------------------------------------------------
+
+    private
+
+        constructor Tree(root_value: @Node)
+            require none
+        is
+            root = root_value
+        end Tree
+
+        root: @Node
+
+        # A node in the tree. Stores the subtree height for O(1)
+        # balance checking. The left subtree contains values less
+        # than this node; the right subtree contains values greater.
+        group Node is
+            value: T
+            left: @Node
+            right: @Node
+            ht: Height        # subtree height: leaf = 1, empty = 0
+        end Node
+
+        # #-------------------------------------------------------------
+        # AVL balancing
+        # #-------------------------------------------------------------
+        #
+        # The balancing machinery is five functions:
+        #
+        #   height       — subtree height, 0 for NONE
+        #   make_node    — construct a node, compute height from children
+        #   rotate_left  — single left rotation (right-right case)
+        #   rotate_right — single right rotation (left-left case)
+        #   rebalance    — detect imbalance, apply the correct rotation
+        #
+        # Every insert_at and remove_at calls rebalance(make_node(...))
+        # on the way back up. This is the only place balancing happens.
+        # The four AVL rotation cases (LL, RR, LR, RL) are detected
+        # by comparing subtree heights using unsigned arithmetic only
+        # (no signed balance factor, no underflow risk).
+
+        # Subtree height. NONE has height 0; a leaf has height 1.
+        function height(n: @Node) return Height is
+            if n?
+                return n.ht
+            end if
+            return 0
+        end height
+
+        # Construct a node with height computed from children.
+        # Every node in the tree is built through this function,
+        # ensuring the height field is always correct. A node one
+        # level above a subtree of height Height'last has no height
+        # in Height: building it panics (an AVL tree that tall holds
+        # far more elements than any memory, but nothing else in the
+        # program excludes it).
+        function make_node(v: T, value_l: @Node, r: @Node) return Node is
+            left_h: Height = height(value_l)
+            right_h: Height = height(r)
+            max_h: Height = right_h
+            if left_h >= right_h
+                max_h = left_h
+            end if
+            if max_h >= Height'last
+                panic "make_node: the tree is taller than Height'last"
+            end if
+            return Node(value = v, left = value_l, right = r, ht = max_h + 1)
+        end make_node
+
+        # Single right rotation (left-left case).
+        #
+        #       n            l
+        #      / \          / \
+        #     l   C   =>  A    n
+        #    / \              / \
+        #   A   B            B   C
+        #
+        # Precondition: n.left exists (guaranteed by rebalance).
+        function rotate_right(n: Node) return Node is
+            value_l: @Node = n.left
+            if value_l?
+                return make_node(value_l.value,
+                                 value_l.left,
+                                 make_node(n.value, value_l.right, n.right))
+            end if
+            return n
+        end rotate_right
+
+        # Single left rotation (right-right case).
+        #
+        #     n              r
+        #    / \            / \
+        #   A   r    =>   n    C
+        #      / \       / \
+        #     B   C     A   B
+        #
+        # Precondition: n.right exists (guaranteed by rebalance).
+        function rotate_left(n: Node) return Node is
+            value_r: @Node = n.right
+            if value_r?
+                return make_node(value_r.value,
+                                 make_node(n.value, n.left, value_r.left),
+                                 value_r.right)
+            end if
+            return n
+        end rotate_left
+
+        # Detect and fix any AVL violation at node n.
+        #
+        # Called after every insert or remove on the path back to
+        # the root. Checks whether the left and right subtrees
+        # differ in height by more than one, and if so, applies
+        # the appropriate rotation:
+        #
+        #   Left-left:   single right rotation
+        #   Left-right:  rotate left child left, then rotate right
+        #   Right-right: single left rotation
+        #   Right-left:  rotate right child right, then rotate left
+        #
+        # Balance is tested with unsigned comparisons only:
+        #   left-heavy  = height(left)  > height(right) + 1
+        #   right-heavy = height(right) > height(left)  + 1
+        # This avoids signed arithmetic and underflow.
+        function rebalance(n: Node) return Node is
+            left_h: Height = height(n.left)
+            right_h: Height = height(n.right)
+            value_l: @Node = n.left
+            value_r: @Node = n.right
+            if left_h > right_h + 1
+                # Left-heavy.
+                if value_l?
+                    if height(value_l.right) > height(value_l.left)
+                        # Left-right: rotate left child left first.
+                        return rotate_right(
+                            make_node(n.value, rotate_left(value_l), n.right))
+                    end if
+                    # Left-left: single right rotation.
+                    return rotate_right(n)
+                end if
+            end if
+            if right_h > left_h + 1
+                # Right-heavy.
+                if value_r?
+                    if height(value_r.left) > height(value_r.right)
+                        # Right-left: rotate right child right first.
+                        return rotate_left(
+                            make_node(n.value, n.left, rotate_right(value_r)))
+                    end if
+                    # Right-right: single left rotation.
+                    return rotate_left(n)
+                end if
+            end if
+            return n
+        end rebalance
+
+        # #-------------------------------------------------------------
+        # Search and traversal
+        # #-------------------------------------------------------------
+
+        # Binary search. O(log n) by AVL guarantee.
+
+        function search(n: @Node, e: T) return Boolean is
+            if not n?
+                return FALSE
+            end if
+            if e < n.value
+                return search(n.left, e)
+            end if
+            if n.value < e
+                return search(n.right, e)
+            end if
+            return TRUE     # neither less nor greater: equal
+        end search
+
+        # Recursive count. O(n). A subtree of more than Size'last
+        # elements has no count in Size: counting it panics.
+        function count_at(n: @Node) return Size is
+            if not n?
+                return 0
+            end if
+            left_n: Size = count_at(n.left)
+            right_n: Size = count_at(n.right)
+            if left_n + right_n >= Size'last
+                panic "count_at: the tree holds more than Size'last elements"
+            end if
+            return 1 + left_n + right_n
+        end count_at
+
+        # Minimum value: leftmost node. Panics on an empty subtree.
+        function find_min(n: @Node) return T is
+            if not n?
+                panic "find_min: empty tree"
+            end if
+            if n.left?
+                return find_min(n.left)
+            end if
+            return n.value
+        end find_min
+
+        # Maximum value: rightmost node. Panics on an empty subtree.
+        function find_max(n: @Node) return T is
+            if not n?
+                panic "find_max: empty tree"
+            end if
+            if n.right?
+                return find_max(n.right)
+            end if
+            return n.value
+        end find_max
+
+        # #-------------------------------------------------------------
+        # Insert and remove
+        # #-------------------------------------------------------------
+
+        # Insert into a subtree. Returns a new balanced subtree.
+        # Path-copies along the insertion spine; unchanged subtrees
+        # are shared. Calls rebalance on every new node.
+        # A Node result is promoted to @Node implicitly.
+        function insert_at(n: @Node, e: T) return @Node is
+            if not n?
+                return make_node(e, NONE, NONE)
+            end if
+            if e < n.value
+                return rebalance(make_node(n.value,
+                                           insert_at(n.left, e),
+                                           n.right))
+            end if
+            if n.value < e
+                return rebalance(make_node(n.value,
+                                           n.left,
+                                           insert_at(n.right, e)))
+            end if
+            return n    # duplicate: unchanged
+        end insert_at
+
+        # Remove from a subtree. Returns a new balanced subtree.
+        # Three cases at the target node:
+        #   1. No left child: return right child.
+        #   2. No right child: return left child.
+        #   3. Two children: replace with in-order successor
+        #      (min of right subtree), remove successor from right.
+        # Calls rebalance on every reconstructed node.
+        function remove_at(n: @Node, e: T) return @Node is
+            if not n?
+                return NONE
+            end if
+            if e < n.value
+                return rebalance(make_node(n.value,
+                                           remove_at(n.left, e),
+                                           n.right))
+            end if
+            if n.value < e
+                return rebalance(make_node(n.value,
+                                           n.left,
+                                           remove_at(n.right, e)))
+            end if
+            # Found the node to remove.
+            if not n.left?
+                return n.right
+            end if
+            if not n.right?
+                return n.left
+            end if
+            # Two children: replace with in-order successor.
+            successor: T = find_min(n.right)
+            return rebalance(make_node(successor,
+                                       n.left,
+                                       remove_at(n.right, successor)))
+        end remove_at
+
+        # In-order traversal via yield from.
+        function traverse(n: @Node) yield T is
+            if n?
+                yield from traverse(n.left)
+                yield n.value
+                yield from traverse(n.right)
+            end if
+        end traverse
+
+    end Tree
+
+end BinaryTree

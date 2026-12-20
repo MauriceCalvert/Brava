@@ -1,0 +1,370 @@
+# Port of som/Vector.java (Are-We-Fast-Yet): the suite's growable array.
+#
+# Indices are Java's: 0-based, and `at` / `at_put` index the storage
+# directly (Java ignores firstIdx there too). The storage is a List
+# holding every element since the last `remove` / `remove_all`;
+# `remove_first` advances `first_index` as Java's firstIdx does.
+#
+# Divergences (PORTING.md, "Som"):
+# - Java's capacity and the `Vector(int size)` presizing have no
+#   observable effect; the List grows on demand.
+# - `at_put` past the end would leave Java null holes; it panics here
+#   (no benchmark does it).
+# - `forEach` takes a lambda that mutates captured state at every call
+#   site, so it is a `for` loop over `elements(v)` (the live elements as
+#   a List). A Vector is also Iterable (`for e in v`), but the prover
+#   does not keep a range element type through the generic `yield`.
+#   `has_some` / `get_one` take read-only predicates as in Java.
+# - `remove` compares with `==` (Java `==` identity on the elements the
+#   benchmarks store: ids and values).
+# - Java's `swap` throws NotImplemented (never reached by the
+#   benchmarks); the port swaps.
+# - A mutating method returns the updated Vector (`v = append(v, e)`,
+#   Brava's mutation-is-rebinding). Java's `removeFirst` is `first`
+#   then `remove_first`; `remove` drops Java's unused found flag
+#   (destructuring a generic class's two results does not check yet,
+#   PORTING.md).
+
+package Som is
+
+    use Collections
+    use Math
+    use Memory
+
+public
+
+    # Java's int sizes and indices of a Vector.
+    type VectorSize is 0..2 ** 32
+    type VectorIndex is VectorSize 0..2 ** 32 - 1
+    # Comparator.compare's result: its sign is all `sort` reads.
+    type Comparison is -1..1
+
+    class Vector(T) is Iterable
+    public
+        constructor Vector()
+            require none
+        is
+            storage = List()
+            first_index = 0
+        end Vector
+
+        # Vector(int size): the size only presizes Java's array.
+        constructor Vector(size: VectorSize)
+            require none
+        is
+            storage = List()
+            first_index = 0
+        end Vector
+
+        # Vector.with.
+        function vector_with(elem: T) return Vector(T)
+            require none
+            ensure  none
+        is
+            items: List(T) = List()
+            return Vector(merge(items, List(elem)), 0)
+        end vector_with
+
+        # NONE where Java returns null (past the end).
+        function at(vector: Vector(T), index: VectorIndex) return @T
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            position: @Position(items) = Position(items)'try(index + 1)
+            if position?
+                return items[position]
+            end if
+            return NONE
+        end at
+
+        function at_put(vector: Vector(T), index: VectorIndex, val: T) return Vector(T)
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            position: @Position(items) = Position(items)'try(index + 1)
+            if position?
+                items[position] = val
+            elsif index == count(items)
+                items = merge(items, List(val))
+            else
+                panic "Vector.at_put past the end"
+            end if
+            return Vector(items, vector.first_index)
+        end at_put
+
+        function append(vector: Vector(T), elem: T) return Vector(T)
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            return Vector(merge(items, List(elem)), vector.first_index)
+        end append
+
+        function is_empty(vector: Vector(T)) return Boolean
+            require none
+            ensure  none
+        is
+            return count(vector.storage) == vector.first_index
+        end is_empty
+
+        # forEach: `for e in vector` walks the elements, first to last.
+        function iterator(vector: Vector(T)) yield T
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            for i in items'range
+                if i > vector.first_index
+                    yield items[i]
+                end if
+            end for
+        end iterator
+
+        # forEach over the live elements as a List: `for e in elements(v)`.
+        # The elements keep their type's range, which the prover loses
+        # through a generic class's `yield` (PORTING.md, Som).
+        function elements(vector: Vector(T)) return List(T)
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            if vector.first_index == 0
+                return items
+            end if
+            live: List(T) = List()
+            for i in items'range
+                if i > vector.first_index
+                    live = merge(live, List(items[i]))
+                end if
+            end for
+            return live
+        end elements
+
+        function has_some(vector: Vector(T), test: function(T) return Boolean panics any) return Boolean
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            for i in items'range
+                if i > vector.first_index and test(items[i])
+                    return TRUE
+                end if
+            end for
+            return FALSE
+        end has_some
+
+        function get_one(vector: Vector(T), test: function(T) return Boolean panics any) return @T
+            require none
+            ensure  none
+        is
+            items: List(T) = vector.storage
+            for i in items'range
+                if i > vector.first_index and test(items[i])
+                    return items[i]
+                end if
+            end for
+            return NONE
+        end get_one
+
+        function first(vector: Vector(T)) return @T
+            require none
+            ensure  none
+        is
+            if is_empty(vector)
+                return NONE
+            end if
+            return at(vector, index_of_first(vector))
+        end first
+
+        # Java's removeFirst returns the element it removes: here
+        # `first(v)` reads it and `remove_first` returns the updated Vector.
+        function remove_first(vector: Vector(T)) return Vector(T)
+            require none
+            ensure  none
+        is
+            if is_empty(vector)
+                return vector
+            end if
+            next_first: VectorSize = index_of_first(vector) + 1
+            return Vector(vector.storage, next_first)
+        end remove_first
+
+        # Java compares with identity; the port with ==.
+        # Returns the updated Vector; Java's found flag is unused by every
+        # benchmark (`has_some` tests membership).
+        function remove(vector: Vector(T: Equatable), obj: T) return Vector(T)
+            require none
+            ensure  none
+        is
+            if is_empty(vector)
+                return vector
+            end if
+            items: List(T) = vector.storage
+            kept: List(T) = List()
+            for i in items'range
+                if i > vector.first_index and not (items[i] == obj)
+                    kept = merge(kept, List(items[i]))
+                end if
+            end for
+            return Vector(kept, 0)
+        end remove
+
+        function remove_all(vector: Vector(T)) return Vector(T)
+            require none
+            ensure  none
+        is
+            items: List(T) = List()
+            return Vector(items, 0)
+        end remove_all
+
+        function size(vector: Vector(T)) return VectorSize
+            require none
+            ensure  none
+        is
+            live: @VectorSize = VectorSize'try(count(vector.storage) - vector.first_index)
+            if not live?
+                panic "Vector first index past its last"
+            end if
+            return live
+        end size
+
+        # sort(Comparator): Java's own quicksort, on the storage between
+        # first_index and the last element.
+        function sort(vector: Vector(T), comparator: function(T, T) return Comparison panics any) return Vector(T)
+            require none
+            ensure  none
+        is
+            if size(vector) > 0
+                items: List(T) = vector.storage
+                first: SortIndex = SortIndex(vector.first_index)
+                last: SortIndex = count(items) - 1
+                return Vector(sort_range(items, first, last, comparator), vector.first_index)
+            end if
+            return vector
+        end sort
+
+    private
+        constructor Vector(storage_value: List(T), first_value: VectorSize)
+            require none
+        is
+            storage = storage_value
+            first_index = first_value
+        end Vector
+
+        storage: List(T)
+        first_index: VectorSize
+
+        function index_of_first(vector: Vector(T)) return VectorIndex
+            require none
+            ensure  none
+        is
+            index: @VectorIndex = VectorIndex'try(vector.first_index)
+            if not index?
+                panic "Vector first index out of range"
+            end if
+            return index
+        end index_of_first
+
+        # storage[index], 0-based.
+        function item(items: List(T), index: SortIndex) return T
+            require none
+            ensure  none
+        is
+            position: @Position(items) = Position(items)'try(index + 1)
+            if not position?
+                panic "Vector index out of range"
+            end if
+            return items[position]
+        end item
+
+        # Vector.swap: the storage with elements i and j exchanged.
+        function swap_items(items: List(T), i: SortIndex, j: SortIndex) return List(T)
+            require none
+            ensure  none
+        is
+            swapped: List(T) = items
+            left: @Position(swapped) = Position(swapped)'try(i + 1)
+            right: @Position(swapped) = Position(swapped)'try(j + 1)
+            if left? and right?
+                held: T = swapped[left]
+                swapped[left] = swapped[right]
+                swapped[right] = held
+                return swapped
+            end if
+            panic "Vector index out of range"
+        end swap_items
+
+        # Vector.sort(i, j, c): returns the storage with i..j sorted.
+        function sort_range(items: List(T), i: SortIndex, j: SortIndex,
+                            comparator: function(T, T) return Comparison panics any) return List(T)
+            require none
+            ensure  none
+        is
+            # Java returns at once when n <= 1.
+            if j + 1 - i <= 1
+                return items
+            end if
+            sorted: List(T) = items
+            di: T = item(sorted, i)
+            dj: T = item(sorted, j)
+            if comparator(di, dj) > 0
+                sorted = swap_items(sorted, i, j)
+                tt: T = di
+                di = dj
+                dj = tt
+            end if
+            if j + 1 - i > 2
+                ij: SortIndex = Math.quotient(i + j, 2)
+                dij: T = item(sorted, ij)
+                if comparator(di, dij) <= 0
+                    if comparator(dij, dj) > 0
+                        sorted = swap_items(sorted, j, ij)
+                        dij = dj
+                    end if
+                else
+                    sorted = swap_items(sorted, i, ij)
+                    dij = di
+                end if
+                if j + 1 - i > 3
+                    low: SortIndex = i
+                    high: SortIndex = step(j, -1)
+                    while TRUE
+                        while low <= high and comparator(dij, item(sorted, high)) <= 0
+                            high = step(high, -1)
+                        end while
+                        low = step(low, 1)
+                        while low <= high and comparator(item(sorted, low), dij) <= 0
+                            low = step(low, 1)
+                        end while
+                        exit when low > high
+                        sorted = swap_items(sorted, low, high)
+                    end while
+                    sorted = sort_range(sorted, i, high, comparator)
+                    sorted = sort_range(sorted, low, j, comparator)
+                end if
+            end if
+            return sorted
+        end sort_range
+    end Vector
+
+private
+
+    # The quicksort's indices: one below the first element to one past
+    # the last.
+    type SortIndex is -1..2 ** 32
+    type SortStep is -1..1
+
+    function step(index: SortIndex, by: SortStep) return SortIndex
+        require none
+        ensure  none
+    is
+        moved: @SortIndex = SortIndex'try(index + by)
+        if not moved?
+            panic "Vector sort index out of range"
+        end if
+        return moved
+    end step
+
+end Som

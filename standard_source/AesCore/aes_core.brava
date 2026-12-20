@@ -1,0 +1,244 @@
+# AES-128 and AES-256 forward cipher (FIPS 197). The S-box is computed without a lookup table.
+package AesCore is
+    use Bits
+    use Collections
+    use Memory
+
+public
+    AES_BLOCK_BYTES = 16
+    AES128_KEY_BYTES = AES_BLOCK_BYTES
+    AES256_KEY_BYTES = 2 * AES_BLOCK_BYTES
+
+    class AesKey is
+    public
+        function aes128_key(key: List(Byte)) return @AesKey require none ensure none is
+            if count(key) <> AES128_KEY_BYTES
+                return NONE
+            end if
+            keys: List(List(Byte)) = List(key)
+            previous: List(Byte) = key
+            constant: Byte = 1
+            for _ in 1..AES128_ROUNDS invariant count(previous) == AES_BLOCK_BYTES
+                previous = extend_key(previous, schedule_word(previous, constant))
+                keys = append(keys, previous)
+                constant = multiply_by_x(constant)
+            end for
+            return AesKey(keys)
+        end aes128_key
+
+        function aes256_key(key: List(Byte)) return @AesKey require none ensure none is
+            if count(key) <> AES256_KEY_BYTES
+                return NONE
+            end if
+            return aes256_key_fixed(key)
+        end aes256_key
+
+        function aes256_key_fixed(key: List(Byte)) return AesKey
+            require count(key) == AES256_KEY_BYTES ensure none is
+            older: List(Byte) = slice(key, 1..AES_BLOCK_BYTES)
+            previous: List(Byte) = slice(key, AES_BLOCK_BYTES + 1..AES256_KEY_BYTES)
+            keys: List(List(Byte)) = List(older, previous)
+            constant: Byte = 1
+            rotated: Boolean = TRUE
+            for _ in 2..AES256_ROUNDS invariant count(older) == AES_BLOCK_BYTES
+                                     invariant count(previous) == AES_BLOCK_BYTES
+                word: List(Byte) = List()
+                if rotated
+                    word = schedule_word(previous, constant)
+                    constant = multiply_by_x(constant)
+                else
+                    word = List(substitute(previous[FINAL_WORD_START]),
+                                substitute(previous[FINAL_WORD_START + 1]),
+                                substitute(previous[FINAL_WORD_START + 2]),
+                                substitute(previous[FINAL_WORD_START + 3]))
+                end if
+                next_key: List(Byte) = extend_key(older, word)
+                keys = append(keys, next_key)
+                older = previous
+                previous = next_key
+                rotated = not rotated
+            end for
+            return AesKey(keys)
+        end aes256_key_fixed
+
+        function encrypt_block(schedule: AesKey, block: List(Byte)) return @List(Byte)
+            require none ensure none is
+            if count(block) <> AES_BLOCK_BYTES
+                return NONE
+            end if
+            return encrypt_block_fixed(schedule, block)
+        end encrypt_block
+
+        function encrypt_block_fixed(schedule: AesKey, block: List(Byte)) return List(Byte)
+            require count(block) == AES_BLOCK_BYTES
+            ensure count(encrypt_block_fixed'result) == AES_BLOCK_BYTES is
+            secret_schedule: List(List(Byte)) = schedule.keys
+            state: List(Byte) = add_round_key(block, round_key_at(secret_schedule, 1))
+            for round in 2..count(secret_schedule) invariant count(state) == AES_BLOCK_BYTES
+                state = substitute_and_shift(state)
+                if round < count(secret_schedule)
+                    state = mix_columns(state)
+                end if
+                state = add_round_key(state, round_key_at(secret_schedule, round))
+            end for
+            return state
+        end encrypt_block_fixed
+
+    private
+        constructor AesKey(round_keys: List(List(Byte))) require none is
+            keys = round_keys
+        end AesKey
+
+        keys: List(List(Byte))
+    end AesKey
+
+private
+    AES128_ROUNDS = 10
+    AES256_ROUNDS = 14
+    STATE_ROWS = 4
+    STATE_COLUMNS = 4
+    WORD_BYTES = STATE_ROWS
+    FINAL_WORD_START = AES_BLOCK_BYTES - WORD_BYTES + 1
+    BYTE_BITS = 8
+    HIGH_BIT = BYTE_BITS - 1
+    AES_REDUCTION: Word64 = 0x1B
+    AES_AFFINE_CONSTANT: Byte = 0x63
+    LOW_BIT_MASK: Word64 = 1
+    OCTET_MASK: Word64 = 0xFF
+    ZERO: Byte = 0
+    ONE: Byte = 1
+
+    function round_key_at(keys: List(List(Byte)), index: ElementCount)
+        return List(Byte) require none ensure none is
+        key: @List(Byte) = get(keys, index)
+        if key?
+            return key
+        end if
+        return List()
+    end round_key_at
+
+    function key_octet_at(key: List(Byte), index: ElementCount) return Byte
+        require none ensure none is
+        octet: @Byte = get(key, index)
+        if octet?
+            return octet
+        end if
+        return ZERO
+    end key_octet_at
+
+    function add_round_key(state: List(Byte), key: List(Byte)) return List(Byte)
+        require count(state) == AES_BLOCK_BYTES
+        ensure count(add_round_key'result) == AES_BLOCK_BYTES is
+        mutable result: List(Byte) = List()
+        while count(result) < AES_BLOCK_BYTES invariant count(result) <= AES_BLOCK_BYTES
+            index: ElementCount = ElementCount(count(result) + 1)
+            result = append(result, bit_xor(state[index], key_octet_at(key, index)))
+        end while
+        finished: List(Byte) = result
+        return finished
+    end add_round_key
+
+    function substitute_and_shift(state: List(Byte)) return List(Byte)
+        require count(state) == AES_BLOCK_BYTES
+        ensure count(substitute_and_shift'result) == AES_BLOCK_BYTES is
+        mutable result: List(Byte) = List()
+        while count(result) < AES_BLOCK_BYTES invariant count(result) <= AES_BLOCK_BYTES
+            destination: Byte = Byte(count(result))
+            row: Byte = bit_and(destination, Byte(3))
+            column: Byte = shift_right(destination, 2)
+            shifted_column: Byte = bit_and(Byte(column + row), Byte(3))
+            result = append(result, substitute(state[shifted_column * STATE_ROWS + row + 1]))
+        end while
+        finished: List(Byte) = result
+        return finished
+    end substitute_and_shift
+
+    function mix_columns(state: List(Byte)) return List(Byte)
+        require count(state) == AES_BLOCK_BYTES
+        ensure count(mix_columns'result) == AES_BLOCK_BYTES is
+        return mix_column(state, 1) & mix_column(state, 5) &
+               mix_column(state, 9) & mix_column(state, 13)
+    end mix_columns
+
+    type ColumnStart is 1..AES_BLOCK_BYTES - STATE_ROWS + 1
+
+    function mix_column(state: List(Byte), start: ColumnStart) return List(Byte)
+        require count(state) == AES_BLOCK_BYTES
+        ensure count(mix_column'result) == STATE_ROWS is
+        top: Byte = state[start]
+        upper_middle: Byte = state[start + 1]
+        lower_middle: Byte = state[start + 2]
+        bottom: Byte = state[start + 3]
+        parity: Byte = bit_xor(bit_xor(top, upper_middle), bit_xor(lower_middle, bottom))
+        return List(mix_byte(top, upper_middle, parity), mix_byte(upper_middle, lower_middle, parity),
+                    mix_byte(lower_middle, bottom, parity), mix_byte(bottom, top, parity))
+    end mix_column
+
+    function mix_byte(a: Byte, following: Byte, parity: Byte) return Byte require none ensure none is
+        return bit_xor(bit_xor(a, parity), multiply_by_x(bit_xor(a, following)))
+    end mix_byte
+
+    function schedule_word(previous: List(Byte), round_constant: Byte) return List(Byte)
+        require count(previous) == AES_BLOCK_BYTES
+        ensure count(schedule_word'result) == WORD_BYTES is
+        return List(bit_xor(substitute(previous[FINAL_WORD_START + 1]), round_constant),
+                    substitute(previous[FINAL_WORD_START + 2]),
+                    substitute(previous[FINAL_WORD_START + 3]),
+                    substitute(previous[FINAL_WORD_START]))
+    end schedule_word
+
+    function extend_key(previous: List(Byte), word: List(Byte)) return List(Byte)
+        require count(previous) == AES_BLOCK_BYTES and count(word) == WORD_BYTES
+        ensure count(extend_key'result) == AES_BLOCK_BYTES is
+        mutable result: List(Byte) = List()
+        while count(result) < AES_BLOCK_BYTES invariant count(result) <= AES_BLOCK_BYTES
+            index: ElementCount = ElementCount(count(result) + 1)
+            seed: Byte = ZERO
+            if index <= WORD_BYTES
+                seed = word[index]
+            else
+                seed = result[index - WORD_BYTES]
+            end if
+            result = append(result, bit_xor(previous[index], seed))
+        end while
+        finished: List(Byte) = result
+        return finished
+    end extend_key
+
+    function multiply_by_x(value: Byte) return Byte require none ensure none is
+        word: Word64 = Word64(value)
+        high: Word64 = shift_right(word, HIGH_BIT)
+        shifted: Word64 = bit_and(shift_left(word, 1), OCTET_MASK)
+        return Byte(bit_and(bit_xor(shifted, Word64(AES_REDUCTION * high)), OCTET_MASK))
+    end multiply_by_x
+
+    function multiply(left: Byte, right: Byte) return Byte require none ensure none is
+        accum: Byte = ZERO
+        power: Byte = left
+        remaining: Byte = right
+        for _ in 1..BYTE_BITS
+            bit: Word64 = bit_and(Word64(remaining), LOW_BIT_MASK)
+            accum = bit_xor(accum, Byte(Word64(power) * bit))
+            remaining = shift_right(remaining, 1)
+            power = multiply_by_x(power)
+        end for
+        return accum
+    end multiply
+
+    function substitute(value: Byte) return Byte require none ensure none is
+        # x**254 is the field inverse for a nonzero x and maps zero to zero.
+        power: Byte = value
+        inverse: Byte = ONE
+        for _ in 1..HIGH_BIT
+            power = multiply(power, power)
+            inverse = multiply(inverse, power)
+        end for
+        affine: Byte = bit_xor(inverse, AES_AFFINE_CONSTANT)
+        for shift in 1..4
+            rotated: Word64 = bit_or(bit_and(shift_left(Word64(inverse), shift), OCTET_MASK),
+                                     shift_right(Word64(inverse), BYTE_BITS - shift))
+            affine = bit_xor(affine, Byte(bit_and(rotated, OCTET_MASK)))
+        end for
+        return affine
+    end substitute
+end AesCore

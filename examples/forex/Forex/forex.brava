@@ -1,0 +1,196 @@
+# Forex package — types, metadata, conversion (see ../forex.brava).
+
+package Forex is
+
+    use Format
+    use Math       # round(), Rounding
+    use Collections
+
+public
+
+    # Currencies in market-convention priority order.
+    # Lower ordinal = higher priority = base in a pair.
+    type Currency is Comparable (Eur, Gbp, Usd, Chf, Jpy)
+
+    # Decimal places for rounding final amounts.
+    type Places is 0..4
+
+    # Each currency's metadata is a total function of the currency: an
+    # exhaustive `case` gives every currency its value, so no lookup can
+    # miss.
+
+    # Decimal places of a currency's final amounts.
+    function places_of(c: Currency) return Places is
+        case c is
+            when Jpy
+                return 0
+            when Eur, Gbp, Usd, Chf
+                return 2
+        end case
+    end places_of
+
+    # Display symbol.
+    function symbol_of(c: Currency) return String is
+        case c is
+            when Eur
+                return "€"
+            when Gbp
+                return "£"
+            when Usd
+                return "$"
+            when Chf
+                return "Fr."
+            when Jpy
+                return "¥"
+        end case
+    end symbol_of
+
+    # ISO 4217 code (uppercase for display).
+    function iso_code(c: Currency) return String is
+        case c is
+            when Eur
+                return "EUR"
+            when Gbp
+                return "GBP"
+            when Usd
+                return "USD"
+            when Chf
+                return "CHF"
+            when Jpy
+                return "JPY"
+        end case
+    end iso_code
+
+    # Monetary amount: exact decimal, 4 places for intermediate
+    # precision.  Final amounts are rounded to places_of(currency).
+    type Amount is delta 0.000_1 -999_999_999.999_9..999_999_999.999_9
+
+    # Exchange rate: IEEE double.  Market rates have variable
+    # precision (EUR/USD ~1.08, USD/JPY ~149.8) so exact decimal
+    # is not appropriate.
+    # The range is closed under the inverse (1 / r) that swaps a pair.
+    type Rate is digits 15 0.000_001..1_000_000.0
+
+    # An exchange rate stored in canonical pair order.
+    # The rate means: 1 base = rate quote.
+    group ExchangeRate is Formattable
+
+        base: Currency
+        quote: Currency
+        rate: Rate
+    end ExchangeRate
+
+    # A holding: an amount in a specific currency.
+    group Position is Equatable, Formattable
+
+        currency: Currency
+        quantity: Amount
+    end Position
+
+    # Construct an exchange rate.
+    # The caller provides "1 source = r target".  The constructor
+    # canonicalises the pair: if 'source' has lower priority,
+    # the pair is swapped and the rate inverted.
+    #
+    #   exchange_rate(Usd, Chf, Rate(0.8834))
+    #     → ExchangeRate(base = Usd, quote = Chf, rate = 0.8834)
+    #
+    #   exchange_rate(Chf, Usd, Rate(1.1320))
+    #     → ExchangeRate(base = Usd, quote = Chf, rate = 1/1.1320)
+    #
+    function exchange_rate(source: Currency,
+                           target: Currency,
+                           r: Rate) return ExchangeRate
+        require source <> target
+        ensure (source < target and
+                exchange_rate'result.base == source and
+                exchange_rate'result.quote == target) or
+               (not (source < target) and
+                exchange_rate'result.base == target and
+                exchange_rate'result.quote == source)
+    is
+        if source < target
+            return ExchangeRate(base = source, quote = target, rate = r)
+        end if
+        return ExchangeRate(base = target,
+                             quote = source,
+                             rate = 1.0 / r)
+    end exchange_rate
+
+    # Convert a position to a target currency using the given rate.
+    # The rate's currencies must match (in either direction).
+    function convert(pos: Position,
+                     to: Currency,
+                     xr: ExchangeRate) return Position
+        require pos.currency <> to
+        require (pos.currency == xr.base and to == xr.quote) or
+                (pos.currency == xr.quote and to == xr.base)
+        ensure convert'result.currency == to
+    is
+        raw: Amount = convert_raw(pos.quantity, pos.currency, xr)
+        rounded: Amount = round(raw, step = 1.0, mode = HalfEven)
+        if places_of(to) > 0
+            rounded = round(raw, step = 0.01, mode = HalfEven)
+        end if
+        return Position(currency = to, quantity = rounded)
+    end convert
+
+    # Format a position for display.
+    #   "$14,150.76 USD"  or  "¥2,119,275 JPY"
+    function display(pos: Position) return String is
+        return symbol_of(pos.currency) &
+               format_amount(pos.quantity, places_of(pos.currency)) &
+               " " & iso_code(pos.currency)
+    end display
+
+    # Format a rate in market convention.
+    #   "EUR/USD 1.08432"
+    function display_rate(xr: ExchangeRate) return String is
+        return iso_code(xr.base) & "/" & iso_code(xr.quote) &
+               " " & f"{fixed(xr.rate, 5, HalfEven)}"
+    end display_rate
+
+private
+
+    # Approximate workspace for the exact→approx→exact boundary.
+    type Work is digits 15 -1.0e20..1.0e20
+
+    # The named integer the crossing goes through: an amount counted
+    # in ten-thousandths (Amount's own scale). There is no direct
+    # delta ↔ digits conversion (R-02-FLOAT-DELTA-CONV-2): exact money
+    # and approximate rates meet only through a named unit.
+    type TenThousandths is -9_999_999_999_999..9_999_999_999_999
+
+    # A delta wide enough to hold any TenThousandths count before it is
+    # scaled back down to Amount.
+    type WideAmount is delta 0.000_1 -9_999_999_999_999.0..9_999_999_999_999.0
+
+    # Multiply or divide through the approximate domain.
+    # If source is the base currency, multiply (selling base for quote).
+    # If source is the quote currency, divide (selling quote for base).
+    function convert_raw(qty: Amount,
+                         source: Currency,
+                         xr: ExchangeRate) return Amount is
+        UNITS_PER_AMOUNT: TenThousandths = 10_000
+        units: TenThousandths = round(WideAmount(qty) * UNITS_PER_AMOUNT, HalfEven)
+        value_w: Work = Work(units)
+        value_r: Work = Work(xr.rate)
+        result: Work = value_w * value_r
+        if source <> xr.base
+            result = value_w / value_r
+        end if
+        # A converted amount past Amount's range is not an amount.
+        if result > 9_999_999_999_999.0 or result < -9_999_999_999_999.0
+            panic f"convert: {qty} at {xr.rate} is past the range of Amount"
+        end if
+        back: TenThousandths = round(result, HalfEven)
+        return round(WideAmount(back) / 10_000.0, to = Amount, mode = HalfEven)
+    end convert_raw
+
+    # Format an amount to the given number of decimal places.
+    function format_amount(amount: Amount,
+                           places: Places) return String is
+        return fixed(amount, DecimalPlaces(places), HalfEven)
+    end format_amount
+
+end Forex

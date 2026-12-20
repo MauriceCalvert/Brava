@@ -1,0 +1,233 @@
+-- runtime/os_l1_windows.brava -- a layer of os_windows.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsL1Plat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Memory
+
+public
+
+    -- The bytes of the file at the NUL-terminated UTF-16 path, or NONE.
+    function file_read_all_wide(wpath: @Byte) return @Byte is
+        h: @Byte = Kernel32.create_file_w(wpath, GENERIC_READ, FILE_SHARE_READ,
+            NONE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NONE)
+        if ptr_to_int(h) == -1
+            return NONE
+        end if
+        size_cell: @Byte = heap_new(8)
+        if not Kernel32.get_file_size_ex(h, size_cell)
+            Kernel32.close_handle(h)
+            free(size_cell)
+            return NONE
+        end if
+        size: Count = load_i64(size_cell)
+        free(size_cell)
+        if size > READ_ALL_LIMIT
+            -- Over the limit: read one byte past it, no more.
+            size = READ_ALL_LIMIT + 1
+        end if
+        buf: @Byte = heap_new(size + 1)
+        got_cell: @Byte = heap_new(8)
+        done: Count = 0
+        while done < size
+            store_i64(got_cell, 0)
+            if not Kernel32.read_file(h, ptr_add(buf, done), size - done, got_cell, NONE)
+                Kernel32.close_handle(h)
+                free(got_cell)
+                free(buf)
+                return NONE
+            end if
+            got: Count = raw_bit_and(load_i64(got_cell), 4294967295)
+            if got == 0
+                Kernel32.close_handle(h)
+                free(got_cell)
+                free(buf)
+                return NONE
+            end if
+            done = done + got
+        end while
+        Kernel32.close_handle(h)
+        free(got_cell)
+        bytes: @Byte = seq_new_raw_tag(SEQ_TAG_BYTES)
+        k: Count = 0
+        while k < size
+            seq_append(bytes, Count(load_byte(ptr_add(buf, k))))
+            k = k + 1
+        end while
+        free(buf)
+        return bytes
+    end file_read_all_wide
+
+    -- ------------------------------------------------------------------
+    -- The File family over kernel32 (finding #1833). os.brava holds the
+    -- policy (one behaviour on both platforms); these are the platform's
+    -- primitives. Each takes OsName paths and returns an error class
+    -- (ERR_*, os.brava): 0 on success.
+    -- ------------------------------------------------------------------
+
+    -- Write the n bytes at block to the file, replacing it or (append)
+    -- extending it; the file is created when absent.
+    function plat_write(path: @Byte, block: @Byte, n: Count, append: Boolean) return Count is
+        wpath: @Byte = os_name_wide(path)
+        disposition: Count = CREATE_ALWAYS
+        if append
+            disposition = OPEN_ALWAYS
+        end if
+        h: @Byte = Kernel32.create_file_w(wpath, GENERIC_WRITE, FILE_SHARE_READ,
+            NONE, disposition, FILE_ATTRIBUTE_NORMAL, NONE)
+        if ptr_to_int(h) == -1
+            status: Count = plat_error()
+            free(wpath)
+            return status
+        end if
+        free(wpath)
+        if append
+            if not Kernel32.set_file_pointer_ex(h, 0, NONE, FILE_END)
+                failure: Count = plat_error()
+                Kernel32.close_handle(h)
+                return failure
+            end if
+        end if
+        got_cell: @Byte = heap_new(8)
+        done: Count = 0
+        while done < n
+            chunk: Count = n - done
+            if chunk > 1073741824
+                chunk = 1073741824
+            end if
+            store_i64(got_cell, 0)
+            if not Kernel32.write_file(h, ptr_add(block, done), chunk, got_cell, NONE)
+                failure2: Count = plat_error()
+                Kernel32.close_handle(h)
+                free(got_cell)
+                return failure2
+            end if
+            got: Count = raw_bit_and(load_i64(got_cell), 4294967295)
+            if got == 0
+                Kernel32.close_handle(h)
+                free(got_cell)
+                return ERR_IO
+            end if
+            done = done + got
+        end while
+        free(got_cell)
+        if not Kernel32.close_handle(h)
+            return ERR_IO
+        end if
+        return 0
+    end plat_write
+
+    -- Kind (KIND_*) and size of the entry at path, symbolic links followed
+    -- where kernel32 follows them; the error class, with kind and size 0.
+    function plat_stat(path: @Byte, cell: @Byte) return Count is
+        store_i64(cell, 0)
+        store_i64(ptr_add(cell, 8), 0)
+        wpath: @Byte = os_name_wide(path)
+        data: @Byte = heap_new(40)
+        ok: Boolean = Kernel32.get_file_attributes_ex_w(wpath, 0, data)
+        if not ok
+            status: Count = plat_error()
+            free(wpath)
+            free(data)
+            return status
+        end if
+        free(wpath)
+        attributes: Count = raw_bit_and(load_i64(data), 4294967295)
+        high_low: Count = load_i64(ptr_add(data, 28))
+        free(data)
+        if raw_bit_and(attributes, FILE_ATTRIBUTE_DIRECTORY) <> 0
+            store_i64(cell, KIND_DIRECTORY)
+            return 0
+        end if
+        store_i64(cell, KIND_FILE)
+        size_high: Count = raw_bit_and(high_low, 4294967295)
+        size_low: Count = raw_bit_and(raw_shift_right(high_low, 32), 4294967295)
+        store_i64(ptr_add(cell, 8), raw_add(raw_mul(size_high, 4294967296), size_low))
+        return 0
+    end plat_stat
+
+    function plat_mkdir(path: @Byte) return Count is
+        wpath: @Byte = os_name_wide(path)
+        ok: Boolean = Kernel32.create_directory_w(wpath, NONE)
+        status: Count = 0
+        if not ok
+            status = plat_error()
+        end if
+        free(wpath)
+        return status
+    end plat_mkdir
+
+    function os_file_rmdir(path: @Byte) return Count is
+        data: @Byte = heap_new(8)
+        wpath: @Byte = os_name_wide(path)
+        access: Count = raw_bit_or(DELETE_ACCESS, FILE_READ_ATTRIBUTES)
+        handle: @Byte = Kernel32.create_file_w(wpath, access, FILE_SHARE_ALL, NONE, OPEN_EXISTING,
+            OPEN_DIRECTORY_OR_REPARSE, NONE)
+        if ptr_to_int(handle) == -1
+            status: Count = plat_error()
+            free(wpath)
+            free(data)
+            return status
+        end if
+        free(wpath)
+        status: Count = remove_empty_directory(handle, data)
+        if not Kernel32.close_handle(handle) and status == 0
+            status = plat_error()
+        end if
+        free(data)
+        return status
+    end os_file_rmdir
+
+    function plat_delete(path: @Byte) return Count is
+        wpath: @Byte = os_name_wide(path)
+        ok: Boolean = Kernel32.delete_file_w(wpath)
+        status: Count = 0
+        if not ok
+            status = plat_error()
+        end if
+        free(wpath)
+        return status
+    end plat_delete
+
+    -- A rename replaces an existing file target and does not cross volumes.
+    function plat_rename(from: @Byte, upto: @Byte) return Count is
+        wfrom: @Byte = os_name_wide(from)
+        wupto: @Byte = os_name_wide(upto)
+        ok: Boolean = Kernel32.move_file_ex_w(wfrom, wupto, MOVEFILE_REPLACE_EXISTING)
+        status: Count = 0
+        if not ok
+            status = plat_error()
+        end if
+        free(wfrom)
+        free(wupto)
+        return status
+    end plat_rename
+
+    -- Win32 cannot replace a directory in one rename operation.
+    function plat_replace_directory(from: @Byte, upto: @Byte) return Count is
+        return RENAME_NEEDS_BACKUP
+    end plat_replace_directory
+
+    -- A copy of a file over a file replaces the target.
+    function plat_copy(from: @Byte, upto: @Byte) return Count is
+        wfrom: @Byte = os_name_wide(from)
+        wupto: @Byte = os_name_wide(upto)
+        ok: Boolean = Kernel32.copy_file_w(wfrom, wupto, 0)
+        status: Count = 0
+        if not ok
+            status = plat_error()
+        end if
+        free(wfrom)
+        free(wupto)
+        return status
+    end plat_copy
+
+end Runtime.RtOsL1Plat

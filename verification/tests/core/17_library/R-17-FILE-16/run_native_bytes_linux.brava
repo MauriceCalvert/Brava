@@ -1,0 +1,111 @@
+#@test_id:           T-17-FILE-16-run_native_bytes_linux
+#@spec:              R-17-FILE-16
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     native names round trip
+#@requires-os:       linux
+#@requires-backend:  llvm
+
+use Collections
+use Dos
+use File
+use Io
+use Memory
+
+# The invalid byte FF and the valid UTF-8 encoding of U+FFFD have the
+# same display spelling. Their native paths must reach different files.
+function setup() return OsName require none ensure none is
+    command: String = """
+        dir=$(mktemp -d) &&
+        printf x > "$dir/$(printf '\377')" &&
+        printf y > "$dir/$(printf '\357\277\275')" &&
+        printf %s "$dir"
+        """
+    made: Result(RunResult, RunError) = Dos.run_shell(command)
+    case made is
+        when Err
+            panic "could not start the fixture setup"
+        when Ok
+            if made.value.exit_code <> 0
+                panic "could not create native names"
+            end if
+            folder: @OsName = File.from_string(made.value.stdout)
+            if folder?
+                return folder
+            end if
+            panic "fixture directory has no text representation"
+    end case
+end setup
+
+function check_name(folder: OsName, name: OsName) return Boolean require none ensure none is
+    text_name: @String = File.to_string(name)
+    display: String = File.display_replacing(name)
+    if display <> "�"
+        panic "unexpected display spelling"
+    end if
+    parts: List(OsName) = List(folder, name)
+    path: OsName = join_path(parts)
+    result: Result(String, FileError) = read_text(path)
+    case result is
+        when Err
+            panic "listed name could not be reopened"
+        when Ok
+            if text_name?
+                if text_name <> display or result.value <> "y"
+                    panic "wrong contents for the text name"
+                end if
+            else
+                if result.value <> "x"
+                    panic "invalid UTF-8 name was replaced with a text name"
+                end if
+            end if
+    end case
+    removed: Result(Boolean, FileError) = delete_file(path)
+    case removed is
+        when Err
+            panic "could not remove the listed name"
+        when Ok
+            if not removed.value
+                panic "listed name was not removed"
+            end if
+    end case
+    return text_name?
+end check_name
+
+function main() require none ensure none is
+    folder: OsName = setup()
+    listed: Result(List(OsName), FileError) = list_directory(folder)
+    case listed is
+        when Err
+            panic "could not list native names"
+        when Ok
+            if count(listed.value) <> 2
+                panic "unexpected fixture directory entries"
+            end if
+            mutable saw_text: Boolean = FALSE
+            mutable saw_invalid: Boolean = FALSE
+            for name in listed.value
+                if check_name(folder, name)
+                    saw_text = TRUE
+                else
+                    saw_invalid = TRUE
+                end if
+            end for
+            if not (saw_text and saw_invalid)
+                panic "listing did not preserve both names"
+            end if
+    end case
+    removed: Result(Boolean, FileError) = delete_directory(folder)
+    case removed is
+        when Err
+            panic "could not remove the fixture directory"
+        when Ok
+            if not removed.value
+                panic "fixture directory was not removed"
+            end if
+    end case
+    Io.print_line("native names round trip")
+end main

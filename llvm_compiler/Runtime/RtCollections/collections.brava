@@ -1,0 +1,2027 @@
+-- runtime/collections.brava — Map / Object / Variant primitives.
+--
+-- Collections, field access, objects: TODO in follow-on session.
+-- Current implementations are seq-backed prototypes.
+
+package Runtime.RtCollections is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMapindex
+    use Runtime.RtMapindexL0
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- ------------------------------------------------------------------
+    -- Ordered Map kernels (findings #1833, #1834: Map put / get were O(n)).
+    --
+    -- A Map whose key type has an order the runtime can compare (the
+    -- descriptor's order word, +128: kind + 1; 0 = none, the legacy linear
+    -- kernels below keep serving it) keeps its (key, value) pairs in one
+    -- seq as a MAIN run followed by a TAIL, a log-structured set of sorted
+    -- runs: the main run is slots [0, n - 2t) and the tail is t pairs
+    -- (t in bits 40..55 of the seq's capacity word, SEQ_TAIL_MASK).
+    -- Write t = 32 c + b: the tail is the runs of 32 * 2**i pairs for each
+    -- set bit i of c (largest first, nearest the main run) and then the
+    -- BUFFER, b pairs (b < 32) sorted by insertion. A new key goes into the
+    -- buffer (a shift of at most 31 pairs); the buffer reaching 32 pairs
+    -- adds 1 to c, the carry merging it with the runs of the low set bits
+    -- (a binary counter), so a pair is moved O(log n) times in all and a
+    -- put costs O(log n) amortised. A lookup is a binary search of the main
+    -- run and of each tail run, O(log^2 n) at worst and O(log n) when the
+    -- tail is small. The tail merges into the main run when it passes an
+    -- eighth of the pairs (coll_tail_limit; at most 32768 pairs).
+    --
+    -- Every slot of the seq is a real pair whatever the run structure, so
+    -- the collection-wide walks (retain, release, copy) are unaffected.
+    -- Every reader that needs ascending order (iteration, keys, values,
+    -- equality, slices, merge, a rebuild by appending) calls coll_settle
+    -- first, which merges the tail into the main run, O(n), and leaves the
+    -- single ascending run R-07-COLL-4 describes.
+    --
+    -- Key order: the kinds of seq_less (a word compare) or, kind 31, the key
+    -- type's `<` as a function value held in the descriptor (+136): groups,
+    -- classes, 128-bit and deeply nested keys. Keys are Comparable with an
+    -- order consistent with == (R-07-COLL-KEY-1), so one key is the other
+    -- when neither is less.
+    -- ------------------------------------------------------------------
+
+    -- coll_ordered(coll): coll's pairs in ascending order for a reader that
+    -- walks them, without writing a value another holder keeps
+    -- (R-00-MUTABLE-17/18, finding #2091): coll itself, settled in place,
+    -- when it has no pending run or its holder is the only one; otherwise a
+    -- settled copy of the reader's own, which coll_ordered_done gives back.
+    -- A shared Map with a pending run costs its reader one O(n) copy.
+    function coll_ordered(coll: @Byte) return @Byte is
+        if coll_tail(coll) == 0
+            return coll
+        end if
+        if unique(coll)
+            coll_settle(coll)
+            return coll
+        end if
+        copy: @Byte = seq_clone(coll)
+        coll_settle(copy)
+        return copy
+    end coll_ordered
+
+    -- coll_ordered as a reference of the caller's own: an iterator's source
+    function coll_ordered_owned(coll: @Byte) return @Byte is
+        view: @Byte = coll_ordered(coll)
+        if ptr_to_int(view) == ptr_to_int(coll)
+            dup(coll)
+        end if
+        return view
+    end coll_ordered_owned
+
+    -- put key_int / v into the ordered Map: replaces the value of a
+    -- present key (the key, moved in, is not stored), else adds the pair.
+    function coll_put_ord(coll: @Byte, key_int: Count, v: Count, kind: Count) is
+        if coll_tail(coll) >= TREE_DIRTY
+            coll_tree_put(coll, key_int, v, kind)
+            return
+        end if
+        i: Count = coll_find_ord(coll, key_int, kind)
+        if i >= 0
+            seq_drop_slot(coll, raw_add(i, 1), seq_slot(coll, raw_add(i, 1)))
+            seq_slot_set(coll, raw_add(i, 1), v)
+            seq_drop_slot(coll, i, key_int)
+            return
+        end if
+        n: Count = seq_length(coll)
+        t: Count = coll_tail(coll)
+        if t == 0
+            if n == 0 or coll_less(coll, seq_slot(coll, raw_sub(n, 2)), key_int, kind)
+                seq_append2(coll, key_int, v)   -- ascending: the main run grows
+                return
+            end if
+        end if
+        if t == 0 and n >= TREE_MIN_SLOTS and coll_tree_kind(kind)
+            coll_tree_enter(coll)
+            coll_tree_put(coll, key_int, v, kind)
+            return
+        end if
+        bstart: Count = raw_sub(n, raw_shift_left(raw_bit_and(t, COLL_BUF_MASK), 1))
+        if t == 0 and n < COLL_DENSE_SLOTS
+            bstart = 0    -- a small Map is one array kept ascending: the insert is one shift
+        end if
+        q: Count = coll_lower(coll, key_int, kind, bstart, n)
+        seq_append2(coll, 0, 0)
+        data: @Byte = load_ptr(ptr_add(coll, 16))
+        if q < n
+            Kernel32.rtl_move_memory(ptr_add(data, raw_shift_left(raw_add(q, 2), 3)),
+                                     ptr_add(data, raw_shift_left(q, 3)),
+                                     raw_shift_left(raw_sub(n, q), 3))
+        end if
+        seq_slot_set(coll, q, key_int)
+        seq_slot_set(coll, raw_add(q, 1), v)
+        if bstart == 0 and t == 0
+            return
+        end if
+        t = raw_add(t, 1)
+        coll_tail_set(coll, t)
+        n = raw_add(n, 2)
+        if raw_bit_and(t, COLL_BUF_MASK) == 0
+            -- the buffer is a run of 32: carry it through the runs of the
+            -- trailing set bits of c - 1 (a binary counter)
+            c: Count = raw_shift_right(t, COLL_BUF_SHIFT)
+            cur: Count = raw_sub(n, raw_shift_left(COLL_BUF, 1))
+            j: Count = 0
+            while raw_bit_and(raw_shift_right(c, j), 1) == 0
+                rs: Count = raw_sub(cur, raw_shift_left(raw_shift_left(COLL_BUF, j), 1))
+                coll_merge2(coll, kind, rs, cur, n)
+                cur = rs
+                j = raw_add(j, 1)
+            end while
+        end if
+        if t > coll_tail_limit(raw_shift_right(n, 1))
+            coll_settle(coll)
+        end if
+    end coll_put_ord
+
+    -- remove key's pair from the ordered Map (no-op when absent). A pair of
+    -- the main run or of the buffer is one memmove (the tail moves with it,
+    -- it is addressed from the end); a pair of a tail run settles first.
+    function coll_remove_ord(coll: @Byte, key_int: Count, kind: Count) is
+        if coll_tail(coll) >= TREE_DIRTY
+            coll_tree_remove(coll, key_int, kind)
+            return
+        end if
+        i: Count = coll_find_ord(coll, key_int, kind)
+        if i < 0
+            return
+        end if
+        n: Count = seq_length(coll)
+        t: Count = coll_tail(coll)
+        if i >= raw_sub(n, raw_shift_left(t, 1)) and i < raw_sub(n, raw_shift_left(raw_bit_and(t, COLL_BUF_MASK), 1))
+            coll_settle(coll)
+            i = coll_find_ord(coll, key_int, kind)
+            t = 0
+        end if
+        inbuf: Boolean = t > 0 and i >= raw_sub(n, raw_shift_left(raw_bit_and(t, COLL_BUF_MASK), 1))
+        seq_drop_slot(coll, i, seq_slot(coll, i))
+        seq_drop_slot(coll, raw_add(i, 1), seq_slot(coll, raw_add(i, 1)))
+        data: @Byte = load_ptr(ptr_add(coll, 16))
+        if raw_add(i, 2) < n
+            Kernel32.rtl_move_memory(ptr_add(data, raw_shift_left(i, 3)),
+                                     ptr_add(data, raw_shift_left(raw_add(i, 2), 3)),
+                                     raw_shift_left(raw_sub(raw_sub(n, i), 2), 3))
+        end if
+        store_i64(coll, raw_sub(n, 2))
+        if inbuf
+            coll_tail_set(coll, raw_sub(t, 1))
+        end if
+    end coll_remove_ord
+
+    -- Finding #408 — put kernel entry points keep their names; they
+    -- dispatch on the Map's descriptor.
+
+    function coll_put(coll: @Byte, key: @Byte, v: Count) is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_ord(coll, ptr_to_int(key), v, raw_sub(ok, 1))
+            return
+        end if
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while TRUE
+            exit when i >= n
+            stored_key: Count = seq_slot(coll, i)
+            if stored_key == key_int
+                seq_drop_slot(coll, raw_add(i, 1), seq_slot(coll, raw_add(i, 1)))
+                seq_slot_set(coll, raw_add(i, 1), v)
+                seq_drop_slot(coll, i, key_int)  -- the key, moved in, is not stored
+                return
+            end if
+            i = raw_add(i, 2)  -- (i < n, n even)
+        end while
+        seq_append2(coll, key_int, v)
+    end coll_put
+
+    -- A Map literal's computed key into an ordered Map: a key already
+    -- there panics DuplicateKey, else the pair is put (O(log n) amortised,
+    -- so a literal of n keys costs O(n log n)).
+    function coll_put_unique_ord(coll: @Byte, key_int: Count, v: Count, kind: Count) is
+        if coll_find_ord(coll, key_int, kind) >= 0
+            panic("DuplicateKey", 0)
+        end if
+        coll_put_ord(coll, key_int, v, kind)
+    end coll_put_unique_ord
+
+    -- Finding #423 (R-07-LIT-13): a Map literal's computed keys must be
+    -- distinct — two values for one key is an ambiguity, so a repeated
+    -- key panics DuplicateKey instead of overwriting (coll_put's
+    -- replace is `put`'s semantics, not a literal's). Scalar keys compare
+    -- by slot value; coll_put_unique_seq compares List contents.
+    function coll_put_unique(coll: @Byte, key: @Byte, v: Count) is
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_unique_ord(coll, key_int, v, raw_sub(ok, 1))
+            return
+        end if
+        i: Count = 0
+        while TRUE
+            exit when i >= n
+            if seq_at(coll, i) == key_int
+                panic("DuplicateKey", 0)
+            end if
+            i = i + 2
+        end while
+        seq_append2(coll, key_int, v)
+    end coll_put_unique
+
+    function coll_put_unique_seq(coll: @Byte, key: @Byte, v: Count) is
+        n: Count = seq_length(coll)
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_unique_ord(coll, ptr_to_int(key), v, raw_sub(ok, 1))
+            return
+        end if
+        i: Count = 0
+        while TRUE
+            exit when i >= n
+            if seq_eq(int_to_ptr(seq_at(coll, i)), key)
+                panic("DuplicateKey", 0)
+            end if
+            i = i + 2
+        end while
+        seq_append2(coll, ptr_to_int(key), v)
+    end coll_put_unique_seq
+
+    function coll_get(coll: @Byte, key: @Byte) return Count is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            gi: Count = coll_find_ord(coll, ptr_to_int(key), raw_sub(ok, 1))
+            if gi < 0
+                panic_index_out_of_range()
+            end if
+            return seq_slot(coll, raw_add(gi, 1))
+        end if
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while TRUE
+            exit when i >= n
+            stored_key: Count = seq_slot(coll, i)
+            if stored_key == key_int
+                return seq_slot(coll, raw_add(i, 1))
+            end if
+            i = raw_add(i, 2)  -- (i < n, n even)
+        end while
+        panic_index_out_of_range()
+    end coll_get
+
+    -- Finding #156 — Map.keys() / Map.values() view materialisation.
+    -- The coll seq stores (key_int, value_int) pairs at even/odd
+    -- slots. keys() collects the key slot of every pair, values()
+    -- the value slot, into a fresh seq (the shared List/Set backing).
+    -- Insertion order; the spec leaves Set / Equatable-key order
+    -- unspecified (R-17-MAP-5). Map keys are already unique so no
+    -- dedup is needed. Previously keys/values were unrouted in the
+    -- lowerer and folded to a null pointer, so the first downstream
+    -- op (count / iterate) dereferenced null and segfaulted.
+    -- The result is described by the Map's record of its keys' Set(K) or
+    -- its values' List(V) (coll_part_desc), and each slot takes its own
+    -- reference (D-RC-12: the result is owned).
+    -- coll_keys on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_keys(coll: @Byte) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_keys_ordered(coll_view)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_keys
+
+    function coll_keys_ordered(coll: @Byte) return @Byte is
+        result: @Byte = seq_new_desc(coll_part_desc(coll, 96))
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            seq_append(result, seq_at(coll, i))
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_keys_ordered
+
+    -- coll_values on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_values(coll: @Byte) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_values_ordered(coll_view)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_values
+
+    function coll_values_ordered(coll: @Byte) return @Byte is
+        result: @Byte = seq_new_desc(coll_part_desc(coll, 104))
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            seq_append(result, seq_at(coll, i + 1))
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_values_ordered
+
+    -- Finding #47 M6 (2026-05-20) — Map[String] eager lookup.
+    -- The generic coll_get compares stored keys by ptr-to-int
+    -- equality, which works for Integer (and other scalar) keys
+    -- but not for Strings — each `"a"` literal at a different
+    -- source position heap-allocates a fresh String, so the
+    -- put-site and get-site pointers differ. coll_get_seq
+    -- compares by seq_eq (content equality) so
+    -- string-keyed lookups behave per spec.
+    function coll_get_seq(coll: @Byte, key: @Byte) return Count is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            gi: Count = coll_find_ord(coll, ptr_to_int(key), raw_sub(ok, 1))
+            if gi < 0
+                panic_index_out_of_range()
+            end if
+            return seq_slot(coll, raw_add(gi, 1))
+        end if
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while TRUE
+            exit when i >= n
+            stored_key_int: Count = seq_at(coll, i)
+            stored_key:     @Byte = int_to_ptr(stored_key_int)
+            if seq_eq(stored_key, key)
+                return seq_at(coll, i + 1)
+            end if
+            i = i + 2
+        end while
+        panic_index_out_of_range()
+    end coll_get_seq
+
+    -- Finding #47 M7 (2026-05-20) — Map[Iterable(K)] iterable
+    -- subscript. Returns a fresh List(V) containing the value at
+    -- each key in `keys`, in the order `keys` produces them
+    -- (spec §9.5.1: result follows the index iterable's ordering,
+    -- not the collection's). String-keyed maps go through
+    -- coll_gather_seq (key comparison via seq_eq); all other
+    -- key types go through coll_gather (ptr-to-int equality, same
+    -- comparison shape as coll_get).
+    function coll_gather_seq(coll: @Byte, keys: @Byte) return @Byte is
+        result:  @Byte = seq_new_desc(coll_part_desc(coll, 104))
+        n_keys:  Count = seq_length(keys)
+        j: Count = 0
+        while j < n_keys
+            key_int: Count = seq_at(keys, j)
+            key:     @Byte = int_to_ptr(key_int)
+            v:       Count = coll_get_seq(coll, key)
+            seq_append(result, v)
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end coll_gather_seq
+
+    function coll_gather(coll: @Byte, keys: @Byte) return @Byte is
+        result:  @Byte = seq_new_desc(coll_part_desc(coll, 104))
+        n_keys:  Count = seq_length(keys)
+        j: Count = 0
+        while j < n_keys
+            key_int: Count = seq_at(keys, j)
+            key:     @Byte = int_to_ptr(key_int)
+            v:       Count = coll_get(coll, key)
+            seq_append(result, v)
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end coll_gather
+
+    -- coll_gather for a key compared by an equality function (a group, a
+    -- class, a boxed 128-bit value, a List of non-words, a union): the
+    -- values under each key of `keys`, found by content as coll_get_eq
+    -- does (finding #1692).
+    function coll_gather_eq(coll: @Byte, keys: @Byte,
+                            eq: function(Count, Count) return Boolean) return @Byte is
+        result:  @Byte = seq_new_desc(coll_part_desc(coll, 104))
+        n_keys:  Count = seq_length(keys)
+        j: Count = 0
+        while j < n_keys
+            key_int: Count = seq_at(keys, j)
+            key:     @Byte = int_to_ptr(key_int)
+            v:       Count = coll_get_eq(coll, key, eq)
+            seq_append(result, v)
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end coll_gather_eq
+
+    -- Object layout: [0..7] field_count: i64
+    --                [8..8+field_count*24) (name_hash: i64, name_ptr: i64, value: i64) triples
+    -- Zeroed: field_set takes the first slot whose name is null.
+    function obj_new(fields: Count) return @Byte is
+        s: @Byte = acquire_zeroed(STORE_UNDESCRIBED, 8 + fields * 24)
+        store_i64(s, fields)
+        return s
+    end obj_new
+
+    function field_get(obj: @Byte, name: @Byte) return Count is
+        count: Count = load_i64(obj)
+        for i in 0..count-1
+            triple: @Byte = ptr_add(obj, 8 + i * 24)
+            stored_ptr: @Byte = load_ptr(ptr_add(triple, 8))
+            if ptr_to_int(stored_ptr) == ptr_to_int(name)
+                return load_i64(ptr_add(triple, 16))
+            end if
+        end for
+        panic_index_out_of_range()
+    end field_get
+
+    -- Finding #267 — a write must produce a defined effect or panic;
+    -- a silent no-op is the wrong failure mode (§0). The backing is
+    -- the obj_new triple array sized to field_count; a matching name
+    -- updates in place and an empty (null name_ptr) slot takes the
+    -- new field. Falling out of the loop means the object is full and
+    -- name is not among its fields — there is no slot to grow into in
+    -- this O(n) prototype, so panic AllocationFailure rather than
+    -- dropping the store. (Growing the backing on a full condition is
+    -- the larger backing-store rework tracked in
+    -- docs/implement/unimplemented_V2.7_carryover.md.)
+    function field_set(obj: @Byte, name: @Byte, v: Count) is
+        count: Count = load_i64(obj)
+        for i in 0..count-1
+            triple: @Byte = ptr_add(obj, 8 + i * 24)
+            stored_ptr: @Byte = load_ptr(ptr_add(triple, 8))
+            if ptr_to_int(stored_ptr) == ptr_to_int(name) or not stored_ptr?
+                store_ptr(ptr_add(triple, 8), name)
+                store_i64(ptr_add(triple, 16), v)
+                return
+            end if
+        end for
+        panic_allocation_failure()
+    end field_set
+
+    -- set_merge: union with de-dup. Walks a then b, appending each
+    -- value to the result only if not already present. Element
+    -- comparison is direct i64 equality (Set(Integer) shape).
+    function set_merge(a: @Byte, b: @Byte) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            v: Count = seq_at(a, i)
+            if not seq_value_present(result, v)
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        n_b: Count = seq_length(b)
+        j: Count = 0
+        while j < n_b
+            v: Count = seq_at(b, j)
+            if not seq_value_present(result, v)
+                seq_append(result, v)
+            end if
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_merge
+
+    -- set_intersect: a ∩ b. Walks a; for each element present in
+    -- b AND not already in the result, appends to result.
+    function set_intersect(a: @Byte, b: @Byte) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            v: Count = seq_at(a, i)
+            if seq_value_present(b, v) and not seq_value_present(result, v)
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_intersect
+
+    -- set_difference: a \ b. Walks a; for each element NOT in b
+    -- AND not already in the result, appends to result.
+    function set_difference(a: @Byte, b: @Byte) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            v: Count = seq_at(a, i)
+            if not seq_value_present(b, v) and not seq_value_present(result, v)
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_difference
+
+    -- Finding #116 — Set.add (persistent shape). Returns a new Set
+    -- containing every element of s plus v, with duplicates removed
+    -- (no-op when v is already present). Element comparison is i64
+    -- equality, matching the de-dup loop in set_merge / set_intersect
+    -- / set_difference; Set(String) is out of scope (separate finding
+    -- when it lands, mirroring coll_merge_seq for Map).
+    function set_add(s: @Byte, v: Count) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            x: Count = seq_at(s, i)
+            if not seq_value_present(result, x)
+                seq_append(result, x)
+            end if
+            i = i + 1
+        end while
+        added: Boolean = not seq_value_present(result, v)
+        if added
+            seq_append(result, v)
+        end if
+        seq_dup_all(result)
+        -- v, moved in, was taken by dup_all when stored; given back when not
+        seq_drop_slot(result, 0, v)
+        return result
+    end set_add
+
+    -- Finding #138 — Set.add (mutable shape). Mutates s in place:
+    -- appends v iff not already present. No return. Existing
+    -- duplicates in s are left undisturbed (no canonicalisation) —
+    -- matches the spec §17.1.2 contract that mutable add is a
+    -- no-effect-on-existing-element operation, not a normaliser.
+    function set_add_inplace(s: @Byte, v: Count) is
+        if not seq_value_present(s, v)
+            seq_append(s, v)
+        else
+            seq_drop_slot(s, 0, v)  -- the element, moved in, is not stored
+        end if
+    end set_add_inplace
+
+    -- Finding #117 — Set.remove (persistent shape). Returns a new
+    -- Set with v removed; a no-op when v is not present (no panic,
+    -- no count change). Element comparison is i64 equality, matching
+    -- the seq-backed Set storage. The previous routing sent
+    -- remove(set, e) to seq_remove (index-based) which panicked
+    -- IndexOutOfRange for any element value past the seq length.
+    function set_remove(s: @Byte, v: Count) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            x: Count = seq_at(s, i)
+            if x <> v
+                seq_append(result, x)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_remove
+
+    -- Finding #154 — membership / add / remove for a Set whose elements
+    -- are Lists of word slots (a Set(String) among them: a String is a
+    -- List(CodePoint), R-03-STRING-4). Each slot holds the element List,
+    -- so the i64-equality forms above would compare identity; these _seq
+    -- variants compare by seq_eq (content), mirroring the coll_*_seq
+    -- Map-key forms. The lowerer routes such Sets here
+    -- (lower/call_map.go, seqByContent).
+    function set_contains_seq(s: @Byte, v: @Byte) return Boolean is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            stored: @Byte = int_to_ptr(seq_at(s, i))
+            if seq_eq(stored, v)
+                return TRUE
+            end if
+            i = i + 1
+        end while
+        return FALSE
+    end set_contains_seq
+
+    function set_add_seq(s: @Byte, v: @Byte) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            x: Count = seq_at(s, i)
+            if not set_contains_seq(result, int_to_ptr(x))
+                seq_append(result, x)
+            end if
+            i = i + 1
+        end while
+        added: Boolean = not set_contains_seq(result, v)
+        if added
+            seq_append(result, ptr_to_int(v))
+        end if
+        seq_dup_all(result)
+        -- v, moved in, was taken by dup_all when stored; given back when not
+        seq_drop_slot(result, 0, ptr_to_int(v))
+        return result
+    end set_add_seq
+
+    -- The debugger borrows the new element from a stopped local. Take
+    -- references for the new Set only after its storage is complete.
+    function set_add_seq_borrowed(s: @Byte, v: @Byte) return @Byte is
+        n: Count = seq_length(s)
+        result: @Byte = seq_new_cap_tag(store_descriptor(s), n + 1, seq_tag(s))
+        seq_put_slots(result, s, 0, n)
+        if not set_contains_seq(s, v)
+            word: Count = ptr_to_int(v)
+            i: Count = 0
+            while i < n
+                exit when seq_less(word, seq_slot(s, i), 2)
+                i = raw_add(i, 1)
+            end while
+            seq_insert_inplace(result, i, word)
+        end if
+        seq_dup_all(result)
+        return result
+    end set_add_seq_borrowed
+
+    function set_add_inplace_seq(s: @Byte, v: @Byte) is
+        if not set_contains_seq(s, v)
+            seq_append(s, ptr_to_int(v))
+        else
+            seq_drop_slot(s, 0, ptr_to_int(v))  -- the element, moved in, is not stored
+        end if
+    end set_add_inplace_seq
+
+    -- Finding #319 — Set structural equality (R-17-SET-5): TRUE iff
+    -- the two sets hold the same elements regardless of insertion
+    -- order. Sets carry no duplicates, so equal counts plus a one-way
+    -- subset walk decide it. Element comparison is i64 slot equality,
+    -- matching set_add / set_contains; the _seq variant compares
+    -- String elements byte-wise (the #154 convention).
+    function set_eq(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        if na <> nb
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            if not seq_value_present(b, seq_at(a, i))
+                return FALSE
+            end if
+            i = i + 1
+        end while
+        return TRUE
+    end set_eq
+
+    function set_eq_seq(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        if na <> nb
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            if not set_contains_seq(b, int_to_ptr(seq_at(a, i)))
+                return FALSE
+            end if
+            i = i + 1
+        end while
+        return TRUE
+    end set_eq_seq
+
+    -- Finding #319 — Map structural equality (R-17-MAP-6): TRUE iff
+    -- the two maps hold the same keys and the same value per key,
+    -- regardless of insertion order. The coll seq stores (key, value)
+    -- pairs at even/odd slots; keys are unique, so equal pair counts
+    -- plus a one-way key+value walk decide it. Key comparison is the
+    -- coll_get shape (i64 identity; _seq by content); value comparison
+    -- is i64 slot equality.
+    -- coll_eq on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_eq(a: @Byte, b: @Byte) return Boolean is
+        a_view: @Byte = coll_ordered(a)
+        b_view: @Byte = coll_ordered(b)
+        result: Boolean = coll_eq_ordered(a_view, b_view)
+        coll_ordered_done(a, a_view)
+        coll_ordered_done(b, b_view)
+        return result
+    end coll_eq
+
+    function coll_eq_ordered(a: @Byte, b: @Byte) return Boolean is
+        eok: Count = coll_okind(a)
+        if eok > 0
+            return coll_eq_ord(a, b, raw_sub(eok, 1), 0)
+        end if
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        if na <> nb
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            key: Count = seq_at(a, i)
+            val: Count = seq_at(a, i + 1)
+            j: Count = 0
+            found: Boolean = FALSE
+            while j < nb
+                if seq_at(b, j) == key
+                    if seq_at(b, j + 1) <> val
+                        return FALSE
+                    end if
+                    found = TRUE
+                    j = nb
+                else
+                    j = j + 2
+                end if
+            end while
+            if not found
+                return FALSE
+            end if
+            i = i + 2
+        end while
+        return TRUE    end coll_eq_ordered
+
+    -- coll_eq_seq on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_eq_seq(a: @Byte, b: @Byte) return Boolean is
+        a_view: @Byte = coll_ordered(a)
+        b_view: @Byte = coll_ordered(b)
+        result: Boolean = coll_eq_seq_ordered(a_view, b_view)
+        coll_ordered_done(a, a_view)
+        coll_ordered_done(b, b_view)
+        return result
+    end coll_eq_seq
+
+    function coll_eq_seq_ordered(a: @Byte, b: @Byte) return Boolean is
+        eok: Count = coll_okind(a)
+        if eok > 0
+            return coll_eq_ord(a, b, raw_sub(eok, 1), 0)
+        end if
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        if na <> nb
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            key: @Byte = int_to_ptr(seq_at(a, i))
+            val: Count = seq_at(a, i + 1)
+            j: Count = 0
+            found: Boolean = FALSE
+            while j < nb
+                if seq_eq(int_to_ptr(seq_at(b, j)), key)
+                    if seq_at(b, j + 1) <> val
+                        return FALSE
+                    end if
+                    found = TRUE
+                    j = nb
+                else
+                    j = j + 2
+                end if
+            end while
+            if not found
+                return FALSE
+            end if
+            i = i + 2
+        end while
+        return TRUE    end coll_eq_seq_ordered
+
+    -- coll_eq_kinds on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_eq_kinds(a: @Byte, b: @Byte, key_seq: Count, val_seq: Count) return Boolean is
+        a_view: @Byte = coll_ordered(a)
+        b_view: @Byte = coll_ordered(b)
+        result: Boolean = coll_eq_kinds_ordered(a_view, b_view, key_seq, val_seq)
+        coll_ordered_done(a, a_view)
+        coll_ordered_done(b, b_view)
+        return result
+    end coll_eq_kinds
+
+    function coll_eq_kinds_ordered(a: @Byte, b: @Byte, key_seq: Count, val_seq: Count) return Boolean is
+        eok: Count = coll_okind(a)
+        if eok > 0
+            return coll_eq_ord(a, b, raw_sub(eok, 1), val_seq)
+        end if
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        if na <> nb
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            key: Count = seq_at(a, i)
+            val: Count = seq_at(a, i + 1)
+            j: Count = 0
+            found: Boolean = FALSE
+            while j < nb
+                keq: Boolean = FALSE
+                if key_seq == 1
+                    keq = seq_eq(int_to_ptr(seq_at(b, j)), int_to_ptr(key))
+                else
+                    keq = seq_at(b, j) == key
+                end if
+                if keq
+                    veq: Boolean = FALSE
+                    if val_seq == 1
+                        veq = seq_eq(int_to_ptr(seq_at(b, j + 1)), int_to_ptr(val))
+                    else
+                        veq = seq_at(b, j + 1) == val
+                    end if
+                    if not veq
+                        return FALSE
+                    end if
+                    found = TRUE
+                    j = nb
+                else
+                    j = j + 2
+                end if
+            end while
+            if not found
+                return FALSE
+            end if
+            i = i + 2
+        end while
+        return TRUE    end coll_eq_kinds_ordered
+
+    function set_remove_seq(s: @Byte, v: @Byte) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            x: Count = seq_at(s, i)
+            if not seq_eq(int_to_ptr(x), v)
+                seq_append(result, x)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_remove_seq
+
+    function set_remove_inplace_seq(s: @Byte, v: @Byte) is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if seq_eq(int_to_ptr(seq_at(s, i)), v)
+                seq_drop_slot(s, i, seq_at(s, i))
+                j: Count = i
+                while j < n - 1
+                    seq_set(s, j, seq_at(s, j + 1))
+                    j = j + 1
+                end while
+                store_i64(s, n - 1)
+                return
+            end if
+            i = i + 1
+        end while
+    end set_remove_inplace_seq
+
+    -- Finding #117 — Map.remove (persistent shape, i64 keys).
+    -- Returns a new Map with the (key, value) pair removed; a no-op
+    -- when key is not present. Key comparison is i64 equality,
+    -- matching coll_get / coll_contains / coll_merge for non-string
+    -- keys.
+    -- coll_remove on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_remove(coll: @Byte, key: @Byte) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_remove_ordered(coll_view, key)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_remove
+
+    function coll_remove_ordered(coll: @Byte, key: @Byte) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while i < n
+            stored: Count = seq_at(coll, i)
+            if stored <> key_int
+                seq_append(result, stored)
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_remove_ordered
+
+    -- Finding #117 — Map.remove (persistent shape, string keys).
+    -- Mirrors coll_remove with byte-wise string equality matching
+    -- coll_get_seq / coll_contains_seq / coll_merge_seq. Required
+    -- for Map(String, V) since each source-position "key" literal
+    -- heap-allocates a fresh String pointer.
+    -- coll_remove_seq on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_remove_seq(coll: @Byte, key: @Byte) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_remove_seq_ordered(coll_view, key)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_remove_seq
+
+    function coll_remove_seq_ordered(coll: @Byte, key: @Byte) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            stored_int: Count = seq_at(coll, i)
+            stored_key: @Byte = int_to_ptr(stored_int)
+            if not seq_eq(stored_key, key)
+                seq_append(result, stored_int)
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_remove_seq_ordered
+
+    -- Finding #140 — Set.remove (mutable shape). Removes the first
+    -- occurrence of v from s by shifting subsequent elements down
+    -- and decrementing the seq length in-place; no-op when v is
+    -- absent (no panic, no length change). The shift-down pattern
+    -- mirrors seq_remove (sequences.brava), but the search is value
+    -- based rather than index based.
+    function set_remove_inplace(s: @Byte, v: Count) is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if seq_at(s, i) == v
+                seq_drop_slot(s, i, seq_at(s, i))
+                j: Count = i
+                while j < n - 1
+                    seq_set(s, j, seq_at(s, j + 1))
+                    j = j + 1
+                end while
+                store_i64(s, n - 1)
+                return
+            end if
+            i = i + 1
+        end while
+    end set_remove_inplace
+
+    -- Finding #140 — Map.remove (mutable shape, i64 keys). Removes
+    -- the (key, value) pair whose key matches; no-op when key is
+    -- absent. Shift unit is 2 slots (key, value pair).
+    function coll_remove_inplace(coll: @Byte, key: @Byte) is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_remove_ord(coll, ptr_to_int(key), raw_sub(ok, 1))
+            return
+        end if
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while i < n
+            if seq_at(coll, i) == key_int
+                seq_drop_slot(coll, i, seq_at(coll, i))
+                seq_drop_slot(coll, i + 1, seq_at(coll, i + 1))
+                j: Count = i
+                while j < n - 2
+                    seq_set(coll, j,     seq_at(coll, j + 2))
+                    seq_set(coll, j + 1, seq_at(coll, j + 3))
+                    j = j + 2
+                end while
+                store_i64(coll, n - 2)
+                return
+            end if
+            i = i + 2
+        end while
+    end coll_remove_inplace
+
+    -- Finding #143 — Map.put (persistent shape, i64 keys). Returns
+    -- a fresh Map with key bound to v. If key is already present,
+    -- the existing value is replaced; otherwise the new entry is
+    -- appended. Key comparison is i64 equality, matching coll_put /
+    -- coll_get for non-string keys.
+    function coll_put_persistent(coll: @Byte, key: @Byte, v: Count) return @Byte is
+        result: @Byte = seq_clone_room(coll, 2)
+        coll_put(result, key, v)
+        return result
+    end coll_put_persistent
+
+    -- The debugger borrows an existing key or value. Build the result
+    -- in reserved space before retaining its entries. The input Map
+    -- is settled before copying so the result has no pending runs.
+    function coll_put_borrowed(coll: @Byte, key: @Byte, v: Count) return @Byte is
+        coll_settle(coll)
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        order: Count = coll_okind(coll)
+        found: Count = -1
+        if order > 0
+            found = coll_find_ord(coll, key_int, raw_sub(order, 1))
+        else
+            i: Count = 0
+            while i < n
+                if seq_slot(coll, i) == key_int
+                    found = i
+                    exit
+                end if
+                i = raw_add(i, 2)
+            end while
+        end if
+        result: @Byte = seq_new_cap_tag(store_descriptor(coll), n + 2, seq_tag(coll))
+        seq_put_slots(result, coll, 0, n)
+        if found >= 0
+            seq_slot_set(result, raw_add(found, 1), v)
+        else
+            seq_append2(result, key_int, v)
+            if order > 0
+                coll_sort(result, raw_sub(order, 1))
+            end if
+        end if
+        seq_dup_all(result)
+        return result
+    end coll_put_borrowed
+
+    -- Checked edits of an ordered Map use the descriptor's comparator.
+    -- Locate the key before allocating or retaining the replacement.
+    function coll_edit_ordered_borrowed(coll: @Byte, key: @Byte, v: Count,
+                                        put_value: Boolean) return @Byte is
+        coll_settle(coll)
+        order: Count = coll_okind(coll)
+        if order == 0
+            panic "debug Map edit requires an ordered descriptor"
+        end if
+        n: Count = seq_length(coll)
+        k: Count = ptr_to_int(key)
+        kind: Count = raw_sub(order, 1)
+        position: Count = coll_lower(coll, k, kind, 0, n)
+        present: Boolean = position < n and not coll_less(coll, k, seq_slot(coll, position), kind)
+        if not (put_value or present)
+            return seq_clone(coll)
+        end if
+        size: Count = n
+        key_word: Count = k
+        tail: Count = position
+        if present
+            key_word = seq_slot(coll, position)
+            tail = raw_add(position, 2)
+            if not put_value
+                size = n - 2
+            end if
+        else
+            size = n + 2
+        end if
+        result: @Byte = seq_new_cap_tag(store_descriptor(coll), size, seq_tag(coll))
+        seq_put_slots(result, coll, 0, position)
+        if put_value
+            seq_append2(result, key_word, v)
+        end if
+        seq_put_slots(result, coll, tail, raw_sub(n, tail))
+        seq_dup_all(result)
+        return result
+    end coll_edit_ordered_borrowed
+
+    function coll_put_ordered_borrowed(coll: @Byte, key: @Byte, v: Count) return @Byte is
+        return coll_edit_ordered_borrowed(coll, key, v, TRUE)
+    end coll_put_ordered_borrowed
+
+    function coll_remove_ordered_borrowed(coll: @Byte, key: @Byte) return @Byte is
+        return coll_edit_ordered_borrowed(coll, key, 0, FALSE)
+    end coll_remove_ordered_borrowed
+
+    -- Finding #143 — Map.put (persistent shape, string keys).
+    -- seq_eq (content) matches coll_get_seq / coll_merge_seq.
+    function coll_put_persistent_seq(coll: @Byte, key: @Byte, v: Count) return @Byte is
+        result: @Byte = seq_clone_room(coll, 2)
+        coll_put_seq(result, key, v)
+        return result
+    end coll_put_persistent_seq
+
+    -- Finding #140 — Map.remove (mutable shape, string keys).
+    -- seq_eq (content) mirrors coll_remove_seq and the existing
+    -- coll_get_seq / coll_contains_seq / coll_merge_seq family.
+    function coll_remove_inplace_seq(coll: @Byte, key: @Byte) is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_remove_ord(coll, ptr_to_int(key), raw_sub(ok, 1))
+            return
+        end if
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            stored_int: Count = seq_at(coll, i)
+            stored_key: @Byte = int_to_ptr(stored_int)
+            if seq_eq(stored_key, key)
+                seq_drop_slot(coll, i, seq_at(coll, i))
+                seq_drop_slot(coll, i + 1, seq_at(coll, i + 1))
+                j: Count = i
+                while j < n - 2
+                    seq_set(coll, j,     seq_at(coll, j + 2))
+                    seq_set(coll, j + 1, seq_at(coll, j + 3))
+                    j = j + 2
+                end while
+                store_i64(coll, n - 2)
+                return
+            end if
+            i = i + 2
+        end while
+    end coll_remove_inplace_seq
+
+    -- Ordered union of two Maps by key kind: both runs settled, then one
+    -- two-pointer merge pass (b wins on an equal key), O(n + m).
+    -- coll_merge_ord on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_merge_ord(a: @Byte, b: @Byte, kind: Count) return @Byte is
+        a_view: @Byte = coll_ordered(a)
+        b_view: @Byte = coll_ordered(b)
+        result: @Byte = coll_merge_ord_ordered(a_view, b_view, kind)
+        coll_ordered_done(a, a_view)
+        coll_ordered_done(b, b_view)
+        return result
+    end coll_merge_ord
+
+    function coll_merge_ord_ordered(a: @Byte, b: @Byte, kind: Count) return @Byte is
+        result: @Byte = seq_new_like(a)
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        seq_reserve(result, raw_add(na, nb))
+        i: Count = 0
+        j: Count = 0
+        while i < na or j < nb
+            take: Count = 0   -- 1 from a, 2 from b, 3 both (b wins)
+            if j >= nb
+                take = 1
+            elsif i >= na
+                take = 2
+            elsif coll_less(a, seq_slot(a, i), seq_slot(b, j), kind)
+                take = 1
+            elsif coll_less(a, seq_slot(b, j), seq_slot(a, i), kind)
+                take = 2
+            else
+                take = 3
+            end if
+            if take == 1
+                seq_append2(result, seq_slot(a, i), seq_slot(a, raw_add(i, 1)))
+                i = raw_add(i, 2)
+            else
+                seq_append2(result, seq_slot(b, j), seq_slot(b, raw_add(j, 1)))
+                j = raw_add(j, 2)
+                if take == 3
+                    i = raw_add(i, 2)
+                end if
+            end if
+        end while
+        seq_dup_all(result)
+        return result    end coll_merge_ord_ordered
+
+    -- coll_merge: Map union with second-wins-on-conflict. Used
+    -- when the key type is NOT TkString (key comparison is i64
+    -- equality, matching coll_get).
+    function coll_merge(a: @Byte, b: @Byte) return @Byte is
+        mok: Count = coll_okind(a)
+        if mok > 0
+            return coll_merge_ord(a, b, raw_sub(mok, 1))
+        end if
+        result: @Byte = seq_new_like(a)
+        -- Copy every entry from a verbatim.
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            seq_append(result, seq_at(a, i))
+            seq_append(result, seq_at(a, i + 1))
+            i = i + 2
+        end while
+        -- Merge entries from b: overwrite on key match, append on miss.
+        n_b: Count = seq_length(b)
+        j: Count = 0
+        while j < n_b
+            b_key: Count = seq_at(b, j)
+            b_val: Count = seq_at(b, j + 1)
+            n_r: Count = seq_length(result)
+            k: Count = 0
+            found: Boolean = FALSE
+            while k < n_r
+                if seq_at(result, k) == b_key
+                    seq_set(result, k + 1, b_val)
+                    found = TRUE
+                    exit
+                end if
+                k = k + 2
+            end while
+            if not found
+                seq_append2(result, b_key, b_val)
+            end if
+            j = j + 2
+        end while
+        seq_dup_all(result)
+        return result
+    end coll_merge
+
+    -- Finding #111 — Comparable-key range slice for Set / Map.
+    -- Whereas List[lo..hi] is position-based (finding #100),
+    -- Set[lo..hi] / Map[lo..hi] on a Comparable key type are
+    -- membership queries: pick the elements (Set) or entries
+    -- (Map) whose key falls in [lo, hi]. Element comparison is
+    -- i64 magnitude — the Comparable-key fixtures land on
+    -- numeric keys today (Priority = 1..10), so direct i64
+    -- compare is the appropriate dispatch.
+    function set_range_slice(s: @Byte, lo: Count, hi: Count) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            v: Count = seq_at(s, i)
+            if v >= lo and v <= hi
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_range_slice
+
+    -- The String-element form (finding #464): lo <= e <= hi by seq_lt.
+    function set_range_slice_seq(s: @Byte, lo: @Byte, hi: @Byte) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            e: @Byte = int_to_ptr(seq_at(s, i))
+            if not seq_lt(e, lo) and not seq_lt(hi, e)
+                seq_append(result, seq_at(s, i))
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_range_slice_seq
+
+    -- R-09-IDX-12 / finding #464: `slice(m, lo..hi)` on a Map returns a
+    -- Map of the same kind — the (key, value) entries whose key lies in
+    -- [lo, hi], in storage order. (Before #464 it returned the values
+    -- alone as a List, finding #126's shape.) Keys are compared as their
+    -- i64 slot values: integer ranges, enumeration ordinals, and delta
+    -- keys narrowed by the lowerer; String keys use coll_range_slice_seq.
+    -- coll_range_slice on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_range_slice(coll: @Byte, lo: Count, hi: Count) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_range_slice_ordered(coll_view, lo, hi)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_range_slice
+
+    function coll_range_slice_ordered(coll: @Byte, lo: Count, hi: Count) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            k: Count = seq_at(coll, i)
+            if k >= lo and k <= hi
+                seq_append(result, k)
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_range_slice_ordered
+
+    -- The String-keyed form: lo <= k <= hi by seq_lt (byte order).
+    -- coll_range_slice_seq on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_range_slice_seq(coll: @Byte, lo: @Byte, hi: @Byte) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_range_slice_seq_ordered(coll_view, lo, hi)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_range_slice_seq
+
+    function coll_range_slice_seq_ordered(coll: @Byte, lo: @Byte, hi: @Byte) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            k: @Byte = int_to_ptr(seq_at(coll, i))
+            if not seq_lt(k, lo) and not seq_lt(hi, k)
+                seq_append(result, seq_at(coll, i))
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_range_slice_seq_ordered
+
+    -- The group / class form of the key-range slices (finding #1312): `compare`
+    -- is the key type's derived `<` (the seq_sort_cmp comparator channel),
+    -- and lo <= k <= hi is `not compare(k, lo) and not compare(hi, k)`.
+    function set_range_slice_cmp(s: @Byte, lo: Count, hi: Count,
+                                 compare: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            v: Count = seq_at(s, i)
+            if not compare(v, lo) and not compare(hi, v)
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_range_slice_cmp
+
+    -- coll_range_slice_cmp on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_range_slice_cmp(coll: @Byte, lo: Count, hi: Count,
+                                  compare: function(Count, Count) return Boolean) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_range_slice_cmp_ordered(coll_view, lo, hi, compare)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_range_slice_cmp
+
+    function coll_range_slice_cmp_ordered(coll: @Byte, lo: Count, hi: Count,
+                                  compare: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            k: Count = seq_at(coll, i)
+            if not compare(k, lo) and not compare(hi, k)
+                seq_append(result, k)
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_range_slice_cmp_ordered
+
+    -- coll_contains_seq: TRUE when key is bound in the Map under
+    -- byte-wise string equality. Mirrors coll_get_seq's lookup
+    -- shape; required for Map(String, V) since each source-level
+    -- "key" literal allocates a fresh String pointer. Finding #104.
+    function coll_contains_seq(coll: @Byte, key: @Byte) return Boolean is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            return coll_find_ord(coll, ptr_to_int(key), raw_sub(ok, 1)) >= 0
+        end if
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            stored_key_int: Count = seq_at(coll, i)
+            stored_key:     @Byte = int_to_ptr(stored_key_int)
+            if seq_eq(stored_key, key)
+                return TRUE
+            end if
+            i = i + 2
+        end while
+        return FALSE
+    end coll_contains_seq
+
+    -- coll_merge_seq: Map union with second-wins-on-conflict for
+    -- string keys. Key comparison is seq_eq (content), matching
+    -- coll_get_seq. Required because Map(String, V) literals heap-
+    -- allocate a fresh String per source-position key, so the put-
+    -- site and merge-site pointers differ even for identical text.
+    function coll_merge_seq(a: @Byte, b: @Byte) return @Byte is
+        mok: Count = coll_okind(a)
+        if mok > 0
+            return coll_merge_ord(a, b, raw_sub(mok, 1))
+        end if
+        result: @Byte = seq_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            seq_append(result, seq_at(a, i))
+            seq_append(result, seq_at(a, i + 1))
+            i = i + 2
+        end while
+        n_b: Count = seq_length(b)
+        j: Count = 0
+        while j < n_b
+            b_key_int: Count = seq_at(b, j)
+            b_val:     Count = seq_at(b, j + 1)
+            b_key:     @Byte = int_to_ptr(b_key_int)
+            n_r: Count = seq_length(result)
+            k: Count = 0
+            found: Boolean = FALSE
+            while k < n_r
+                stored_int: Count = seq_at(result, k)
+                stored_key: @Byte = int_to_ptr(stored_int)
+                if seq_eq(stored_key, b_key)
+                    seq_set(result, k + 1, b_val)
+                    found = TRUE
+                    exit
+                end if
+                k = k + 2
+            end while
+            if not found
+                seq_append2(result, b_key_int, b_val)
+            end if
+            j = j + 2
+        end while
+        seq_dup_all(result)
+        return result
+    end coll_merge_seq
+
+    -- Finding #408 — Map.put (mutable shape, string keys). coll_put
+    -- compares key pointers, so a content-equal String key appended a
+    -- second entry; this byte-wise variant replaces the value instead.
+    function coll_put_seq(coll: @Byte, key: @Byte, v: Count) is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_ord(coll, ptr_to_int(key), v, raw_sub(ok, 1))
+            return
+        end if
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            stored_key: @Byte = int_to_ptr(seq_at(coll, i))
+            if seq_eq(stored_key, key)
+                seq_drop_slot(coll, i + 1, seq_at(coll, i + 1))
+                seq_set(coll, i + 1, v)
+                seq_drop_slot(coll, i, ptr_to_int(key))  -- the key, moved in, is not stored
+                return
+            end if
+            i = i + 2
+        end while
+        seq_append2(coll, ptr_to_int(key), v)
+    end coll_put_seq
+
+    -- Finding #401 — content-equal keys for a group / class key type.
+    -- The coll_* forms above compare keys as i64 slots, i.e. by object
+    -- pointer for a group / class key, so a fresh content-equal probe
+    -- never matched and merge kept duplicate keys. These _eq forms take
+    -- the key type's `==` as a function value (the seq_sort_cmp
+    -- comparator channel, rationale/25) and compare key content. Slots
+    -- hold the object pointer as an i64; `eq` receives two such slots.
+    function coll_find_eq(coll: @Byte, key: Count,
+                          eq: function(Count, Count) return Boolean) return Count is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            return coll_find_ord(coll, key, raw_sub(ok, 1))   -- the key order decides equality
+        end if
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            if eq(seq_at(coll, i), key)
+                return i
+            end if
+            i = i + 2
+        end while
+        return -1
+    end coll_find_eq
+
+    function coll_get_eq(coll: @Byte, key: @Byte,
+                         eq: function(Count, Count) return Boolean) return Count is
+        i: Count = coll_find_eq(coll, ptr_to_int(key), eq)
+        if i < 0
+            panic_index_out_of_range()
+        end if
+        return seq_at(coll, i + 1)
+    end coll_get_eq
+
+    function coll_contains_eq(coll: @Byte, key: @Byte,
+                              eq: function(Count, Count) return Boolean) return Boolean is
+        return coll_find_eq(coll, ptr_to_int(key), eq) >= 0
+    end coll_contains_eq
+
+    function coll_put_eq(coll: @Byte, key: @Byte, v: Count,
+                         eq: function(Count, Count) return Boolean) is
+        key_int: Count = ptr_to_int(key)
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_ord(coll, key_int, v, raw_sub(ok, 1))
+            return
+        end if
+        i: Count = coll_find_eq(coll, key_int, eq)
+        if i >= 0
+            seq_drop_slot(coll, i + 1, seq_at(coll, i + 1))
+            seq_set(coll, i + 1, v)
+            seq_drop_slot(coll, i, key_int)  -- the key, moved in, is not stored
+            return
+        end if
+        seq_append2(coll, key_int, v)
+    end coll_put_eq
+
+    -- A Map literal's computed keys must be distinct (R-07-LIT-13): a key
+    -- content-equal to one already put panics DuplicateKey (finding #543,
+    -- the eq form of coll_put_unique for group, class and boxed keys).
+    function coll_put_unique_eq(coll: @Byte, key: @Byte, v: Count,
+                                eq: function(Count, Count) return Boolean) is
+        key_int: Count = ptr_to_int(key)
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_put_unique_ord(coll, key_int, v, raw_sub(ok, 1))
+            return
+        end if
+        if coll_find_eq(coll, key_int, eq) >= 0
+            panic("DuplicateKey", 0)
+        end if
+        seq_append2(coll, key_int, v)
+    end coll_put_unique_eq
+
+    function coll_put_persistent_eq(coll: @Byte, key: @Byte, v: Count,
+                                    eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_clone_room(coll, 2)
+        coll_put_eq(result, key, v, eq)
+        return result
+    end coll_put_persistent_eq
+
+    -- coll_remove_eq on its Map arguments in ascending order, no shared value written (finding #2091)
+    function coll_remove_eq(coll: @Byte, key: @Byte,
+                            eq: function(Count, Count) return Boolean) return @Byte is
+        coll_view: @Byte = coll_ordered(coll)
+        result: @Byte = coll_remove_eq_ordered(coll_view, key, eq)
+        coll_ordered_done(coll, coll_view)
+        return result
+    end coll_remove_eq
+
+    function coll_remove_eq_ordered(coll: @Byte, key: @Byte,
+                            eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_new_like(coll)
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while i < n
+            stored: Count = seq_at(coll, i)
+            if not eq(stored, key_int)
+                seq_append(result, stored)
+                seq_append(result, seq_at(coll, i + 1))
+            end if
+            i = i + 2
+        end while
+        seq_dup_all(result)
+        return result    end coll_remove_eq_ordered
+
+    function coll_remove_inplace_eq(coll: @Byte, key: @Byte,
+                                    eq: function(Count, Count) return Boolean) is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            coll_remove_ord(coll, ptr_to_int(key), raw_sub(ok, 1))
+            return
+        end if
+        n: Count = seq_length(coll)
+        i: Count = coll_find_eq(coll, ptr_to_int(key), eq)
+        if i < 0
+            return
+        end if
+        seq_drop_slot(coll, i, seq_at(coll, i))
+        seq_drop_slot(coll, i + 1, seq_at(coll, i + 1))
+        j: Count = i
+        while j < n - 2
+            seq_set(coll, j,     seq_at(coll, j + 2))
+            seq_set(coll, j + 1, seq_at(coll, j + 3))
+            j = j + 2
+        end while
+        store_i64(coll, n - 2)
+    end coll_remove_inplace_eq
+
+    -- Map union, b wins on a content-equal key (R-17-MAP-4).
+    function coll_merge_eq(a: @Byte, b: @Byte,
+                           eq: function(Count, Count) return Boolean) return @Byte is
+        mok: Count = coll_okind(a)
+        if mok > 0
+            return coll_merge_ord(a, b, raw_sub(mok, 1))
+        end if
+        result: @Byte = seq_clone(a)
+        n_b: Count = seq_length(b)
+        j: Count = 0
+        while j < n_b
+            key: @Byte = int_to_ptr(seq_at(b, j))
+            n: Count = coll_put_take(result, key, seq_at(b, j + 1))
+            coll_put_eq(result, key, seq_at(b, j + 1), eq)
+            coll_put_settle(result, n, key)
+            j = j + 2
+        end while
+        return result
+    end coll_merge_eq
+
+    -- Set siblings for a group / class element (finding #401; #312 gave
+    -- Set membership an inline content probe, but add / remove / merge
+    -- still deduplicated by object pointer).
+    function set_find_eq(s: @Byte, v: Count,
+                         eq: function(Count, Count) return Boolean) return Count is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if eq(seq_at(s, i), v)
+                return i
+            end if
+            i = i + 1
+        end while
+        return -1
+    end set_find_eq
+
+    function set_add_inplace_eq(s: @Byte, v: Count,
+                                eq: function(Count, Count) return Boolean) is
+        if set_find_eq(s, v, eq) < 0
+            seq_append(s, v)
+        else
+            seq_drop_slot(s, 0, v)  -- the element, moved in, is not stored
+        end if
+    end set_add_inplace_eq
+
+    function set_add_eq(s: @Byte, v: Count,
+                        eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_clone_room(s, 1)
+        set_add_inplace_eq(result, v, eq)
+        return result
+    end set_add_eq
+
+    function set_remove_eq(s: @Byte, v: Count,
+                           eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            x: Count = seq_at(s, i)
+            if not eq(x, v)
+                seq_append(result, x)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_remove_eq
+
+    -- Checked edits borrow the proposed element. Run the comparisons
+    -- before constructing a replacement, then acquire its slot references.
+    function set_edit_borrowed_eq(s: @Byte, v: Count, add_value: Boolean,
+                                  eq: function(Count, Count) return Boolean,
+                                  lt: function(Count, Count) return Boolean) return @Byte is
+        n: Count = seq_length(s)
+        present: Count = set_find_eq(s, v, eq)
+        if add_value
+            if present >= 0
+                return seq_clone(s)
+            end if
+            position: Count = 0
+            while position < n
+                exit when lt(v, seq_slot(s, position))
+                position = raw_add(position, 1)
+            end while
+            result: @Byte = seq_new_cap_tag(store_descriptor(s), n + 1, seq_tag(s))
+            seq_put_slots(result, s, 0, n)
+            seq_insert_inplace(result, position, v)
+            seq_dup_all(result)
+            return result
+        end if
+        if present < 0
+            return seq_clone(s)
+        end if
+        result: @Byte = seq_new_cap_tag(store_descriptor(s), n - 1, seq_tag(s))
+        i: Count = 0
+        while i < n
+            if i <> present
+                seq_append(result, seq_slot(s, i))
+            end if
+            i = raw_add(i, 1)
+        end while
+        seq_dup_all(result)
+        return result
+    end set_edit_borrowed_eq
+
+    function set_remove_inplace_eq(s: @Byte, v: Count,
+                                   eq: function(Count, Count) return Boolean) is
+        n: Count = seq_length(s)
+        i: Count = set_find_eq(s, v, eq)
+        if i < 0
+            return
+        end if
+        seq_drop_slot(s, i, seq_at(s, i))
+        j: Count = i
+        while j < n - 1
+            seq_set(s, j, seq_at(s, j + 1))
+            j = j + 1
+        end while
+        store_i64(s, n - 1)
+    end set_remove_inplace_eq
+
+    function set_merge_eq(a: @Byte, b: @Byte,
+                          eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            seq_dup_slot(result, 0, seq_at(a, i))  -- moved in: a not-stored one gives it back
+            set_add_inplace_eq(result, seq_at(a, i), eq)
+            i = i + 1
+        end while
+        n_b: Count = seq_length(b)
+        j: Count = 0
+        while j < n_b
+            seq_dup_slot(result, 0, seq_at(b, j))
+            set_add_inplace_eq(result, seq_at(b, j), eq)
+            j = j + 1
+        end while
+        return result
+    end set_merge_eq
+
+    -- Finding #930 — intersect and difference by content: an element of a
+    -- that is equal (eq, the element type's `==`) to one of b is in the
+    -- intersection, every other is in the difference, each once. The
+    -- result holds its own reference to each slot it keeps.
+    function set_intersect_eq(a: @Byte, b: @Byte,
+                              eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            v: Count = seq_at(a, i)
+            if set_find_eq(b, v, eq) >= 0 and set_find_eq(result, v, eq) < 0
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_intersect_eq
+
+    function set_difference_eq(a: @Byte, b: @Byte,
+                               eq: function(Count, Count) return Boolean) return @Byte is
+        result: @Byte = set_new_like(a)
+        n_a: Count = seq_length(a)
+        i: Count = 0
+        while i < n_a
+            v: Count = seq_at(a, i)
+            if set_find_eq(b, v, eq) < 0 and set_find_eq(result, v, eq) < 0
+                seq_append(result, v)
+            end if
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end set_difference_eq
+
+    -- In-place Set algebra and Map merge (finding #2271, R-00-MUTABLE-18):
+    -- `a = merge(a, b)`, `a = intersect(a, b)`, `a = difference(a, b)`
+    -- rebinding a collection its caller holds alone (D-RC-4: the lowerer
+    -- tests the count first). Elements and keys compare as the persistent
+    -- kernels compare them: by slot word (by 0), by content (by 1, a List
+    -- of words: seq_eq) or by eq, the type's `==` (by 2; eq is not read
+    -- otherwise). Every comparison runs first, its outcome written as a
+    -- plan into a's spare capacity, past its count, where no slot is owned;
+    -- only then is a changed, by moves, counts and drops, none of which
+    -- raises. A raise of the reservation or of a comparison (a user `==`
+    -- or `<`) leaves a as it was (R-00-MUTABLE-18: no torn value).
+
+    -- whether v equals one of the slots 0 .. upto - 1 of s
+    function slot_among(s: @Byte, upto: Count, v: Count, by: Count,
+                        eq: function(Count, Count) return Boolean) return Boolean is
+        i: Count = 0
+        while i < upto
+            w: Count = seq_slot(s, i)
+            if by == 0
+                if w == v
+                    return TRUE
+                end if
+            elsif by == 1
+                if seq_eq(int_to_ptr(w), int_to_ptr(v))
+                    return TRUE
+                end if
+            elsif eq(w, v)
+                return TRUE
+            end if
+            i = raw_add(i, 1)
+        end while
+        return FALSE
+    end slot_among
+
+    -- the word k of s's storage (a slot or a plan word past the count;
+    -- word slots, as every Set's and Map's are)
+    function plan_word(s: @Byte, k: Count) return Count is
+        return load_i64(ptr_add(load_ptr(ptr_add(s, 16)), raw_shift_left(k, 3)))
+    end plan_word
+
+    function plan_set(s: @Byte, k: Count, w: Count) is
+        store_i64(ptr_add(load_ptr(ptr_add(s, 16)), raw_shift_left(k, 3)), w)
+    end plan_set
+
+    -- a = merge(a, b) of Sets: b's elements not in a appended, each taking
+    -- its reference (the result's order is the lowerer's ascending pass).
+    function set_merge_inplace(a: @Byte, b: @Byte, by: Count,
+                               eq: function(Count, Count) return Boolean) is
+        if ptr_to_int(a) == ptr_to_int(b)
+            return
+        end if
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        seq_reserve(a, raw_add(nb, nb))    -- the joined elements, then the plan
+        plan: Count = raw_add(na, nb)
+        j: Count = 0
+        while j < nb
+            v: Count = seq_slot(b, j)
+            joins: Count = 0
+            if not slot_among(a, na, v, by, eq) and not slot_among(b, j, v, by, eq)
+                joins = 1
+            end if
+            plan_set(a, raw_add(plan, j), joins)
+            j = raw_add(j, 1)
+        end while
+        n: Count = na
+        j = 0
+        while j < nb
+            if plan_word(a, raw_add(plan, j)) == 1
+                v: Count = seq_slot(b, j)
+                plan_set(a, n, v)
+                seq_dup_slot(a, n, v)
+                n = raw_add(n, 1)
+            end if
+            j = raw_add(j, 1)
+        end while
+        store_i64(a, n)
+    end set_merge_inplace
+
+    -- a = intersect(a, b) (keep 1) or a = difference(a, b) (keep 0) of
+    -- Sets: a's elements in b (keep 1) or not in b (keep 0) kept in order,
+    -- each other one giving back its reference.
+    function set_filter_inplace(a: @Byte, b: @Byte, keep: Count, by: Count,
+                                eq: function(Count, Count) return Boolean) is
+        na: Count = seq_length(a)
+        if ptr_to_int(a) == ptr_to_int(b)
+            if keep == 0
+                seq_clear(a)
+            end if
+            return
+        end if
+        nb: Count = seq_length(b)
+        seq_reserve(a, na)    -- the plan
+        i: Count = 0
+        while i < na
+            v: Count = seq_slot(a, i)
+            inb: Count = 0
+            if slot_among(b, nb, v, by, eq)
+                inb = 1
+            end if
+            k: Count = 0
+            if inb == keep
+                k = 1
+            end if
+            plan_set(a, raw_add(na, i), k)
+            i = raw_add(i, 1)
+        end while
+        w: Count = 0
+        i = 0
+        while i < na
+            v: Count = seq_slot(a, i)
+            if plan_word(a, raw_add(na, i)) == 1
+                plan_set(a, w, v)
+                w = raw_add(w, 1)
+            else
+                seq_drop_slot(a, i, v)
+            end if
+            i = raw_add(i, 1)
+        end while
+        store_i64(a, w)
+    end set_filter_inplace
+
+    -- a = merge(a, b) of Maps, b winning on an equal key (R-17-MAP-4):
+    -- each pair of b replaces the value of a's equal key (a's key kept,
+    -- the old value given back) or joins a, taking its references.
+    function coll_merge_inplace(a: @Byte, b: @Byte, by: Count,
+                                eq: function(Count, Count) return Boolean) is
+        if ptr_to_int(a) == ptr_to_int(b)
+            return
+        end if
+        mok: Count = coll_okind(a)
+        if mok > 0
+            coll_merge_ord_inplace(a, b, raw_sub(mok, 1))
+            return
+        end if
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        seq_reserve(a, raw_add(nb, raw_shift_right(nb, 1)))    -- the joined pairs, then the plan
+        plan: Count = raw_add(na, nb)
+        j: Count = 0
+        while j < nb
+            key: Count = seq_slot(b, j)
+            at: Count = -1
+            i: Count = 0
+            while i < na
+                w: Count = seq_slot(a, i)
+                same: Boolean = FALSE
+                if by == 0
+                    same = w == key
+                elsif by == 1
+                    same = seq_eq(int_to_ptr(w), int_to_ptr(key))
+                else
+                    same = eq(w, key)
+                end if
+                if same
+                    at = i
+                    exit
+                end if
+                i = raw_add(i, 2)
+            end while
+            plan_set(a, raw_add(plan, raw_shift_right(j, 1)), at)
+            j = raw_add(j, 2)
+        end while
+        n: Count = na
+        j = 0
+        while j < nb
+            at: Count = plan_word(a, raw_add(plan, raw_shift_right(j, 1)))
+            v: Count = seq_slot(b, raw_add(j, 1))
+            if at >= 0
+                old: Count = seq_slot(a, raw_add(at, 1))
+                seq_dup_slot(a, raw_add(at, 1), v)
+                plan_set(a, raw_add(at, 1), v)
+                seq_drop_slot(a, raw_add(at, 1), old)
+            else
+                key: Count = seq_slot(b, j)
+                plan_set(a, n, key)
+                plan_set(a, raw_add(n, 1), v)
+                seq_dup_slot(a, n, key)
+                seq_dup_slot(a, raw_add(n, 1), v)
+                n = raw_add(n, 2)
+            end if
+            j = raw_add(j, 2)
+        end while
+        store_i64(a, n)
+    end coll_merge_inplace
+
+    -- coll_merge_inplace of an ordered Map: both runs settled (a's in
+    -- place, its holder's alone; b's a view of its own when shared), the
+    -- merge planned forward (one plan pair per result pair: a's slot index
+    -- and b's, -1 for none) past the room for the result, then carried out
+    -- backward, each result pair landing at or after the a pair it takes,
+    -- so no pair is overwritten before it is read.
+    function coll_merge_ord_inplace(a: @Byte, b: @Byte, kind: Count) is
+        b_view: @Byte = coll_ordered(b)
+        coll_settle(a)
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b_view)
+        seq_reserve(a, raw_add(raw_add(nb, nb), na))    -- the result's room, then the plan
+        plan: Count = raw_add(na, nb)
+        i: Count = 0
+        j: Count = 0
+        q: Count = 0
+        while i < na or j < nb
+            ai: Count = -1
+            bi: Count = -1
+            if j >= nb
+                ai = i
+            elsif i >= na
+                bi = j
+            elsif coll_less(a, seq_slot(a, i), seq_slot(b_view, j), kind)
+                ai = i
+            elsif coll_less(a, seq_slot(b_view, j), seq_slot(a, i), kind)
+                bi = j
+            else
+                ai = i
+                bi = j
+            end if
+            if ai >= 0
+                i = raw_add(i, 2)
+            end if
+            if bi >= 0
+                j = raw_add(j, 2)
+            end if
+            plan_set(a, raw_add(plan, q), ai)
+            plan_set(a, raw_add(plan, raw_add(q, 1)), bi)
+            q = raw_add(q, 2)
+        end while
+        out: Count = q
+        while q > 0
+            q = raw_sub(q, 2)
+            ai: Count = plan_word(a, raw_add(plan, q))
+            bi: Count = plan_word(a, raw_add(plan, raw_add(q, 1)))
+            if bi < 0
+                key: Count = seq_slot(a, ai)
+                v: Count = seq_slot(a, raw_add(ai, 1))
+                plan_set(a, q, key)
+                plan_set(a, raw_add(q, 1), v)
+            elsif ai < 0
+                key: Count = seq_slot(b_view, bi)
+                v: Count = seq_slot(b_view, raw_add(bi, 1))
+                seq_dup_slot(a, q, key)
+                seq_dup_slot(a, raw_add(q, 1), v)
+                plan_set(a, q, key)
+                plan_set(a, raw_add(q, 1), v)
+            else
+                key: Count = seq_slot(a, ai)
+                old: Count = seq_slot(a, raw_add(ai, 1))
+                v: Count = seq_slot(b_view, raw_add(bi, 1))
+                seq_dup_slot(a, raw_add(q, 1), v)
+                plan_set(a, q, key)
+                plan_set(a, raw_add(q, 1), v)
+                seq_drop_slot(a, raw_add(q, 1), old)
+            end if
+        end while
+        store_i64(a, out)
+        coll_ordered_done(b, b_view)
+    end coll_merge_ord_inplace
+    -- coll_sort sibling for a group / class key: `compare` is the key
+    -- type's derived `<` (the seq_sort_cmp comparator channel).
+    function coll_sort_cmp(coll: @Byte,
+                           compare: function(Count, Count) return Boolean) is
+        n: Count = seq_length(coll)
+        i: Count = 2
+        while i < n
+            k: Count = seq_at(coll, i)
+            v: Count = seq_at(coll, i + 1)
+            j: Count = i
+            while j > 0
+                exit when not compare(k, seq_at(coll, j - 2))
+                seq_set(coll, j,     seq_at(coll, j - 2))
+                seq_set(coll, j + 1, seq_at(coll, j - 1))
+                j = j - 2
+            end while
+            seq_set(coll, j,     k)
+            seq_set(coll, j + 1, v)
+            i = i + 2
+        end while
+    end coll_sort_cmp
+
+end Runtime.RtCollections

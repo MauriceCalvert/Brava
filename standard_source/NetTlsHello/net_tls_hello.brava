@@ -1,0 +1,524 @@
+# TLS 1.3 ClientHello and ServerHello for the Net cipher and authentication profile.
+package NetTlsHello is
+    use Collections
+    use Math
+    use Memory
+    use NetDns
+    use NetTlsHandshakeWire
+    use NetTlsKeys
+    use Utf8
+
+public
+    type KeyGroup is (X25519, P256)
+
+    group KeyShare is
+        named: KeyGroup
+        public_key: List(Byte)
+    end KeyShare
+
+    group ClientOffer is
+        random: List(Byte)
+        session_id: List(Byte)
+        server_name: @String
+        application_protocol: @String
+        shares: List(KeyShare)
+    end ClientOffer
+
+    type HelloChoice is (ServerHello(cipher: RecordCipher, share: KeyShare),
+                         HelloRetry(cipher: RecordCipher, requested_group: @KeyGroup, cookie: @List(Byte)))
+
+    type HelloFailure is (HelloDecodeError, HelloIllegalParameter, HelloProtocolVersion,
+                          HelloMissingExtension, HelloUnsupportedExtension)
+
+    function client_hello(offer: ClientOffer, cookie: @List(Byte)) return @List(Byte)
+        require none ensure none is
+        if count(offer.random) <> HELLO_RANDOM_BYTES or count(offer.session_id) > LEGACY_SESSION_MAX
+            return NONE
+        end if
+        shares: @List(Byte) = client_shares(offer.shares)
+        if not shares?
+            return NONE
+        end if
+        groups: @List(Byte) = sized_pair(encode_wire_word(X25519_GROUP) & encode_wire_word(P256_GROUP))
+        handshake_auth: List(Byte) = encode_wire_word(RSA_PSS_RSAE_SHA256) & encode_wire_word(ECDSA_P256_SHA256) &
+                                     encode_wire_word(ED25519_SCHEME)
+        signatures: @List(Byte) = sized_pair(handshake_auth)
+        certificate_schemes: @List(Byte) = sized_pair(handshake_auth & encode_wire_word(RSA_PKCS1_SHA256))
+        if not groups? or not signatures? or not certificate_schemes?
+            return NONE
+        end if
+        versions: List(Byte) = List(VERSION_BYTES, TLS_MAJOR, TLS13_MINOR)
+        group_bytes: List(Byte) = groups
+        signature_bytes: List(Byte) = signatures
+        certificate_bytes: List(Byte) = certificate_schemes
+        share_bytes: List(Byte) = shares
+        extensions: List(TlsExtension) = List()
+        extensions = append(extensions, TlsExtension(kind = SUPPORTED_VERSIONS_EXTENSION, value = versions))
+        extensions = append(extensions, TlsExtension(kind = SUPPORTED_GROUPS_EXTENSION, value = group_bytes))
+        extensions = append(extensions, TlsExtension(kind = SIGNATURE_ALGORITHMS_EXTENSION, value = signature_bytes))
+        extensions = append(extensions, TlsExtension(kind = SIGNATURE_ALGORITHMS_CERT_EXTENSION, value = certificate_bytes))
+        extensions = append(extensions, TlsExtension(kind = KEY_SHARE_EXTENSION, value = share_bytes))
+        server_name: @String = offer.server_name
+        if server_name?
+            hostname: String = server_name
+            sni: @List(Byte) = server_name_extension(hostname)
+            if not sni?
+                return NONE
+            end if
+            server_name_bytes: List(Byte) = sni
+            extensions = append(extensions, TlsExtension(kind = SERVER_NAME_EXTENSION, value = server_name_bytes))
+        end if
+        if offer.application_protocol?
+            if offer.application_protocol <> HTTP11_ALPN
+                return NONE
+            end if
+            protocol: @List(Byte) = alpn_protocols()
+            if not protocol?
+                return NONE
+            end if
+            protocol_bytes: List(Byte) = protocol
+            extensions = append(extensions, TlsExtension(kind = ALPN_EXTENSION, value = protocol_bytes))
+        end if
+        if cookie?
+            if count(cookie) == 0 or count(cookie) > MAX_RETRY_COOKIE_BYTES
+                return NONE
+            end if
+            encoded_cookie: @List(Byte) = sized_pair(cookie)
+            if not encoded_cookie?
+                return NONE
+            end if
+            cookie_bytes: List(Byte) = encoded_cookie
+            extensions = append(extensions, TlsExtension(kind = COOKIE_EXTENSION, value = cookie_bytes))
+        end if
+        suites: @List(Byte) = sized_pair(encode_wire_word(AES128_GCM_SHA256) & encode_wire_word(CHACHA20_POLY1305_SHA256))
+        ext_bytes: @List(Byte) = encode_extensions(extensions)
+        if not suites? or not ext_bytes?
+            return NONE
+        end if
+        suite_bytes: List(Byte) = suites
+        extension_bytes: List(Byte) = ext_bytes
+        payload: List(Byte) = List(TLS_MAJOR, TLS_LEGACY_MINOR) & offer.random &
+                              List(Byte(count(offer.session_id))) & offer.session_id &
+                              suite_bytes & List(COMPRESSION_METHODS_COUNT, NULL_COMPRESSION) & extension_bytes
+        return handshake_message(CLIENT_HELLO, payload)
+    end client_hello
+
+    function check_certificate_request(body: List(Byte)) return @HelloFailure
+        require none ensure none is
+        context_length: @Byte = get(body, 1)
+        if not context_length? or count(body) < context_length + CERTIFICATE_REQUEST_CONTEXT_PREFIX
+            return HelloDecodeError
+        end if
+        if context_length <> 0
+            return HelloIllegalParameter
+        end if
+        extensions: @List(TlsExtension) = parse_extensions(right(body, count(body) - CERTIFICATE_REQUEST_CONTEXT_PREFIX))
+        if not extensions?
+            return HelloDecodeError
+        end if
+        saw_signatures: Boolean = FALSE
+        for item in extensions
+            case item.kind is
+                when SIGNATURE_ALGORITHMS_EXTENSION | SIGNATURE_ALGORITHMS_CERT_EXTENSION
+                    size: @WireWord = read_wire_word(item.value, 1)
+                    if not size? or size == 0 or Math.remainder(size, WIRE_WORD_BYTES) <> 0 or
+                       count(item.value) <> size + WIRE_WORD_BYTES
+                        return HelloDecodeError
+                    end if
+                    if item.kind == SIGNATURE_ALGORITHMS_EXTENSION
+                        saw_signatures = TRUE
+                    end if
+                when SERVER_NAME_EXTENSION | SUPPORTED_GROUPS_EXTENSION | ALPN_EXTENSION |
+                     EARLY_DATA_EXTENSION | SUPPORTED_VERSIONS_EXTENSION | COOKIE_EXTENSION | KEY_SHARE_EXTENSION
+                    return HelloIllegalParameter
+                when others
+                    # No client credentials to select. Ignore unrecognized extensions.
+            end case
+        end for
+        if not unique_extension_types(extensions)
+            return HelloIllegalParameter
+        end if
+        if not saw_signatures
+            return HelloMissingExtension
+        end if
+        return NONE
+    end check_certificate_request
+
+    function valid_encrypted_extensions(body: List(Byte), offer: ClientOffer) return Boolean
+        require none ensure none is
+        failure: @HelloFailure = check_encrypted_extensions(body, offer)
+        return not failure?
+    end valid_encrypted_extensions
+
+    function check_encrypted_extensions(body: List(Byte), offer: ClientOffer) return @HelloFailure
+        require none ensure none is
+        extensions: @List(TlsExtension) = parse_extensions(body)
+        if not extensions?
+            return HelloDecodeError
+        end if
+        saw_name: Boolean = FALSE
+        saw_alpn: Boolean = FALSE
+        saw_groups: Boolean = FALSE
+        for item in extensions
+            case item.kind is
+                when SERVER_NAME_EXTENSION
+                    if not offer.server_name?
+                        return HelloUnsupportedExtension
+                    end if
+                    if saw_name
+                        return HelloIllegalParameter
+                    end if
+                    if count(item.value) <> 0
+                        return HelloDecodeError
+                    end if
+                    saw_name = TRUE
+                when ALPN_EXTENSION
+                    if not offer.application_protocol?
+                        return HelloUnsupportedExtension
+                    end if
+                    if saw_alpn
+                        return HelloIllegalParameter
+                    end if
+                    failure: @HelloFailure = check_alpn_selection(item.value)
+                    if failure?
+                        return failure
+                    end if
+                    saw_alpn = TRUE
+                when SUPPORTED_GROUPS_EXTENSION
+                    if saw_groups
+                        return HelloIllegalParameter
+                    end if
+                    data: List(Byte) = item.value
+                    size: @WireWord = read_wire_word(data, 1)
+                    if count(data) <= WIRE_WORD_BYTES or not size? or count(data) <> size + WIRE_WORD_BYTES or
+                       Math.remainder(count(data), WIRE_WORD_BYTES) <> 0
+                        return HelloDecodeError
+                    end if
+                    saw_groups = TRUE
+                when SUPPORTED_VERSIONS_EXTENSION | KEY_SHARE_EXTENSION | COOKIE_EXTENSION |
+                     SIGNATURE_ALGORITHMS_EXTENSION | SIGNATURE_ALGORITHMS_CERT_EXTENSION
+                    return HelloIllegalParameter
+                when others
+                    return HelloUnsupportedExtension
+            end case
+        end for
+        return NONE
+    end check_encrypted_extensions
+
+    function server_choice(payload: List(Byte), offer: ClientOffer) return @HelloChoice require none ensure none is
+        result: Result(HelloChoice, HelloFailure) = decode_server_choice(payload, offer)
+        case result is
+            when Ok
+                return result.value
+            when Err
+                return NONE
+        end case
+    end server_choice
+
+    # Consumes the body of an already framed ServerHello.
+    function decode_server_choice(payload: List(Byte), offer: ClientOffer)
+        return Result(HelloChoice, HelloFailure) require none ensure none is
+        if count(payload) < SERVER_HELLO_FIXED
+            return Result.Err(error = HelloDecodeError)
+        end if
+        random: List(Byte) = right(left(payload, SERVER_RANDOM_END), HELLO_RANDOM_BYTES)
+        retry: Boolean = random == HELLO_RETRY_RANDOM
+        session_size: Byte = payload[SERVER_SESSION_SIZE]
+        if session_size > LEGACY_SESSION_MAX
+            return Result.Err(error = HelloDecodeError)
+        end if
+        suite_position: ElementCount = ElementCount(SERVER_SESSION_SIZE + session_size + 1)
+        compression_position: ElementCount = ElementCount(suite_position + WIRE_WORD_BYTES)
+        if count(payload) < compression_position
+            return Result.Err(error = HelloDecodeError)
+        end if
+        extensions: List(TlsExtension) = List()
+        if count(payload) > compression_position
+            parsed: @List(TlsExtension) = parse_extensions(right(payload, count(payload) - compression_position))
+            if not parsed?
+                return Result.Err(error = HelloDecodeError)
+            end if
+            extensions = parsed
+        end if
+        version_failure: @HelloFailure = check_version(extensions, random, retry)
+        if version_failure?
+            return Result.Err(error = version_failure)
+        end if
+        # RFC 8446 §4.2.1 uses supported_versions over the legacy version.
+        if session_size <> count(offer.session_id) or
+           right(left(payload, suite_position - 1), session_size) <> offer.session_id
+            return Result.Err(error = HelloIllegalParameter)
+        end if
+        suite: @WireWord = read_wire_word(payload, suite_position)
+        compression: @Byte = get(payload, compression_position)
+        if not suite? or not compression?
+            return Result.Err(error = HelloDecodeError)
+        end if
+        if compression <> NULL_COMPRESSION
+            return Result.Err(error = HelloIllegalParameter)
+        end if
+        cipher: @RecordCipher = cipher_for(suite)
+        if not cipher?
+            return Result.Err(error = HelloIllegalParameter)
+        end if
+        return choose_extensions(extensions, cipher, retry, offer)
+    end decode_server_choice
+
+private
+    TLS_MAJOR: Byte = 3
+    TLS_LEGACY_MINOR: Byte = 3
+    TLS13_MINOR: Byte = 4
+    VERSION_BYTES: Byte = 2
+    NULL_COMPRESSION: Byte = 0
+    COMPRESSION_METHODS_COUNT: Byte = 1
+    SERVER_NAME_DNS: Byte = 0
+    HELLO_RANDOM_BYTES = 32
+    LEGACY_SESSION_MAX = 32
+    SERVER_RANDOM_END = VERSION_BYTES + HELLO_RANDOM_BYTES
+    SERVER_SESSION_SIZE = SERVER_RANDOM_END + 1
+    SERVER_HELLO_FIXED = SERVER_SESSION_SIZE + WIRE_WORD_BYTES + 1
+    MAX_RETRY_COOKIE_BYTES = WireWord'last - WIRE_WORD_BYTES
+    X25519_KEY_BYTES = 32
+    P256_UNCOMPRESSED_BYTES = 65
+    UNCOMPRESSED_POINT: Byte = 0x04
+    HTTP11_ALPN: String = "http/1.1"
+    AES128_GCM_SHA256: WireWord = 0x1301
+    CHACHA20_POLY1305_SHA256: WireWord = 0x1303
+    X25519_GROUP: WireWord = 0x001D
+    P256_GROUP: WireWord = 0x0017
+    CERTIFICATE_REQUEST_CONTEXT_PREFIX = 1
+    DOWNGRADE_MARKER: List(Byte) = List(0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44)
+    HELLO_RETRY_RANDOM: List(Byte) = List(0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+        0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+        0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C)
+
+    function client_shares(shares: List(KeyShare)) return @List(Byte) require none ensure none is
+        encoded: List(Byte) = List()
+        seen: Set(WireWord) = Set()
+        for share in shares
+            if not valid_key(share.named, share.public_key)
+                return NONE
+            end if
+            identifier: WireWord = group_code(share.named)
+            if contains(seen, identifier)
+                return NONE
+            end if
+            seen = add(seen, identifier)
+            key_bytes: @List(Byte) = sized_pair(share.public_key)
+            if not key_bytes?
+                return NONE
+            end if
+            encoded = encoded & encode_wire_word(identifier) & key_bytes
+        end for
+        return sized_pair(encoded)
+    end client_shares
+
+    function alpn_protocols() return @List(Byte) require none ensure none is
+        alpn: List(Byte) = Utf8.encode(HTTP11_ALPN)
+        return sized_pair(List(Byte(count(HTTP11_ALPN))) & alpn)
+    end alpn_protocols
+
+    function server_name_extension(name: String) return @List(Byte) require none ensure none is
+        canonical: @String = canonical_host(name)
+        if not canonical? or includes(canonical, "_")
+            return NONE
+        end if
+        host: @List(Byte) = sized_pair(Utf8.encode(canonical))
+        if not host?
+            return NONE
+        end if
+        encoded_host: List(Byte) = host
+        return sized_pair(List(SERVER_NAME_DNS) & encoded_host)
+    end server_name_extension
+
+    function check_alpn_selection(data: List(Byte)) return @HelloFailure require none ensure none is
+        size: @WireWord = read_wire_word(data, 1)
+        protocol_length: @Byte = get(data, WIRE_WORD_BYTES + 1)
+        if not size? or not protocol_length? or protocol_length == 0 or
+           count(data) <> size + WIRE_WORD_BYTES or size <> protocol_length + 1
+            return HelloDecodeError
+        end if
+        supported: @List(Byte) = alpn_protocols()
+        if not supported? or data <> supported
+            return HelloIllegalParameter
+        end if
+        return NONE
+    end check_alpn_selection
+
+    function check_version(extensions: List(TlsExtension), random: List(Byte), retry: Boolean)
+        return @HelloFailure require none ensure none is
+        supported: Boolean = FALSE
+        for ext in extensions
+            if ext.kind == SUPPORTED_VERSIONS_EXTENSION
+                if supported
+                    return HelloIllegalParameter
+                end if
+                if count(ext.value) <> VERSION_BYTES
+                    return HelloDecodeError
+                end if
+                if ext.value <> List(TLS_MAJOR, TLS13_MINOR)
+                    return HelloIllegalParameter
+                end if
+                supported = TRUE
+            end if
+        end for
+        if supported
+            return NONE
+        end if
+        if retry
+            return HelloMissingExtension
+        end if
+        marker: List(Byte) = right(random, count(DOWNGRADE_MARKER) + 1)
+        if marker == DOWNGRADE_MARKER & List(Byte(0)) or marker == DOWNGRADE_MARKER & List(Byte(1))
+            return HelloIllegalParameter
+        end if
+        return HelloProtocolVersion
+    end check_version
+
+    function choose_extensions(extensions: List(TlsExtension), cipher: RecordCipher, retry: Boolean,
+                               offer: ClientOffer) return Result(HelloChoice, HelloFailure) require none ensure none is
+        share: @KeyShare = NONE
+        selected: @KeyGroup = NONE
+        cookie: @List(Byte) = NONE
+        for ext in extensions
+            case ext.kind is
+                when SUPPORTED_VERSIONS_EXTENSION
+                when KEY_SHARE_EXTENSION
+                    if selected?
+                        return Result.Err(error = HelloIllegalParameter)
+                    end if
+                    group_id: @WireWord = read_wire_word(ext.value, 1)
+                    if not group_id?
+                        return Result.Err(error = HelloDecodeError)
+                    end if
+                    selected = named_group(group_id)
+                    if not selected? or already_offered(offer.shares, selected) == retry
+                        return Result.Err(error = HelloIllegalParameter)
+                    end if
+                    if retry
+                        if count(ext.value) <> WIRE_WORD_BYTES
+                            return Result.Err(error = HelloDecodeError)
+                        end if
+                    else
+                        if count(ext.value) < EXTENSION_HEADER_BYTES
+                            return Result.Err(error = HelloDecodeError)
+                        end if
+                        length: @WireWord = read_wire_word(ext.value, WIRE_WORD_BYTES + 1)
+                        key: List(Byte) = right(ext.value, count(ext.value) - EXTENSION_HEADER_BYTES)
+                        if not length? or count(key) <> length or count(key) == 0
+                            return Result.Err(error = HelloDecodeError)
+                        end if
+                        if not valid_key(selected, key)
+                            return Result.Err(error = HelloIllegalParameter)
+                        end if
+                        share = KeyShare(named = selected, public_key = key)
+                    end if
+                when COOKIE_EXTENSION
+                    if (not retry) or cookie?
+                        return Result.Err(error = HelloIllegalParameter)
+                    end if
+                    size: @WireWord = read_wire_word(ext.value, 1)
+                    if not size? or size == 0 or count(ext.value) <> size + WIRE_WORD_BYTES
+                        return Result.Err(error = HelloDecodeError)
+                    end if
+                    cookie = right(ext.value, count(ext.value) - WIRE_WORD_BYTES)
+                when SIGNATURE_ALGORITHMS_EXTENSION | SIGNATURE_ALGORITHMS_CERT_EXTENSION | SUPPORTED_GROUPS_EXTENSION
+                    return Result.Err(error = HelloIllegalParameter)
+                when SERVER_NAME_EXTENSION
+                    if offer.server_name?
+                        return Result.Err(error = HelloIllegalParameter)
+                    end if
+                    return Result.Err(error = HelloUnsupportedExtension)
+                when ALPN_EXTENSION
+                    if offer.application_protocol?
+                        return Result.Err(error = HelloIllegalParameter)
+                    end if
+                    return Result.Err(error = HelloUnsupportedExtension)
+                when others
+                    return Result.Err(error = HelloUnsupportedExtension)
+            end case
+        end for
+        if retry
+            if selected? or cookie?
+                return Result.Ok(value = HelloRetry(cipher = cipher, requested_group = selected, cookie = cookie))
+            end if
+            return Result.Err(error = HelloIllegalParameter)
+        end if
+        if not share?
+            return Result.Err(error = HelloMissingExtension)
+        end if
+        return Result.Ok(value = ServerHello(cipher = cipher, share = share))
+    end choose_extensions
+
+    function already_offered(shares: List(KeyShare), named: KeyGroup) return Boolean require none ensure none is
+        for share in shares
+            if share.named == named
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end already_offered
+
+    function valid_key(named: KeyGroup, share: List(Byte)) return Boolean require none ensure none is
+        case named is
+            when X25519
+                return count(share) == X25519_KEY_BYTES
+            when P256
+                first: @Byte = get(share, 1)
+                return count(share) == P256_UNCOMPRESSED_BYTES and first? and first == UNCOMPRESSED_POINT
+        end case
+    end valid_key
+
+    function group_code(named: KeyGroup) return WireWord require none ensure none is
+        case named is
+            when X25519
+                return X25519_GROUP
+            when P256
+                return P256_GROUP
+        end case
+    end group_code
+
+    function named_group(code: WireWord) return @KeyGroup require none ensure none is
+        case code is
+            when X25519_GROUP
+                return X25519
+            when P256_GROUP
+                return P256
+            when others
+                return NONE
+        end case
+    end named_group
+
+    function cipher_for(code: WireWord) return @RecordCipher require none ensure none is
+        case code is
+            when AES128_GCM_SHA256
+                return Aes128Gcm
+            when CHACHA20_POLY1305_SHA256
+                return Chacha20Poly1305
+            when others
+                return NONE
+        end case
+    end cipher_for
+
+    function sized_pair(bytes: List(Byte)) return @List(Byte) require none ensure none is
+        size: @WireWord = WireWord'try(count(bytes))
+        if not size?
+            return NONE
+        end if
+        return encode_wire_word(size) & bytes
+    end sized_pair
+
+    function encode_extensions(extensions: List(TlsExtension)) return @List(Byte) require none ensure none is
+        mutable encoded: List(Byte) = List()
+        for item in extensions
+            value: @List(Byte) = sized_pair(item.value)
+            if not value?
+                return NONE
+            end if
+            encoded = encoded & encode_wire_word(item.kind) & value
+        end for
+        bytes: List(Byte) = encoded
+        return sized_pair(bytes)
+    end encode_extensions
+
+end NetTlsHello

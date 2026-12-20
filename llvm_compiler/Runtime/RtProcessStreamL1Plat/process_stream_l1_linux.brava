@@ -1,0 +1,201 @@
+-- runtime/process_stream_l1_linux.brava -- a layer of process_stream_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessStreamL1Plat is
+    use Runtime.RtDosPlat
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessCgroupPlat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessDeadlineL1
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtSched
+    use Runtime.RtSchedL4
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    function process_fork(process: @Byte, child: @Byte, scratch: @Byte, candidates: @Byte,
+                          argv: @Byte, envp: @Byte, directory: @Byte, restrict_inheritance: Boolean,
+                          start: Count, startup_budget: Count) return Count is
+        status_r: Count = dos_read_end(scratch)
+        status_w: Count = dos_write_end(scratch)
+        if process_budget_expired(start, startup_budget)
+            dos_close(status_r)
+            dos_close(status_w)
+            return PROCESS_TIMED_OUT
+        end if
+        store_i64(scratch, 1)  -- ignore SIGPIPE in the parent
+        _ = syscall3(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(scratch), 0)
+        pid: Count = syscall0(SYS_FORK)
+        if pid == 0
+            dos_child_prepared(load_i64(child), load_i64(ptr_add(child, 8)), load_i64(ptr_add(child, 16)),
+                status_w, candidates, argv, envp, directory, scratch, restrict_inheritance)
+        end if
+        dos_close(status_w)
+        if pid < 0
+            dos_close(status_r)
+            return pid
+        end if
+        store_i64(ptr_add(process, PS_PID), pid)
+        if syscall3(SYS_FCNTL, status_r, F_SETFL, O_NONBLOCK) < 0
+            dos_close(status_r)
+            return -5
+        end if
+        return process_wait_for_exec(status_r, scratch, start, startup_budget)
+    end process_fork
+
+    function process_wait_for_exec(status_r: Count, scratch: @Byte, start: Count, startup_budget: Count) return Count is
+        completion: @Byte = ptr_add(scratch, 16)
+        got: Count = syscall3(SYS_READ, status_r, ptr_to_int(scratch), 8)
+        while got == EINTR_ERR or got == EAGAIN_ERR
+            if process_budget_expired(start, startup_budget)
+                dos_close(status_r)
+                return PROCESS_TIMED_OUT
+            end if
+            if got == EAGAIN_ERR
+                waited: Count = sched_external_wait(completion, PS_POLL_MS)
+                if waited == 2
+                    dos_close(status_r)
+                    return PS_CANCELLED
+                end if
+            end if
+            got = syscall3(SYS_READ, status_r, ptr_to_int(scratch), 8)
+        end while
+        dos_close(status_r)
+        if process_budget_expired(start, startup_budget)
+            return PROCESS_TIMED_OUT
+        end if
+        if got == 0
+            return 0
+        end if
+        if got == 8
+            return raw_sub(0, load_i64(scratch))
+        end if
+        return -5
+    end process_wait_for_exec
+
+    function process_tree_terminate(token: Count) return Boolean is
+        cgroup: @Byte = load_ptr(ptr_add(int_to_ptr(token), PS_CGROUP))
+        if cgroup?
+            return process_cgroup_terminate(cgroup)
+        end if
+        return dos_stream_terminate(token)
+    end process_tree_terminate
+
+    function dos_stream_release(token: Count, grace: Count) is
+        process: @Byte = int_to_ptr(token)
+        process_close_slot(process, PS_PIPES)
+        if grace > 0
+            process_grace_elapsed(token, grace)
+        end if
+        for index in 1..2
+            process_close_slot(process, raw_add(PS_PIPES, raw_mul(index, 8)))
+        end for
+        pid: Count = load_i64(process)
+        cgroup: @Byte = load_ptr(ptr_add(process, PS_CGROUP))
+        if cgroup? and not process_cgroup_terminate(cgroup)
+            _ = fault_filter(NONE)
+        end if
+        if pid >= 0
+            if not cgroup? and not dos_stream_terminate(token)
+                _ = fault_filter(NONE)
+            end if
+            observed: Count = syscall4(SYS_WAIT4, pid, 0, 0, 0)
+            while observed == EINTR_ERR
+                observed = syscall4(SYS_WAIT4, pid, 0, 0, 0)
+            end while
+            if observed <> pid and observed <> -10  -- ECHILD, already reaped
+                _ = fault_filter(NONE)
+            end if
+        end if
+        process_close_slot(process, PS_PIDFD)
+        if cgroup?
+            process_cgroup_remove(cgroup)
+        end if
+        free(process)
+    end dos_stream_release
+
+    function dos_stream_read(fd: Count, limit: Count, budget: Count) return @Byte is
+        start: Count = dos_stream_now()
+        while TRUE
+            if process_budget_expired(start, budget)
+                return process_timeout_read(limit)
+            end if
+            bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, limit, SEQ_TAG_BYTES)
+            data: @Byte = load_ptr(ptr_add(bytes, 16))
+            if process_budget_expired(start, budget)
+                seq_release(bytes)
+                return process_timeout_read(limit)
+            end if
+            got: Count = syscall3(SYS_READ, fd, ptr_to_int(data), limit)
+            if got >= 0 and got <= limit
+                store_i64(bytes, got)
+                return bytes
+            end if
+            seq_release(bytes)
+            if got == EAGAIN_ERR
+                sched_wait_ms(PS_POLL_MS)
+            elsif got <> EINTR_ERR
+                return NONE
+            end if
+        end while
+        return NONE
+    end dos_stream_read
+
+    function dos_stream_write(fd: Count, bytes: @Byte, budget: Count) return Count is
+        start: Count = dos_stream_now()
+        size: Count = seq_length(bytes)
+        while TRUE
+            if process_budget_expired(start, budget)
+                return PROCESS_TIMED_OUT
+            end if
+            data: @Byte = heap_new(size)
+            index: Count = 0
+            while index < size
+                slot_store(data, index, SEQ_TAG_BYTES, seq_slot(bytes, index))
+                index = raw_add(index, 1)
+            end while
+            if process_budget_expired(start, budget)
+                free(data)
+                return PROCESS_TIMED_OUT
+            end if
+            got: Count = syscall3(SYS_WRITE, fd, ptr_to_int(data), size)
+            free(data)
+            if got == EAGAIN_ERR
+                sched_wait_ms(PS_POLL_MS)
+            elsif got <> EINTR_ERR
+                return got
+            end if
+        end while
+        return -1
+    end dos_stream_write
+
+    function process_io_write(fd: Count, bytes: @Byte, offset: Count) return Count is
+        size: Count = raw_sub(seq_length(bytes), offset)
+        if size <= 0
+            return 0
+        end if
+        pointer: Count, owned: Boolean = process_io_source(bytes, offset)
+        got: Count = syscall3(SYS_WRITE, fd, pointer, size)
+        if owned
+            free(int_to_ptr(pointer))
+        end if
+        if got == EAGAIN_ERR or got == EINTR_ERR
+            return PROCESS_TIMED_OUT
+        end if
+        return got
+    end process_io_write
+
+    function dos_stream_pause() is
+        sched_wait_ms(PS_POLL_MS)
+    end dos_stream_pause
+
+end Runtime.RtProcessStreamL1Plat

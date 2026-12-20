@@ -1,0 +1,70 @@
+-- runtime/panic_state.brava — the panic state of the running thread and its
+-- ownership (D-RC-14, D-RC-19; findings #1066, #1071).
+--
+-- The state is the panic's: its payload, its PanicInfo (the task's reserved
+-- block), its kind (0 a String panic, 1 a typed one), its type name, the
+-- sink stack snapshot taken at the raise. It lives in the worker block of
+-- the running thread (sched.brava, wp; saved with a task's context when it
+-- yields), at these offsets:
+--
+--   0    the payload, 8 the info, 16 the type name
+--   24   in_progress (the low 32 bits, the raise's recursion guard), and in
+--        the high 32 bits `owned`: the state holds the payload's reference
+--        (a typed payload of a counted type raised by propagation by
+--        return; R-15-SINK-20: the raise acquires nothing, it takes the
+--        reference the payload's holder gave up)
+--   32   the live sink count, 40 the live sink stack
+--   1064 the kind, 1072 the snapshot's sink count, 1080 the snapshot
+--   2104 walk_active (the low 32 bits), and in the high 32 bits the
+--        snapshot's token: 0 while the snapshot owns nothing, else the
+--        unique number of the raise that took it (site_token). A snapshot
+--        owns one counted reference to the instance of each slot whose
+--        owned word (+40) is set: the sink a `with` registered may be
+--        released before the walk reads it (R-15-SINK-4)
+--
+-- A handler's copy of the state (a frame buffer of PANIC_STATE_BYTES, the
+-- lowerer's panicStateSize) is laid out as
+--
+--   +0 payload, +8 info, +16 kind, +24 snapshot count, +32 snapshot
+--   (1024 bytes), +1056 type name, +1064 owned (bit 0: the payload's
+--   reference; the high 32 bits: the snapshot's token, the copy of the
+--   snapshot owning references of its own)
+--
+-- The payload's reference is released exactly once: when the panic is
+-- recovered (the record of a `try` handler that took it dies,
+-- panic_release_state), when it is recorded as suppressed in another panic
+-- (panic_release_current; only its PanicInfo is kept, R-15-WITH-14), or by
+-- the walk that ends it. A re-raise hands it on with the restored state.
+--
+-- Every function here raises nothing (lower/oir_p6.go p6NoRaise, checked
+-- where the runtime is compiled): a landing calls them while it drops.
+
+package Runtime.RtPanicState is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicL3
+    use Runtime.RtPanicStateL0
+    use Runtime.RtSchedL3
+    use Memory
+
+public
+
+public
+
+    -- ── The raise entries (propagation by return, D-RC-14, D-RC-19) ──────
+    --
+    -- A raise stores the panic's state and returns the status that a panic
+    -- travels back: every frame reads the status of each call that may
+    -- raise and leaves by its panic edge, up to a `try` handler, the task's
+    -- fiber or the program's entry (panic_unwound). Since the P6 cut-over
+    -- these are the only raise entries (no setjmp / longjmp remains).
+
+    -- panic_unwound(): a panic reached the program's entry (main's panic
+    -- exit, an exported function's C symbol): the sink walk, the floor sink
+    -- and the process's end (R-15-EXIT-1), delivered against the state.
+    function panic_unwound() is
+        set_in_progress(FALSE)
+        set_walk_active()
+        panic_walk(load_ptr(wp(PS_VALUE)), load_i64(wp(PS_KIND)))
+    end panic_unwound
+
+end Runtime.RtPanicState

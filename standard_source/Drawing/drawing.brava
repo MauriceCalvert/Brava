@@ -1,0 +1,1358 @@
+# drawing.brava
+#
+# §17.46 Drawing: pictures as data (docs/graphics/04_drawing.md) and
+# their exact rasterization (docs/graphics/06_rasterizer.md).
+#
+# A drawing is an ordinary immutable value: paths filled or stroked
+# with paint, rasters placed by transforms, and groups with opacity,
+# clipping and a blend mode. `picture` validates a tree of items once;
+# `rasterize` turns a valid Picture into a Raster, the same bytes on
+# every target (D-GFX-3).
+#
+# This file holds the public surface, transforms, paths, shapes, hit
+# testing and the validation of pictures. geometry.brava turns items
+# into closed polygons on the 1/256-pixel grid (flattening, arcs,
+# strokes, dashes); raster.brava counts coverage and composites.
+#
+# text.brava lays out text runs in a Fonts.Font (R-17-FONT-2, -3): a
+# TextItem draws exactly the FillItem of its outline.
+
+package Drawing is
+    use Collections
+    use Fonts
+    use Image
+    use Math
+    use Memory
+    use Si
+public
+
+    # ---- Geometry (R-17-DRAW-1, R-17-DRAW-2) --------------------------
+
+    # Continuous coordinates in pixels (D-GFX-8).
+    LIMIT = 1_000_000.0
+    # Every point the rasterizer produces from an item lies within
+    # ±DEVICE_LIMIT once transformed (R-17-DRAW-8), so its grid
+    # coordinate fits 31 bits (R-17-RASTER-2).
+    DEVICE_LIMIT = 4_000_000.0
+
+    # The pixel of the plane: Image names its colour value Pixel, and a type
+    # and a unit share one namespace (R-02-UNIT-1), so the unit is the Pel.
+    unit Pel as "px"
+
+    type Coordinate is digits 15 -LIMIT..LIMIT unit Pel
+    type Length     is digits 15 0.0..LIMIT unit Pel
+
+    # Not Equatable: digits types have no ==. (`across`, `down`: a
+    # one-letter field name is not allowed, R-01-SHORT_NAME-1.)
+    group Point is Formattable
+        across: Coordinate
+        down:   Coordinate
+    end Point
+
+    # x' = xx·x + xy·y + dx ;  y' = yx·x + yy·y + dy
+    type Factor is digits 15 -1.0e6..1.0e6
+
+    group Transform is Formattable
+        xx: Factor = 1.0
+        xy: Factor = 0.0
+        yx: Factor = 0.0
+        yy: Factor = 1.0
+        dx: Coordinate = 0.0
+        dy: Coordinate = 0.0
+    end Transform
+
+    IDENTITY: Transform = Transform()
+
+    type Angle is digits 15 -360.0..360.0 unit Degree   # clockwise (y down)
+
+    function translation(dx: Coordinate, dy: Coordinate) return Transform
+        require none
+        ensure  none
+    is
+        return Transform(dx = dx, dy = dy)
+    end translation
+
+    function scaling(sx: Factor, sy: Factor) return Transform
+        require none
+        ensure  none
+    is
+        return Transform(xx = sx, yy = sy)
+    end scaling
+
+    function rotation(degrees: Angle) return Transform
+        require none
+        ensure  none
+    is
+        cosine: Real, sine: Real = cos_sin_degrees(Real(degrees / Degree))
+        return Transform(xx = Factor(cosine), xy = Factor(0.0 - sine),
+                         yx = Factor(sine), yy = Factor(cosine))
+    end rotation
+
+    function rotation(degrees: Angle, around: Point) return Result(Transform, DrawingError)
+        require none
+        ensure  none
+    is
+        turn: Transform = rotation(degrees)
+        centre_x: Real = Real(around.across / Pel)
+        centre_y: Real = Real(around.down / Pel)
+        shift_x: Real = centre_x - (Real(turn.xx) * centre_x + Real(turn.xy) * centre_y)
+        shift_y: Real = centre_y - (Real(turn.yx) * centre_x + Real(turn.yy) * centre_y)
+        return checked_transform(Real(turn.xx), Real(turn.xy), Real(turn.yx), Real(turn.yy),
+                                 shift_x, shift_y)
+    end rotation
+
+    # compose(inner, outer): inner applied first, then outer.
+    function compose(inner: Transform, outer: Transform) return Result(Transform, DrawingError)
+        require none
+        ensure  none
+    is
+        return compose_affine(affine_of(inner), affine_of(outer))
+    end compose
+
+    function apply(t: Transform, p: Point) return Result(Point, DrawingError)
+        require none
+        ensure  none
+    is
+        mapping: Affine = affine_of(t)
+        mapped_x: Real = map_x(mapping, Real(p.across / Pel), Real(p.down / Pel))
+        mapped_y: Real = map_y(mapping, Real(p.across / Pel), Real(p.down / Pel))
+        placed: @Point = point_of(mapped_x, mapped_y)
+        if not placed?
+            return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "apply: the point leaves Coordinate"))
+        end if
+        return Result.Ok(value = placed)
+    end apply
+
+    # ---- Paths (R-17-DRAW-3..5) ----------------------------------------
+
+    type Segment is
+        (MoveTo(to: Point),
+         LineTo(to: Point),
+         QuadraticTo(control: Point, to: Point),
+         CubicTo(first: Point, second: Point, to: Point),
+         ArcTo(radius_x: Length, radius_y: Length, rotation: Angle,
+               large: Boolean, sweep: Boolean, to: Point),
+         Close)
+
+    MAX_SEGMENTS = 1_048_576
+    type SegmentCount is 0..MAX_SEGMENTS
+
+    class Path is Formattable
+    public
+
+        function path(pieces: List(Segment)) return Result(Path, DrawingError)
+            require none
+            ensure  none
+        is
+            if count(pieces) > MAX_SEGMENTS
+                return Result.Err(error = drawing_error(DrawingErrorKind.BadPath, "a path has at most MAX_SEGMENTS segments"))
+            end if
+            after_close: Boolean = FALSE
+            started: Boolean = FALSE
+            for piece in pieces
+                moving: Boolean = is_move(piece)
+                if (not started) and (not moving)
+                    return Result.Err(error = drawing_error(DrawingErrorKind.BadPath, "a path starts with MoveTo"))
+                end if
+                if after_close and (not moving)
+                    return Result.Err(error = drawing_error(DrawingErrorKind.BadPath, "Close is followed only by MoveTo"))
+                end if
+                started = TRUE
+                after_close = is_close(piece)
+            end for
+            return Result.Ok(value = Path(pieces))
+        end path
+
+        function segments(p: Path) return List(Segment)
+            require none
+            ensure  none
+        is
+            return p.parts
+        end segments
+
+        # (R-17-DRAW-11) never prints the segments.
+        function to_string(p: Path) return String
+            require none
+            ensure  none
+        is
+            return f"Path(segments = {count(p.parts)})"
+        end to_string
+
+    private
+        constructor Path(pieces: List(Segment))
+            require none
+        is
+            parts = pieces
+        end Path
+
+        parts: List(Segment)
+    end Path
+
+    # Shapes, each a closed path starting at its top-left-most point,
+    # clockwise on screen (R-17-DRAW-5). (span_x, span_y, not width,
+    # height: Image exports those names.)
+    function rectangle(corner: Point, span_x: Length, span_y: Length) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        left_x: Real = Real(corner.across / Pel)
+        top_y: Real = Real(corner.down / Pel)
+        right_x: Real = left_x + Real(span_x / Pel)
+        bottom_y: Real = top_y + Real(span_y / Pel)
+        mutable pieces: List(Segment) = List()
+        mutable fits: Boolean = TRUE
+        add_move(mutable pieces, mutable fits, left_x, top_y)
+        add_line(mutable pieces, mutable fits, right_x, top_y)
+        add_line(mutable pieces, mutable fits, right_x, bottom_y)
+        add_line(mutable pieces, mutable fits, left_x, bottom_y)
+        pieces = append(pieces, Segment.Close)
+        done: List(Segment) = pieces
+        return shape_result(done, fits)
+    end rectangle
+
+    function rounded_rectangle(corner: Point, span_x: Length, span_y: Length,
+                               radius_x: Length, radius_y: Length) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        bend_x: Real = Real(radius_x / Pel)
+        bend_y: Real = Real(radius_y / Pel)
+        if bend_x > Real(span_x / Pel) / 2.0
+            bend_x = Real(span_x / Pel) / 2.0
+        end if
+        if bend_y > Real(span_y / Pel) / 2.0
+            bend_y = Real(span_y / Pel) / 2.0
+        end if
+        if bend_x <= 0.0 or bend_y <= 0.0
+            return rectangle(corner, span_x, span_y)
+        end if
+        left_x: Real = Real(corner.across / Pel)
+        top_y: Real = Real(corner.down / Pel)
+        right_x: Real = left_x + Real(span_x / Pel)
+        bottom_y: Real = top_y + Real(span_y / Pel)
+        pull_x: Real = KAPPA * bend_x
+        pull_y: Real = KAPPA * bend_y
+        mutable pieces: List(Segment) = List()
+        mutable fits: Boolean = TRUE
+        add_move(mutable pieces, mutable fits, left_x + bend_x, top_y)
+        add_line(mutable pieces, mutable fits, right_x - bend_x, top_y)
+        add_cubic(mutable pieces, mutable fits, right_x - bend_x + pull_x, top_y,
+                  right_x, top_y + bend_y - pull_y, right_x, top_y + bend_y)
+        add_line(mutable pieces, mutable fits, right_x, bottom_y - bend_y)
+        add_cubic(mutable pieces, mutable fits, right_x, bottom_y - bend_y + pull_y,
+                  right_x - bend_x + pull_x, bottom_y, right_x - bend_x, bottom_y)
+        add_line(mutable pieces, mutable fits, left_x + bend_x, bottom_y)
+        add_cubic(mutable pieces, mutable fits, left_x + bend_x - pull_x, bottom_y,
+                  left_x, bottom_y - bend_y + pull_y, left_x, bottom_y - bend_y)
+        add_line(mutable pieces, mutable fits, left_x, top_y + bend_y)
+        add_cubic(mutable pieces, mutable fits, left_x, top_y + bend_y - pull_y,
+                  left_x + bend_x - pull_x, top_y, left_x + bend_x, top_y)
+        pieces = append(pieces, Segment.Close)
+        done: List(Segment) = pieces
+        return shape_result(done, fits)
+    end rounded_rectangle
+
+    function ellipse(centre: Point, radius_x: Length, radius_y: Length) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        middle_x: Real = Real(centre.across / Pel)
+        middle_y: Real = Real(centre.down / Pel)
+        reach_x: Real = Real(radius_x / Pel)
+        reach_y: Real = Real(radius_y / Pel)
+        pull_x: Real = KAPPA * reach_x
+        pull_y: Real = KAPPA * reach_y
+        mutable pieces: List(Segment) = List()
+        mutable fits: Boolean = TRUE
+        add_move(mutable pieces, mutable fits, middle_x, middle_y - reach_y)
+        add_cubic(mutable pieces, mutable fits, middle_x + pull_x, middle_y - reach_y,
+                  middle_x + reach_x, middle_y - pull_y, middle_x + reach_x, middle_y)
+        add_cubic(mutable pieces, mutable fits, middle_x + reach_x, middle_y + pull_y,
+                  middle_x + pull_x, middle_y + reach_y, middle_x, middle_y + reach_y)
+        add_cubic(mutable pieces, mutable fits, middle_x - pull_x, middle_y + reach_y,
+                  middle_x - reach_x, middle_y + pull_y, middle_x - reach_x, middle_y)
+        add_cubic(mutable pieces, mutable fits, middle_x - reach_x, middle_y - pull_y,
+                  middle_x - pull_x, middle_y - reach_y, middle_x, middle_y - reach_y)
+        pieces = append(pieces, Segment.Close)
+        done: List(Segment) = pieces
+        return shape_result(done, fits)
+    end ellipse
+
+    function circle(centre: Point, radius: Length) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        return ellipse(centre, radius, radius)
+    end circle
+
+    function polygon(points: List(Point)) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        mutable pieces: List(Segment) = open_pieces(points)
+        if count(points) > 0
+            pieces = append(pieces, Segment.Close)
+        end if
+        done: List(Segment) = pieces
+        return path(done)
+    end polygon
+
+    function polyline(points: List(Point)) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        return path(open_pieces(points))
+    end polyline
+
+    function line(start: Point, finish: Point) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        return path(List(Segment.MoveTo(to = start), Segment.LineTo(to = finish)))
+    end line
+
+    # Every point moved by t; each ArcTo is first replaced by its cubics
+    # (R-17-RASTER-4), since an affine image of an arc is not an ArcTo
+    # in general.
+    function transformed(p: Path, t: Transform) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        mapping: Affine = affine_of(t)
+        mutable pieces: List(Segment) = List()
+        mutable fits: Boolean = TRUE
+        current_x: Real = 0.0
+        current_y: Real = 0.0
+        start_x: Real = 0.0
+        start_y: Real = 0.0
+        for piece in segments(p)
+            case piece is
+                when MoveTo
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    start_x = current_x
+                    start_y = current_y
+                    add_move(mutable pieces, mutable fits, map_x(mapping, current_x, current_y), map_y(mapping, current_x, current_y))
+                when LineTo
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    add_line(mutable pieces, mutable fits, map_x(mapping, current_x, current_y), map_y(mapping, current_x, current_y))
+                when QuadraticTo
+                    control_x: Real = Real(piece.control.across / Pel)
+                    control_y: Real = Real(piece.control.down / Pel)
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    add_quadratic(mutable pieces, mutable fits,
+                                  map_x(mapping, control_x, control_y), map_y(mapping, control_x, control_y),
+                                  map_x(mapping, current_x, current_y), map_y(mapping, current_x, current_y))
+                when CubicTo
+                    first_x: Real = Real(piece.first.across / Pel)
+                    first_y: Real = Real(piece.first.down / Pel)
+                    second_x: Real = Real(piece.second.across / Pel)
+                    second_y: Real = Real(piece.second.down / Pel)
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    add_cubic(mutable pieces, mutable fits,
+                              map_x(mapping, first_x, first_y), map_y(mapping, first_x, first_y),
+                              map_x(mapping, second_x, second_y), map_y(mapping, second_x, second_y),
+                              map_x(mapping, current_x, current_y), map_y(mapping, current_x, current_y))
+                when ArcTo
+                    plan: ArcPlan = arc_plan(current_x, current_y, piece.radius_x, piece.radius_y,
+                                             piece.rotation, piece.large, piece.sweep,
+                                             Real(piece.to.across / Pel), Real(piece.to.down / Pel))
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    case plan.shape is
+                        when Omitted
+                        when Straight
+                            add_line(mutable pieces, mutable fits, map_x(mapping, current_x, current_y), map_y(mapping, current_x, current_y))
+                        when Curved
+                            cubic_count: CoordTotal = Math.quotient(count(plan.cubics), 6)
+                            for k in 1..cubic_count
+                                base: CoordTotal = (k - 1) * 6
+                                if base + 6 <= count(plan.cubics)
+                                    ax: Real = plan.cubics[base + 1]
+                                    ay: Real = plan.cubics[base + 2]
+                                    bx: Real = plan.cubics[base + 3]
+                                    by: Real = plan.cubics[base + 4]
+                                    ex: Real = plan.cubics[base + 5]
+                                    ey: Real = plan.cubics[base + 6]
+                                    add_cubic(mutable pieces, mutable fits,
+                                              map_x(mapping, ax, ay), map_y(mapping, ax, ay),
+                                              map_x(mapping, bx, by), map_y(mapping, bx, by),
+                                              map_x(mapping, ex, ey), map_y(mapping, ex, ey))
+                                end if
+                            end for
+                    end case
+                when Close
+                    current_x = start_x
+                    current_y = start_y
+                    pieces = append(pieces, Segment.Close)
+            end case
+        end for
+        done: List(Segment) = pieces
+        return shape_result(done, fits)
+    end transformed
+
+    group BoundingBox is Formattable
+        left:   Coordinate
+        top:    Coordinate
+        right:  Coordinate
+        bottom: Coordinate
+    end BoundingBox
+
+    # The smallest box holding every point of the path's curves (not
+    # just its control points; arcs as their cubics, R-17-RASTER-4) and
+    # every MoveTo point. NONE for an empty path, or when a side of the
+    # box leaves Coordinate (an arc can bulge past LIMIT).
+    function bounds(p: Path) return @BoundingBox
+        require none
+        ensure  none
+    is
+        mutable box: RealBox = RealBox(low_x = 0.0, low_y = 0.0, high_x = 0.0, high_y = 0.0, filled = FALSE)
+        current_x: Real = 0.0
+        current_y: Real = 0.0
+        start_x: Real = 0.0
+        start_y: Real = 0.0
+        for piece in segments(p)
+            case piece is
+                when MoveTo
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    start_x = current_x
+                    start_y = current_y
+                    box_add(mutable box, current_x, current_y)
+                when LineTo
+                    current_x = Real(piece.to.across / Pel)
+                    current_y = Real(piece.to.down / Pel)
+                    box_add(mutable box, current_x, current_y)
+                when QuadraticTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    box_quadratic(mutable box, current_x, current_y,
+                                  Real(piece.control.across / Pel), Real(piece.control.down / Pel), end_x, end_y)
+                    current_x = end_x
+                    current_y = end_y
+                when CubicTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    box_cubic(mutable box, current_x, current_y,
+                              Real(piece.first.across / Pel), Real(piece.first.down / Pel),
+                              Real(piece.second.across / Pel), Real(piece.second.down / Pel), end_x, end_y)
+                    current_x = end_x
+                    current_y = end_y
+                when ArcTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    plan: ArcPlan = arc_plan(current_x, current_y, piece.radius_x, piece.radius_y,
+                                             piece.rotation, piece.large, piece.sweep, end_x, end_y)
+                    case plan.shape is
+                        when Omitted
+                            box_add(mutable box, end_x, end_y)
+                        when Straight
+                            box_add(mutable box, end_x, end_y)
+                        when Curved
+                            from_x: Real = current_x
+                            from_y: Real = current_y
+                            cubic_count: CoordTotal = Math.quotient(count(plan.cubics), 6)
+                            for k in 1..cubic_count
+                                base: CoordTotal = (k - 1) * 6
+                                if base + 6 <= count(plan.cubics)
+                                    box_cubic(mutable box, from_x, from_y,
+                                              plan.cubics[base + 1], plan.cubics[base + 2],
+                                              plan.cubics[base + 3], plan.cubics[base + 4],
+                                              plan.cubics[base + 5], plan.cubics[base + 6])
+                                    from_x = plan.cubics[base + 5]
+                                    from_y = plan.cubics[base + 6]
+                                end if
+                            end for
+                    end case
+                    current_x = end_x
+                    current_y = end_y
+                when Close
+                    current_x = start_x
+                    current_y = start_y
+            end case
+        end for
+        if not box.filled
+            return NONE
+        end if
+        low: @Point = point_of(box.low_x, box.low_y)
+        high: @Point = point_of(box.high_x, box.high_y)
+        if (not low?) or (not high?)
+            return NONE
+        end if
+        return BoundingBox(left = low.across, top = low.down, right = high.across, bottom = high.down)
+    end bounds
+
+    # ---- Paint and strokes (R-17-DRAW-6, R-17-DRAW-7) ------------------
+
+    type Spread is (Pad, Repeat, Reflect)
+
+    type StopOffset is digits 15 0.0..1.0
+
+    group Stop is Formattable
+        offset: StopOffset
+        colour: Pixel
+    end Stop
+
+    MAX_STOPS = 256
+
+    type Sampling is (NearestSample, BilinearSample)
+
+    type Paint is
+        (Solid(colour: Pixel),
+         LinearGradient(start: Point, finish: Point, stops: List(Stop), spread: Spread),
+         RadialGradient(centre: Point, radius: Length, focus: Point,
+                        stops: List(Stop), spread: Spread),
+         Pattern(tile: Raster, placement: Transform, sampling: Sampling))
+
+    type FillRule is (NonZero, EvenOdd)
+
+    type MiterLimit is digits 15 1.0..100.0
+    type LineJoin is (MiterJoin(limit: MiterLimit), RoundJoin, BevelJoin)
+    type LineCap is (ButtCap, RoundCap, SquareCap)
+
+    MAX_DASHES = 64
+
+    group StrokeStyle is Formattable
+        width:       Length       = 1.0          # px
+        join:        LineJoin     = MiterJoin(limit = 4.0)
+        cap:         LineCap      = ButtCap
+        dashes:      List(Length) = List()      # on, off, on, off, ...
+        dash_offset: Length       = 0.0          # px
+    end StrokeStyle
+
+    # The dash pieces one stroke may produce (R-17-DRAW-7).
+    MAX_DASH_PIECES = 1_048_576
+
+    # ---- Items and pictures (R-17-DRAW-8, R-17-DRAW-9) -----------------
+
+    type Opacity is 0..255
+
+    type Item is
+        (FillItem(shape: Path, paint: Paint, rule: FillRule),
+         StrokeItem(shape: Path, paint: Paint, style: StrokeStyle),
+         PictureItem(picture: Raster, placement: Transform, sampling: Sampling),
+         TextItem(run: TextRun, paint: Paint),
+         GroupItem(items: List(Item), placement: Transform, opacity: Opacity,
+                   clip: @Path, clip_rule: FillRule, blend: Image.BlendMode))
+
+    MAX_ITEMS = 1_048_576
+    MAX_DEPTH = 64
+
+    # A validated drawing. Its constructor is private: `picture` is the
+    # only way to make one, so every Picture satisfies R-17-DRAW-8.
+    class Picture is Formattable
+    public
+
+        function picture(size: Extent, background: Pixel, items: List(Item))
+            return Result(Picture, DrawingError)
+            require none
+            ensure  none
+        is
+            checked: @DrawingError = validate(size, items)
+            if checked?
+                return Result.Err(error = checked)
+            end if
+            return Result.Ok(value = Picture(size, background, items))
+        end picture
+
+        function picture_size(p: Picture) return Extent
+            require none
+            ensure  none
+        is
+            return p.extent_of
+        end picture_size
+
+        function picture_background(p: Picture) return Pixel
+            require none
+            ensure  none
+        is
+            return p.background_of
+        end picture_background
+
+        function picture_items(p: Picture) return List(Item)
+            require none
+            ensure  none
+        is
+            return p.items_of
+        end picture_items
+
+        # (R-17-DRAW-11) never prints the items.
+        function to_string(p: Picture) return String
+            require none
+            ensure  none
+        is
+            return f"Picture(width = {p.extent_of.width}, height = {p.extent_of.height}, items = {count(p.items_of)})"
+        end to_string
+
+    private
+        constructor Picture(size: Extent, background: Pixel, items: List(Item))
+            require none
+        is
+            extent_of = size
+            background_of = background
+            items_of = items
+        end Picture
+
+        extent_of:     Extent
+        background_of: Pixel
+        items_of:      List(Item)
+    end Picture
+
+    # How finely coverage is sampled (R-17-RASTER-8): 16 × 16, 8 × 8,
+    # 4 × 4 or 1 × 1 samples per pixel.
+    type Quality is (Exact, High, Fast, Aliased)
+
+    function rasterize(p: Picture) return Raster       # R-17-RASTER-1; total
+        require none
+        ensure  none
+    is
+        return rasterize(p, Quality.Exact)
+    end rasterize
+
+    function rasterize(p: Picture, quality: Quality) return Raster       # R-17-RASTER-1; total
+        require none
+        ensure  none
+    is
+        size: Extent = picture_size(p)
+        colour: Pixel = picture_background(p)
+        mutable canvas: List(Byte) = repeat(List(colour.red, colour.green, colour.blue, colour.alpha),
+                                            pixel_count(size))
+        area: PixelBox = PixelBox(first_column = 1, first_row = 1,
+                                  columns = PixelSpan(size.width), rows = PixelSpan(size.height))
+        draw_items(mutable canvas, area, picture_items(p), affine_of(IDENTITY), sample_side(quality))
+        done: List(Byte) = canvas
+        return Image.from_rgba(size, done)
+    end rasterize
+
+    function rasterize_onto(base: Raster, items: List(Item)) return Result(Raster, DrawingError)
+        require none
+        ensure  none
+    is
+        size: Extent = extent(base)
+        checked: @DrawingError = validate(size, items)
+        if checked?
+            return Result.Err(error = checked)
+        end if
+        mutable canvas: List(Byte) = to_rgba(base)
+        whole: PixelBox = PixelBox(first_column = 1, first_row = 1,
+                                   columns = PixelSpan(size.width), rows = PixelSpan(size.height))
+        draw_items(mutable canvas, whole, items, affine_of(IDENTITY), sample_side(Quality.Exact))
+        done: List(Byte) = canvas
+        return Result.Ok(value = Image.from_rgba(size, done))
+    end rasterize_onto
+
+    # ---- Errors ------------------------------------------------------
+
+    type DrawingErrorKind is (OutOfRange, BadPath, BadPaint, TooLarge, TooDeep)
+
+    group DrawingError is Equatable, Formattable
+        kind:   DrawingErrorKind
+        detail: String
+    end DrawingError
+
+    # ---- Hit testing (R-17-DRAW-10) ------------------------------------
+
+    function covers(p: Path, at: Point, rule: FillRule) return Boolean
+        require none
+        ensure  none
+    is
+        shape: Result(Polygons, DrawingError) = fill_polygons(p, affine_of(IDENTITY))
+        case shape is
+            when Err
+                return FALSE
+            when Ok
+                sample_x: GridCoordinate = round(Real(at.across / Pel) * 256.0, HalfEven)
+                sample_y: GridCoordinate = round(Real(at.down / Pel) * 256.0, HalfEven)
+                return inside_rule(winding_at(shape.value, sample_x, sample_y), rule)
+        end case
+    end covers
+
+internal
+
+    # ---- Internal numbers ----------------------------------------------
+
+    # Floating-point working type: every value the package computes in
+    # floating point is far inside it, so a product of two stays finite.
+    type Real is digits 15 -1.0e150..1.0e150
+
+    # Grid coordinates (R-17-RASTER-2): |X|, |Y| <= DEVICE_LIMIT · 256.
+    GRID_LIMIT = 1_024_000_000
+    type GridCoordinate is -GRID_LIMIT..GRID_LIMIT
+    type GridWide       is -2 ** 62..2 ** 62
+    type CoordTotal     is 0..MAX_LENGTH
+    type Coverage       is 0..256
+    type PixelSpan      is 0..MAX_SIDE
+    type ItemTally      is 0..MAX_ITEMS + 1
+    type Depth          is 0..MAX_DEPTH + 1
+    type LayerTotal     is 0..32 * MAX_PIXELS
+    type Quadrant       is 0..4
+
+    KAPPA: Real = 0.552_284_749_830_793_4
+    DEGREE: Real = 0.017_453_292_519_943_295
+    HALF_PI: Real = 1.570_796_326_794_896_6
+    TWO_PI: Real = 6.283_185_307_179_586
+
+    group Affine is
+        xx: Real
+        xy: Real
+        yx: Real
+        yy: Real
+        dx: Real
+        dy: Real
+    end Affine
+
+    function affine_of(t: Transform) return Affine
+        require none
+        ensure  none
+    is
+        return Affine(xx = Real(t.xx), xy = Real(t.xy), yx = Real(t.yx), yy = Real(t.yy),
+                      dx = Real(t.dx / Pel), dy = Real(t.dy / Pel))
+    end affine_of
+
+    function map_x(m: Affine, px: Real, py: Real) return Real
+        require none
+        ensure  none
+    is
+        return m.xx * px + m.xy * py + m.dx
+    end map_x
+
+    function map_y(m: Affine, px: Real, py: Real) return Real
+        require none
+        ensure  none
+    is
+        return m.yx * px + m.yy * py + m.dy
+    end map_y
+
+    # outer · inner (R-17-DRAW-2).
+    function compose_affine(inner: Affine, outer: Affine) return Result(Transform, DrawingError)
+        require none
+        ensure  none
+    is
+        return checked_transform(outer.xx * inner.xx + outer.xy * inner.yx,
+                                 outer.xx * inner.xy + outer.xy * inner.yy,
+                                 outer.yx * inner.xx + outer.yy * inner.yx,
+                                 outer.yx * inner.xy + outer.yy * inner.yy,
+                                 outer.xx * inner.dx + outer.xy * inner.dy + outer.dx,
+                                 outer.yx * inner.dx + outer.yy * inner.dy + outer.dy)
+    end compose_affine
+
+    function checked_transform(xx: Real, xy: Real, yx: Real, yy: Real, dx: Real, dy: Real)
+        return Result(Transform, DrawingError)
+        require none
+        ensure  none
+    is
+        if (not factor_fits(xx)) or (not factor_fits(xy)) or (not factor_fits(yx)) or (not factor_fits(yy)) or
+           (not coordinate_fits(dx)) or (not coordinate_fits(dy))
+            return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "a transform coefficient leaves its range"))
+        end if
+        return Result.Ok(value = Transform(xx = Factor(xx), xy = Factor(xy), yx = Factor(yx),
+                                           yy = Factor(yy), dx = Coordinate(dx * Pel), dy = Coordinate(dy * Pel)))
+    end checked_transform
+
+    function factor_fits(value: Real) return Boolean
+        require none
+        ensure  none
+    is
+        return value >= -1.0e6 and value <= 1.0e6
+    end factor_fits
+
+    function coordinate_fits(value: Real) return Boolean
+        require none
+        ensure  none
+    is
+        return value >= -LIMIT and value <= LIMIT
+    end coordinate_fits
+
+    function point_of(px: Real, py: Real) return @Point
+        require none
+        ensure  none
+    is
+        if (not coordinate_fits(px)) or (not coordinate_fits(py))
+            return NONE
+        end if
+        return Point(across = Coordinate(px * Pel), down = Coordinate(py * Pel))
+    end point_of
+
+    # Cosine and sine of an angle in degrees: the angle is reduced
+    # exactly to a quadrant and a rest in [0°, 90°); the rest's sine and
+    # cosine come from Math's correctly rounded functions, so multiples
+    # of 90° are exact (R-17-DRAW-2).
+    function cos_sin_degrees(degrees: Real) return Real, Real
+        require none
+        ensure  none
+    is
+        reduced: Real = degrees - 360.0 * Math.floor(degrees / 360.0)
+        quadrant: Quadrant = round(Math.floor(reduced / 90.0), TowardZero)
+        rest: Real = reduced - 90.0 * Real(quadrant)
+        if rest < 0.0
+            rest = 0.0
+        end if
+        sine: Real = Math.sin(rest * DEGREE)
+        cosine: Real = Math.cos(rest * DEGREE)
+        case quadrant is
+            when 0 | 4
+                return cosine, sine
+            when 1
+                return 0.0 - sine, cosine
+            when 2
+                return 0.0 - cosine, 0.0 - sine
+            when 3
+                return sine, 0.0 - cosine
+        end case
+    end cos_sin_degrees
+
+    function drawing_error(kind: DrawingErrorKind, detail: String) return DrawingError
+        require none
+        ensure  none
+    is
+        return DrawingError(kind = kind, detail = detail)
+    end drawing_error
+
+    function is_move(piece: Segment) return Boolean
+        require none
+        ensure  none
+    is
+        case piece is
+            when MoveTo
+                return TRUE
+            when LineTo | QuadraticTo | CubicTo | ArcTo | Close
+                return FALSE
+        end case
+    end is_move
+
+    function is_close(piece: Segment) return Boolean
+        require none
+        ensure  none
+    is
+        case piece is
+            when Close
+                return TRUE
+            when MoveTo | LineTo | QuadraticTo | CubicTo | ArcTo
+                return FALSE
+        end case
+    end is_close
+
+    # ---- Building shapes -------------------------------------------------
+
+    function point_or_origin(px: Real, py: Real, mutable fits: Boolean) return Point
+        require none
+        ensure  none
+    is
+        placed: @Point = point_of(px, py)
+        if not placed?
+            fits = FALSE
+            return Point(across = 0.0, down = 0.0)
+        end if
+        return placed
+    end point_or_origin
+
+    function add_move(mutable pieces: List(Segment), mutable fits: Boolean, px: Real, py: Real)
+        require none
+        ensure  none
+    is
+        target: Point = point_or_origin(px, py, mutable fits)
+        pieces = append(pieces, Segment.MoveTo(to = target))
+    end add_move
+
+    function add_line(mutable pieces: List(Segment), mutable fits: Boolean, px: Real, py: Real)
+        require none
+        ensure  none
+    is
+        target: Point = point_or_origin(px, py, mutable fits)
+        pieces = append(pieces, Segment.LineTo(to = target))
+    end add_line
+
+    function add_quadratic(mutable pieces: List(Segment), mutable fits: Boolean,
+                           cx: Real, cy: Real, ex: Real, ey: Real)
+        require none
+        ensure  none
+    is
+        control: Point = point_or_origin(cx, cy, mutable fits)
+        finish: Point = point_or_origin(ex, ey, mutable fits)
+        pieces = append(pieces, Segment.QuadraticTo(control = control, to = finish))
+    end add_quadratic
+
+    function add_cubic(mutable pieces: List(Segment), mutable fits: Boolean,
+                       ax: Real, ay: Real, bx: Real, by: Real, ex: Real, ey: Real)
+        require none
+        ensure  none
+    is
+        first_control: Point = point_or_origin(ax, ay, mutable fits)
+        second_control: Point = point_or_origin(bx, by, mutable fits)
+        finish: Point = point_or_origin(ex, ey, mutable fits)
+        pieces = append(pieces, Segment.CubicTo(first = first_control, second = second_control, to = finish))
+    end add_cubic
+
+    function shape_result(pieces: List(Segment), fits: Boolean) return Result(Path, DrawingError)
+        require none
+        ensure  none
+    is
+        if (not fits)
+            return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "a point of the path leaves Coordinate"))
+        end if
+        return path(pieces)
+    end shape_result
+
+    function open_pieces(points: List(Point)) return List(Segment)
+        require none
+        ensure  none
+    is
+        mutable pieces: List(Segment) = List()
+        for k in 1..count(points)
+            if k == 1
+                pieces = append(pieces, Segment.MoveTo(to = points[k]))
+            else
+                pieces = append(pieces, Segment.LineTo(to = points[k]))
+            end if
+        end for
+        done: List(Segment) = pieces
+        return done
+    end open_pieces
+
+    # ---- Bounds ------------------------------------------------------------
+
+    group RealBox is
+        low_x:  Real
+        low_y:  Real
+        high_x: Real
+        high_y: Real
+        filled: Boolean
+    end RealBox
+
+    function box_add(mutable box: RealBox, px: Real, py: Real)
+        require none
+        ensure  none
+    is
+        if not box.filled
+            box = RealBox(low_x = px, low_y = py, high_x = px, high_y = py, filled = TRUE)
+        else
+            if px < box.low_x
+                box = RealBox(from box, low_x = px)
+            end if
+            if px > box.high_x
+                box = RealBox(from box, high_x = px)
+            end if
+            if py < box.low_y
+                box = RealBox(from box, low_y = py)
+            end if
+            if py > box.high_y
+                box = RealBox(from box, high_y = py)
+            end if
+        end if
+    end box_add
+
+    function box_quadratic(mutable box: RealBox, ax: Real, ay: Real, bx: Real, by: Real, cx: Real, cy: Real)
+        require none
+        ensure  none
+    is
+        box_add(mutable box, ax, ay)
+        box_add(mutable box, cx, cy)
+        denominator_x: Real = ax - 2.0 * bx + cx
+        if denominator_x < 0.0 or denominator_x > 0.0
+            at: Real = (ax - bx) / denominator_x
+            if at > 0.0 and at < 1.0
+                box_add(mutable box, quadratic_value(ax, bx, cx, at), quadratic_value(ay, by, cy, at))
+            end if
+        end if
+        denominator_y: Real = ay - 2.0 * by + cy
+        if denominator_y < 0.0 or denominator_y > 0.0
+            at: Real = (ay - by) / denominator_y
+            if at > 0.0 and at < 1.0
+                box_add(mutable box, quadratic_value(ax, bx, cx, at), quadratic_value(ay, by, cy, at))
+            end if
+        end if
+    end box_quadratic
+
+    function quadratic_value(p0: Real, p1: Real, p2: Real, at: Real) return Real
+        require none
+        ensure  none
+    is
+        rest: Real = 1.0 - at
+        return rest * rest * p0 + 2.0 * rest * at * p1 + at * at * p2
+    end quadratic_value
+
+    function cubic_value(p0: Real, p1: Real, p2: Real, p3: Real, at: Real) return Real
+        require none
+        ensure  none
+    is
+        rest: Real = 1.0 - at
+        return rest * rest * rest * p0 + 3.0 * rest * rest * at * p1 + 3.0 * rest * at * at * p2 + at * at * at * p3
+    end cubic_value
+
+    function box_cubic(mutable box: RealBox, ax: Real, ay: Real, bx: Real, by: Real,
+                       cx: Real, cy: Real, ex: Real, ey: Real)
+        require none
+        ensure  none
+    is
+        box_add(mutable box, ax, ay)
+        box_add(mutable box, ex, ey)
+        roots_x: List(Real) = derivative_roots(ax, bx, cx, ex)
+        for at in roots_x
+            box_add(mutable box, cubic_value(ax, bx, cx, ex, at), cubic_value(ay, by, cy, ey, at))
+        end for
+        roots_y: List(Real) = derivative_roots(ay, by, cy, ey)
+        for at in roots_y
+            box_add(mutable box, cubic_value(ax, bx, cx, ex, at), cubic_value(ay, by, cy, ey, at))
+        end for
+    end box_cubic
+
+    # The parameters in (0, 1) where one coordinate of a cubic has a
+    # zero derivative.
+    function derivative_roots(p0: Real, p1: Real, p2: Real, p3: Real) return List(Real)
+        require none
+        ensure  none
+    is
+        mutable roots: List(Real) = List()
+        quad: Real = 0.0 - p0 + 3.0 * p1 - 3.0 * p2 + p3
+        lin: Real = 2.0 * (p0 - 2.0 * p1 + p2)
+        constant: Real = p1 - p0
+        if quad < 0.0 or quad > 0.0
+            discriminant: Real = lin * lin - 4.0 * quad * constant
+            if discriminant >= 0.0
+                root: Real = Math.sqrt(discriminant)
+                roots = append(roots, (0.0 - lin + root) / (2.0 * quad))
+                roots = append(roots, (0.0 - lin - root) / (2.0 * quad))
+            end if
+        elsif lin < 0.0 or lin > 0.0
+            roots = append(roots, (0.0 - constant) / lin)
+        else
+            roots = roots
+        end if
+        mutable inner: List(Real) = List()
+        for at in roots
+            if at > 0.0 and at < 1.0
+                inner = append(inner, at)
+            end if
+        end for
+        done: List(Real) = inner
+        return done
+    end derivative_roots
+
+    # ---- Validation (R-17-DRAW-8, R-17-RASTER-18) --------------------------
+
+    group Survey is
+        items:  ItemTally
+        layers: LayerTotal
+    end Survey
+
+    group Surveyed is
+        box:   GridBox
+        chain: LayerTotal      # the largest layer sum along a chain below
+    end Surveyed
+
+    function validate(size: Extent, items: List(Item)) return @DrawingError
+        require none
+        ensure  none
+    is
+        if pixel_count(size) > MAX_PIXELS
+            return drawing_error(DrawingErrorKind.TooLarge, "the picture has more than MAX_PIXELS pixels")
+        end if
+        mutable tally: Survey = Survey(items = 0, layers = 0)
+        whole: PixelBox = PixelBox(first_column = 1, first_row = 1, columns = PixelSpan(size.width), rows = PixelSpan(size.height))
+        result: Result(Surveyed, DrawingError) = survey(items, affine_of(IDENTITY), 0, whole, mutable tally)
+        case result is
+            when Err
+                return result.error
+            when Ok
+                return NONE
+        end case
+    end validate
+
+    # TRUE for the blend modes that change a pixel below a TRANSPARENT
+    # one: a group blended with them clears its enclosing layer outside
+    # its box (R-17-RASTER-16).
+    function clears_outside(mode: Image.BlendMode) return Boolean
+        require none
+        ensure  none
+    is
+        case mode is
+            when Source, DestinationIn
+                return TRUE
+            when SourceOver, DestinationOut, Multiply
+                return FALSE
+        end case
+    end clears_outside
+
+    function survey(items: List(Item), t: Affine, depth: Depth, whole: PixelBox, mutable tally: Survey)
+        return Result(Surveyed, DrawingError)
+        require none
+        ensure  none
+    is
+        mutable box: GridBox = empty_box()
+        chain: LayerTotal = 0
+        for item in items
+            if tally.items >= MAX_ITEMS
+                return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "a picture has at most MAX_ITEMS items"))
+            end if
+            tally = Survey(from tally, items = tally.items + 1)
+            case item is
+                when FillItem
+                    paint_problem: @DrawingError = paint_check(item.paint)
+                    if paint_problem?
+                        return Result.Err(error = paint_problem)
+                    end if
+                    shape: Result(Polygons, DrawingError) = fill_polygons(item.shape, t)
+                    case shape is
+                        when Err
+                            return Result.Err(error = shape.error)
+                        when Ok
+                            box_merge(mutable box, polygons_box(shape.value))
+                    end case
+                    inverse_problem: @DrawingError = inverse_check(item.paint, t)
+                    if inverse_problem?
+                        return Result.Err(error = inverse_problem)
+                    end if
+                when StrokeItem
+                    paint_problem: @DrawingError = paint_check(item.paint)
+                    if paint_problem?
+                        return Result.Err(error = paint_problem)
+                    end if
+                    style_problem: @DrawingError = style_check(item.style)
+                    if style_problem?
+                        return Result.Err(error = style_problem)
+                    end if
+                    shape: Result(Polygons, DrawingError) = stroke_polygons(item.shape, item.style, t)
+                    case shape is
+                        when Err
+                            return Result.Err(error = shape.error)
+                        when Ok
+                            box_merge(mutable box, polygons_box(shape.value))
+                    end case
+                    inverse_problem: @DrawingError = inverse_check(item.paint, t)
+                    if inverse_problem?
+                        return Result.Err(error = inverse_problem)
+                    end if
+                when PictureItem
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                            return Result.Err(error = full.error)
+                        when Ok
+                            placed: Affine = affine_of(full.value)
+                            shape: Result(Polygons, DrawingError) = picture_polygons(item.picture, placed)
+                            case shape is
+                                when Err
+                                    return Result.Err(error = shape.error)
+                                when Ok
+                                    box_merge(mutable box, polygons_box(shape.value))
+                            end case
+                            if not inverse_fits(placed)
+                                return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "the inverse of a picture's transform leaves Factor"))
+                            end if
+                    end case
+                when TextItem
+                    paint_problem: @DrawingError = paint_check(item.paint)
+                    if paint_problem?
+                        return Result.Err(error = paint_problem)
+                    end if
+                    text_shape: Result(Path, DrawingError) = outline(item.run)
+                    case text_shape is
+                        when Err
+                            return Result.Err(error = text_shape.error)
+                        when Ok
+                            shape: Result(Polygons, DrawingError) = fill_polygons(text_shape.value, t)
+                            case shape is
+                                when Err
+                                    return Result.Err(error = shape.error)
+                                when Ok
+                                    box_merge(mutable box, polygons_box(shape.value))
+                            end case
+                    end case
+                    inverse_problem: @DrawingError = inverse_check(item.paint, t)
+                    if inverse_problem?
+                        return Result.Err(error = inverse_problem)
+                    end if
+                when GroupItem
+                    if depth >= MAX_DEPTH
+                        return Result.Err(error = drawing_error(DrawingErrorKind.TooDeep, "groups nest at most MAX_DEPTH deep"))
+                    end if
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                            return Result.Err(error = full.error)
+                        when Ok
+                            placed: Affine = affine_of(full.value)
+                            clip: @Path = item.clip
+                            if clip?
+                                clip_shape: Result(Polygons, DrawingError) = fill_polygons(clip, placed)
+                                case clip_shape is
+                                    when Err
+                                        return Result.Err(error = clip_shape.error)
+                                    when Ok
+                                end case
+                            end if
+                            inner: Result(Surveyed, DrawingError) = survey(item.items, placed, depth + 1, whole, mutable tally)
+                            case inner is
+                                when Err
+                                    return Result.Err(error = inner.error)
+                                when Ok
+                                    box_merge(mutable box, inner.value.box)
+                                    below: LayerTotal = inner.value.chain
+                                    if not plain_group(item.opacity, item.clip, item.blend)
+                                        area: PixelBox = pixel_box(inner.value.box, whole)
+                                        layer: LayerTotal = area.columns * area.rows
+                                        if below + layer > MAX_PIXELS
+                                            return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "nested group layers exceed MAX_PIXELS"))
+                                        end if
+                                        below = below + layer
+                                        # Source and DestinationIn also clear the
+                                        # enclosing layer outside the group's box
+                                        # (R-17-RASTER-16): counted as the whole
+                                        # picture, an upper bound of that layer.
+                                        touched: LayerTotal = layer
+                                        if clears_outside(item.blend)
+                                            touched = whole.columns * whole.rows
+                                        end if
+                                        if tally.layers + touched > 16 * MAX_PIXELS
+                                            return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "group layers exceed 16 · MAX_PIXELS in all"))
+                                        end if
+                                        tally = Survey(from tally, layers = tally.layers + touched)
+                                    end if
+                                    if below > chain
+                                        chain = below
+                                    end if
+                            end case
+                    end case
+            end case
+        end for
+        return Result.Ok(value = Surveyed(box = box, chain = chain))
+    end survey
+
+    function plain_group(opacity: Opacity, clip: @Path, mode: Image.BlendMode) return Boolean
+        require none
+        ensure  none
+    is
+        if opacity < 255 or clip?
+            return FALSE
+        end if
+        case mode is
+            when SourceOver
+                return TRUE
+            when Source | DestinationIn | DestinationOut | Multiply
+                return FALSE
+        end case
+    end plain_group
+
+    function paint_check(paint: Paint) return @DrawingError
+        require none
+        ensure  none
+    is
+        case paint is
+            when Solid
+                return NONE
+            when LinearGradient
+                return stops_check(paint.stops)
+            when RadialGradient
+                return stops_check(paint.stops)
+            when Pattern
+                return NONE
+        end case
+    end paint_check
+
+    function stops_check(stops: List(Stop)) return @DrawingError
+        require none
+        ensure  none
+    is
+        if count(stops) < 1 or count(stops) > MAX_STOPS
+            return drawing_error(DrawingErrorKind.BadPaint, "a gradient has 1..MAX_STOPS stops")
+        end if
+        for k in 2..count(stops)
+            if stops[k].offset < stops[k - 1].offset
+                return drawing_error(DrawingErrorKind.BadPaint, "gradient stop offsets are non-decreasing")
+            end if
+        end for
+        return NONE
+    end stops_check
+
+    function style_check(style: StrokeStyle) return @DrawingError
+        require none
+        ensure  none
+    is
+        if count(style.dashes) > MAX_DASHES
+            return drawing_error(DrawingErrorKind.BadPaint, "a dash list has at most MAX_DASHES entries")
+        end if
+        if count(style.dashes) > 0
+            total: Real = 0.0
+            for dash in style.dashes
+                total = total + Real(dash / Pel)
+            end for
+            if total <= 0.0
+                return drawing_error(DrawingErrorKind.BadPaint, "a dash list's sum is not zero")
+            end if
+        end if
+        return NONE
+    end style_check
+
+    # The inverse of the transform of an item painted with a paint other
+    # than Solid has every coefficient inside its field's type
+    # (R-17-RASTER-11). An item whose transform has determinant 0 draws
+    # nothing and is not checked.
+    function inverse_check(paint: Paint, t: Affine) return @DrawingError
+        require none
+        ensure  none
+    is
+        case paint is
+            when Solid
+                return NONE
+            when LinearGradient | RadialGradient
+                if not inverse_fits(t)
+                    return drawing_error(DrawingErrorKind.OutOfRange, "the inverse of a painted item's transform leaves Factor")
+                end if
+                return NONE
+            when Pattern
+                full: Result(Transform, DrawingError) = compose_affine(affine_of(paint.placement), t)
+                case full is
+                    when Err
+                        return full.error
+                    when Ok
+                        if not inverse_fits(affine_of(full.value))
+                            return drawing_error(DrawingErrorKind.OutOfRange, "the inverse of a pattern's transform leaves Factor")
+                        end if
+                        return NONE
+                end case
+        end case
+    end inverse_check
+
+    function inverse_fits(t: Affine) return Boolean
+        require none
+        ensure  none
+    is
+        if collapsed(t)
+            return TRUE
+        end if
+        inverse: Affine = inverse_of(t)
+        return factor_fits(inverse.xx) and factor_fits(inverse.xy) and factor_fits(inverse.yx) and
+               factor_fits(inverse.yy) and coordinate_fits(inverse.dx) and coordinate_fits(inverse.dy)
+    end inverse_fits
+
+    # The inverse of an affine map with a non-zero determinant.
+    function inverse_of(t: Affine) return Affine
+        require none
+        ensure  none
+    is
+        determinant: Real = t.xx * t.yy - t.xy * t.yx
+        if not (determinant < 0.0 or determinant > 0.0)
+            return t
+        end if
+        ixx: Real = t.yy / determinant
+        ixy: Real = (0.0 - t.xy) / determinant
+        iyx: Real = (0.0 - t.yx) / determinant
+        iyy: Real = t.xx / determinant
+        return Affine(xx = ixx, xy = ixy, yx = iyx, yy = iyy,
+                      dx = 0.0 - (ixx * t.dx + ixy * t.dy),
+                      dy = 0.0 - (iyx * t.dx + iyy * t.dy))
+    end inverse_of
+
+    # Whether the map's determinant is 0: such an item draws nothing
+    # (R-17-RASTER-11).
+    function collapsed(t: Affine) return Boolean
+        require none
+        ensure  none
+    is
+        determinant: Real = t.xx * t.yy - t.xy * t.yx
+        return not (determinant < 0.0 or determinant > 0.0)
+    end collapsed
+end Drawing

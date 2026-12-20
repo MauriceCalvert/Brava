@@ -1,0 +1,101 @@
+#@test_id:           T-17-STREAM-1-run_file
+#@spec:              R-17-STREAM-1, R-17-STREAM-3, R-17-STREAM-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+
+use Collections
+use File
+use Streams
+use Task
+use Information
+
+function main() require none ensure none is
+    file_cycle("brava-stream-file-fixture.bin")
+    with scope_owner: TaskScope = Task.scope()
+        left: Task() = Task.start(scope_owner, file_cycle, "brava-stream-file-left.bin")
+        right: Task() = Task.start(scope_owner, file_cycle, "brava-stream-file-right.bin")
+        Task.join(left)
+        Task.join(right)
+    end with
+end main
+
+function file_cycle(path: String) require none ensure none is
+    payload: List(Byte) = List(0, 128, 255)
+    tail: List(Byte) = List(42)
+    all_bytes: List(Byte) = List(0, 128, 255, 42)
+    with mutable target: FileWriter = open_writer(path, CreateNew)
+        written: Result(ByteOffset, WriteFailure) = write_all(mutable target, payload)
+        case written is
+            when Ok
+                if written.value <> 3 * Octet
+                    panic "short file write"
+                end if
+            when Err
+                panic "file write failed"
+        end case
+    when Err(failure)
+        panic failure.message
+    end with
+    with duplicate: FileWriter = open_writer(path, CreateNew)
+        panic "exclusive open overwrote a file"
+    when Err(failure)
+        _ = failure.message
+    end with
+    with mutable target: FileWriter = open_writer(path, Append)
+        written: Result(ByteOffset, WriteFailure) = write_all(mutable target, tail)
+        case written is
+            when Err
+                panic "append failed"
+            when Ok
+                if written.value <> 1 * Octet
+                    panic "short append"
+                end if
+        end case
+    when Err(failure)
+        panic failure.message
+    end with
+    with mutable source: FileReader = open_reader(path)
+        full: Result(List(Byte), ReadFailure) = read_exact(mutable source, 4 * Octet)
+        case full is
+            when Err
+                panic "file read failed"
+            when Ok
+                if full.value <> all_bytes
+                    panic "file contents differ"
+                end if
+        end case
+        end_read: Result(List(Byte), ReadFailure) = read_exact(mutable source, 1 * Octet)
+        case end_read is
+            when Ok
+                panic "file returned data beyond EOF"
+            when Err
+                if end_read.error.error.kind <> UnexpectedEnd
+                    panic "file EOF returned the wrong error"
+                end if
+        end case
+        moved: Result(ByteOffset, StreamError) = File.seek(mutable source, 3 * Octet)
+        case moved is
+            when Err
+                panic "file seek failed"
+            when Ok
+                if moved.value <> 3 * Octet
+                    panic "wrong file position"
+                end if
+        end case
+        final: Result(List(Byte), ReadFailure) = read_exact(mutable source, 1 * Octet)
+        case final is
+            when Err
+                panic "file read after seek failed"
+            when Ok
+                if final.value <> tail
+                    panic "file seek landed on wrong byte"
+                end if
+        end case
+    when Err(failure)
+        panic failure.message
+    end with
+    _ = delete_file(path)
+end file_cycle

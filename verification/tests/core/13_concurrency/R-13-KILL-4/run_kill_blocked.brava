@@ -1,0 +1,59 @@
+#@test_id:           T-13-KILL-4-run_kill_blocked
+#@spec:              R-13-KILL-1, R-13-KILL-3, R-13-KILL-4, R-13-JOIN-2
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     worker waiting
+#@expect-stdout:     stopped on cancel
+#@expect-stdout:     joined
+#@expect-stdout:     TRUE
+#@requires-backend:  llvm
+
+# Sec. 13.5 (finding #586): Concurrent.kill sets the target's kill flag; a task
+# blocked in receive is woken directly into a TaskCancelled panic
+# (R-13-KILL-3 step 5). The worker catches it for last-rites work and
+# returns, which is well-formed (R-13-KILL-4), so join returns normally.
+# A second kill is harmless (R-13-JOIN-2).
+use Io
+use Panic
+use Concurrent
+use Task
+
+type Job is 0..9
+
+function worker(ready: SharedSender(Job), input: SharedReceiver(Job)) require none ensure none is
+    try
+        send(ready, Job(1))
+        Io.print_line("worker waiting")
+        while TRUE
+            job: Job = receive(input)
+            Io.print_line(f"job {job}")
+        end while
+    when panic(e)
+        case e is
+            when TaskCancelled
+                Io.print_line("stopped on cancel")
+            when others
+                Io.print_line("other panic")
+        end case
+        return
+    end try
+end worker
+
+function main() require none ensure none is
+    ready_out: SharedSender(Job), ready: SharedReceiver(Job) = channel()
+    # input_out keeps the input channel open: the worker blocks in receive.
+    input_out: SharedSender(Job), input: SharedReceiver(Job) = channel()
+    with root: TaskScope = Task.scope()
+        value_w: Task() = Task.start(root, worker, ready_out, input)
+        value_r: Job = receive(ready)
+        Concurrent.kill(value_w)
+        Concurrent.kill(value_w)
+        Task.join(value_w)
+        Io.print_line("joined")
+        Concurrent.kill(value_w)
+        Io.print_line(to_string(Concurrent.is_complete(value_w)))
+    end with
+end main

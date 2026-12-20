@@ -1,0 +1,327 @@
+# HTTP request-target, authority and header encoding (RFC 9110 and RFC 9112).
+package NetHttpRequest is
+    use Ascii
+    use Collections
+    use Discrete
+    use Memory
+    use NetAddress
+    use NetDns
+    use NetHttpLimits
+    use Utf8
+
+public
+    type HttpScheme is (HttpPlain, HttpSecure)
+    type HttpMethod is (HttpGet, HttpPost, HttpPut, HttpDelete)
+    type HttpPort is 1..65_535
+    type HttpPrepareFailure is (InvalidHttpRequest, HttpRequestTooLarge)
+
+    group HttpTarget is
+        scheme: HttpScheme
+        host: String
+        port: HttpPort
+        authority: String
+        origin_form: String
+    end HttpTarget
+
+    group HttpRequest is
+        target: HttpTarget
+        head: List(Byte)
+        body: List(Byte)
+    end HttpRequest
+
+    function prepare(method: HttpMethod, url: String, headers: Map(String, String), body: List(Byte))
+        return Result(HttpRequest, HttpPrepareFailure) require none ensure none is
+        if count(url) > MAX_HTTP_HEAD_BYTES or count(body) > MAX_HTTP_BODY_BYTES or count(headers) > MAX_HTTP_FIELDS
+            return Result.Err(error = HttpRequestTooLarge)
+        end if
+        target: @HttpTarget = parse_target(url)
+        if not target?
+            return Result.Err(error = InvalidHttpRequest)
+        end if
+        verb: String = method_text(method)
+        if count(verb) + 1 + count(target.origin_form) + count(REQUEST_VERSION_SUFFIX) > MAX_HTTP_START_LINE_BYTES or
+           count(HOST_FIELD_PREFIX) + count(target.authority) > MAX_HTTP_FIELD_LINE_BYTES
+            return Result.Err(error = HttpRequestTooLarge)
+        end if
+        line: String = verb & " " & target.origin_form & REQUEST_VERSION_SUFFIX
+        suffix: String = CRLF
+        fields_used: ElementCount = GENERATED_FIELDS
+        case method is
+            when HttpPost | HttpPut
+                suffix = "Content-Length: " & to_string(count(body)) & CRLF & suffix
+                fields_used = GENERATED_FIELDS + 1
+            when HttpGet | HttpDelete
+                if count(body) <> 0
+                    return Result.Err(error = InvalidHttpRequest)
+                end if
+        end case
+        if count(headers) + fields_used > MAX_HTTP_FIELDS
+            return Result.Err(error = HttpRequestTooLarge)
+        end if
+        start: String = line & CRLF & HOST_FIELD_PREFIX & target.authority & CRLF & "Connection: close" & CRLF
+        mutable head: List(Byte) = Utf8.encode(start)
+        if count(head) + count(suffix) > MAX_HTTP_HEAD_BYTES
+            return Result.Err(error = HttpRequestTooLarge)
+        end if
+        for field in keys(headers)
+            raw_value: @String = get(headers, field)
+            if not raw_value?
+                return Result.Err(error = InvalidHttpRequest)
+            end if
+            width: @HttpFieldWidth = HttpFieldWidth'try(count(field) + count(raw_value) + count(FIELD_SEPARATOR))
+            if not width? or
+               count(head) + width + count(END_OF_LINE) + count(suffix) > MAX_HTTP_HEAD_BYTES
+                return Result.Err(error = HttpRequestTooLarge)
+            end if
+            name: @String = canonical_field_name(field)
+            if not name? or reserved_request_field(name)
+                return Result.Err(error = InvalidHttpRequest)
+            end if
+            value: @List(Byte) = field_octets(raw_value)
+            if not value?
+                return Result.Err(error = InvalidHttpRequest)
+            end if
+            header: List(Byte) = Utf8.encode(name & FIELD_SEPARATOR) & value & END_OF_LINE
+            head = head & header
+        end for
+        head = head & Utf8.encode(suffix)
+        encoded_head: List(Byte) = head
+        return Result.Ok(value = HttpRequest(target = target, head = encoded_head, body = body))
+    end prepare
+
+    function parse_target(url: String) return @HttpTarget require none ensure none is
+        if count(url) > MAX_HTTP_HEAD_BYTES
+            return NONE
+        end if
+        for glyph in url
+            if glyph == CarriageReturn or glyph == LineFeed or Discrete.code(glyph) == NUL_OCTET
+                return NONE
+            end if
+        end for
+        scheme_width: ElementCount = prefix_length(url, ":")
+        if scheme_width == count(url)
+            return NONE
+        end if
+        scheme_name: Result(Ascii.Ascii, NotAscii) = Ascii.parse(left(url, scheme_width))
+        scheme: HttpScheme = HttpPlain
+        case scheme_name is
+            when Err
+                return NONE
+            when Ok
+                upper: String = Ascii.upper(scheme_name.value)
+                if upper == "HTTPS"
+                    scheme = HttpSecure
+                elsif upper == "HTTP"
+                    scheme = HttpPlain
+                else
+                    return NONE
+                end if
+        end case
+        after_scheme: String = right(url, count(url) - scheme_width)
+        if not starts_with(after_scheme, AUTHORITY_PREFIX)
+            return NONE
+        end if
+        without_prefix: String = right(after_scheme, count(after_scheme) - count(AUTHORITY_PREFIX))
+        before_fragment: String = left(without_prefix, prefix_length(without_prefix, "#"))
+        authority_width: ElementCount = prefix_length(before_fragment, "/?")
+        authority: String = left(before_fragment, authority_width)
+        if count(authority) == 0 or includes(authority, "@")
+            return NONE
+        end if
+        tail: String = right(before_fragment, count(before_fragment) - authority_width)
+        if not valid_target(tail)
+            return NONE
+        end if
+        origin_form: String = tail
+        if not starts_with(tail, "/")
+            origin_form = "/" & tail
+        end if
+        peer: @HttpPeer = parse_authority(authority, scheme)
+        if not peer?
+            return NONE
+        end if
+        return HttpTarget(scheme = scheme, host = peer.host, port = peer.port,
+                          authority = authority, origin_form = origin_form)
+    end parse_target
+
+    function http_token_character(glyph: CodePoint) return Boolean require none ensure none is
+        return includes(HTTP_TOKEN_CHARACTERS, "" & glyph)
+    end http_token_character
+
+    function canonical_field_name(field: String) return @String require none ensure none is
+        if count(field) == 0
+            return NONE
+        end if
+        for glyph in field
+            if not http_token_character(glyph)
+                return NONE
+            end if
+        end for
+        ascii: Result(Ascii.Ascii, NotAscii) = Ascii.parse(field)
+        case ascii is
+            when Err
+                return NONE
+            when Ok
+                canonical: String = Ascii.lower(ascii.value)
+                return canonical
+        end case
+    end canonical_field_name
+
+private
+    CRLF: String = "" & CarriageReturn & LineFeed
+    CR_OCTET: Byte = 0x0D
+    LF_OCTET: Byte = 0x0A
+    END_OF_LINE: List(Byte) = List(CR_OCTET, LF_OCTET)
+    FIELD_SEPARATOR: String = ": "
+    REQUEST_VERSION_SUFFIX: String = " HTTP/1.1"
+    HOST_FIELD_PREFIX: String = "Host: "
+    type HttpFieldWidth is 0..MAX_HTTP_FIELD_LINE_BYTES
+    GENERATED_FIELDS = 2
+    AUTHORITY_PREFIX: String = "://"
+    HTTP_TOKEN_CHARACTERS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+    URI_PATH_QUERY_CHARACTERS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?"
+    HEX_DIGITS: String = "0123456789abcdefABCDEF"
+    NUL_OCTET: Byte = 0
+    SPACE_OCTET: Byte = 32
+    DEL_OCTET: Byte = 127
+    DEFAULT_HTTP_PORT: HttpPort = 80
+    DEFAULT_HTTPS_PORT: HttpPort = 443
+    ESCAPE_DIGITS = 2
+    type EscapeCount is 0..ESCAPE_DIGITS
+    type PortDigits is 0..HttpPort'last
+
+    group HttpPeer is
+        host: String
+        port: HttpPort
+    end HttpPeer
+
+    function prefix_length(text: String, delimiters: String) return ElementCount require none ensure none is
+        width: ElementCount = 0
+        for glyph in text
+            exit when includes(delimiters, "" & glyph)
+            if width < ElementCount'last
+                width = ElementCount(width + 1)
+            end if
+        end for
+        return width
+    end prefix_length
+
+    function parse_authority(authority: String, scheme: HttpScheme) return @HttpPeer require none ensure none is
+        host: String = authority
+        port_suffix: String = ""
+        if starts_with(authority, "[")
+            width: ElementCount = prefix_length(authority, "]")
+            if width < 2 or width >= count(authority)
+                return NONE
+            end if
+            inside: String = right(left(authority, width), width - 1)
+            literal: @IpLiteral = parse_ip(inside)
+            if not literal? or address_family(literal.address) <> SocketIpv6 or literal.zone?
+                return NONE
+            end if
+            host = format_literal(literal)
+            port_suffix = right(authority, count(authority) - width - 1)
+        else
+            width: ElementCount = prefix_length(authority, ":")
+            raw_host: String = left(authority, width)
+            plain: @IpLiteral = parse_ip(raw_host)
+            if plain?
+                host = format_literal(plain)
+            else
+                name: @String = canonical_host(raw_host)
+                if not name?
+                    return NONE
+                end if
+                host = name
+            end if
+            port_suffix = right(authority, count(authority) - width)
+        end if
+        port: HttpPort = DEFAULT_HTTP_PORT
+        if scheme == HttpSecure
+            port = DEFAULT_HTTPS_PORT
+        end if
+        if count(port_suffix) <> 0
+            if not starts_with(port_suffix, ":")
+                return NONE
+            end if
+            parsed: @HttpPort = parse_port(right(port_suffix, count(port_suffix) - 1))
+            if not parsed?
+                return NONE
+            end if
+            port = parsed
+        end if
+        return HttpPeer(host = host, port = port)
+    end parse_authority
+
+    function parse_port(text: String) return @HttpPort require none ensure none is
+        DECIMAL_RADIX: Byte = 10
+        DIGIT_ZERO: Byte = 48
+        value: PortDigits = PortDigits'first
+        for glyph in text
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet? or octet < DIGIT_ZERO or octet >= DIGIT_ZERO + DECIMAL_RADIX
+                return NONE
+            end if
+            next: @PortDigits = PortDigits'try(value * DECIMAL_RADIX + octet - DIGIT_ZERO)
+            if not next?
+                return NONE
+            end if
+            value = next
+        end for
+        return HttpPort'try(value)
+    end parse_port
+
+    function valid_target(text: String) return Boolean require none ensure none is
+        pending: EscapeCount = EscapeCount'first
+        for glyph in text
+            character: String = "" & glyph
+            if pending > EscapeCount'first
+                if not includes(HEX_DIGITS, character)
+                    return FALSE
+                end if
+                pending = EscapeCount(pending - 1)
+            elsif character == "%"
+                pending = ESCAPE_DIGITS
+            else
+                if not includes(URI_PATH_QUERY_CHARACTERS, character)
+                    return FALSE
+                end if
+            end if
+        end for
+        return pending == EscapeCount'first
+    end valid_target
+
+    function reserved_request_field(name: String) return Boolean require none ensure none is
+        return name == "host" or name == "content-length" or name == "transfer-encoding" or
+               name == "connection" or name == "upgrade"
+    end reserved_request_field
+
+    function field_octets(value: String) return @List(Byte) require none ensure none is
+        mutable bytes: List(Byte) = List()
+        for glyph in value
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet?
+                return NONE
+            end if
+            if glyph <> Tab and (octet < SPACE_OCTET or octet == DEL_OCTET)
+                return NONE
+            end if
+            bytes = append(bytes, octet)
+        end for
+        result: List(Byte) = bytes
+        return result
+    end field_octets
+
+    function method_text(method: HttpMethod) return String require none ensure none is
+        case method is
+            when HttpGet
+                return "GET"
+            when HttpPost
+                return "POST"
+            when HttpPut
+                return "PUT"
+            when HttpDelete
+                return "DELETE"
+        end case
+    end method_text
+end NetHttpRequest

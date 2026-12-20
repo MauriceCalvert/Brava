@@ -1,0 +1,771 @@
+# The monomorphic provider boundary for Net. A successful acquisition
+# transfers the native endpoint into one lease.
+package NetSystem is
+    use Clock
+    use Time
+    use Memory
+    use Random
+    use NetAddress
+    use NetResolverConfig
+    use Collections
+    use Panic
+
+public
+    group SocketEndpoint is
+        address: SocketIp
+        port: SocketPort
+    end SocketEndpoint
+
+    group SocketDatagram is
+        data: List(Byte)
+        sender: SocketEndpoint
+    end SocketDatagram
+
+    type SocketKind is (StreamSocket, DatagramSocket)
+    type SocketStatus is (SocketReady, SocketPending, FamilyUnavailable, SocketAddressInUse, SocketExhausted, SocketFailed)
+    type ConnectStatus is (ConnectReady, ConnectPending, ConnectRefused, ConnectUnreachable,
+                           ConnectTimedOut, ConnectExhausted, ConnectFailed)
+    MAX_SOCKET_TRANSFER_BYTES = 65_536
+    type SocketTransferCount is 0..MAX_SOCKET_TRANSFER_BYTES
+    type TransferStatus is (TransferProgress, TransferPending, TransferClosed, TransferExhausted, TransferTruncated, TransferFailed, TransferTimedOut)
+    type Readiness is (ReadReady, WriteReady, AcceptReady, ConnectCompletion)
+    type WaitMilliseconds is -1..2_147_483_647
+    type WaitStatus is (WaitReady, WaitTimedOut, WaitFailed)
+    type AcceptError is (AcceptExpired, AcceptFailed(status: SocketStatus))
+    type NativeWaitCode is 0..3
+    WAIT_NATIVE_READY: NativeWaitCode = 0
+    WAIT_NATIVE_TIMED_OUT: NativeWaitCode = 1
+    WAIT_NATIVE_CANCELLED: NativeWaitCode = 2
+    WAIT_NATIVE_FAILED: NativeWaitCode = 3
+    type SocketPort is 0..65_535
+    type NativeSocket is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+    NO_SOCKET: NativeSocket = -1
+
+    type ResolverSettingsFailure is (ResolverHostsUnavailable, ResolverNameserversUnavailable, ResolverSettingsTimedOut)
+
+    group ResolverSettings is
+        hosts: HostsConfig
+        nameservers: NameserverConfig
+    end ResolverSettings
+
+    group TrustSettings is
+        anchors: List(List(Byte))
+        distrusted: List(List(Byte))
+    end TrustSettings
+
+    function configured_trust(deadline: Instant) return TrustSettings require none ensure none is
+        empty: List(List(Byte)) = List()
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return TrustSettings(anchors = empty, distrusted = empty)
+        end if
+        settings: TrustSettings = trust_native_settings(deadline)
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return TrustSettings(anchors = empty, distrusted = empty)
+        end if
+        return settings
+    end configured_trust
+
+    function configured_resolver(deadline: Instant) return Result(ResolverSettings, ResolverSettingsFailure) require none ensure none is
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = ResolverSettingsTimedOut)
+        end if
+        settings: Result(ResolverSettings, ResolverSettingsFailure) = resolver_native_settings(deadline)
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = ResolverSettingsTimedOut)
+        end if
+        return settings
+    end configured_resolver
+
+    function network_entropy() return @List(Byte)
+        require none ensure none is
+        try
+            bytes: List(Byte) = Random.system_entropy()
+            return bytes
+        when panic(failure)
+            return NONE
+        end try
+    end network_entropy
+
+    function network_utc() return Timestamp require none ensure none is
+        return Clock.now()
+    end network_utc
+
+    function socket_address(literal: IpLiteral) return @SocketIp require none ensure none is
+        scope_name: @String = literal.zone
+        if not scope_name?
+            return literal.address
+        end if
+        name: String = scope_name
+        index: @IpScope = numeric_scope(name)
+        if not index?
+            index = native_scope_index(name)
+        end if
+        if not index?
+            return NONE
+        end if
+        address: SocketIp = literal.address
+        case address is
+            when Ipv4
+                return NONE
+            when Ipv6
+                return Ipv6(high = address.high, upper_middle = address.upper_middle,
+                            lower_middle = address.lower_middle, low = address.low, scope = index)
+        end case
+    end socket_address
+
+
+    class SocketLease is Releasable
+    public
+        function acquire(family: SocketFamily, kind: SocketKind)
+            return Result(SocketLease, SocketStatus)
+            require none ensure none is
+            return acquire_lease(family, kind, NO_SOCKET)
+        end acquire
+
+        function bind_wildcard(lease: SocketLease, port: SocketPort) return SocketStatus
+            require none ensure none is
+            return bind_address(lease, SocketEndpoint(address = wildcard(lease.address_family), port = port))
+        end bind_wildcard
+
+        function bind_address(lease: SocketLease, address: SocketEndpoint) return SocketStatus
+            require none ensure none is
+            family: SocketFamily = NetAddress.address_family(address.address)
+            if lease.address_family <> family
+                return FamilyUnavailable
+            end if
+            return bind_native_address(lease.endpoint, address)
+        end bind_address
+
+        function connect_socket(destination: SocketEndpoint, deadline: @Instant)
+            return Result(SocketLease, ConnectStatus)
+            require none ensure none is
+            family: SocketFamily = NetAddress.address_family(destination.address)
+            status: ConnectStatus = ConnectFailed
+            with lease: SocketLease = acquire(family, StreamSocket)
+                if deadline_expired(deadline)
+                    status = ConnectTimedOut
+                else
+                    status = start_connect(lease, destination)
+                    while status == ConnectPending
+                        ready: WaitStatus = await_until(lease, ConnectCompletion, deadline)
+                        case ready is
+                            when WaitReady
+                                status = finish_connect(lease)
+                            when WaitTimedOut
+                                status = ConnectTimedOut
+                            when WaitFailed
+                                status = ConnectFailed
+                        end case
+                    end while
+                end if
+                if status == ConnectReady
+                    return Result.Ok(value = lease)
+                end if
+            when Err(failure)
+                case failure is
+                    when SocketExhausted
+                        status = ConnectExhausted
+                    when FamilyUnavailable
+                        status = ConnectUnreachable
+                    when SocketReady | SocketPending | SocketAddressInUse | SocketFailed
+                        status = ConnectFailed
+                end case
+            end with
+            return Result.Err(error = status)
+        end connect_socket
+
+        function accept_connection(listener: SocketLease) return Result(SocketLease, SocketStatus)
+            require none ensure none is
+            with connection: SocketLease = accept_connection(listener, NONE)
+                return Result.Ok(value = connection)
+            when Err(failure)
+                case failure is
+                    when AcceptExpired
+                        return Result.Err(error = SocketFailed)
+                    when AcceptFailed
+                        return Result.Err(error = failure.status)
+                end case
+            end with
+        end accept_connection
+
+        function accept_connection(listener: SocketLease, deadline: @Instant) return Result(SocketLease, AcceptError)
+            require none ensure none is
+            while TRUE
+                if deadline? and Clock.remaining(deadline) == Time.ZERO_DURATION
+                    return Result.Err(error = AcceptError.AcceptExpired)
+                end if
+                outcome: SocketStatus = SocketPending
+                with connection: SocketLease = acquire_lease(listener.address_family, StreamSocket, listener.endpoint)
+                    return Result.Ok(value = connection)
+                when Err(failure)
+                    outcome = failure
+                end with
+                if outcome <> SocketPending
+                    return Result.Err(error = AcceptError.AcceptFailed(status = outcome))
+                end if
+                if await_until(listener, AcceptReady, deadline) == WaitFailed
+                    return Result.Err(error = AcceptError.AcceptFailed(status = SocketFailed))
+                end if
+            end while
+        end accept_connection
+
+        function start_connect(lease: SocketLease, destination: SocketEndpoint) return ConnectStatus
+            require none ensure none is
+            family: SocketFamily = NetAddress.address_family(destination.address)
+            if lease.address_family <> family
+                return ConnectUnreachable
+            end if
+            return start_native_connect(lease.endpoint, destination)
+        end start_connect
+
+        function finish_connect(lease: SocketLease) return ConnectStatus
+            require none ensure none is
+            return finish_native_connect(lease.endpoint)
+        end finish_connect
+
+        function await_socket(lease: SocketLease, interest: Readiness, timeout: WaitMilliseconds)
+            return WaitStatus
+            require none ensure none is
+            status: NativeWaitCode = wait_native(lease.endpoint, interest, timeout)
+            case status is
+                when WAIT_NATIVE_READY
+                    return WaitReady
+                when WAIT_NATIVE_TIMED_OUT
+                    return WaitTimedOut
+                when WAIT_NATIVE_CANCELLED
+                    panic Panic.TaskCancelled()
+                when WAIT_NATIVE_FAILED
+                    return WaitFailed
+            end case
+        end await_socket
+
+        function await_until(lease: SocketLease, interest: Readiness, deadline: @Instant)
+            return WaitStatus
+            require none ensure none is
+            if not deadline?
+                return await_socket(lease, interest, WaitMilliseconds'first)
+            end if
+            # The deadline is authoritative: a native wait measured on its own
+            # coarser clock can end before it, so a timeout counts only once
+            # Clock.remaining reaches zero (finding #2222).
+            while TRUE
+                left: Duration = Clock.remaining(deadline)
+                if left == Time.ZERO_DURATION
+                    return WaitTimedOut
+                end if
+                wait: WaitMilliseconds = WaitMilliseconds'last
+                whole: DurationCount = Time.whole_milliseconds(left)
+                if whole < WaitMilliseconds'last
+                    wait = WaitMilliseconds(whole)
+                    if Time.milliseconds(whole) < left
+                        wait = WaitMilliseconds(whole + 1)
+                    end if
+                end if
+                status: WaitStatus = await_socket(lease, interest, wait)
+                if status <> WaitTimedOut
+                    return status
+                end if
+            end while
+        end await_until
+
+        function send_stream(lease: SocketLease, data: List(Byte))
+            return Result(SocketTransferCount, TransferStatus)
+            require none ensure none is
+            return send_stream_until(lease, data, NONE)
+        end send_stream
+
+        function send_stream_until(lease: SocketLease, data: List(Byte), deadline: @Instant) return Result(SocketTransferCount, TransferStatus)
+            require none ensure none is
+            if count(data) == 0
+                return Result.Ok(value = 0)
+            end if
+            limit: SocketTransferCount = MAX_SOCKET_TRANSFER_BYTES
+            if count(data) < limit
+                limit = SocketTransferCount(count(data))
+            end if
+            while TRUE
+                if deadline_expired(deadline)
+                    return Result.Err(error = TransferTimedOut)
+                end if
+                sent: SocketTransferCount, status: TransferStatus = send_native_stream(lease.endpoint, data, limit)
+                if status == TransferProgress
+                    return Result.Ok(value = sent)
+                end if
+                if status <> TransferPending
+                    return Result.Err(error = status)
+                end if
+                waiting: WaitStatus = await_until(lease, WriteReady, deadline)
+                if waiting <> WaitReady
+                    return Result.Err(error = transfer_wait_error(waiting))
+                end if
+            end while
+        end send_stream_until
+
+        function receive_stream(lease: SocketLease, limit: SocketTransferCount)
+            return Result(List(Byte), TransferStatus)
+            require none ensure none is
+            return receive_stream_until(lease, limit, NONE)
+        end receive_stream
+
+        function receive_stream_until(lease: SocketLease, limit: SocketTransferCount, deadline: @Instant) return Result(List(Byte), TransferStatus)
+            require none ensure none is
+            if limit == 0
+                empty: List(Byte) = List()
+                return Result.Ok(value = empty)
+            end if
+            while TRUE
+                if deadline_expired(deadline)
+                    return Result.Err(error = TransferTimedOut)
+                end if
+                result: Result(List(Byte), TransferStatus) = receive_native_stream(lease.endpoint, limit)
+                case result is
+                    when Ok
+                        return result
+                    when Err
+                        if result.error <> TransferPending
+                            return result
+                        end if
+                end case
+                waiting: WaitStatus = await_until(lease, ReadReady, deadline)
+                if waiting <> WaitReady
+                    return Result.Err(error = transfer_wait_error(waiting))
+                end if
+            end while
+        end receive_stream_until
+
+        # Write a complete protocol record, retrying short sends within one deadline.
+        function write_all(lease: SocketLease, data: List(Byte), deadline: @Instant) return Boolean
+            require none ensure none is
+            written: ElementCount = 0
+            total: ElementCount = count(data)
+            while written < total
+                through: ElementCount = total
+                if total - written > MAX_SOCKET_TRANSFER_BYTES
+                    through = ElementCount(written + MAX_SOCKET_TRANSFER_BYTES)
+                end if
+                first: ElementCount = ElementCount(written + 1)
+                if through < first or through > count(data)
+                    return FALSE
+                end if
+                part: List(Byte) = slice(data, first..through)
+                sent: Result(SocketTransferCount, TransferStatus) = send_stream_until(lease, part, deadline)
+                case sent is
+                    when Err
+                        return FALSE
+                    when Ok
+                        if sent.value == 0 or sent.value > through - written
+                            return FALSE
+                        end if
+                        advanced: @ElementCount = ElementCount'try(written + sent.value)
+                        if not advanced?
+                            return FALSE
+                        end if
+                        written = advanced
+                end case
+            end while
+            return TRUE
+        end write_all
+
+        # Read one bounded protocol field without swallowing bytes from the next field.
+        function read_exactly(lease: SocketLease, size: SocketTransferCount, deadline: @Instant)
+            return @List(Byte) require none ensure none is
+            data: List(Byte) = List()
+            while count(data) < size
+                limit: SocketTransferCount = SocketTransferCount(size - count(data))
+                part: Result(List(Byte), TransferStatus) = receive_stream_until(lease, limit, deadline)
+                case part is
+                    when Err
+                        return NONE
+                    when Ok
+                        if count(part.value) == 0
+                            return NONE
+                        end if
+                        data = data & part.value
+                end case
+            end while
+            return data
+        end read_exactly
+
+
+        function supports_datagram(lease: SocketLease, address: SocketIp) return Boolean require none ensure none is
+            return lease.address_family == SocketIpv6 or NetAddress.address_family(address) == SocketIpv4
+        end supports_datagram
+
+        function send_datagram(lease: SocketLease, destination: SocketEndpoint, data: List(Byte))
+            return Result(SocketTransferCount, TransferStatus)
+            require none ensure none is
+            return send_datagram_until(lease, destination, data, NONE)
+        end send_datagram
+
+        function send_datagram_until(lease: SocketLease, destination: SocketEndpoint, data: List(Byte), deadline: @Instant)
+            return Result(SocketTransferCount, TransferStatus)
+            require none ensure none is
+            if count(data) > MAX_SOCKET_TRANSFER_BYTES
+                return Result.Err(error = TransferTruncated)
+            end if
+            address: @SocketEndpoint = datagram_address(lease.address_family, destination)
+            if not address?
+                return Result.Err(error = TransferFailed)
+            end if
+            size: SocketTransferCount = SocketTransferCount(count(data))
+            while TRUE
+                if deadline_expired(deadline)
+                    return Result.Err(error = TransferTimedOut)
+                end if
+                status: TransferStatus = send_native_datagram(lease.endpoint, address, data, size)
+                if status == TransferProgress
+                    return Result.Ok(value = size)
+                end if
+                if status <> TransferPending
+                    return Result.Err(error = status)
+                end if
+                waiting: WaitStatus = await_until(lease, WriteReady, deadline)
+                if waiting <> WaitReady
+                    return Result.Err(error = transfer_wait_error(waiting))
+                end if
+            end while
+        end send_datagram_until
+
+        function receive_datagram(lease: SocketLease, limit: SocketTransferCount)
+            return Result(SocketDatagram, TransferStatus)
+            require none ensure none is
+            return receive_datagram_until(lease, limit, NONE)
+        end receive_datagram
+
+        function receive_datagram_until(lease: SocketLease, limit: SocketTransferCount, deadline: @Instant)
+            return Result(SocketDatagram, TransferStatus)
+            require none ensure none is
+            while TRUE
+                if deadline_expired(deadline)
+                    return Result.Err(error = TransferTimedOut)
+                end if
+                result: Result(SocketDatagram, TransferStatus) = receive_native_datagram(lease.endpoint, limit)
+                case result is
+                    when Ok
+                        return result
+                    when Err
+                        if result.error <> TransferPending
+                            return result
+                        end if
+                end case
+                waiting: WaitStatus = await_until(lease, ReadReady, deadline)
+                if waiting <> WaitReady
+                    return Result.Err(error = transfer_wait_error(waiting))
+                end if
+            end while
+        end receive_datagram_until
+
+        function begin_listening(lease: SocketLease) return SocketStatus
+            require none ensure none is
+            return listen_native(lease.endpoint)
+        end begin_listening
+
+        function bound_port(lease: SocketLease) return Result(SocketPort, SocketStatus)
+            require none ensure none is
+            port: SocketPort, status: SocketStatus = query_native_port(lease.endpoint)
+            if status == SocketReady
+                return Result.Ok(value = port)
+            end if
+            return Result.Err(error = status)
+        end bound_port
+
+        function watch_socket(lease: SocketLease) return Result(SocketWatcher, TransferStatus)
+            require none ensure none is
+                with watcher: SocketWatcher = SocketWatcher(lease.shared, lease.address_family, AdoptSocketWatch)
+                retain_socket_ref(lease.shared)
+                return Result.Ok(value = watcher)
+            end with
+        end watch_socket
+
+        function reset_stream_on_close(lease: SocketLease) require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(lease.shared)
+            if endpoint <> NO_SOCKET
+                reset_native_on_close(endpoint)
+            end if
+        end reset_stream_on_close
+
+        # Fail a connection closed: the transport stops in both directions, so
+        # every later send or receive on the lease fails at once and no byte
+        # that arrives afterwards is delivered. The lease stays owned until
+        # its release; shutting down twice is harmless.
+        function shut_down(lease: SocketLease) require none ensure none is
+            shut_down_socket(lease.endpoint)
+        end shut_down
+
+        function release(lease: SocketLease) require none ensure none is
+            release_socket_ref(lease.shared, TRUE)
+        end release
+    private
+        constructor SocketLease(opened: NativeSocket, family: SocketFamily)
+            require none
+        is
+            endpoint = opened
+            address_family = family
+            shared = new_socket_ref(opened)
+        end SocketLease
+
+        function acquire_lease(family: SocketFamily, kind: SocketKind, listening: NativeSocket)
+            return Result(SocketLease, SocketStatus)
+            require none ensure none is
+            unclaimed: NativeSocket = NO_SOCKET
+            try
+                opened: NativeSocket, outcome: SocketStatus = get_native_socket(family, kind, listening)
+                if outcome <> SocketReady
+                    return Result.Err(error = outcome)
+                end if
+                unclaimed = opened
+                with lease: SocketLease = SocketLease(opened, family)
+                    unclaimed = NO_SOCKET
+                    return Result.Ok(value = lease)
+                end with
+            when panic(failure)
+                if unclaimed <> NO_SOCKET
+                    close_socket(unclaimed)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when TaskCancelled
+                        panic failure
+                end case
+            end try
+        end acquire_lease
+
+        endpoint: NativeSocket
+        address_family: SocketFamily
+        shared: NativeSocket
+    end SocketLease
+
+    class SocketWatcher is Releasable
+    public
+        constructor SocketWatcher(ref: NativeSocket, family: SocketFamily, key: SocketWatchKey)
+            require none is
+            shared = ref
+            address_family = family
+        end SocketWatcher
+
+        function try_stream_write(watcher: SocketWatcher, bytes: List(Byte)) return Result(SocketTransferCount, TransferStatus)
+            require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(watcher.shared)
+            if endpoint == NO_SOCKET
+                return Result.Err(error = TransferClosed)
+            end if
+            if count(bytes) > MAX_SOCKET_TRANSFER_BYTES
+                return Result.Err(error = TransferTruncated)
+            end if
+            moved: SocketTransferCount, status: TransferStatus = send_native_stream(endpoint, bytes,
+                SocketTransferCount(count(bytes)))
+            if status == TransferProgress
+                return Result.Ok(value = moved)
+            end if
+            return Result.Err(error = status)
+        end try_stream_write
+
+        function try_stream_read(watcher: SocketWatcher, limit: SocketTransferCount) return Result(List(Byte), TransferStatus)
+            require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(watcher.shared)
+            if endpoint == NO_SOCKET
+                return Result.Err(error = TransferClosed)
+            end if
+            return receive_native_stream(endpoint, limit)
+        end try_stream_read
+
+        function shutdown_output(watcher: SocketWatcher) return Boolean
+            require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(watcher.shared)
+            return endpoint <> NO_SOCKET and shutdown_native_output(endpoint)
+        end shutdown_output
+
+        function close_watched_stream(watcher: SocketWatcher)
+            require none ensure none is
+            endpoint: NativeSocket = take_socket_ref_endpoint(watcher.shared)
+            if endpoint <> NO_SOCKET
+                close_socket(endpoint)
+            end if
+        end close_watched_stream
+
+        function try_datagram_write(watcher: SocketWatcher, destination: SocketEndpoint, bytes: List(Byte))
+            return TransferStatus require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(watcher.shared)
+            if endpoint == NO_SOCKET
+                return TransferClosed
+            end if
+            if count(bytes) > MAX_SOCKET_TRANSFER_BYTES
+                return TransferTruncated
+            end if
+            address: @SocketEndpoint = datagram_address(watcher.address_family, destination)
+            if not address?
+                return TransferFailed
+            end if
+            return send_native_datagram(endpoint, address, bytes, SocketTransferCount(count(bytes)))
+        end try_datagram_write
+
+        function supports_watched_datagram(watcher: SocketWatcher, address: SocketIp) return Boolean
+            require none ensure none is
+            return watcher.address_family == SocketIpv6 or NetAddress.address_family(address) == SocketIpv4
+        end supports_watched_datagram
+
+        function try_datagram_read(watcher: SocketWatcher) return Result(SocketDatagram, TransferStatus)
+            require none ensure none is
+            endpoint: NativeSocket = live_socket_ref(watcher.shared)
+            if endpoint == NO_SOCKET
+                return Result.Err(error = TransferClosed)
+            end if
+            return receive_native_datagram(endpoint, SocketTransferCount(MAX_SOCKET_TRANSFER_BYTES))
+        end try_datagram_read
+
+        function release(watcher: SocketWatcher) require none ensure none is
+            release_socket_ref(watcher.shared, FALSE)
+        end release
+    private
+        shared: NativeSocket
+        address_family: SocketFamily
+    end SocketWatcher
+
+internal
+    function wildcard(family: SocketFamily) return SocketIp require none ensure none is
+        empty: IpWord = IpWord(first = IP_ZERO_OCTET, second = IP_ZERO_OCTET,
+                               third = IP_ZERO_OCTET, fourth = IP_ZERO_OCTET)
+        if family == SocketIpv4
+            return Ipv4(address = empty)
+        end if
+        return Ipv6(high = empty, upper_middle = empty, lower_middle = empty,
+                    low = empty, scope = IpScope'first)
+    end wildcard
+
+    function deadline_expired(deadline: @Instant) return Boolean require none ensure none is
+        if deadline?
+            return Clock.mark() >= deadline
+        end if
+        return false
+    end deadline_expired
+
+    function transfer_wait_error(status: WaitStatus) return TransferStatus require none ensure none is
+        case status is
+            when WaitTimedOut
+                return TransferTimedOut
+            when WaitFailed | WaitReady
+                return TransferFailed
+        end case
+    end transfer_wait_error
+
+    function datagram_address(family: SocketFamily, destination: SocketEndpoint)
+        return @SocketEndpoint
+        require none ensure none is
+        address: SocketIp = destination.address
+        if NetAddress.address_family(address) == family
+            return destination
+        end if
+        case address is
+            when Ipv4
+                return SocketEndpoint(address = ipv4_mapped(address.address), port = destination.port)
+            when Ipv6
+                normal: SocketIp = normalise_sender(address)
+                if NetAddress.address_family(normal) == family
+                    return SocketEndpoint(address = normal, port = destination.port)
+                end if
+                return NONE
+        end case
+    end datagram_address
+
+    function resolver_native_settings(deadline: Instant) return Result(ResolverSettings, ResolverSettingsFailure)
+        panics none require none ensure none is separate
+
+    function get_native_socket(family: SocketFamily, kind: SocketKind, listening: NativeSocket)
+        return NativeSocket, SocketStatus
+        require none ensure none is
+        if listening == NO_SOCKET
+            endpoint: NativeSocket, status: SocketStatus = open_socket(family, kind)
+            return endpoint, status
+        end if
+        endpoint: NativeSocket, status: SocketStatus = accept_native_socket(listening)
+        return endpoint, status
+    end get_native_socket
+
+    function accept_native_socket(endpoint: NativeSocket) return NativeSocket, SocketStatus
+        panics none require none ensure none is separate
+
+    function open_socket(family: SocketFamily, kind: SocketKind)
+        return NativeSocket, SocketStatus
+        panics none require none ensure none is separate
+
+    function native_scope_index(name: String) return @IpScope
+        panics none require none ensure none is separate
+
+    function trust_native_settings(deadline: Instant) return TrustSettings
+        panics none require none ensure none is separate
+
+    function bind_native_address(endpoint: NativeSocket, address: SocketEndpoint)
+        return SocketStatus
+        panics none require none ensure none is separate
+
+    function start_native_connect(endpoint: NativeSocket, destination: SocketEndpoint)
+        return ConnectStatus
+        panics none require none ensure none is separate
+
+    function finish_native_connect(endpoint: NativeSocket) return ConnectStatus
+        panics none require none ensure none is separate
+
+    function wait_native(endpoint: NativeSocket, interest: Readiness, timeout: WaitMilliseconds)
+        return NativeWaitCode
+        panics none require none ensure none is separate
+
+    function send_native_stream(endpoint: NativeSocket, data: List(Byte), limit: SocketTransferCount)
+        return SocketTransferCount, TransferStatus
+        panics none require none ensure none is separate
+
+    function receive_native_stream(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(List(Byte), TransferStatus)
+        panics none require none ensure none is separate
+
+    function send_native_datagram(endpoint: NativeSocket, destination: SocketEndpoint,
+                                  data: List(Byte), size: SocketTransferCount)
+        return TransferStatus
+        panics none require none ensure none is separate
+
+    function receive_native_datagram(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(SocketDatagram, TransferStatus)
+        panics none require none ensure none is separate
+
+    function listen_native(endpoint: NativeSocket) return SocketStatus
+        panics none require none ensure none is separate
+
+    function query_native_port(endpoint: NativeSocket) return SocketPort, SocketStatus
+        panics none require none ensure none is separate
+
+    function shut_down_socket(endpoint: NativeSocket)
+        panics none require none ensure none is separate
+
+    function close_socket(endpoint: NativeSocket)
+        panics none require none ensure none is separate
+
+    function shutdown_native_output(endpoint: NativeSocket) return Boolean
+        panics none require none ensure none is separate
+
+    function reset_native_on_close(endpoint: NativeSocket)
+        panics none require none ensure none is separate
+
+private
+    type SocketWatchKey is (AdoptSocketWatch)
+
+    function new_socket_ref(endpoint: NativeSocket) return NativeSocket
+        require none ensure none is external "" "brava_rt_net_ref_new"
+    function retain_socket_ref(ref: NativeSocket)
+        require none ensure none is external "" "brava_rt_net_ref_keep"
+    function live_socket_ref(ref: NativeSocket) return NativeSocket
+        require none ensure none is external "" "brava_rt_net_ref_live_endpoint"
+    function take_socket_ref_endpoint(ref: NativeSocket) return NativeSocket
+        require none ensure none is external "" "brava_rt_net_ref_take_endpoint"
+    function drop_socket_ref(ref: NativeSocket, owner: Boolean) return NativeSocket
+        require none ensure none is external "" "brava_rt_net_ref_drop"
+
+    function release_socket_ref(ref: NativeSocket, owner: Boolean)
+        require none ensure none is
+        endpoint: NativeSocket = drop_socket_ref(ref, owner)
+        if endpoint <> NO_SOCKET
+            close_socket(endpoint)
+        end if
+    end release_socket_ref
+end NetSystem

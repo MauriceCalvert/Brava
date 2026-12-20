@@ -1,0 +1,206 @@
+# TLS 1.3 record framing, inner plaintext and implicit sequence nonces.
+package NetTlsRecord is
+    use Bits
+    use Collections
+    use Math
+    use Memory
+
+public
+    TLS_HEADER_SIZE = 5
+    MAX_TLS_FRAGMENT = 16_384
+    MAX_TLS_INNER = MAX_TLS_FRAGMENT + 1
+    MAX_TLS_CIPHERTEXT = MAX_TLS_FRAGMENT + 256
+    type RecordLength is 0..MAX_TLS_CIPHERTEXT
+    type PaddingLength is 0..MAX_TLS_FRAGMENT
+    type RecordContent is (ChangeCipherSpec, AlertRecord, HandshakeRecord, ApplicationRecord)
+
+    type RecordAlert is (RecordUnexpectedMessage, RecordBadMac, RecordOverflow, RecordDecodeError, RecordIllegalParameter)
+
+    group RecordHeader is
+        content: RecordContent
+        size: RecordLength
+        associated_data: List(Byte)
+    end RecordHeader
+
+    group InnerRecord is
+        content: RecordContent
+        message: List(Byte)
+    end InnerRecord
+
+    function encode_header(content: RecordContent, size: RecordLength) return @List(Byte)
+        require none ensure none is
+        if not valid_length(content, size)
+            return NONE
+        end if
+        return List(content_code(content), VERSION_MAJOR, VERSION_COMPATIBLE_MINOR,
+                    Byte(Math.quotient(size, OCTET_RADIX)), Byte(Math.remainder(size, OCTET_RADIX)))
+    end encode_header
+
+    function parse_header(data: List(Byte)) return @RecordHeader require none ensure none is
+        checked: Result(RecordHeader, RecordAlert) = decode_header(data)
+        case checked is
+            when Ok
+                return checked.value
+            when Err
+                return NONE
+        end case
+    end parse_header
+
+    function decode_header(data: List(Byte)) return Result(RecordHeader, RecordAlert) require none ensure none is
+        if count(data) <> TLS_HEADER_SIZE
+            return Result.Err(error = RecordDecodeError)
+        end if
+        content: @RecordContent = lookup_content(data[RECORD_CONTENT_OFFSET])
+        if not content?
+            return Result.Err(error = RecordUnexpectedMessage)
+        end if
+        length: @RecordLength = RecordLength'try(data[RECORD_LENGTH_OFFSET] * OCTET_RADIX + data[TLS_HEADER_SIZE])
+        if not length? or (content <> ApplicationRecord and length > MAX_TLS_FRAGMENT)
+            return Result.Err(error = RecordOverflow)
+        end if
+        if not valid_length(content, length)
+            case content is
+                when ApplicationRecord
+                    return Result.Err(error = RecordBadMac)
+                when ChangeCipherSpec
+                    return Result.Err(error = RecordUnexpectedMessage)
+                when AlertRecord | HandshakeRecord
+                    return Result.Err(error = RecordDecodeError)
+            end case
+        end if
+        # Preserve the exact legacy header for AEAD authentication.
+        return Result.Ok(value = RecordHeader(content = content, size = length, associated_data = data))
+    end decode_header
+
+    function encode_inner(content: RecordContent, message: List(Byte), padding: PaddingLength)
+        return @List(Byte) require none ensure none is
+        if count(message) + padding > MAX_TLS_FRAGMENT or not valid_inner(content, count(message))
+            return NONE
+        end if
+        zero_padding: List(Byte) = List(ZERO_OCTET)
+        return message & List(content_code(content)) & repeat(zero_padding, padding)
+    end encode_inner
+
+    function decode_inner(bytes: List(Byte)) return @InnerRecord require none ensure none is
+        if count(bytes) == 0 or count(bytes) > MAX_TLS_INNER
+            return NONE
+        end if
+        # Keep the last nonzero octet and its position in one word. Walk
+        # all bytes to keep the scan independent of the content and padding.
+        selected: Word64 = 0
+        for position in 1..count(bytes)
+            octet: Word64 = Word64(bytes[position])
+            nonzero: Word64 = shift_right(Word64(octet + OCTET_MASK), OCTET_BITS)
+            packed: Word64 = Word64(shift_left(Word64(position), OCTET_BITS) + octet)
+            difference: Word64 = bit_xor(selected, packed)
+            selected = bit_xor(selected, Word64(difference * nonzero))
+        end for
+        final_type: @InnerOffset = InnerOffset'try(shift_right(selected, OCTET_BITS))
+        if not final_type? or final_type == 0
+            return NONE
+        end if
+        content: @RecordContent = lookup_content(Byte(bit_and(selected, OCTET_MASK)))
+        if not content? or not valid_inner(content, final_type - 1)
+            return NONE
+        end if
+        return InnerRecord(content = content, message = left(bytes, final_type - 1))
+    end decode_inner
+
+    function record_nonce(static_iv: List(Byte), sequence: Word64) return @List(Byte)
+        require none ensure none is
+        if count(static_iv) <> NONCE_BYTES
+            return NONE
+        end if
+        remaining: Word64 = sequence
+        suffix: List(Byte) = List()
+        for i in 1..SEQUENCE_BYTES
+            position: @ElementCount = ElementCount'try(NONCE_BYTES - i + 1)
+            if not position?
+                return NONE
+            end if
+            iv_octet: @Byte = get(static_iv, position)
+            if not iv_octet?
+                return NONE
+            end if
+            low: Word64 = bit_and(remaining, OCTET_MASK)
+            suffix = prepend(suffix, bit_xor(iv_octet, Byte(low)))
+            remaining = shift_right(remaining, OCTET_BITS)
+        end for
+        return left(static_iv, NONCE_PREFIX_BYTES) & suffix
+    end record_nonce
+
+private
+    RECORD_CONTENT_OFFSET = 1
+    RECORD_LENGTH_OFFSET = 4
+    VERSION_MAJOR: Byte = 0x03
+    VERSION_COMPATIBLE_MINOR: Byte = 0x03
+    CCS_OCTET: Byte = 20
+    ALERT_OCTET: Byte = 21
+    HANDSHAKE_OCTET: Byte = 22
+    APPLICATION_OCTET: Byte = 23
+    ZERO_OCTET: Byte = 0
+    MIN_AEAD_RECORD = 1 + 16
+    COMPATIBILITY_CCS_BYTES = 1
+    ALERT_BYTES = 2
+    OCTET_RADIX: RecordLength = 256
+    OCTET_MASK: Word64 = 255
+    OCTET_BITS: Word64BitCount = 8
+    NONCE_BYTES = 12
+    SEQUENCE_BYTES = 8
+    NONCE_PREFIX_BYTES = NONCE_BYTES - SEQUENCE_BYTES
+    type InnerOffset is 0..MAX_TLS_INNER
+
+    function content_code(content: RecordContent) return Byte require none ensure none is
+        case content is
+            when ChangeCipherSpec
+                return CCS_OCTET
+            when AlertRecord
+                return ALERT_OCTET
+            when HandshakeRecord
+                return HANDSHAKE_OCTET
+            when ApplicationRecord
+                return APPLICATION_OCTET
+        end case
+    end content_code
+
+    function lookup_content(octet: Byte) return @RecordContent require none ensure none is
+        case octet is
+            when CCS_OCTET
+                return ChangeCipherSpec
+            when ALERT_OCTET
+                return AlertRecord
+            when HANDSHAKE_OCTET
+                return HandshakeRecord
+            when APPLICATION_OCTET
+                return ApplicationRecord
+            when others
+                return NONE
+        end case
+    end lookup_content
+
+    function valid_length(content: RecordContent, length: RecordLength) return Boolean require none ensure none is
+        case content is
+            when ChangeCipherSpec
+                return length == COMPATIBILITY_CCS_BYTES
+            when AlertRecord
+                return length == ALERT_BYTES
+            when HandshakeRecord
+                return length > 0 and length <= MAX_TLS_FRAGMENT
+            when ApplicationRecord
+                return length >= MIN_AEAD_RECORD
+        end case
+    end valid_length
+
+    function valid_inner(content: RecordContent, length: Integral) return Boolean require none ensure none is
+        case content is
+            when ApplicationRecord
+                return TRUE
+            when AlertRecord
+                return length == ALERT_BYTES
+            when HandshakeRecord
+                return length > 0
+            when ChangeCipherSpec
+                return FALSE
+        end case
+    end valid_inner
+end NetTlsRecord

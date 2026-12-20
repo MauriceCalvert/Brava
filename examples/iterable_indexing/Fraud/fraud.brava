@@ -1,0 +1,118 @@
+# Fraud package — time-range queries on a sorted Map
+# (see ../iterable_indexing.brava, scenario 5).
+#
+# Problem: when a card is flagged as potentially compromised,
+# the fraud team needs all transactions in the 30 minutes before
+# and after the flag event. Across 50 million daily transactions.
+#
+# The transaction log is a Map keyed by Timestamp. Every Map key
+# type is Comparable, so a contiguous key range is taken with
+# `slice(log, lo..hi)` — a range scan over the entries whose key
+# lies in lo..hi, O(log n + k), not O(n) over 50 million records.
+# The scan result is then filtered lazily by a query chain.
+
+package Fraud is
+
+    use Collections
+    use Discrete
+    use Query
+    use Io
+
+public
+
+    # Milliseconds since the epoch.
+    type Timestamp is 0..9_999_999_999_999
+
+    type CardId is 0..9_999_999_999_999_999
+
+    # Amount in whole currency units.
+    type Amount is 0..1_000_000
+
+    # How many transactions a report covers: at most a List's length.
+    type TxCount is 0..MAX_LENGTH
+
+    type TransactionKind is (Purchase, AtmWithdrawal, Online, Refund)
+
+    group Transaction is Equatable, Formattable
+
+        card_id:  CardId
+        time:     Timestamp
+        amount:   Amount
+        merchant: String
+        country:  String
+        kind:     TransactionKind
+    end Transaction
+
+    group FlagEvent is Formattable
+
+        card_id: CardId
+        time:    Timestamp
+        reason:  String
+    end FlagEvent
+
+    # Half-width of the investigation window: 30 minutes.
+    WINDOW_MS: Timestamp = 30 * 60 * 1_000
+
+    # Find all transactions for a card within WINDOW_MS of a flag
+    # event. slice(log, lo..hi) is the key-range scan; the two-binder
+    # `.from(ts, tx)` names each entry of the resulting Map.
+    function suspicious_window(log:   Map(Timestamp, Transaction),
+                               event: FlagEvent) return List(Transaction) is
+        lo: Timestamp = Timestamp'first
+        if event.time > WINDOW_MS
+            lo = event.time - WINDOW_MS
+        end if
+        hi: Timestamp = Timestamp'last
+        if event.time < Timestamp'last - WINDOW_MS
+            hi = event.time + WINDOW_MS
+        end if
+
+        in_window: Map(Timestamp, Transaction) = slice(log, lo, hi)
+        found: List(Transaction) = in_window.from(ts, tx)
+            .where(tx.card_id == event.card_id)
+            .select(tx)
+        return found
+    end suspicious_window
+
+    # Every event's window, as one lazy stream of transactions.
+    function all_windows(log:    Map(Timestamp, Transaction),
+                         events: List(FlagEvent)) yield Transaction is
+        yield from events.from(e).flat_map(suspicious_window(log, e))
+    end all_windows
+
+    # Correlate multiple flag events: batch investigation.
+    # all_windows combines every time window into one lazy stream;
+    # distinct deduplicates transactions that appear in two
+    # overlapping windows, and order_by sorts the survivors by time.
+    function batch_investigate(log:    Map(Timestamp, Transaction),
+                               events: List(FlagEvent))
+        return List(Transaction) is
+        found: List(Transaction) = all_windows(log, events)
+            .distinct()
+            .order_by(time)
+        return found
+    end batch_investigate
+
+    # Print a fraud investigation report.
+    function print_report(transactions: List(Transaction),
+                          event:        FlagEvent) is
+        Io.print_line(f"=== Fraud report: card {event.card_id} ===")
+        Io.print_line(f"Flag: {event.reason} at {event.time}")
+        Io.print_line(f"Transactions in window: {count(transactions)}")
+
+        for tx in transactions
+            marker: String = "before"
+            if tx.time > event.time
+                marker = "AFTER"
+            end if
+            Io.print_line(f"  [{marker}] {Discrete.image(tx.kind)} amount={tx.amount} " &
+                          f"at {tx.merchant} ({tx.country})")
+        end for
+
+        atm_count: TxCount = transactions.where(kind == AtmWithdrawal).count()
+        if atm_count > 0
+            Io.print_line(f"  *** {atm_count} ATM withdrawal(s) — escalate ***")
+        end if
+    end print_report
+
+end Fraud

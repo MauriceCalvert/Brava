@@ -1,0 +1,391 @@
+# PathTracer: random numbers, sampling, the path-tracing integrator, and
+# the conversion of radiance to pixel bytes. Every function is pure: the
+# random state is an ordinary value that each draw lends and updates, so
+# the same seed gives the same image on every machine (Brava's floats are
+# IEEE operations in the written order, with no reassociation or fused
+# multiply-add, and `sqrt` is correctly rounded).
+
+package PathTracer is
+    use Vectors
+    use Cornell
+    use Math
+    use Bits
+    use Memory
+public
+
+    # ---- Random numbers -------------------------------------------------
+
+    # L'Ecuyer's combined multiplicative generator (CACM 31(6), 1988): two
+    # Lehmer generators with prime moduli, combined by subtraction. Its
+    # period is about 2.3e18, and every product fits in 64 bits.
+    FIRST_MODULUS     = 2_147_483_563
+    FIRST_MULTIPLIER  = 40_014
+    SECOND_MODULUS    = 2_147_483_399
+    SECOND_MULTIPLIER = 40_692
+
+    type FirstState  is 0..2_147_483_562
+    type SecondState is 0..2_147_483_398
+    type Combined    is 1..2_147_483_562
+
+    group Random is
+        first:  FirstState
+        second: SecondState
+    end Random
+
+    # A draw in 0..1 (never quite 0, never quite 1).
+    function draw(mutable random: Random) return Fraction
+        require none
+        ensure  draw'result >= 0.0 and draw'result <= 1.0
+    is
+        first: FirstState = Math.remainder(random.first * FIRST_MULTIPLIER, FIRST_MODULUS)
+        second: SecondState = Math.remainder(random.second * SECOND_MULTIPLIER, SECOND_MODULUS)
+        random = Random(first = first, second = second)
+        difference: Combined = 1
+        if first > second
+            difference = first - second
+        else
+            difference = first - second + (FIRST_MODULUS - 1)
+        end if
+        value: Fraction = Wide(difference) / 2_147_483_563.0
+        return value
+    end draw
+
+    # A 32-bit word, for seeding.
+    type Word is 0..4_294_967_295
+    WORD_MODULUS = 4_294_967_296
+    # A sum of a word and a smaller number, before it is reduced.
+    type WordSum is 0..9_000_000_000
+
+    # A 32-bit integer hash (an xor-shift-multiply finaliser): neighbouring
+    # inputs give unrelated outputs, so neighbouring pixels draw unrelated
+    # numbers.
+    function mixed(value: Word) return Word
+        require none
+        ensure  none
+    is
+        hash: Word = bit_xor(value, shift_right(value, 16))
+        hash = Math.remainder(hash * 73_244_475, WORD_MODULUS)
+        hash = bit_xor(hash, shift_right(hash, 16))
+        hash = Math.remainder(hash * 73_244_475, WORD_MODULUS)
+        hash = bit_xor(hash, shift_right(hash, 16))
+        return hash
+    end mixed
+
+    type Seed is 0..1_000_000_000
+    type PixelNumber is 0..1_000_000_000
+    type PassNumber is 1..1_000_000
+
+    # The generator for one pixel in one pass of a render with `seed`.
+    function random_for(seed: Seed, pixel: PixelNumber, pass: PassNumber) return Random
+        require none
+        ensure  none
+    is
+        base: Word = mixed(Word(seed))
+        with_pixel: WordSum = base + pixel
+        stream: Word = mixed(Word(Math.remainder(with_pixel, WORD_MODULUS)))
+        with_pass: WordSum = stream + pass
+        state: Word = mixed(Word(Math.remainder(with_pass, WORD_MODULUS)))
+        with_offset: WordSum = state + 1_234_567
+        other: Word = mixed(Word(Math.remainder(with_offset, WORD_MODULUS)))
+        first: FirstState = Math.remainder(state, FIRST_MODULUS - 1) + 1
+        second: SecondState = Math.remainder(other, SECOND_MODULUS - 1) + 1
+        return Random(first = first, second = second)
+    end random_for
+
+    # ---- Sampling -------------------------------------------------------
+
+    # A direction about `normal`, with probability proportional to the
+    # cosine of its angle to `normal` (the ideal choice for a matte
+    # surface). Malley's method: a uniform point of the unit disc, by
+    # rejection, lifted onto the hemisphere.
+    function cosine_direction(normal: Direction, mutable random: Random) return Direction
+        require none
+        ensure  none
+    is
+        # a frame about the normal
+        helper: Direction = EAST
+        if normal.dx > 0.9 or normal.dx < -0.9
+            helper = UP
+        end if
+        tangent: @Direction = normalised(cross(helper, normal))
+        if not tangent?
+            return normal
+        end if
+        bitangent: @Direction = normalised(cross(normal, tangent))
+        if not bitangent?
+            return normal
+        end if
+        # a uniform point of the unit disc: at most 32 tries (the chance
+        # that all 32 miss is about 1e-21); the centre if they do
+        across: Axis = 0.0
+        up: Axis = 0.0
+        for _ in 1..32
+            first_draw: Fraction = draw(mutable random)
+            second_draw: Fraction = draw(mutable random)
+            first: Axis = to_axis(Wide(first_draw) * 2.0 - 1.0)
+            second: Axis = to_axis(Wide(second_draw) * 2.0 - 1.0)
+            if square(Span(first)) + square(Span(second)) <= 1.0
+                across = first
+                up = second
+                exit when TRUE
+            end if
+        end for
+        rest: Wide = 1.0 - square(Span(across)) - square(Span(up))
+        lift: Fraction = to_fraction(rest)
+        out: Axis = Axis(Math.sqrt(lift))
+        return combine(tangent, bitangent, normal, across, up, out)
+    end cosine_direction
+
+    # ---- The integrator -----------------------------------------------------
+
+    # A path bounces at most this many times.
+    MAX_BOUNCES = 6
+    # A squared distance to the light under this is taken as this: the
+    # bound keeps the direct-light term finite (no point of the scene comes
+    # this close to the light from below).
+    NEAREST_LIGHT_SQUARE = 1.0
+
+    # Whether anything but the lamp lies on the segment from `from_point`
+    # `length` along `heading`.
+    function blocked(from_point: Point, heading: Direction, length: Distance) return Boolean
+        require none
+        ensure  none
+    is
+        hit: @Hit = nearest_hit(Ray(origin = from_point, heading = heading))
+        if not hit?
+            return FALSE
+        end if
+        return hit.surface <> Lamp and hit.distance < length - NEAREST
+    end blocked
+
+    # The light reaching `at` (on a matte surface facing `normal`) straight
+    # from a random point of the lamp, divided by the reflectance: the
+    # caller filters it through the surface's albedo. Lambert's law over
+    # the lamp's area: L cos(surface) cos(lamp) A / (pi d^2).
+    function direct_light(at: Point, normal: Direction, mutable random: Random) return Colour, Distance
+        require none
+        ensure  none
+    is
+        across: Fraction = draw(mutable random)
+        deep: Fraction = draw(mutable random)
+        lamp_x: Wide = Wide(across) * (LIGHT_HIGH_X - LIGHT_LOW_X) + LIGHT_LOW_X
+        lamp_z: Wide = Wide(deep) * (LIGHT_HIGH_Z - LIGHT_LOW_Z) + LIGHT_LOW_Z
+        target: Point = point(lamp_x, LIGHT_Y, lamp_z)
+        towards: Displacement = offset(at, target)
+        heading: @Direction = normalised(towards)
+        if not heading?
+            return BLACK, 0.0
+        end if
+        facing: Axis = cosine(normal, heading)
+        # the lamp faces down: it is seen from below, where `heading` rises
+        lamp_facing: Axis = heading.dy
+        if facing <= 0.0 or lamp_facing <= 0.0
+            return BLACK, 0.0
+        end if
+        squared: Square = length_squared(towards)
+        if squared < NEAREST_LIGHT_SQUARE
+            squared = NEAREST_LIGHT_SQUARE
+        end if
+        span: Square = Math.sqrt(squared)
+        if span > 1.0e5
+            return BLACK, 0.0
+        end if
+        if blocked(at, heading, Distance(span))
+            return BLACK, 0.0
+        end if
+        weight: Wide = facing * lamp_facing * LIGHT_AREA / (PI_VALUE * squared)
+        if weight > 1.0e5
+            weight = 1.0e5
+        end if
+        if weight < 0.0
+            weight = 0.0
+        end if
+        return LIGHT, Distance(weight)
+    end direct_light
+
+    PI_VALUE = 3.141_592_653_589_793
+
+    # The radiance arriving along `ray`: the light seen directly, plus at
+    # each of up to MAX_BOUNCES matte bounces the light straight from the
+    # lamp (next-event estimation) and a cosine-sampled continuation. A
+    # path that meets the lamp after its first bounce ends there: that
+    # light was already counted by the direct term.
+    function radiance(ray: Ray, mutable random: Random) return Colour
+        require none
+        ensure  none
+    is
+        total: Colour = BLACK
+        throughput: Albedo = WHOLE
+        current: Ray = ray
+        for bounce in 1..MAX_BOUNCES
+            hit: @Hit = nearest_hit(current)
+            exit when not hit?
+            if hit.surface == Lamp
+                if bounce == 1 and current.heading.dy > 0.0
+                    total = added(total, throughput, LIGHT, 1.0)
+                end if
+                exit when TRUE
+            end if
+            surface: Albedo = albedo(hit.surface)
+            light: Colour, weight: Distance = direct_light(hit.at, hit.normal, mutable random)
+            total = added(total, filtered(throughput, surface), light, weight)
+            throughput = filtered(throughput, surface)
+            heading: Direction = cosine_direction(hit.normal, mutable random)
+            current = Ray(origin = moved(hit.at, hit.normal, 0.001), heading = heading)
+        end for
+        return total
+    end radiance
+
+    # ---- Images ----------------------------------------------------------
+
+    type ImageSide is 1..4_096
+    type Samples is 1..65_536
+
+    # One pixel's radiance, averaged over `samples` jittered camera rays.
+    function pixel_radiance(width: ImageSide, height: ImageSide, column: ImageSide, row: ImageSide, samples: Samples,
+                            seed: Seed, pass: PassNumber) return Colour
+        require column <= width and row <= height
+        ensure  none
+    is
+        number: PixelNumber = (row - 1) * width + column
+        mutable random: Random = random_for(seed, number, pass)
+        red: LevelSum = 0.0
+        green: LevelSum = 0.0
+        blue: LevelSum = 0.0
+        for _ in 1..samples
+            jitter_across: Fraction = draw(mutable random)
+            jitter_down: Fraction = draw(mutable random)
+            across: Fraction = to_fraction((Wide(column) - 1.0 + jitter_across) / Wide(width))
+            down: Fraction = to_fraction((Wide(row) - 1.0 + jitter_down) / Wide(height))
+            seen: Colour = radiance(camera_ray(across, down), mutable random)
+            red = to_sum(Wide(red) + seen.red)
+            green = to_sum(Wide(green) + seen.green)
+            blue = to_sum(Wide(blue) + seen.blue)
+        end for
+        return Colour(red = to_level(Wide(red) / Wide(samples)), green = to_level(Wide(green) / Wide(samples)),
+                      blue = to_level(Wide(blue) / Wide(samples)))
+    end pixel_radiance
+
+    # One pass over the image: each pixel's radiance with `samples` samples,
+    # row by row from the top, left to right.
+    function render_image(width: ImageSide, height: ImageSide, samples: Samples, seed: Seed, pass: PassNumber) return List(Colour)
+        require none
+        ensure  none
+    is
+        mutable image: List(Colour) = List()
+        for row in 1..height
+            for column in 1..width
+                image = append(image, pixel_radiance(width, height, column, row, samples, seed, pass))
+            end for
+        end for
+        done: List(Colour) = image
+        return done
+    end render_image
+
+    # The display byte for a linear level: clamped to 0..1 (the light
+    # itself and the brightest spots saturate), then gamma 2 encoded.
+    function encoded(level: Level) return Byte
+        require none
+        ensure  none
+    is
+        shown: Fraction = to_fraction(Wide(level))
+        bright: Fraction = Math.sqrt(shown)
+        scaled: Wide = bright * 255.0 + 0.5
+        step: ByteWide = round(scaled, Floor)
+        if step < 0
+            return 0
+        end if
+        if step > 255
+            return 255
+        end if
+        return Byte(step)
+    end encoded
+
+    type ByteWide is -1_000_000..1_000_000
+
+    # ---- Progressive accumulation ---------------------------------------
+
+    # A pixel's radiance summed over the passes so far.
+    group Total is
+        red:   LevelSum
+        green: LevelSum
+        blue:  LevelSum
+    end Total
+
+    # `value` held to the range of a sum.
+    function to_sum(value: Wide) return LevelSum
+        require none
+        ensure  to_sum'result >= 0.0 and to_sum'result <= 1.0e13
+    is
+        if value < 0.0
+            return 0.0
+        end if
+        if value > 1.0e13
+            return 1.0e13
+        end if
+        return LevelSum(value)
+    end to_sum
+
+    # The totals after pass `pass`: one more sample per pixel added to
+    # `previous` (empty before the first pass, when every pixel starts at
+    # zero).
+    function accumulate(previous: List(Total), width: ImageSide, height: ImageSide, seed: Seed, pass: PassNumber)
+        return List(Total)
+        require none
+        ensure  none
+    is
+        mutable totals: List(Total) = List()
+        for row in 1..height
+            for column in 1..width
+                number: PixelNumber = (row - 1) * width + column
+                before: @Total = get(previous, number)
+                red: LevelSum = 0.0
+                green: LevelSum = 0.0
+                blue: LevelSum = 0.0
+                if before?
+                    red = before.red
+                    green = before.green
+                    blue = before.blue
+                end if
+                seen: Colour = pixel_radiance(width, height, column, row, 1, seed, pass)
+                totals = append(totals, Total(red = to_sum(Wide(red) + seen.red), green = to_sum(Wide(green) + seen.green),
+                                              blue = to_sum(Wide(blue) + seen.blue)))
+            end for
+        end for
+        done: List(Total) = totals
+        return done
+    end accumulate
+
+    # The image as red, green, blue, alpha bytes, row by row: each total
+    # averaged over `passes` and encoded.
+    function rgba_bytes(totals: List(Total), passes: PassNumber) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable bytes: List(Byte) = List()
+        for total in totals
+            bytes = append(bytes, encoded(to_level(Wide(total.red) / Wide(passes))))
+            bytes = append(bytes, encoded(to_level(Wide(total.green) / Wide(passes))))
+            bytes = append(bytes, encoded(to_level(Wide(total.blue) / Wide(passes))))
+            bytes = append(bytes, 255)
+        end for
+        done: List(Byte) = bytes
+        return done
+    end rgba_bytes
+
+    # The image as red, green, blue bytes, row by row.
+    function rgb_bytes(image: List(Colour)) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable bytes: List(Byte) = List()
+        for colour in image
+            bytes = append(bytes, encoded(colour.red))
+            bytes = append(bytes, encoded(colour.green))
+            bytes = append(bytes, encoded(colour.blue))
+        end for
+        done: List(Byte) = bytes
+        return done
+    end rgb_bytes
+
+end PathTracer

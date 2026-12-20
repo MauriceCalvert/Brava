@@ -1,0 +1,626 @@
+package Protobuf is
+    use Bits
+    use Collections
+    use Memory
+    use Streams
+    use Utf8
+
+public
+    type FieldNumber is 1..536_870_911
+    type SchemaNumber is 1..65_535
+    type FixedWord is 0..4_294_967_295
+    type SignedWord is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+    type FieldKind is (UnsignedField, SignedField, ZigzagField, BoolField,
+                       Fixed32Field, Fixed64Field, BytesField, StringField, EmbeddedField)
+
+    group FieldSpec is
+        kind: FieldKind
+        repeated: Boolean = FALSE
+        embedded: @SchemaNumber = NONE
+    end FieldSpec
+
+    type MessageSchema is Map(FieldNumber, FieldSpec)
+    type SchemaRegistry is Map(SchemaNumber, MessageSchema)
+    type WireValue is (UnsignedValue(word: Word64), SignedValue(integer: SignedWord),
+                       BoolValue(flag: Boolean), Fixed32Value(bits: FixedWord),
+                       Fixed64Value(wide_bits: Word64), BytesValue(octets: List(Byte)),
+                       StringValue(text: String), EmbeddedValue(payload: List(Byte)))
+
+    group MessageField is
+        number: FieldNumber
+        value: WireValue
+    end MessageField
+
+    type MessageErrorKind is (BadTag, WrongWireType, TruncatedMessage, InvalidVarint,
+                              InvalidText, InvalidValue, MessageTooLarge, NestingLimit)
+
+    group MessageError is
+        kind: MessageErrorKind
+        offset: FrameSize
+    end MessageError
+
+    type MessageFrame is (DecodedMessage(fields: List(MessageField)), EndOfMessages)
+    type MessageStreamError is (FrameFailure(problem: FrameError), SchemaFailure(problem: MessageError))
+
+    function read_message(mutable source: T: ByteReader, schema: MessageSchema, maximum: FrameSize)
+        return Result(MessageFrame, MessageStreamError)
+        require none ensure none is
+        registry: SchemaRegistry = Map()
+        return read_message(mutable source, schema, registry, maximum)
+    end read_message
+
+    function read_message(mutable source: T: ByteReader, schema: MessageSchema,
+                          registry: SchemaRegistry, maximum: FrameSize)
+        return Result(MessageFrame, MessageStreamError)
+        require none ensure none is
+        framed: Result(FrameStep, FrameError) = read_delimited(mutable source, maximum)
+        case framed is
+            when Err
+                return Err(error = FrameFailure(problem = framed.error))
+            when Ok
+                step: FrameStep = framed.value
+                case step is
+                    when EndOfFrames
+                        return Ok(value = EndOfMessages)
+                    when Message
+                        decoded: Result(List(MessageField), MessageError) = decode_message(schema, registry, step.bytes, maximum)
+                        case decoded is
+                            when Err
+                                return Err(error = SchemaFailure(problem = decoded.error))
+                            when Ok
+                                return Ok(value = DecodedMessage(fields = decoded.value))
+                        end case
+                end case
+        end case
+    end read_message
+
+    function write_message(mutable target: T: ByteWriter, schema: MessageSchema,
+                           fields: List(MessageField), maximum: FrameSize)
+        return Result(Streams.ByteOffset, MessageStreamError)
+        require none ensure none is
+        registry: SchemaRegistry = Map()
+        return write_message(mutable target, schema, registry, fields, maximum)
+    end write_message
+
+    function write_message(mutable target: T: ByteWriter, schema: MessageSchema,
+                           registry: SchemaRegistry, fields: List(MessageField), maximum: FrameSize)
+        return Result(Streams.ByteOffset, MessageStreamError)
+        require none ensure none is
+        encoded: Result(List(Byte), MessageError) = encode_message(schema, registry, fields, maximum)
+        case encoded is
+            when Err
+                return Err(error = SchemaFailure(problem = encoded.error))
+            when Ok
+                written: Result(Streams.ByteOffset, FrameError) = write_delimited(mutable target, encoded.value, maximum)
+                case written is
+                    when Err
+                        return Err(error = FrameFailure(problem = written.error))
+                    when Ok
+                        return Ok(value = written.value)
+                end case
+        end case
+    end write_message
+
+    function decode_message(schema: MessageSchema, bytes: List(Byte), maximum: FrameSize)
+        return Result(List(MessageField), MessageError)
+        require none ensure none is
+        registry: SchemaRegistry = Map()
+        return decode_message(schema, registry, bytes, maximum)
+    end decode_message
+
+    function decode_message(schema: MessageSchema, registry: SchemaRegistry, bytes: List(Byte), maximum: FrameSize)
+        return Result(List(MessageField), MessageError)
+        require none ensure none is
+        return decode_nested(schema, registry, bytes, maximum, MAX_MESSAGE_DEPTH)
+    end decode_message
+
+    function encode_message(schema: MessageSchema, fields: List(MessageField), maximum: FrameSize)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        registry: SchemaRegistry = Map()
+        return encode_message(schema, registry, fields, maximum)
+    end encode_message
+
+    function encode_message(schema: MessageSchema, registry: SchemaRegistry,
+                            fields: List(MessageField), maximum: FrameSize)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        return encode_nested(schema, registry, fields, maximum, MAX_MESSAGE_DEPTH)
+    end encode_message
+
+private
+    MAX_MESSAGE_DEPTH = 64
+    type MessageDepth is 0..MAX_MESSAGE_DEPTH
+
+    function decode_nested(schema: MessageSchema, registry: SchemaRegistry,
+                           bytes: List(Byte), maximum: FrameSize, depth: MessageDepth)
+        return Result(List(MessageField), MessageError)
+        require none ensure none is
+        if count(bytes) > maximum
+            return Err(error = MessageError(kind = MessageTooLarge, offset = 0))
+        end if
+        fields: List(MessageField) = List()
+        offset: FrameSize = 0
+        while offset < count(bytes)
+            head: Result(WordRead, MessageError) = decode_word(bytes, offset)
+            case head is
+                when Err
+                    return Err(error = head.error)
+                when Ok
+                    tag: Word64 = head.value.word
+                    number: Word64 = shift_right(tag, 3)
+                    if number < 1 or number > FieldNumber'last
+                        return Err(error = MessageError(kind = BadTag, offset = offset))
+                    end if
+                    key: FieldNumber = FieldNumber(number)
+                    wire: Byte = Byte(bit_and(tag, Word64(7)))
+                    declared: @FieldSpec = get(schema, key)
+                    if declared?
+                        expected: Byte = field_wire(declared.kind)
+                        if (wire == 2) and declared.repeated and (expected <> 2)
+                            packed: Result(PackedRead, MessageError) = decode_packed(bytes,
+                                head.value.next_offset, key, declared)
+                            case packed is
+                                when Err
+                                    return Err(error = packed.error)
+                                when Ok
+                                    unpacked: List(MessageField) = packed.value.fields
+                                    for item in unpacked
+                                        fields = append(fields, item)
+                                    end for
+                                    offset = packed.value.next_offset
+                            end case
+                            next
+                        end if
+                        if wire <> expected
+                            return Err(error = MessageError(kind = WrongWireType, offset = offset))
+                        end if
+                    end if
+                    parsed: Result(FieldRead, MessageError) = decode_field(bytes, head.value.next_offset, wire,
+                        declared, registry, depth)
+                    case parsed is
+                        when Err
+                            return Err(error = parsed.error)
+                        when Ok
+                            fields = append(fields, MessageField(number = key, value = parsed.value.value))
+                            offset = parsed.value.next_offset
+                    end case
+            end case
+        end while
+        return Ok(value = fields)
+    end decode_nested
+
+    function encode_nested(schema: MessageSchema, registry: SchemaRegistry,
+                           fields: List(MessageField), maximum: FrameSize, depth: MessageDepth)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        output: List(Byte) = List()
+        for item in fields
+            written: Count = count(output)
+            if written > maximum
+                return Err(error = MessageError(kind = MessageTooLarge, offset = maximum))
+            end if
+            current: FrameSize = FrameSize(written)
+            declared: @FieldSpec = get(schema, item.number)
+            value: WireValue = item.value
+            if declared?
+                if not value_matches(value, declared.kind)
+                    return Err(error = MessageError(kind = InvalidValue, offset = current))
+                end if
+            end if
+            wire: Byte = value_wire(value)
+            tag: Word64 = Word64(item.number * 8 + wire)
+            tag_bytes: List(Byte) = encode_word(tag)
+            remaining: FrameSize = 0
+            if count(output) + count(tag_bytes) > maximum
+                return Err(error = MessageError(kind = MessageTooLarge, offset = current))
+            end if
+            remaining = FrameSize(maximum - count(output) - count(tag_bytes))
+            body: Result(List(Byte), MessageError) = encode_field(value, declared, registry, remaining, current, depth)
+            case body is
+                when Err
+                    return Err(error = body.error)
+                when Ok
+                    body_bytes: List(Byte) = body.value
+                    if count(output) + count(tag_bytes) + count(body_bytes) > maximum
+                        return Err(error = MessageError(kind = MessageTooLarge, offset = current))
+                    end if
+                    for octet in tag_bytes
+                        output = append(output, octet)
+                    end for
+                    for octet in body_bytes
+                        output = append(output, octet)
+                    end for
+            end case
+        end for
+        return Ok(value = output)
+    end encode_nested
+
+    group WordRead is
+        word: Word64
+        next_offset: FrameSize
+    end WordRead
+
+    group FieldRead is
+        value: WireValue
+        next_offset: FrameSize
+    end FieldRead
+
+    group PackedRead is
+        fields: List(MessageField)
+        next_offset: FrameSize
+    end PackedRead
+
+    function decode_packed(bytes: List(Byte), start: FrameSize, key: FieldNumber, spec: FieldSpec)
+        return Result(PackedRead, MessageError)
+        require none ensure none is
+        registry: SchemaRegistry = Map()
+        envelope: Result(FieldRead, MessageError) = decode_blob(bytes, start, NONE, registry, 0)
+        case envelope is
+            when Err
+                return Err(error = envelope.error)
+            when Ok
+                value: WireValue = envelope.value.value
+                case value is
+                    when BytesValue
+                        fields: List(MessageField) = List()
+                        offset: FrameSize = 0
+                        wire: Byte = field_wire(spec.kind)
+                        while offset < count(value.octets)
+                            readout: Result(FieldRead, MessageError) = decode_field(value.octets, offset, wire,
+                                spec, registry, 0)
+                            case readout is
+                                when Err
+                                    return Err(error = MessageError(kind = readout.error.kind, offset = start))
+                                when Ok
+                                    fields = append(fields, MessageField(number = key, value = readout.value.value))
+                                    offset = readout.value.next_offset
+                            end case
+                        end while
+                        return Ok(value = PackedRead(fields = fields, next_offset = envelope.value.next_offset))
+                    when UnsignedValue | SignedValue | BoolValue | Fixed32Value | Fixed64Value | StringValue | EmbeddedValue
+                        return Err(error = MessageError(kind = InvalidValue, offset = start))
+                end case
+        end case
+    end decode_packed
+
+    function field_wire(kind: FieldKind) return Byte require none ensure none is
+        case kind is
+            when UnsignedField | SignedField | ZigzagField | BoolField
+                return 0
+            when Fixed64Field
+                return 1
+            when BytesField | StringField | EmbeddedField
+                return 2
+            when Fixed32Field
+                return 5
+        end case
+    end field_wire
+
+    function value_wire(value: WireValue) return Byte require none ensure none is
+        case value is
+            when UnsignedValue | SignedValue | BoolValue
+                return 0
+            when Fixed64Value
+                return 1
+            when BytesValue | StringValue | EmbeddedValue
+                return 2
+            when Fixed32Value
+                return 5
+        end case
+    end value_wire
+
+    function value_matches(value: WireValue, kind: FieldKind) return Boolean require none ensure none is
+        case value is
+            when UnsignedValue
+                return kind == UnsignedField
+            when SignedValue
+                return (kind == SignedField) or (kind == ZigzagField)
+            when BoolValue
+                return kind == BoolField
+            when Fixed32Value
+                return kind == Fixed32Field
+            when Fixed64Value
+                return kind == Fixed64Field
+            when BytesValue
+                return kind == BytesField
+            when StringValue
+                return kind == StringField
+            when EmbeddedValue
+                return kind == EmbeddedField
+        end case
+    end value_matches
+
+    function decode_word(bytes: List(Byte), start: FrameSize)
+        return Result(WordRead, MessageError)
+        require none ensure none is
+        accumulated: Word64 = 0
+        factor: Word64 = 1
+        offset: FrameSize = start
+        for index in 1..10
+            candidate: @Byte = get(bytes, offset + 1)
+            if not candidate? or offset == FrameSize'last
+                return Err(error = MessageError(kind = TruncatedMessage, offset = offset))
+            end if
+            octet: Byte = candidate
+            part: Byte = bit_and(octet, Byte(127))
+            if part * factor > Word64'last - accumulated
+                return Err(error = MessageError(kind = InvalidVarint, offset = start))
+            end if
+            accumulated = Word64(accumulated + part * factor)
+            offset = FrameSize(offset + 1)
+            if octet < 128
+                return Ok(value = WordRead(word = accumulated, next_offset = offset))
+            end if
+            if factor > 144_115_188_075_855_871
+                return Err(error = MessageError(kind = InvalidVarint, offset = start))
+            end if
+            factor = Word64(factor * 128)
+        end for
+        return Err(error = MessageError(kind = InvalidVarint, offset = start))
+    end decode_word
+
+    function encode_word(word: Word64) return List(Byte) require none ensure none is
+        pending: Word64 = word
+        bytes: List(Byte) = List()
+        while pending >= 128
+            octet: Byte = Byte(bit_and(pending, Word64(127)))
+            bytes = append(bytes, bit_or(octet, Byte(128)))
+            pending = shift_right(pending, 7)
+        end while
+        return append(bytes, Byte(pending))
+    end encode_word
+
+    function decode_fixed(bytes: List(Byte), offset: FrameSize, narrow: Boolean)
+        return Result(WordRead, MessageError)
+        require none ensure none is
+        width: Byte = 8
+        if narrow
+            width = 4
+        end if
+        if (offset + width > count(bytes)) or (offset + width > FrameSize'last)
+            return Err(error = MessageError(kind = TruncatedMessage, offset = offset))
+        end if
+        stop: FrameSize = FrameSize(offset + width)
+        accumulated: Word64 = 0
+        for position in offset + 1..stop step -1
+            octet: @Byte = get(bytes, position)
+            if not octet?
+                return Err(error = MessageError(kind = TruncatedMessage, offset = offset))
+            end if
+            if accumulated > 72_057_594_037_927_935
+                return Err(error = MessageError(kind = InvalidValue, offset = offset))
+            end if
+            high: Word64 = Word64(accumulated * 256)
+            accumulated = bit_or(high, Word64(octet))
+        end for
+        return Ok(value = WordRead(word = accumulated, next_offset = stop))
+    end decode_fixed
+
+    function encode_fixed(word: Word64, width: Byte) return List(Byte)
+        require width == 4 or width == 8
+        ensure none
+    is
+        pending: Word64 = word
+        bytes: List(Byte) = List()
+        for index in 1..width
+            bytes = append(bytes, Byte(bit_and(pending, Word64(255))))
+            pending = shift_right(pending, 8)
+        end for
+        return bytes
+    end encode_fixed
+
+    function decoded_varint(word: Word64, spec: @FieldSpec) return WireValue
+        require none ensure none is
+        if spec?
+            case spec.kind is
+                when BoolField
+                    return BoolValue(flag = word <> 0)
+                when SignedField
+                    if word <= SignedWord'last
+                        return SignedValue(integer = SignedWord(word))
+                    end if
+                    return SignedValue(integer = SignedWord(word - 18_446_744_073_709_551_616))
+                when ZigzagField
+                    half: Word64 = shift_right(word, 1)
+                    if half > SignedWord'last
+                        return SignedValue(integer = SignedWord'first)
+                    end if
+                    if bit_and(word, Word64(1)) == 1
+                        return SignedValue(integer = SignedWord(0 - half - 1))
+                    end if
+                    return SignedValue(integer = SignedWord(half))
+                when UnsignedField | Fixed32Field | Fixed64Field | BytesField | StringField | EmbeddedField
+                    return UnsignedValue(word = word)
+            end case
+        end if
+        return UnsignedValue(word = word)
+    end decoded_varint
+
+    function decode_field(bytes: List(Byte), offset: FrameSize, wire: Byte, spec: @FieldSpec,
+                          registry: SchemaRegistry, depth: MessageDepth)
+        return Result(FieldRead, MessageError)
+        require none ensure none is
+        case wire is
+            when 0
+                readout: Result(WordRead, MessageError) = decode_word(bytes, offset)
+                case readout is
+                    when Err
+                        return Err(error = readout.error)
+                    when Ok
+                        return Ok(value = FieldRead(value = decoded_varint(readout.value.word, spec),
+                            next_offset = readout.value.next_offset))
+                end case
+            when 1 | 5
+                readout: Result(WordRead, MessageError) = decode_fixed(bytes, offset, wire == 5)
+                case readout is
+                    when Err
+                        return Err(error = readout.error)
+                    when Ok
+                        if wire == 5
+                            word: Word64 = readout.value.word
+                            if word > FixedWord'last
+                                return Err(error = MessageError(kind = InvalidValue, offset = offset))
+                            end if
+                            return Ok(value = FieldRead(value = Fixed32Value(bits = FixedWord(word)),
+                                next_offset = readout.value.next_offset))
+                        end if
+                        return Ok(value = FieldRead(value = Fixed64Value(wide_bits = readout.value.word),
+                            next_offset = readout.value.next_offset))
+                end case
+            when 2
+                return decode_blob(bytes, offset, spec, registry, depth)
+            when others
+                return Err(error = MessageError(kind = BadTag, offset = offset))
+        end case
+    end decode_field
+
+    function decode_blob(bytes: List(Byte), offset: FrameSize, spec: @FieldSpec,
+                         registry: SchemaRegistry, depth: MessageDepth)
+        return Result(FieldRead, MessageError)
+        require none ensure none is
+        readout: Result(WordRead, MessageError) = decode_word(bytes, offset)
+        case readout is
+            when Err
+                return Err(error = readout.error)
+            when Ok
+                length: Word64 = readout.value.word
+                start: FrameSize = readout.value.next_offset
+                if (start + length > count(bytes)) or (start + length > FrameSize'last)
+                    return Err(error = MessageError(kind = TruncatedMessage, offset = start))
+                end if
+                stop: FrameSize = FrameSize(start + length)
+                content: List(Byte) = List()
+                if start < stop and stop <= count(bytes)
+                    content = slice(bytes, start + 1..stop)
+                end if
+                if spec?
+                    if spec.kind == EmbeddedField
+                        if depth == 0
+                            return Err(error = MessageError(kind = NestingLimit, offset = start))
+                        end if
+                        child_schema: @MessageSchema = embedded_schema(spec, registry)
+                        if not child_schema?
+                            return Err(error = MessageError(kind = InvalidValue, offset = start))
+                        end if
+                        return decode_embedded(child_schema, registry, content, start, stop, MessageDepth(depth - 1))
+                    end if
+                    if spec.kind == StringField
+                        text: Result(String, DecodeError) = Utf8.decode(content)
+                        case text is
+                            when Ok
+                                return Ok(value = FieldRead(value = StringValue(text = text.value),
+                                    next_offset = stop))
+                            when Err
+                                return Err(error = MessageError(kind = InvalidText, offset = start))
+                        end case
+                    end if
+                end if
+                return Ok(value = FieldRead(value = BytesValue(octets = content), next_offset = stop))
+        end case
+    end decode_blob
+
+    function embedded_schema(spec: FieldSpec, registry: SchemaRegistry) return @MessageSchema
+        require none ensure none is
+        index: @SchemaNumber = spec.embedded
+        if index?
+            return get(registry, index)
+        end if
+        return NONE
+    end embedded_schema
+
+    function decode_embedded(schema: MessageSchema, registry: SchemaRegistry, bytes: List(Byte),
+                             start: FrameSize, stop: FrameSize, depth: MessageDepth)
+        return Result(FieldRead, MessageError)
+        require none ensure none is
+        decoded: Result(List(MessageField), MessageError) = decode_nested(schema, registry, bytes, FrameSize'last, depth)
+        case decoded is
+            when Err
+                return Err(error = MessageError(kind = decoded.error.kind, offset = start))
+            when Ok
+                return Ok(value = FieldRead(value = EmbeddedValue(payload = bytes), next_offset = stop))
+        end case
+    end decode_embedded
+
+    function encoded_signed(value: SignedWord, spec: @FieldSpec) return Word64
+        require none ensure none is
+        if spec?
+            if spec.kind == ZigzagField
+                if value < 0
+                    return Word64(0 - value * 2 - 1)
+                end if
+                return Word64(value * 2)
+            end if
+        end if
+        if value < 0
+            return Word64(value + 18_446_744_073_709_551_616)
+        end if
+        return Word64(value)
+    end encoded_signed
+
+    function encode_field(value: WireValue, spec: @FieldSpec, registry: SchemaRegistry, remaining: FrameSize,
+                          offset: FrameSize, depth: MessageDepth)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        case value is
+            when UnsignedValue
+                return Ok(value = encode_word(value.word))
+            when SignedValue
+                return Ok(value = encode_word(encoded_signed(value.integer, spec)))
+            when BoolValue
+                byte: Byte = 0
+                if value.flag
+                    byte = 1
+                end if
+                bytes: List(Byte) = List(byte)
+                return Ok(value = bytes)
+            when Fixed32Value
+                return Ok(value = encode_fixed(Word64(value.bits), 4))
+            when Fixed64Value
+                return Ok(value = encode_fixed(value.wide_bits, 8))
+            when BytesValue
+                return encode_blob(value.octets, remaining, offset)
+            when StringValue
+                if count(value.text) > remaining
+                    return Err(error = MessageError(kind = MessageTooLarge, offset = offset))
+                end if
+                return encode_blob(Utf8.encode(value.text), remaining, offset)
+            when EmbeddedValue
+                return encode_embedded(value.payload, spec, registry, remaining, offset, depth)
+        end case
+    end encode_field
+
+    function encode_embedded(bytes: List(Byte), spec: @FieldSpec,
+                             registry: SchemaRegistry, remaining: FrameSize,
+                             offset: FrameSize, depth: MessageDepth)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        if not spec?
+            return Err(error = MessageError(kind = InvalidValue, offset = offset))
+        end if
+        if depth == 0
+            return Err(error = MessageError(kind = NestingLimit, offset = offset))
+        end if
+        schema: @MessageSchema = embedded_schema(spec, registry)
+        if not schema?
+            return Err(error = MessageError(kind = InvalidValue, offset = offset))
+        end if
+        nested: Result(List(MessageField), MessageError) = decode_nested(schema, registry, bytes, remaining, MessageDepth(depth - 1))
+        case nested is
+            when Err
+                return Err(error = MessageError(kind = nested.error.kind, offset = offset))
+            when Ok
+                return encode_blob(bytes, remaining, offset)
+        end case
+    end encode_embedded
+
+    function encode_blob(bytes: List(Byte), remaining: FrameSize, offset: FrameSize)
+        return Result(List(Byte), MessageError)
+        require none ensure none is
+        prefix: List(Byte) = encode_word(Word64(count(bytes)))
+        if count(prefix) + count(bytes) > remaining
+            return Err(error = MessageError(kind = MessageTooLarge, offset = offset))
+        end if
+        return Ok(value = prefix & bytes)
+    end encode_blob
+end Protobuf

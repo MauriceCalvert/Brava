@@ -1,0 +1,550 @@
+# RFC 5280 policy validation with RFC 9618's per-depth policy state.
+package NetCertificatePolicy is
+    use Collections
+    use Math
+    use Memory
+    use NetDer
+    use NetX509
+    use Utf8
+
+public
+    group PolicyCertificate is
+        certificate: Certificate
+        self_issued: Boolean
+    end PolicyCertificate
+
+    function policy_extension(oid: List(Byte)) return Boolean require none ensure none is
+        return oid == OID_CERTIFICATE_POLICIES or oid == OID_POLICY_MAPPINGS or
+               oid == OID_POLICY_CONSTRAINTS or oid == OID_INHIBIT_ANY_POLICY
+    end policy_extension
+
+    # The path is in issuer-to-target order with the trust anchor omitted.
+    # Net has the anyPolicy initial set and returns only a decision. A live
+    # leaf in the policy graph is enough; previous layers need no storage.
+    function permits_policy_path(path: List(PolicyCertificate)) return Boolean require none ensure none is
+        initial: @SkipCount = SkipCount'try(count(path) + 1)
+        if not initial?
+            return FALSE
+        end if
+        explicit: SkipCount = initial
+        mapping: SkipCount = explicit
+        any_policy: SkipCount = explicit
+        wildcard: String = policy_key(ANY_POLICY)
+        expected: List(String) = List(wildcard)
+        remaining: ElementCount = count(path)
+        for certificate in path
+            if remaining == 0
+                return FALSE
+            end if
+            remaining -= 1
+            policies: @PolicyExtensions = read_extensions(certificate.certificate.extensions)
+            if not policies?
+                return FALSE
+            end if
+            final_certificate: Boolean = remaining == 0
+            declared: List(String) = policies.policies
+            active: List(String) = next_policies(expected, declared, wildcard,
+                any_policy > 0 or (certificate.self_issued and not final_certificate))
+            if explicit == 0 and count(active) == 0
+                return FALSE
+            end if
+            if final_certificate
+                requested: @SkipCount = policies.require_explicit
+                return (explicit > 1 and (not requested? or requested > 0)) or count(active) > 0
+            end if
+
+            mappings: List(PolicyMapping) = policies.mappings
+            expected = mapped_expectations(active, mappings, wildcard, mapping > 0)
+            if not certificate.self_issued
+                explicit = decrement(explicit)
+                mapping = decrement(mapping)
+                any_policy = decrement(any_policy)
+            end if
+            explicit = reduce_to(explicit, policies.require_explicit)
+            mapping = reduce_to(mapping, policies.inhibit_mapping)
+            any_policy = reduce_to(any_policy, policies.inhibit_any)
+        end for
+        return TRUE
+    end permits_policy_path
+
+private
+    OID_CERTIFICATE_POLICIES: List(Byte) = List(0x55, 0x1D, 0x20)
+    OID_POLICY_MAPPINGS: List(Byte) = List(0x55, 0x1D, 0x21)
+    OID_POLICY_CONSTRAINTS: List(Byte) = List(0x55, 0x1D, 0x24)
+    OID_INHIBIT_ANY_POLICY: List(Byte) = List(0x55, 0x1D, 0x36)
+    ANY_POLICY: List(Byte) = List(0x55, 0x1D, 0x20, 0)
+    OID_CPS_POINTER: List(Byte) = List(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x02, 0x01)
+    OID_USER_NOTICE: List(Byte) = List(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x02, 0x02)
+    REQUIRE_EXPLICIT: DerTagNumber = 0
+    INHIBIT_MAPPING: DerTagNumber = 1
+    TAG_UTF8_STRING: DerTagNumber = 12
+    TAG_IA5_STRING: DerTagNumber = 22
+    TAG_VISIBLE_STRING: DerTagNumber = 26
+    TAG_BMP_STRING: DerTagNumber = 30
+    INTEGER_SIGN_BIT: Byte = 0x80
+    ALL_BITS: Byte = 0xFF
+    ASCII_LIMIT = 0x7F
+    VISIBLE_ASCII_FIRST = 0x20
+    VISIBLE_ASCII_LAST = 0x7E
+    BMP_CODE_UNIT_BYTES = 2
+    SURROGATE_HIGH_OCTET_FIRST: Byte = 0xD8
+    SURROGATE_HIGH_OCTET_LAST: Byte = 0xDF
+    OCTET_RADIX = 256
+    PAIR_FIELDS = 2
+    type SkipCount is 0..MAX_LENGTH
+
+    group PolicyMapping is
+        issuer: String
+        subject: String
+    end PolicyMapping
+
+    group PolicyExtensions is
+        policies: List(String)
+        mappings: List(PolicyMapping)
+        require_explicit: @SkipCount
+        inhibit_mapping: @SkipCount
+        inhibit_any: @SkipCount
+    end PolicyExtensions
+
+    function decrement(value: SkipCount) return SkipCount require none ensure none is
+        if value == 0
+            return value
+        end if
+        return value - 1
+    end decrement
+
+    function reduce_to(value: SkipCount, limit: @SkipCount) return SkipCount require none ensure none is
+        if limit? and limit < value
+            return limit
+        end if
+        return value
+    end reduce_to
+
+    # A one-to-one conversion of canonical DER OID content to a sortable
+    # key. It retains the base-128 octets rather than decoding arc numbers.
+    function policy_key(oid: List(Byte)) return String require none ensure none is
+        key: String = ""
+        for octet in oid
+            character: @CodePoint = CodePoint'code(octet)
+            if not character?
+                return ""
+            end if
+            plain: CodePoint = character
+            key = append(key, plain)
+        end for
+        return key
+    end policy_key
+
+    function sorted_unique(source: List(String)) return List(String) require none ensure none is
+        collected: List(String) = List()
+        previous: String = ""
+        for key in sort(source)
+            if key <> previous
+                collected = append(collected, key)
+                previous = key
+            end if
+        end for
+        return collected
+    end sorted_unique
+
+    function has_policy(ordered: List(String), key: String) return Boolean require none ensure none is
+        lower: ElementCount = 0
+        upper: ElementCount = count(ordered)
+        while lower < upper
+            position: @ElementCount = ElementCount'try(Math.quotient(lower + upper + 1, 2))
+            if not position?
+                return FALSE
+            end if
+            middle: ElementCount = position
+            if middle == 0
+                return FALSE
+            end if
+            candidate: @String = get(ordered, middle)
+            if not candidate?
+                return FALSE
+            end if
+            value: String = candidate
+            if value == key
+                return TRUE
+            end if
+            if value < key
+                lower = middle
+            else
+                upper = middle - 1
+            end if
+        end while
+        return FALSE
+    end has_policy
+
+    function next_policies(expected: List(String), declared: List(String), wildcard: String,
+                           allow_any: Boolean) return List(String) require none ensure none is
+        active: List(String) = List()
+        permits_new: Boolean = has_policy(expected, wildcard)
+        for policy in declared
+            if policy <> wildcard and (permits_new or has_policy(expected, policy))
+                active = append(active, policy)
+            end if
+        end for
+        if allow_any and has_policy(declared, wildcard)
+            active = sorted_unique(active & expected)
+        end if
+        return active
+    end next_policies
+
+    function mapped_expectations(active: List(String), mappings: List(PolicyMapping), wildcard: String,
+                                 allow_mapping: Boolean) return List(String) require none ensure none is
+        if count(mappings) == 0
+            return active
+        end if
+        issuers: List(String) = List()
+        for mapping in mappings
+            issuers = append(issuers, mapping.issuer)
+        end for
+        ordered_issuers: List(String) = sort(issuers)
+        expected: List(String) = List()
+        for policy in active
+            if not has_policy(ordered_issuers, policy)
+                expected = append(expected, policy)
+            end if
+        end for
+        if allow_mapping
+            permits_new: Boolean = has_policy(active, wildcard)
+            for mapping in mappings
+                if permits_new or has_policy(active, mapping.issuer)
+                    expected = append(expected, mapping.subject)
+                end if
+            end for
+        end if
+        return sorted_unique(expected)
+    end mapped_expectations
+
+    function read_extensions(extensions: List(CertificateExtension)) return @PolicyExtensions require none ensure none is
+        policies: List(String) = List()
+        mappings: List(PolicyMapping) = List()
+        require_explicit: @SkipCount = NONE
+        inhibit_mapping: @SkipCount = NONE
+        inhibit_any: @SkipCount = NONE
+        for extension in extensions
+            if extension.oid == OID_CERTIFICATE_POLICIES
+                parsed: @List(String) = read_policies(extension.value, extension.critical)
+                if not parsed?
+                    return NONE
+                end if
+                policies = parsed
+            end if
+            if extension.oid == OID_POLICY_MAPPINGS
+                parsed_mappings: @List(PolicyMapping) = read_mappings(extension.value)
+                if not parsed_mappings?
+                    return NONE
+                end if
+                mappings = parsed_mappings
+            end if
+            if extension.oid == OID_POLICY_CONSTRAINTS
+                values: @List(DerItem) = sequence_items(extension.value)
+                if not values? or count(values) > PAIR_FIELDS
+                    return NONE
+                end if
+                for field in values
+                    if field.kind <> ContextTag or field.constructed
+                        return NONE
+                    end if
+                    counter: @SkipCount = read_counter(extension.value,
+                        DerItem(from field, kind = UniversalTag, tag = TAG_INTEGER))
+                    if not counter?
+                        return NONE
+                    end if
+                    case field.tag is
+                        when REQUIRE_EXPLICIT
+                            if require_explicit? or inhibit_mapping?
+                                return NONE
+                            end if
+                            require_explicit = counter
+                        when INHIBIT_MAPPING
+                            if inhibit_mapping?
+                                return NONE
+                            end if
+                            inhibit_mapping = counter
+                        when others
+                            return NONE
+                    end case
+                end for
+            end if
+            if extension.oid == OID_INHIBIT_ANY_POLICY
+                counter_item: @DerItem = read_der(extension.value)
+                if not counter_item?
+                    return NONE
+                end if
+                inhibit_any = read_counter(extension.value, counter_item)
+                if not inhibit_any?
+                    return NONE
+                end if
+            end if
+        end for
+        return PolicyExtensions(policies = policies, mappings = mappings, require_explicit = require_explicit,
+                                inhibit_mapping = inhibit_mapping, inhibit_any = inhibit_any)
+    end read_extensions
+
+    function sequence_items(bytes: List(Byte)) return @List(DerItem) require none ensure none is
+        root: @DerItem = read_der(bytes)
+        if not root?
+            return NONE
+        end if
+        return nonempty_sequence(bytes, root)
+    end sequence_items
+
+    function nonempty_sequence(bytes: List(Byte), item: DerItem) return @List(DerItem) require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        fields: @List(DerItem) = children(bytes, item)
+        if not fields? or count(fields) == 0
+            return NONE
+        end if
+        return fields
+    end nonempty_sequence
+
+    function read_counter(bytes: List(Byte), item: DerItem) return @SkipCount require none ensure none is
+        magnitude: @List(Byte) = unsigned_integer(bytes, item)
+        if not magnitude?
+            return NONE
+        end if
+        value: SkipCount = 0
+        for octet in magnitude
+            next_value: @SkipCount = SkipCount'try(value * OCTET_RADIX + octet)
+            if not next_value?
+                return SkipCount'last
+            end if
+            value = next_value
+        end for
+        return value
+    end read_counter
+
+    function read_policies(bytes: List(Byte), critical: Boolean) return @List(String) require none ensure none is
+        sequence: @List(DerItem) = sequence_items(bytes)
+        if not sequence?
+            return NONE
+        end if
+        policies: List(String) = List()
+        for item in sequence
+            decoded: @List(DerItem) = nonempty_sequence(bytes, item)
+            if not decoded?
+                return NONE
+            end if
+            fields: List(DerItem) = decoded
+            if count(fields) == 0 or count(fields) > PAIR_FIELDS
+                return NONE
+            end if
+            oid: @List(Byte) = object_identifier(bytes, fields[1])
+            if not oid?
+                return NONE
+            end if
+            identifier: List(Byte) = oid
+            key: String = policy_key(identifier)
+            if count(key) == 0
+                return NONE
+            end if
+            if count(fields) == PAIR_FIELDS and not valid_qualifiers(bytes, fields[PAIR_FIELDS],
+                                                                   critical or identifier == ANY_POLICY)
+                return NONE
+            end if
+            policies = append(policies, key)
+        end for
+        unique: List(String) = sorted_unique(policies)
+        if count(unique) <> count(policies)
+            return NONE
+        end if
+        return unique
+    end read_policies
+
+    function read_mappings(bytes: List(Byte)) return @List(PolicyMapping) require none ensure none is
+        sequence: @List(DerItem) = sequence_items(bytes)
+        if not sequence?
+            return NONE
+        end if
+        mappings: List(PolicyMapping) = List()
+        for item in sequence
+            decoded: @List(DerItem) = nonempty_sequence(bytes, item)
+            if not decoded?
+                return NONE
+            end if
+            fields: List(DerItem) = decoded
+            if count(fields) <> PAIR_FIELDS
+                return NONE
+            end if
+            issuer: @List(Byte) = object_identifier(bytes, fields[1])
+            subject: @List(Byte) = object_identifier(bytes, fields[PAIR_FIELDS])
+            if not issuer? or not subject? or issuer == ANY_POLICY or subject == ANY_POLICY
+                return NONE
+            end if
+            issuer_key: String = policy_key(issuer)
+            subject_key: String = policy_key(subject)
+            if count(issuer_key) == 0 or count(subject_key) == 0
+                return NONE
+            end if
+            value: PolicyMapping = PolicyMapping(issuer = issuer_key, subject = subject_key)
+            mappings = append(mappings, value)
+        end for
+        return mappings
+    end read_mappings
+
+    function valid_qualifiers(bytes: List(Byte), item: DerItem, critical: Boolean) return Boolean
+        require none ensure none is
+        decoded: @List(DerItem) = nonempty_sequence(bytes, item)
+        if not decoded?
+            return FALSE
+        end if
+        for qualifier in decoded
+            parts: @List(DerItem) = nonempty_sequence(bytes, qualifier)
+            if not parts?
+                return FALSE
+            end if
+            fields: List(DerItem) = parts
+            if count(fields) <> PAIR_FIELDS
+                return FALSE
+            end if
+            identifier: @List(Byte) = object_identifier(bytes, fields[1])
+            if not identifier?
+                return FALSE
+            end if
+            content: DerItem = fields[PAIR_FIELDS]
+            if identifier == OID_CPS_POINTER
+                if not valid_cps_pointer(bytes, content)
+                    return FALSE
+                end if
+            else
+                if identifier == OID_USER_NOTICE
+                    if not valid_notice(bytes, content)
+                        return FALSE
+                    end if
+                else
+                    if critical
+                        return FALSE
+                    end if
+                end if
+            end if
+        end for
+        return TRUE
+    end valid_qualifiers
+
+    function valid_cps_pointer(bytes: List(Byte), item: DerItem) return Boolean require none ensure none is
+        if not universal(item, TAG_IA5_STRING, FALSE)
+            return FALSE
+        end if
+        value: @List(Byte) = value_bytes(bytes, item)
+        if not value? or count(value) == 0
+            return FALSE
+        end if
+        for octet in value
+            if octet <= VISIBLE_ASCII_FIRST or octet > VISIBLE_ASCII_LAST
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_cps_pointer
+
+    function valid_notice(bytes: List(Byte), item: DerItem) return Boolean require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return FALSE
+        end if
+        decoded: @List(DerItem) = children(bytes, item)
+        if not decoded?
+            return FALSE
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) == 0
+            return TRUE
+        end if
+        if count(fields) > PAIR_FIELDS
+            return FALSE
+        end if
+        first: DerItem = fields[1]
+        if universal(first, TAG_SEQUENCE, TRUE)
+            return valid_notice_reference(bytes, first) and
+                   (count(fields) == 1 or valid_display_text(bytes, fields[PAIR_FIELDS]))
+        end if
+        return count(fields) == 1 and valid_display_text(bytes, first)
+    end valid_notice
+
+    function valid_notice_reference(bytes: List(Byte), item: DerItem) return Boolean require none ensure none is
+        decoded: @List(DerItem) = children(bytes, item)
+        if not decoded?
+            return FALSE
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) <> PAIR_FIELDS or not valid_display_text(bytes, fields[1])
+            return FALSE
+        end if
+        numbers: DerItem = fields[PAIR_FIELDS]
+        if not universal(numbers, TAG_SEQUENCE, TRUE)
+            return FALSE
+        end if
+        items: @List(DerItem) = children(bytes, numbers)
+        if not items?
+            return FALSE
+        end if
+        for number in items
+            if not valid_signed_integer(bytes, number)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_notice_reference
+
+    function valid_signed_integer(bytes: List(Byte), number: DerItem) return Boolean require none ensure none is
+        if not universal(number, TAG_INTEGER, FALSE)
+            return FALSE
+        end if
+        decoded: @List(Byte) = value_bytes(bytes, number)
+        if not decoded?
+            return FALSE
+        end if
+        octets: List(Byte) = decoded
+        first: @Byte = get(octets, 1)
+        if not first?
+            return FALSE
+        end if
+        second: @Byte = get(octets, 2)
+        return (not second?) or ((first <> 0 or second >= INTEGER_SIGN_BIT) and
+                                  (first <> ALL_BITS or second < INTEGER_SIGN_BIT))
+    end valid_signed_integer
+
+    function valid_display_text(bytes: List(Byte), item: DerItem) return Boolean require none ensure none is
+        if item.kind <> UniversalTag or item.constructed
+            return FALSE
+        end if
+        octets: @List(Byte) = value_bytes(bytes, item)
+        if not octets? or count(octets) == 0
+            return FALSE
+        end if
+        case item.tag is
+            when TAG_UTF8_STRING
+                return Utf8.validate(octets)
+            when TAG_BMP_STRING
+                content: List(Byte) = octets
+                return valid_bmp_text(content)
+            when TAG_VISIBLE_STRING | TAG_IA5_STRING
+                for octet in octets
+                    if octet > ASCII_LIMIT or
+                       (item.tag == TAG_VISIBLE_STRING and (octet < VISIBLE_ASCII_FIRST or octet > VISIBLE_ASCII_LAST))
+                        return FALSE
+                    end if
+                end for
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end valid_display_text
+    function valid_bmp_text(bytes: List(Byte)) return Boolean require none ensure none is
+        size: ElementCount = count(bytes)
+        if Math.remainder(size, BMP_CODE_UNIT_BYTES) <> 0
+            return FALSE
+        end if
+        for position in 1..size step BMP_CODE_UNIT_BYTES
+            first: @Byte = get(bytes, position)
+            if not first? or (first >= SURROGATE_HIGH_OCTET_FIRST and first <= SURROGATE_HIGH_OCTET_LAST)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_bmp_text
+end NetCertificatePolicy

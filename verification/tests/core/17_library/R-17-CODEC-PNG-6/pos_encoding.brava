@@ -1,0 +1,198 @@
+#@test_id:           T-17-CODEC-PNG-6-pos-encoding
+#@spec:              R-17-CODEC-PNG-6
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     grey: type 0 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     grey forced: type 6 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     grey alpha: type 4 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     palette alpha: type 3 depth 8 IHDR PLTE tRNS IDAT IEND round trip TRUE
+#@expect-stdout:     palette entries 200 10 20 / 5 6 7
+#@expect-stdout:     palette opaque: type 3 depth 8 IHDR PLTE IDAT IEND round trip TRUE
+#@expect-stdout:     rgb: type 2 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     rgba: type 6 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     gradient: type 6 depth 8 IHDR IDAT IEND round trip TRUE
+#@expect-stdout:     filters 1 4 4 4 4
+#@expect-stdout:     noise IDAT:65536 IDAT:65536 IDAT:29149
+#@expect-stdout:     noise: type 6 depth 8 IHDR IDAT IDAT IDAT IEND round trip TRUE
+#@requires-backend:  llvm
+
+# §17.45.3 R-17-CODEC-PNG-6: encode_png. Smallest picks grey, grey-alpha,
+# palette (first-occurrence order, tRNS only when needed), RGB, then RGBA;
+# AlwaysRgba writes type 6; depth 8, no interlace; each row's filter has the
+# least sum of |signed byte| (lowest type on a tie); IDAT chunks hold at
+# most 65 536 bytes; decoding the encoding gives the raster back.
+use Collections
+use Image
+use ImageCodec
+use Inflate
+use Io
+use Math
+
+type Place is 0..2 ** 40
+type Word is 0..2 ** 32 - 1
+
+# The byte at 1-based `at` of `bytes`; 0 past the end.
+function byte_of(bytes: List(Byte), at: Place) return Byte require none ensure none is
+    if at >= 1 and at <= count(bytes)
+        return bytes[at]
+    end if
+    return 0
+end byte_of
+
+function word_of(bytes: List(Byte), at: Place) return Word require at <= 2 ** 36 ensure none is
+    return byte_of(bytes, at) * 16_777_216 + byte_of(bytes, at + 1) * 65_536 + byte_of(bytes, at + 2) * 256 + byte_of(bytes, at + 3)
+end word_of
+
+function type_name(kind: Word) return String require none ensure none is
+    case kind is
+        when 1_229_472_850
+            return "IHDR"
+        when 1_347_179_589
+            return "PLTE"
+        when 1_951_551_059
+            return "tRNS"
+        when 1_229_209_940
+            return "IDAT"
+        when 1_229_278_788
+            return "IEND"
+        when others
+            return "?"
+    end case
+end type_name
+
+# The chunk types of a PNG, or each IDAT's length when `lengths`.
+function chunks_of(bytes: List(Byte), lengths: Boolean) return String require none ensure none is
+    shown: String = ""
+    at: Place = 9
+    while at + 7 <= count(bytes)
+        length: Word = word_of(bytes, at)
+        name: String = type_name(word_of(bytes, at + 4))
+        if not lengths
+            shown = shown & " " & name
+        elsif name == "IDAT"
+            shown = shown & f" IDAT:{length}"
+        else
+            shown = shown
+        end if
+        at = at + 12 + length
+    end while
+    return shown
+end chunks_of
+
+# The concatenated IDAT data of a PNG.
+function image_data(bytes: List(Byte)) return List(Byte) require none ensure none is
+    mutable data: List(Byte) = List()
+    at: Place = 9
+    while at + 7 <= count(bytes)
+        length: Word = word_of(bytes, at)
+        if type_name(word_of(bytes, at + 4)) == "IDAT"
+            for place in at + 8..at + 7 + length
+                if place >= 1 and place <= count(bytes)
+                    data = append(data, bytes[place])
+                end if
+            end for
+        end if
+        at = at + 12 + length
+    end while
+    result: List(Byte) = data
+    return result
+end image_data
+
+# The colour type and depth bytes, the chunk types, and whether decoding
+# the encoding gives the raster back.
+function report(label: String, image: Raster, options: PngOptions) return String require none ensure none is
+    bytes: List(Byte) = encode_png(image, options)
+    back: Result(Raster, CodecError) = decode_png(bytes, DecodeOptions())
+    same: Boolean = FALSE
+    case back is
+        when Ok
+            same = back.value == image
+        when Err
+            same = FALSE
+    end case
+    return f"{label}: type {byte_of(bytes, 26)} depth {byte_of(bytes, 25)}{chunks_of(bytes, FALSE)} round trip {same}"
+end report
+
+group Level is
+    alpha: Byte
+end Level
+
+# Distinct colours: red and green from the place, blue 7.
+function colourful(at: PixelPoint, level: Level) return Pixel require none ensure none is
+    return Pixel(red = Byte(Math.remainder(at.column * 15, 256)), green = Byte(Math.remainder(at.row * 15, 256)),
+                 blue = 7, alpha = level.alpha)
+end colourful
+
+# Scrambled bytes: Stored blocks do not compress, so 200 x 200 of these
+# fill three IDAT chunks.
+function speckle(at: PixelPoint, level: Level) return Pixel require none ensure none is
+    mixed: Word = Word(Math.remainder((at.column * 7_919 + at.row * 104_729) * 2_654_435_761, 4_294_967_296))
+    return Pixel(red = Byte(Math.remainder(mixed, 256)), green = Byte(Math.remainder(Math.quotient(mixed, 256), 256)),
+                 blue = Byte(Math.remainder(Math.quotient(mixed, 65_536), 256)), alpha = level.alpha)
+end speckle
+
+function main() require none ensure none is
+    block_grey: List(Byte) = List(9, 9, 9, 255, 40, 40, 40, 255, 200, 200, 200, 255, 9, 9, 9, 255, 0, 0, 0, 255, 255, 255, 255, 255)
+    size_grey: Extent = Extent(width = 3, height = 2)
+    if count(block_grey) == 4 * size_grey.width * size_grey.height
+        Io.print_line(report("grey", from_rgba(size_grey, block_grey), PngOptions()))
+    end if
+    block_grey_forced: List(Byte) = List(9, 9, 9, 255, 40, 40, 40, 255, 200, 200, 200, 255, 9, 9, 9, 255, 0, 0, 0, 255, 255, 255, 255, 255)
+    size_grey_forced: Extent = Extent(width = 3, height = 2)
+    if count(block_grey_forced) == 4 * size_grey_forced.width * size_grey_forced.height
+        Io.print_line(report("grey forced", from_rgba(size_grey_forced, block_grey_forced), PngOptions(colour = PngColour.AlwaysRgba)))
+    end if
+    block_grey_alpha: List(Byte) = List(30, 30, 30, 255, 60, 60, 60, 10)
+    size_grey_alpha: Extent = Extent(width = 2, height = 1)
+    if count(block_grey_alpha) == 4 * size_grey_alpha.width * size_grey_alpha.height
+        Io.print_line(report("grey alpha", from_rgba(size_grey_alpha, block_grey_alpha), PngOptions()))
+    end if
+    block_palette_alpha: List(Byte) = List(200, 10, 20, 255, 5, 6, 7, 128, 200, 10, 20, 255)
+    size_palette_alpha: Extent = Extent(width = 3, height = 1)
+    if count(block_palette_alpha) == 4 * size_palette_alpha.width * size_palette_alpha.height
+        Io.print_line(report("palette alpha", from_rgba(size_palette_alpha, block_palette_alpha), PngOptions()))
+    end if
+    if count(block_palette_alpha) == 4 * size_palette_alpha.width * size_palette_alpha.height
+        few: List(Byte) = encode_png(from_rgba(size_palette_alpha, block_palette_alpha), PngOptions())
+        Io.print_line(f"palette entries {byte_of(few, 42)} {byte_of(few, 43)} {byte_of(few, 44)} / {byte_of(few, 45)} {byte_of(few, 46)} {byte_of(few, 47)}")
+    end if
+    block_palette_opaque: List(Byte) = List(1, 2, 3, 255, 4, 5, 6, 255)
+    size_palette_opaque: Extent = Extent(width = 2, height = 1)
+    if count(block_palette_opaque) == 4 * size_palette_opaque.width * size_palette_opaque.height
+        Io.print_line(report("palette opaque", from_rgba(size_palette_opaque, block_palette_opaque), PngOptions()))
+    end if
+    Io.print_line(report("rgb", render(Extent(width = 17, height = 16), colourful, Level(alpha = 255)), PngOptions()))
+    Io.print_line(report("rgba", render(Extent(width = 17, height = 16), colourful, Level(alpha = 254)), PngOptions()))
+    gradient_rgba: List(Byte) = List(
+            0, 0, 5, 255, 40, 3, 5, 255, 80, 12, 5, 255, 120, 27, 5, 255, 160, 48, 5, 255, 200, 75, 5, 255,
+            7, 50, 5, 255, 47, 53, 16, 255, 87, 62, 27, 255, 127, 77, 38, 255, 167, 98, 49, 255, 207, 125,
+            60, 255, 14, 100, 5, 255, 54, 103, 27, 255, 94, 112, 49, 255, 134, 127, 71, 255, 174, 148, 93,
+            255, 214, 175, 115, 255, 21, 150, 5, 255, 61, 153, 38, 255, 101, 162, 71, 255, 141, 177, 104,
+            255, 181, 198, 137, 255, 221, 225, 170, 255, 28, 200, 5, 255, 68, 203, 49, 255, 108, 212, 93,
+            255, 148, 227, 137, 255, 188, 248, 181, 255, 228, 19, 225, 255)
+    gradient_size: Extent = Extent(width = 6, height = 5)
+    if count(gradient_rgba) == 4 * gradient_size.width * gradient_size.height
+        gradient: Raster = from_rgba(gradient_size, gradient_rgba)
+        forced: PngOptions = PngOptions(colour = PngColour.AlwaysRgba, effort = Inflate.Effort.Thorough)
+        Io.print_line(report("gradient", gradient, forced))
+        limit: OutputLimit = 125
+        raw: Result(List(Byte), InflateError) = zlib_decode(image_data(encode_png(gradient, forced)), limit)
+        case raw is
+            when Ok
+                shown: String = "filters"
+                for row in 0..4
+                    shown = shown & f" {byte_of(raw.value, Place(row * 25 + 1))}"
+                end for
+                Io.print_line(shown)
+            when Err
+                Io.print_line(f"{raw.error}")
+        end case
+    end if
+    stored: PngOptions = PngOptions(effort = Inflate.Effort.Stored)
+    noise: Raster = render(Extent(width = 200, height = 200), speckle, Level(alpha = 200))
+    Io.print_line("noise" & chunks_of(encode_png(noise, stored), TRUE))
+    Io.print_line(report("noise", noise, stored))
+end main

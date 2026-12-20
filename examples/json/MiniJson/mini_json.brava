@@ -1,0 +1,1047 @@
+# MiniJson package — the JSON (RFC 8259) value model, Parse-based
+# tokeniser, recursive-descent parser and serialiser used by
+# ../json.brava.
+#
+# Named MiniJson (not Json) so it does not collide with the standard
+# library's Json package (§20.5), which this example re-implements
+# by hand to show how a structured text parser is built.
+#
+# Error reporting reuses the shared Parse error types (§20.2):
+# Parse.TextPosition, Parse.Severity, Parse.ParseError, format_error.
+#
+# Control characters are written by their CodePoint member names
+# (`CodePoint.Tab`, `CodePoint.LineFeed`, `CodePoint.CarriageReturn`,
+# R-02-CODE-2); one without a name by its number, CodePoint'code(n)
+# (8 Backspace, 12 FormFeed).
+# Glyph choices in a `case` on a CodePoint are written in the
+# explicit static form `CodePoint("{")` (R15); a bare `"{"` choice is
+# equally legal but bravac currently never matches it at run time.
+
+package MiniJson is
+
+    use Parse
+    use Collections
+    use Utf8
+    use Memory
+    use Discrete
+
+public
+
+    # ===================================================================
+    # 1. Counting and indexing types
+    # ===================================================================
+
+    # A 1-based character position in the source (one past the end
+    # is a valid cursor value).
+    type CharPos is 1..4_294_967_297
+
+    # Number of members / elements in a JSON container.
+    type ItemCount is 0..4_294_967_296
+
+    # A 1-based element index into a JSON array.
+    type ElementIndex is 1..4_294_967_296
+
+    # Nesting depth for pretty-printing.
+    type Depth is 0..10_000
+
+    # ===================================================================
+    # 2. Value model
+    # ===================================================================
+
+    # A JSON value. One of six variants.
+    type JsonValue is (
+        JsonObject(members: Map(String, JsonValue)),
+        JsonArray(elements: List(JsonValue)),
+        JsonString(value: String),
+        JsonNumber(value: String),
+        JsonBool(value: Boolean),
+        JsonNull)
+
+    group ParseResult is
+
+        value: JsonValue
+        errors: List(ParseError)
+    end ParseResult
+
+    # ===================================================================
+    # 3. Access helpers
+    # ===================================================================
+
+    # Get a member from an object by key. Returns NONE if the value
+    # is not an object or the key does not exist.
+    function get_member(v: JsonValue, key: String) return @JsonValue is
+        case v is
+            when JsonObject
+                return get(v.members, key)
+            when JsonArray
+                return NONE
+            when JsonString
+                return NONE
+            when JsonNumber
+                return NONE
+            when JsonBool
+                return NONE
+            when JsonNull
+                return NONE
+        end case
+    end get_member
+
+    # Get a string member. Returns NONE if not a string.
+    function get_string(v: JsonValue, key: String) return @String is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            case found is
+                when JsonString
+                    return found.value
+                when JsonObject
+                    return NONE
+                when JsonArray
+                    return NONE
+                when JsonNumber
+                    return NONE
+                when JsonBool
+                    return NONE
+                when JsonNull
+                    return NONE
+            end case
+        end if
+        return NONE
+    end get_string
+
+    # Get a number member as its string representation (kept as text
+    # to preserve precision).
+    function get_number(v: JsonValue, key: String) return @String is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            case found is
+                when JsonNumber
+                    return found.value
+                when JsonObject
+                    return NONE
+                when JsonArray
+                    return NONE
+                when JsonString
+                    return NONE
+                when JsonBool
+                    return NONE
+                when JsonNull
+                    return NONE
+            end case
+        end if
+        return NONE
+    end get_number
+
+    # Get a boolean member. Returns NONE if not a boolean.
+    function get_bool(v: JsonValue, key: String) return @Boolean is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            case found is
+                when JsonBool
+                    flag: Boolean = found.value
+                    return flag
+                when JsonObject
+                    return NONE
+                when JsonArray
+                    return NONE
+                when JsonString
+                    return NONE
+                when JsonNumber
+                    return NONE
+                when JsonNull
+                    return NONE
+            end case
+        end if
+        return NONE
+    end get_bool
+
+    # Get an array element by 1-based index. Returns NONE if out of
+    # range or if the value is not an array.
+    function get_element(v: JsonValue, index: ElementIndex) return @JsonValue is
+        case v is
+            when JsonArray
+                if index <= count(v.elements)
+                    return v.elements[index]
+                end if
+                return NONE
+            when JsonObject
+                return NONE
+            when JsonString
+                return NONE
+            when JsonNumber
+                return NONE
+            when JsonBool
+                return NONE
+            when JsonNull
+                return NONE
+        end case
+    end get_element
+
+    # Return the number of members (object) or elements (array).
+    function json_count(v: JsonValue) return ItemCount is
+        case v is
+            when JsonObject
+                return ItemCount(count(v.members))
+            when JsonArray
+                return ItemCount(count(v.elements))
+            when JsonString
+                return 0
+            when JsonNumber
+                return 0
+            when JsonBool
+                return 0
+            when JsonNull
+                return 0
+        end case
+    end json_count
+
+    # Test if value is null.
+    function is_null(v: JsonValue) return Boolean is
+        case v is
+            when JsonNull
+                return TRUE
+            when JsonObject
+                return FALSE
+            when JsonArray
+                return FALSE
+            when JsonString
+                return FALSE
+            when JsonNumber
+                return FALSE
+            when JsonBool
+                return FALSE
+        end case
+    end is_null
+
+    # ===================================================================
+    # 4. Tokens
+    # ===================================================================
+
+    type TokenKind is (
+        LBrace, RBrace, LBracket, RBracket,
+        Colon, Comma,
+        StringTok, NumberTok,
+        TrueTok, FalseTok, NullTok,
+        EofTok, ErrorTok)
+
+    group Token is
+
+        kind: TokenKind
+        text: String
+        pos: TextPosition
+    end Token
+
+    # ===================================================================
+    # 5. Public parse entry point
+    # ===================================================================
+
+    function parse(source: String) return ParseResult is
+        tokens: List(Token), lex_errors: List(ParseError) = tokenise(source)
+        ps: ParserState = ParserState(tokens, lex_errors)
+
+        # Empty input
+        if at_end(ps)
+            ps = add_error(ps, "empty input: expected a JSON value")
+            return ParseResult(value = JsonValue.JsonNull, errors = get_errors(ps))
+        end if
+
+        after_value: ParserState, value: JsonValue = parse_value(ps)
+        ps = after_value
+
+        # Check for trailing content
+        if not at_end(ps)
+            ps = add_error(ps,
+                "unexpected content after JSON value: " &
+                f"found {current(ps).kind} '{current(ps).text}'")
+        end if
+
+        return ParseResult(value = value, errors = get_errors(ps))
+    end parse
+
+    # ===================================================================
+    # 6. Serialisation (value to string)
+    # ===================================================================
+
+    # Serialise a JsonValue back to a compact JSON string.
+    function to_json(v: JsonValue) return String is
+        case v is
+            when JsonNull
+                return "null"
+            when JsonBool
+                if v.value
+                    return "true"
+                end if
+                return "false"
+            when JsonNumber
+                return v.value
+            when JsonString
+                return escape_string(v.value)
+            when JsonArray
+                return serialise_array(v.elements)
+            when JsonObject
+                return serialise_object(v.members)
+        end case
+    end to_json
+
+    # Pretty-print with indentation.
+    function to_json_pretty(v: JsonValue) return String is
+        return pretty_value(v, 0)
+    end to_json_pretty
+
+private
+
+    # ===================================================================
+    # 7. Tokeniser — Parse patterns (Layer 1)
+    # ===================================================================
+
+    # The JSON quote character. Brava strings have no escapes: a
+    # quote inside a literal is written twice.
+    QUOTE: String = """"
+
+    # JSON string: "..." with backslash escapes. Unlike Brava
+    # strings, JSON uses backslash escapes; a Brava literal "\" is
+    # just the one backslash character.
+    JSON_STRING: Parser(Match) = char(QUOTE) &
+        capture(
+            zero_or_more(
+                either(
+                    none_of(QUOTE & "\"),
+                    char("\") & any_char())),
+            "body") &
+        char(QUOTE)
+
+    # The decimal digits, the one character class JSON numbers need.
+    type Digit is "0".."9"
+
+    # JSON number: optional minus, digits, optional frac, optional exp.
+    JSON_NUMBER: Parser(Match) = optional(char("-")) &
+        either(
+            char("0"),
+            char_range("1", "9") & zero_or_more(member_of(Digit))) &
+        optional(char(".") & one_or_more(member_of(Digit))) &
+        optional(
+            one_of("eE") &
+            optional(one_of("+-")) &
+            one_or_more(member_of(Digit)))
+
+    # JSON whitespace is exactly space, tab, LF and CR — Parse's
+    # whitespace() atom.
+    JSON_WS: Parser(Match) = one_or_more(whitespace())
+
+    # #-------------------------------------------------------------
+    # Position tracking
+    # #-------------------------------------------------------------
+
+    # Line and column (both 1-based) of character position at, and
+    # its 0-based byte offset.
+    function offset_to_position(source: String, at: CharPos) return TextPosition is
+        line: TextOffset = 1
+        col: TextOffset = 1
+        value_i: CharPos = 1
+        # line and col count at most the characters passed, so they
+        # stay below TextOffset'last; the guards state it
+        while value_i < at and value_i <= count(source)
+            if source[value_i] == CodePoint.LineFeed
+                if line < TextOffset'last
+                    line = line + 1
+                end if
+                col = 1
+            else
+                if col < TextOffset'last
+                    col = col + 1
+                end if
+            end if
+            value_i = value_i + 1
+        end while
+        offset: TextOffset = 0
+        if at > 1
+            stop: ItemCount = at - 1
+            if stop > count(source)
+                stop = count(source)
+            end if
+            # the bytes of the text before `at`, saturating at TextOffset'last
+            offset = TextOffset'last
+            prefix_bytes: @TextOffset = TextOffset'try(Utf8.byte_length(slice(source, 1..stop)))
+            if prefix_bytes?
+                offset = prefix_bytes
+            end if
+        end if
+        return TextPosition(line = line, column = col, offset = offset)
+    end offset_to_position
+
+    # #-------------------------------------------------------------
+    # Tokeniser
+    # #-------------------------------------------------------------
+
+    # Does the keyword word start at character position at?
+    function keyword_at(source: String, at: CharPos, word: String) return Boolean is
+        if count(word) < 1 or at + count(word) - 1 > count(source)
+            return FALSE
+        end if
+        last: CharPos = at + count(word) - 1
+        return slice(source, at..last) == word
+    end keyword_at
+
+    # The position width characters past pos, at most just past the end
+    # of the text (a keyword found at pos lies inside it).
+    function skip(source: String, pos: CharPos, width: ItemCount) return CharPos is
+        if pos + width <= count(source) + 1
+            return pos + width
+        end if
+        return count(source) + 1
+    end skip
+
+    # The position just past the match m found at pos. A match is never
+    # empty and never runs past the text; the guard states it.
+    function past(source: String, pos: CharPos, m: Match) return CharPos is
+        run: @ItemCount = ItemCount'try(length(m))
+        if run?
+            if run >= 1 and pos + run <= count(source) + 1
+                return pos + run
+            end if
+        end if
+        if pos <= count(source)
+            return pos + 1
+        end if
+        return pos
+    end past
+
+    # Does the match m start at pos?
+    function starts_at(m: Match, pos: CharPos) return Boolean is
+        return position(m) == pos
+    end starts_at
+
+    function tokenise(source: String) return List(Token), List(ParseError) is
+        mutable tokens: List(Token) = List()
+        mutable errors: List(ParseError) = List()
+        pos: CharPos = 1
+        while pos <= count(source)
+            # Skip whitespace
+            ws_m: @Match = find_after(source, JSON_WS, pos)
+            if ws_m?
+                if starts_at(ws_m, pos)
+                    pos = past(source, pos, ws_m)
+                end if
+            end if
+            exit when pos > count(source)
+
+            ch: CodePoint = source[pos]
+            tok_pos: TextPosition = offset_to_position(source, pos)
+            structural: Boolean = TRUE
+            kind: TokenKind = TokenKind.ErrorTok
+
+            # Structural characters
+            case ch is
+                when CodePoint("{")
+                    kind = TokenKind.LBrace
+                when CodePoint("}")
+                    kind = TokenKind.RBrace
+                when CodePoint("[")
+                    kind = TokenKind.LBracket
+                when CodePoint("]")
+                    kind = TokenKind.RBracket
+                when CodePoint(":")
+                    kind = TokenKind.Colon
+                when CodePoint(",")
+                    kind = TokenKind.Comma
+                when others
+                    structural = FALSE
+            end case
+            if structural
+                tokens = append(tokens, Token(kind = kind, text = "" & ch, pos = tok_pos))
+                pos = pos + 1
+                next
+            end if
+
+            # String
+            if ch == """"
+                value_m: @Match = find_after(source, JSON_STRING, pos)
+                if value_m?
+                    if starts_at(value_m, pos)
+                        tokens = append(tokens, Token(kind = TokenKind.StringTok,
+                            text = matched(value_m), pos = tok_pos))
+                        pos = past(source, pos, value_m)
+                        next
+                    end if
+                end if
+                errors = append(errors, ParseError(
+                    severity = Severity.Error,
+                    position = tok_pos,
+                    message = "unterminated string: opening " &
+                        "quote has no matching close quote"))
+                # Recovery: skip past the next quote, or to the end.
+                pos = pos + 1
+                while pos <= count(source) and source[pos] <> """"
+                    pos = pos + 1
+                end while
+                if pos <= count(source)
+                    pos = pos + 1
+                end if
+                next
+            end if
+
+            # Number
+            num_m: @Match = find_after(source, JSON_NUMBER, pos)
+            if num_m?
+                if starts_at(num_m, pos)
+                    tokens = append(tokens, Token(kind = TokenKind.NumberTok,
+                        text = matched(num_m), pos = tok_pos))
+                    pos = past(source, pos, num_m)
+                    next
+                end if
+            end if
+
+            # Keywords: true, false, null
+            if keyword_at(source, pos, "true")
+                tokens = append(tokens, Token(kind = TokenKind.TrueTok,
+                    text = "true", pos = tok_pos))
+                pos = skip(source, pos, 4)
+                next
+            end if
+            if keyword_at(source, pos, "false")
+                tokens = append(tokens, Token(kind = TokenKind.FalseTok,
+                    text = "false", pos = tok_pos))
+                pos = skip(source, pos, 5)
+                next
+            end if
+            if keyword_at(source, pos, "null")
+                tokens = append(tokens, Token(kind = TokenKind.NullTok,
+                    text = "null", pos = tok_pos))
+                pos = skip(source, pos, 4)
+                next
+            end if
+
+            # Unknown character
+            errors = append(errors, ParseError(
+                severity = Severity.Error,
+                position = tok_pos,
+                message = "unexpected character: '" & ch & "' " &
+                    "(JSON values must be strings, numbers, " &
+                    "objects, arrays, true, false, or null)"))
+            pos = pos + 1
+        end while
+
+        # Append EOF token
+        tokens = append(tokens, Token(kind = TokenKind.EofTok, text = "",
+            pos = offset_to_position(source, pos)))
+        all_tokens: List(Token) = tokens
+        all_errors: List(ParseError) = errors
+        return all_tokens, all_errors
+    end tokenise
+
+    # #-------------------------------------------------------------
+    # String unescaping (JSON backslash sequences)
+    # #-------------------------------------------------------------
+
+    type HexDigit is 0..15
+    type HexValue is 0..65_535
+    type HexPlace is 1..16
+
+    # The hexadecimal digits in value order, in both cases.
+    HEX_LOWER: String = "0123456789abcdef"
+    HEX_UPPER: String = "0123456789ABCDEF"
+
+    # Value of one hexadecimal digit, NONE if c is not one.
+    function hex_digit(c: CodePoint) return @HexDigit is
+        for i in 1..16
+            if HEX_LOWER[i] == c or HEX_UPPER[i] == c
+                return HexDigit(i - 1)
+            end if
+        end for
+        return NONE
+    end hex_digit
+
+    # Value of a four-digit hexadecimal string, NONE if malformed.
+    function parse_hex(s: String) return @HexValue is
+        acc: HexValue = 0
+        for c in s
+            value_d: @HexDigit = hex_digit(c)
+            if not value_d? or acc > 4095
+                return NONE               # not a digit, or past four digits
+            end if
+            acc = HexValue(acc * 16 + value_d)
+        end for
+        return acc
+    end parse_hex
+
+    function unescape_string(raw: String) return String is
+        # raw includes the surrounding quotes
+        inner: String = ""
+        if count(raw) > 2
+            last: ItemCount = ItemCount(count(raw))
+            inner = slice(raw, 2..last - 1)
+        end if
+        out: String = ""
+        value_i: CharPos = 1
+        while value_i <= count(inner)
+            if inner[value_i] == "\" and value_i < count(inner)
+                ch: CodePoint = inner[value_i + 1]
+                step: CharPos = 2
+                case ch is
+                    when CodePoint("""")
+                        out = out & ch
+                    when CodePoint("\")
+                        out = out & ch
+                    when CodePoint("/")
+                        out = out & ch
+                    when CodePoint("b")
+                        out = out & CodePoint'code(8)   # Backspace
+                    when CodePoint("f")
+                        out = out & CodePoint'code(12)   # FormFeed
+                    when CodePoint("n")
+                        out = out & CodePoint.LineFeed
+                    when CodePoint("r")
+                        out = out & CodePoint.CarriageReturn
+                    when CodePoint("t")
+                        out = out & CodePoint.Tab
+                    when CodePoint("u")
+                        # \uXXXX: 4 hex digits
+                        decoded: Boolean = FALSE
+                        if value_i + 5 <= count(inner)
+                            value: @HexValue = parse_hex(slice(inner, value_i + 2..value_i + 5))
+                            if value?
+                                cp: @CodePoint = CodePoint'code(value)
+                                if cp?
+                                    decoded_cp: CodePoint = cp
+                                    out = out & decoded_cp
+                                else
+                                    # a lone surrogate half
+                                    out = out & CodePoint.Replacement
+                                end if
+                                step = 6
+                                decoded = TRUE
+                            end if
+                        end if
+                        if not decoded
+                            out = out & "\u"
+                        end if
+                    when others
+                        out = out & "\" & ch
+                end case
+                if value_i + step <= count(inner) + 1
+                    value_i = value_i + step
+                else
+                    value_i = count(inner) + 1
+                end if
+            else
+                out = out & inner[value_i]
+                value_i = value_i + 1
+            end if
+        end while
+        return out
+    end unescape_string
+
+    # ===================================================================
+    # 8. Parser — recursive descent (Layer 2)
+    # ===================================================================
+
+    # A 1-based index into the token list.
+    type TokenIndex is 1..4_294_967_297
+
+    # Parser state: token list + cursor + accumulated diagnostics.
+    # Class fields are private and immutable after construction
+    # (§7.4.1): every update builds a new instance with a template
+    # constructor (§7.4.2). The parse functions take the current
+    # state and return the next one beside their result (multiple
+    # return values, §11); the caller rebinds its plain `ps` local.
+    # (A `mutable` loan of a class whose update copies its
+    # collection fields would retain the borrowed value —
+    # E_MUTABLE_ESCAPE, R-00-MUTABLE-21 — so the state is threaded
+    # explicitly; R-00-MUTABLE-17 says the two forms mean the same.)
+    class ParserState is
+    public
+        constructor ParserState(token_list: List(Token), error_list: List(ParseError))
+            require none
+        is
+            tokens = token_list
+            cursor = 1
+            errors = error_list
+        end ParserState
+
+        # Move the cursor.
+        constructor ParserState(from old: ParserState, at: TokenIndex)
+            require none
+        is
+            cursor = at
+        end ParserState
+
+        # Replace the diagnostic list.
+        constructor ParserState(from old: ParserState, error_list: List(ParseError))
+            require none
+        is
+            errors = error_list
+        end ParserState
+
+        function get_cursor(ps: ParserState) return TokenIndex is
+            return ps.cursor
+        end get_cursor
+
+        function get_errors(ps: ParserState) return List(ParseError) is
+            return ps.errors
+        end get_errors
+
+        # The token at the cursor. The list ends with the end-of-input
+        # token and `advance` stops there, so the cursor is always in the
+        # list; past it, the end-of-input token.
+        function current(ps: ParserState) return Token is
+            tok: @Token = get(ps.tokens, ps.cursor)
+            if tok?
+                return tok
+            end if
+            return Token(kind = TokenKind.EofTok, text = "",
+                pos = TextPosition(line = 1, column = 1, offset = 0))
+        end current
+
+        function at_end(ps: ParserState) return Boolean is
+            return current(ps).kind == TokenKind.EofTok
+        end at_end
+
+        function peek_kind(ps: ParserState) return TokenKind is
+            return current(ps).kind
+        end peek_kind
+    private
+        tokens: List(Token)
+        cursor: TokenIndex
+        errors: List(ParseError)
+    end ParserState
+
+    # Advance the cursor by one (never past the end-of-input token).
+    function advance(ps: ParserState) return ParserState is
+        cur: TokenIndex = get_cursor(ps)
+        if at_end(ps) or cur == TokenIndex'last
+            return ps
+        end if
+        return ParserState(from ps, cur + 1)
+    end advance
+
+    # Record a diagnostic at the current token.
+    function add_diagnostic(ps: ParserState, sev: Severity, msg: String) return ParserState is
+        tok: Token = current(ps)
+        diagnostic: ParseError = ParseError(severity = sev, position = tok.pos, message = msg)
+        errs: List(ParseError) = append(get_errors(ps), diagnostic)
+        return ParserState(from ps, errs)
+    end add_diagnostic
+
+    # Record a parse error.
+    function add_error(ps: ParserState, msg: String) return ParserState is
+        return add_diagnostic(ps, Severity.Error, msg)
+    end add_error
+
+    # Record a warning (the parse still produces a value).
+    function add_warning(ps: ParserState, msg: String) return ParserState is
+        return add_diagnostic(ps, Severity.Warning, msg)
+    end add_warning
+
+    # Expect a specific token kind. If found, advance past it. If not,
+    # record an error and don't advance.
+    function expect(ps: ParserState, expected: TokenKind) return ParserState is
+        tok: Token = current(ps)
+        if tok.kind == expected
+            return advance(ps)
+        end if
+        return add_error(ps,
+            f"expected {expected} but found " &
+            f"{tok.kind} '{tok.text}'")
+    end expect
+
+    # Report a token that cannot start a value, and skip it.
+    function not_a_value(ps: ParserState, tok: Token) return ParserState, JsonValue is
+        reported: ParserState = add_error(ps,
+            "expected a value but found " &
+            f"{tok.kind} '{tok.text}'")
+        return advance(reported), JsonValue.JsonNull
+    end not_a_value
+
+    # #-------------------------------------------------------------
+    # Recursive descent
+    # #-------------------------------------------------------------
+
+    # Parse a single JSON value.
+    function parse_value(ps: ParserState) return ParserState, JsonValue is
+        tok: Token = current(ps)
+        case tok.kind is
+            when LBrace
+                return parse_object(ps)
+            when LBracket
+                return parse_array(ps)
+            when StringTok
+                return advance(ps), JsonValue.JsonString(value = unescape_string(tok.text))
+            when NumberTok
+                return advance(ps), JsonValue.JsonNumber(value = tok.text)
+            when TrueTok
+                return advance(ps), JsonValue.JsonBool(value = TRUE)
+            when FalseTok
+                return advance(ps), JsonValue.JsonBool(value = FALSE)
+            when NullTok
+                return advance(ps), JsonValue.JsonNull
+            when RBrace
+                return not_a_value(ps, tok)
+            when RBracket
+                return not_a_value(ps, tok)
+            when Colon
+                return not_a_value(ps, tok)
+            when Comma
+                return not_a_value(ps, tok)
+            when EofTok
+                return not_a_value(ps, tok)
+            when ErrorTok
+                return not_a_value(ps, tok)
+        end case
+    end parse_value
+
+    # Parse a JSON object: { "key": value, ... }
+    #
+    # `members` is a mutable local: every put rebinds it in place.
+    # The loop has one exit so the map is moved out exactly once.
+    function parse_object(start: ParserState) return ParserState, JsonValue is
+        mutable members: Map(String, JsonValue) = Map()
+        ps: ParserState = expect(start, TokenKind.LBrace)
+        closed: Boolean = FALSE     # TRUE once the object is finished
+
+        if peek_kind(ps) == TokenKind.RBrace
+            ps = advance(ps)
+            closed = TRUE
+        end if
+
+        while not closed
+            # Key must be a string
+            if peek_kind(ps) <> TokenKind.StringTok
+                ps = add_error(ps,
+                    "object key must be a string, found " &
+                    f"{current(ps).kind} " &
+                    f"'{current(ps).text}'")
+                # Recovery: skip to } or EOF
+                while peek_kind(ps) <> TokenKind.RBrace and
+                      peek_kind(ps) <> TokenKind.EofTok
+                    ps = advance(ps)
+                end while
+                if peek_kind(ps) == TokenKind.RBrace
+                    ps = advance(ps)
+                end if
+                closed = TRUE
+            else
+                key_tok: Token = current(ps)
+                key: String = unescape_string(key_tok.text)
+                ps = advance(ps)
+
+                # Duplicate key: a warning; put replaces the earlier value.
+                if contains_key(members, key)
+                    ps = add_warning(ps,
+                        f"duplicate object key '{key}': previous value " &
+                        "will be overwritten")
+                end if
+
+                # Expect colon
+                if peek_kind(ps) <> TokenKind.Colon
+                    ps = add_error(ps,
+                        f"expected ':' after object key '{key}', found " &
+                        f"{current(ps).kind} " &
+                        f"'{current(ps).text}'")
+                else
+                    ps = advance(ps)
+                end if
+
+                # Value
+                after_value: ParserState, value: JsonValue = parse_value(ps)
+                ps = after_value
+                members = put(members, key, value)
+
+                # Comma or closing brace
+                if peek_kind(ps) == TokenKind.Comma
+                    ps = advance(ps)
+                    # Trailing comma check
+                    if peek_kind(ps) == TokenKind.RBrace
+                        ps = add_error(ps,
+                            "trailing comma in object: JSON does " &
+                            "not permit a comma before }")
+                        ps = advance(ps)
+                        closed = TRUE
+                    end if
+                elsif peek_kind(ps) == TokenKind.RBrace
+                    ps = advance(ps)
+                    closed = TRUE
+                else
+                    ps = add_error(ps,
+                        "expected ',' or '}' after object member, " &
+                        f"found {current(ps).kind} " &
+                        f"'{current(ps).text}'")
+                    # Recovery: if next looks like a key, continue
+                    if peek_kind(ps) <> TokenKind.StringTok and
+                       peek_kind(ps) <> TokenKind.EofTok
+                        ps = advance(ps)
+                    end if
+                end if
+            end if
+
+            exit when (not closed) and at_end(ps)
+        end while
+
+        if not closed
+            ps = add_error(ps,
+                "unterminated object: expected } before " &
+                "end of input")
+        end if
+        result: Map(String, JsonValue) = members     # move out
+        return ps, JsonValue.JsonObject(members = result)
+    end parse_object
+
+    # Parse a JSON array: [ value, ... ]
+    function parse_array(start: ParserState) return ParserState, JsonValue is
+        mutable elements: List(JsonValue) = List()
+        ps: ParserState = expect(start, TokenKind.LBracket)
+        closed: Boolean = FALSE     # TRUE once the array is finished
+
+        if peek_kind(ps) == TokenKind.RBracket
+            ps = advance(ps)
+            closed = TRUE
+        end if
+
+        while not closed
+            after_value: ParserState, value: JsonValue = parse_value(ps)
+            ps = after_value
+            elements = append(elements, value)
+
+            if peek_kind(ps) == TokenKind.Comma
+                ps = advance(ps)
+                # Trailing comma check
+                if peek_kind(ps) == TokenKind.RBracket
+                    ps = add_error(ps,
+                        "trailing comma in array: JSON does " &
+                        "not permit a comma before ]")
+                    ps = advance(ps)
+                    closed = TRUE
+                end if
+            elsif peek_kind(ps) == TokenKind.RBracket
+                ps = advance(ps)
+                closed = TRUE
+            else
+                ps = add_error(ps,
+                    "expected ',' or ']' after array element, " &
+                    f"found {current(ps).kind} " &
+                    f"'{current(ps).text}'")
+                if peek_kind(ps) <> TokenKind.EofTok
+                    ps = advance(ps)
+                end if
+            end if
+
+            exit when (not closed) and at_end(ps)
+        end while
+
+        if not closed
+            ps = add_error(ps,
+                "unterminated array: expected ] before " &
+                "end of input")
+        end if
+        result: List(JsonValue) = elements     # move out
+        return ps, JsonValue.JsonArray(elements = result)
+    end parse_array
+
+    # ===================================================================
+    # 9. Serialisation helpers
+    # ===================================================================
+
+    type IndentStep is 1..8
+
+    INDENT_SIZE: IndentStep = 2
+
+    # Line break for pretty-printing.
+    NL: String = "" & CodePoint.LineFeed
+
+    function indent(depth: Depth) return String is
+        return repeat(" ", depth * INDENT_SIZE)
+    end indent
+
+    # Wrap s in quotes, re-introducing JSON's backslash escapes.
+    function escape_string(s: String) return String is
+        out: String = QUOTE
+        for ch in s
+            case ch is
+                when CodePoint("""")
+                    out = out & "\" & ch
+                when CodePoint("\")
+                    out = out & "\\"
+                when CodePoint.LineFeed
+                    out = out & "\n"
+                when CodePoint.CarriageReturn
+                    out = out & "\r"
+                when CodePoint.Tab
+                    out = out & "\t"
+                when others
+                    out = out & ch
+            end case
+        end for
+        return out & QUOTE
+    end escape_string
+
+    function serialise_array(elements: List(JsonValue)) return String is
+        mutable parts: List(String) = List()
+        for element in elements
+            parts = append(parts, to_json(element))
+        end for
+        return "[" & join(parts, ",") & "]"
+    end serialise_array
+
+    function serialise_object(members: Map(String, JsonValue)) return String is
+        mutable parts: List(String) = List()
+        for key, val in members
+            parts = append(parts, escape_string(key) & ":" & to_json(val))
+        end for
+        return "{" & join(parts, ",") & "}"
+    end serialise_object
+
+    function pretty_value(v: JsonValue, depth: Depth) return String is
+        case v is
+            when JsonNull
+                return "null"
+            when JsonBool
+                if v.value
+                    return "true"
+                end if
+                return "false"
+            when JsonNumber
+                return v.value
+            when JsonString
+                return escape_string(v.value)
+            when JsonArray
+                return pretty_array(v.elements, depth)
+            when JsonObject
+                return pretty_object(v.members, depth)
+        end case
+    end pretty_value
+
+    function pretty_array(elements: List(JsonValue), depth: Depth) return String is
+        if count(elements) == 0
+            return "[]"
+        end if
+        deeper: Depth = depth
+        if depth < Depth'last
+            deeper = depth + 1             # past Depth'last the indentation stays
+        end if
+        inner: String = indent(deeper)
+        mutable parts: List(String) = List()
+        for element in elements
+            parts = append(parts, inner & pretty_value(element, deeper))
+        end for
+        return "[" & NL & join(parts, "," & NL) & NL & indent(depth) & "]"
+    end pretty_array
+
+    function pretty_object(members: Map(String, JsonValue), depth: Depth) return String is
+        if count(members) == 0
+            return "{}"
+        end if
+        deeper: Depth = depth
+        if depth < Depth'last
+            deeper = depth + 1             # past Depth'last the indentation stays
+        end if
+        inner: String = indent(deeper)
+        mutable parts: List(String) = List()
+        for key, val in members
+            parts = append(parts, inner & escape_string(key) & ": " &
+                pretty_value(val, deeper))
+        end for
+        return "{" & NL & join(parts, "," & NL) & NL & indent(depth) & "}"
+    end pretty_object
+
+end MiniJson

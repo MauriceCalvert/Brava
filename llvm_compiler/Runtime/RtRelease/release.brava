@@ -1,0 +1,148 @@
+-- runtime/release.brava — the release queue: bounded release
+-- (R-00-PERF-4, R-00-PERF-6; docs/implement/rc_migration_plan.md 2.4 and phase P10;
+-- docs/spec/design/rc_reliability.md 2.1, "release queue").
+--
+-- A value's last drop does not release what the value holds. A value
+-- that holds references (a class object, a group, a variant whose payload
+-- holds, a collection whose slots own) joins the running thread's release
+-- queue instead; a value that holds none (a String, a Wide box, an object
+-- of scalars, a collection of raw slots) is freed at once, which is a
+-- fixed amount of work. The queue is intrusive: an entry is the dead
+-- value itself, linked through its own count word (dead once the count
+-- went to zero), so queueing allocates nothing and the queue can never
+-- overflow. An entry says how it is released in its descriptor word:
+--
+--   an object entry   bit 55 set; the low bits are the function `void
+--                     (ptr)` that gives back the references the value
+--                     holds (its fields, its variant's payload), each by
+--                     its own drop, which queues again rather than walking
+--                     on; the pool's class tag (bits 56-63) is kept for
+--                     free
+--   a collection      the descriptor unchanged (a record with part
+--                     functions, or STORE_SEQ_SEQ); its length word is
+--                     the cursor: the slots from the end down are given
+--                     back RELEASE_K at a time and the length shrinks, the
+--                     seq re-queued until none is left, then its buffer
+--                     and header are freed
+--
+-- Draining: a drop that queues a value then does RELEASE_K steps (a
+-- step: one object entry, or one collection slot); the value is on top
+-- of the queue, so these are its own release and its parts': a small
+-- value is given back at its drop as before, a large or deep one a
+-- bounded piece at a time. Every `acquire` first does RELEASE_K steps
+-- plus one per 8 bytes it is asked for, so release keeps pace with
+-- allocation and the storage awaiting release stays bounded by what was
+-- live before it (R-00-PERF-6). The queue is drained fully at the end of
+-- every task, when a worker goes idle, and at the program's end
+-- (docs/implement/rc_migration_plan.md 2.4). Nothing
+-- walks a structure recursively: a chain of any length or a List nested
+-- to any depth is released by queue steps, so release never exhausts the
+-- stack.
+--
+-- A value that can hold a channel end is the exception: dropping the
+-- last end is observable (the channel closes, R-13-CLIFE-2/3/7), so such a
+-- value is released whole at its last drop (release_object_now, a
+-- collection whose record says so), still iteratively through the queue.
+--
+-- The published bound (R-00-PERF-4): a drop does a fixed amount of work
+-- (a count update, then a free, or a queue push and RELEASE_K steps); an
+-- allocation of n bytes does at most RELEASE_K + n/8 release steps, a
+-- step being one collection slot's drop or one dead value's direct
+-- references (a number fixed by its type). RELEASE_K is 2.
+--
+-- The queue is the running thread's (brava.store_thread): tasks that
+-- share a thread share it, any thread may finish a dead value, and no
+-- lock is taken. Runtime code that holds a lock (the scheduler's, a
+-- channel's, a callback's) allocates through the non-draining door
+-- (try_acquire_zeroed, acquire_or_none), so a release, which may take
+-- those locks, never runs under them. A drain does not nest: a drop
+-- inside a drain queues.
+--
+-- Under the Static profile (R-14-NOALLOC-8, docs/implement/rc_migration_plan.md 6.3) the
+-- steady state allocates nothing, so the queue is not drained there: a
+-- last drop costs a push, and the storage stays queued until an
+-- allocation, a task's end or the program's end.
+--
+-- The functions here are the Store's (lower/storecheck.go,
+-- storeFunctions): they read and write a dead value's header. The debug
+-- heap marks a queued block (store_queued in memory_debug.brava): a stale
+-- access to it is reported, and its free restores its descriptor.
+
+package Runtime.RtRelease is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtReleaseL0
+    use Runtime.RtReleaseL1
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+public
+
+    -- Use the allocator's complete description of the object's fields.
+    -- Some runtime-built values, such as File.OsName, have a built-in
+    -- Store kind and still use the typed caller's release walk.
+    function release_described_object(v: @Byte, fallback: @Byte, eager_fallback: Boolean) is
+        descriptor: Count = store_descriptor(v)
+        children: @Byte = fallback
+        eager: Boolean = eager_fallback
+        if not raw_ult(descriptor, STORE_KINDS)
+            d: @Byte = int_to_ptr(descriptor)
+            children = load_ptr(ptr_add(d, RQ_OBJECT_CHILDREN))
+            eager = load_i64(ptr_add(d, RQ_OBJECT_EAGER)) <> 0
+        end if
+        if eager
+            release_object_now(v, children)
+        else
+            release_object(v, children)
+        end if
+    end release_described_object
+
+    -- release_object(v, children): v's last reference went; `children`
+    -- gives back the references it holds. v joins the queue as an object
+    -- entry (emitted by the lowerer at a holder's last drop,
+    -- lower/held.go; store_release for the runtime's own).
+    function release_object(v: @Byte, children: @Byte) is
+        if not children?
+            free(v)
+            return
+        end if
+        q: @Byte = release_queue()
+        if not load_ptr(q)? and load_i64(ptr_add(q, RQ_BUSY)) == 0
+            -- the fast path: nothing is queued and no drain runs, so v's
+            -- release is the first of its k steps: its walk and its free
+            -- at once (a child the walk drops queues), then the steps left
+            store_queued(v)
+            store_i64(ptr_add(q, RQ_BUSY), RQ_BOUNDED)
+            call_part(children, ptr_to_int(v))
+            free(v)
+            release_run(q, raw_sub(RELEASE_K, 1))
+            return
+        end if
+        store_queued(v)
+        at: @Byte = ptr_add(v, raw_sub(0, 16))
+        w: Count = raw_shift_left(raw_shift_right(load_i64(at), RELEASE_TAG_SHIFT), RELEASE_TAG_SHIFT)
+        store_i64(at, raw_bit_or(w, raw_bit_or(RELEASE_FN_FLAG, ptr_to_int(children))))
+        release_push(v)
+        release_drain(RELEASE_K)
+    end release_object
+
+    -- release_drain_all(): the thread's queue drained fully (a task's
+    -- end, an idle worker, the program's end).
+    function release_drain_all() is
+        release_drain(RELEASE_ALL)
+    end release_drain_all
+
+    -- release_allocating(size): the drain an allocation of `size` bytes
+    -- does first: RELEASE_K steps plus one per 8 bytes.
+    function release_allocating(size: Count) is
+        -- the queue's head is tested here, before the drain is called: an
+        -- allocation with nothing queued pays one load and one test
+        if load_ptr(release_queue())?
+            release_drain(raw_add(RELEASE_K, raw_shift_right(size, 3)))
+        end if
+    end release_allocating
+
+end Runtime.RtRelease

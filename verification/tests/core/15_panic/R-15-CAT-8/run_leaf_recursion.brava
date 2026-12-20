@@ -1,0 +1,118 @@
+#@test_id:           T-15-CAT-8-run_leaf_recursion
+#@spec:              R-15-CAT-8, R-15-CAT-4, R-13-JOIN-1
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     leaf raised TooDeep
+#@expect-stdout:     innermost bump
+#@expect-stdout:     caught StackExhausted
+#@expect-stdout:     again StackExhausted
+#@expect-stdout:     join re-raised StackExhausted
+#@expect-stdout:     after 10
+#@prove:             off
+
+# §15.6 R-15-CAT-8 through leaves that may raise (finding #2335): `bump`,
+# `one` and `two` call no function that checks its stack, so their callers
+# call copies of them with no check and reserve room for their frames in
+# their own check. `one` and `two` call other leaves (a chain whose need
+# the caller adds up). A leaf still raises its own panics, named in the
+# call chain (R-15-INFO-1: the copy's frame reports the leaf's name), and
+# unbounded recursion through such calls still raises StackExhausted, on
+# the program's stack and on a task's, caught each time.
+use Io
+use Panic
+use Task
+
+type Depth is 0..1_000_000_000
+
+group TooDeep is Formattable
+    depth: Depth
+end TooDeep
+
+function bump(n: Depth) return Depth require none ensure none is
+    if n == 1_000_000_000
+        panic TooDeep(depth = n)
+    end if
+    return n + 1
+end bump
+
+function one(n: Depth) return Depth require none ensure none is
+    return bump(n) - n
+end one
+
+function two(n: Depth) return Depth require none ensure none is
+    return one(n) + one(bump(n))
+end two
+
+function dive(n: Depth) return Depth require none ensure none is
+    if n == 0
+        return 0
+    end if
+    return dive(one(n)) + two(n) + one(n)
+end dive
+
+function sum_to(n: Depth) return Depth require none ensure none is
+    if n == 0
+        return 0
+    end if
+    return sum_to(n - one(n)) + one(n)
+end sum_to
+
+function unguarded() return Depth require none ensure none is
+    return dive(two(1) - 1)
+end unguarded
+
+function main() require none ensure none is
+    try
+        value_b: Depth = bump(1_000_000_000)
+        Io.print_line("no panic " & to_string(value_b))
+    when panic(e, info: PanicInfo)
+        case e is
+            when TooDeep
+                Io.print_line("leaf raised TooDeep")
+            when others
+                Io.print_line("other panic")
+        end case
+        if count(info.stack) >= 1
+            Io.print_line("innermost " & info.stack[1])
+        end if
+    end try
+    try
+        value_r: Depth = dive(1)
+        Io.print_line("no panic")
+    when panic(e)
+        case e is
+            when StackExhausted
+                Io.print_line("caught StackExhausted")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+    try
+        value_r: Depth = dive(two(1) - 1)
+    when panic(e)
+        case e is
+            when StackExhausted
+                Io.print_line("again StackExhausted")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+    try
+        with scope: TaskScope = Task.scope()
+            value_g: Task(Depth) = Task.start(scope, unguarded)
+            value_s: Depth = Task.join(value_g)
+            Io.print_line("no panic " & to_string(value_s))
+        end with
+    when panic(e)
+        case e is
+            when StackExhausted
+                Io.print_line("join re-raised StackExhausted")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+    Io.print_line("after " & to_string(sum_to(10)))
+end main

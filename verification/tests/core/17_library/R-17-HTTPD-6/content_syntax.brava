@@ -1,0 +1,99 @@
+#@test_id:           T-17-HTTPD-6-content_syntax
+#@spec:              R-17-HTTPD-6, R-17-HTTPD-8, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     json object: HTTP/1.1 200 OK
+#@expect-stdout:     json missing value: HTTP/1.1 400 Bad Request
+#@expect-stdout:     json trailing comma: HTTP/1.1 400 Bad Request
+#@expect-stdout:     json not UTF-8: HTTP/1.1 400 Bad Request
+#@expect-stdout:     json two values: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form pairs: HTTP/1.1 200 OK
+#@expect-stdout:     form name only: HTTP/1.1 200 OK
+#@expect-stdout:     form bad escape: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form empty pair: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form empty name: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form two equals: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form not UTF-8: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form space: HTTP/1.1 400 Bad Request
+#@expect-stdout:     form truncated escape: HTTP/1.1 400 Bad Request
+# R-17-HTTPD-6, R-17-HTTPD-8: the front end checks content syntax in the
+# service's media type before the request is queued; malformed JSON or
+# form content is 400 and wakes no worker. Each case has one worker action
+# that answers 200, so a 400 shows that no worker received the request.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""example.test" &
+        """]}],""services"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/orde" &
+        "rs/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/json"",""body_limit"":10" &
+        "24,""pool"":{""program"":""orders"",""arguments"":[],""workers"":1,""queue"":4,""queue_deadline_" &
+        "milliseconds"":1000},""reply_deadline_milliseconds"":5000},{""name"":""forms"",""routes"":[{""ho" &
+        "st"":""example.test"",""path"":""/forms""}],""methods"":[""POST""],""media_type"":""application/" &
+        "x-www-form-urlencoded"",""body_limit"":1024,""pool"":{""program"":""forms"",""arguments"":[],""w" &
+        "orkers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""name"":""feed"",""routes"":[{""" &
+        "host"":""example.test"",""path"":""/feed""},{""host"":""example.test"",""path"":""/plain""}],""m" &
+        "ethods"":[""GET"",""HEAD""],""pool"":{""program"":""feed"",""arguments"":[],""workers"":1,""queu" &
+        "e"":4,""queue_deadline_milliseconds"":1000},""events"":[{""path"":""/feed"",""lifetime_seconds""" &
+        ":60}]}]}"
+
+function first_status(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    return line
+                end if
+            end for
+            return "no response"
+    end case
+end first_status
+
+# A POST of content to path with the media type, answered 200 by a worker
+# if it reaches one.
+function posted(label: String, path: String, media: String, content: List(Byte))
+    require none
+    ensure  none
+is
+    head: String = "POST " & path & " HTTP/1.1" & CRLF &
+                   "Host: example.test" & CRLF &
+                   "Content-Type: " & media & CRLF &
+                   f"Content-Length: {count(content)}" & CRLF &
+                   CRLF
+    reply: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(
+        configuration = CONFIGURATION, input = encode(head) & content, closes = TRUE,
+        workers = List(Answer(reply = reply))))
+    print_line(label & ": " & first_status(outcome))
+end posted
+
+function main() require none ensure none is
+    json: String = "application/json"
+    form: String = "application/x-www-form-urlencoded"
+    posted("json object", "/orders/1", json, encode("{""id"": 1, ""items"": [true, null, ""x""]}"))
+    posted("json missing value", "/orders/1", json, encode("{""id"": }"))
+    posted("json trailing comma", "/orders/1", json, encode("[1, 2,]"))
+    posted("json not UTF-8", "/orders/1", json, List(34, 255, 34))
+    posted("json two values", "/orders/1", json, encode("1 2"))
+    posted("form pairs", "/forms", form, encode("name=caf%C3%A9+au+lait&count=2&note="))
+    posted("form name only", "/forms", form, encode("flag"))
+    posted("form bad escape", "/forms", form, encode("name=%ZZ"))
+    posted("form empty pair", "/forms", form, encode("a=1&&b=2"))
+    posted("form empty name", "/forms", form, encode("=value"))
+    posted("form two equals", "/forms", form, encode("a=b=c"))
+    posted("form not UTF-8", "/forms", form, encode("a=%FF"))
+    posted("form space", "/forms", form, encode("a=b c"))
+    posted("form truncated escape", "/forms", form, encode("a=%4"))
+end main

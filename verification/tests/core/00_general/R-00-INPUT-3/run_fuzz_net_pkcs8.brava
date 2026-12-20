@@ -1,0 +1,273 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-pkcs8
+#@spec:              R-00-INPUT-3, R-17-NET-15
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     pkcs8: 20000 mutants, 1167 accepted and canonical, 18560 malformed, 273 unsupported
+#@run-seconds:       75
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the strict
+# PKCS#8 reader NetPkcs8.read_pkcs8 (R-17-NET-15, finding #2242): 20,000
+# mutants (flip a byte to a hostile value, truncate, splice, rotate; one to
+# three in a row) of three keys: a P-256 key as OpenSSL writes it (public
+# key [1], no parameters), the same with the optional parameters [0], and
+# an Ed25519 key. For every mutant read_pkcs8 answers a key or a refusal
+# with no panic, and every key it accepts is exactly the DER that
+# re-encoding the key gives (with or without the parameters [0] for P-256):
+# no other encoding of a key, no trailing octet, no BER and no non-minimal
+# form is ever accepted. The seeds are test keys of
+# verification/scenarios/net_identity/identity_material.py.
+
+use Bits
+use Collections
+use Discrete
+use Io
+use Memory
+use NetPkcs8
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 20_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+P256_HEX: String = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420f483e5a620c031e6a0ab445c45f9c017e709a7880e74c96fc194c9747d69a482a14403420004e4d1688840ce6f797c0e68bf77ef5fd4293f70737667944c10bde3a5f69902f32e1aecfa7009761191b157a50a77960cf5b5394e9b1de51a2f3746ed90a041a4"
+P256_PARAMETERS_HEX: String = "308193020100301306072a8648ce3d020106082a8648ce3d030107047930770201010420f483e5a620c031e6a0ab445c45f9c017e709a7880e74c96fc194c9747d69a482a00a06082a8648ce3d030107a14403420004e4d1688840ce6f797c0e68bf77ef5fd4293f70737667944c10bde3a5f69902f32e1aecfa7009761191b157a50a77960cf5b5394e9b1de51a2f3746ed90a041a4"
+ED25519_HEX: String = "302e020100300506032b65700422042006a02d0427431dd8a1def1d826648b1cc6424ad56ec6a74fa58954397bed7113"
+
+# A hostile byte: a DER boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 8)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when 5
+            return Byte(0x81)
+        when 6
+            return Byte(0x1F)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+function length_octets(size: ElementCount) return List(Byte) require none ensure none is
+    if size < 128
+        return List(Byte(size))
+    end if
+    digits: List(Byte) = List()
+    rest: ElementCount = size
+    while rest > 0
+        digits = prepend(digits, Byte(bit_and(rest, 0xFF)))
+        rest = ElementCount(shift_right(rest, 8))
+    end while
+    width: @Byte = Byte'try(count(digits) + 128)
+    if not width?
+        panic "a DER length needs too many octets"
+    end if
+    return prepend(digits, width)
+end length_octets
+
+
+function tlv(tag: Byte, content: List(Byte)) return List(Byte) require none ensure none is
+    return List(tag) & length_octets(ElementCount(count(content))) & content
+end tlv
+
+# The PKCS#8 encoding of a P-256 key: version 0, id-ecPublicKey with
+# secp256r1, an ECPrivateKey with the parameters [0] when `parameters` and
+# the public key [1] when there is one.
+function p256_encoding(secret: List(Byte), public_key: @List(Byte), parameters: Boolean) return List(Byte)
+    require none ensure none is
+    curve: List(Byte) = from_hex("06082a8648ce3d030107")
+    mutable inner: List(Byte) = from_hex("020101") & tlv(0x04, secret)
+    if parameters
+        inner = inner & tlv(0xA0, curve)
+    end if
+    if public_key?
+        inner = inner & tlv(0xA1, tlv(0x03, List(Byte(0)) & public_key))
+    end if
+    algorithm: List(Byte) = from_hex("06072a8648ce3d0201") & curve
+    return tlv(0x30, from_hex("020100") & tlv(0x30, algorithm) & tlv(0x04, tlv(0x30, inner)))
+end p256_encoding
+
+function ed25519_encoding(seed: List(Byte)) return List(Byte) require none ensure none is
+    return tlv(0x30, from_hex("020100") & tlv(0x30, from_hex("06032b6570")) & tlv(0x04, tlv(0x04, seed)))
+end ed25519_encoding
+
+function canonical(wire: List(Byte), key: PrivateKeyMaterial) return Boolean require none ensure none is
+    if count(key.secret) <> PRIVATE_KEY_OCTETS
+        return FALSE
+    end if
+    case key.kind is
+        when Ed25519PrivateKey
+            return not key.public_key? and wire == ed25519_encoding(key.secret)
+        when P256PrivateKey
+            return wire == p256_encoding(key.secret, key.public_key, FALSE) or
+                   wire == p256_encoding(key.secret, key.public_key, TRUE)
+    end case
+end canonical
+
+function seed_of(state: Seed, keys: List(List(Byte))) return List(Byte) require none ensure none is
+    chosen: @List(Byte) = get(keys, place_in(bit_xor(state, 0x2C3D4E5F), 3))
+    if not chosen?
+        panic "no seed key"
+    end if
+    return chosen
+end seed_of
+
+function main() require none ensure none is
+    keys: List(List(Byte)) = List(from_hex(P256_HEX), from_hex(P256_PARAMETERS_HEX), from_hex(ED25519_HEX))
+    for key in keys
+        seeded: Result(PrivateKeyMaterial, Pkcs8Failure) = read_pkcs8(key)
+        case seeded is
+            when Err
+                panic "a seed key is refused"
+            when Ok
+                if not canonical(key, seeded.value)
+                    panic "a seed key is not canonical"
+                end if
+        end case
+    end for
+    state: Seed = 20261218
+    accepted: Tally = 0
+    malformed: Tally = 0
+    unsupported: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(seed_of(state, keys), state)
+        read: Result(PrivateKeyMaterial, Pkcs8Failure) = read_pkcs8(wire)
+        case read is
+            when Ok
+                if not canonical(wire, read.value)
+                    panic "read_pkcs8 accepted an encoding that is not the key's DER"
+                end if
+                accepted = accepted + 1
+            when Err
+                if read.error == MalformedPrivateKey
+                    malformed = malformed + 1
+                else
+                    unsupported = unsupported + 1
+                end if
+        end case
+    end for
+    Io.print_line(f"pkcs8: {ROUNDS} mutants, {accepted} accepted and canonical, {malformed} malformed, {unsupported} unsupported")
+end main

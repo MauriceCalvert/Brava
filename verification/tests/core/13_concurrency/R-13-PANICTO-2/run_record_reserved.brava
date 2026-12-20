@@ -1,0 +1,103 @@
+#@test_id:           T-13-PANICTO-2-run_record_reserved
+#@spec:              R-13-PANICTO-2, R-14-NOALLOC-7, R-15-SINK-6, R-15-SINK-20
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     image Oops(code = 4)
+#@expect-stdout:     annotations 1
+#@expect-stdout:     annotation file = dump.bin
+#@expect-stdout:     source raise_oops
+#@expect-stdout:     shaky Shaky
+#@expect-stdout:     suppressed 1
+#@expect-stdout:     suppressed source 0 line 0 image 0
+#@expect-stdout:     shaky annotations 1
+#@requires-backend:  llvm
+#@prove:             off
+
+# R-13-PANICTO-2, R-14-NOALLOC-7: the PanicRecord a task sends on panic_to is
+# the one Task.start reserved for it, filled at the panic with nothing
+# allocated. It carries the annotations the sinks attached in the walk
+# (R-15-SINK-6), the raise site and call chain, the image, and the
+# suppressed panic of a payload formatter that failed; none of it points into
+# the task's reserved block, so all of it is read here after the tasks have
+# ended and been freed (the suppressed entry used to point into the freed
+# block). The sinks' annotations used to be left behind; the record carried
+# an empty Map.
+use Io
+use Panic
+use Channel
+use Concurrent
+use Task
+
+type Code is 0..9
+type Slot is 0..9
+
+group Oops is Formattable
+    code: Code
+end Oops
+
+class Shaky is Formattable
+public
+    function make() return Shaky require none ensure none is
+        return Shaky()
+    end make
+
+    function to_string(s: Shaky) return String require none ensure none is
+        xs: List(Slot) = List(Slot(1))
+        value_r: Slot = xs[3]
+        return "never"
+    end to_string
+private
+    constructor Shaky()
+        require none
+    is
+    end Shaky
+end Shaky
+
+class Adder is
+public
+    function deliver(s: Adder, r: PanicRecord) return SinkResult require none ensure none is
+        extra: Map(String, String) = Map("file" = "dump.bin")
+        return SinkResult(outcome = Continue, annotations = extra)
+    end deliver
+end Adder
+
+function raise_oops() require none ensure none is
+    panic Oops(code = 4)
+end raise_oops
+
+function raise_shaky() require none ensure none is
+    panic make()
+end raise_shaky
+
+function main() require none ensure none is
+    first: List(PanicRecord) = List()
+    with errors_out: Sender(PanicRecord), errors: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+        with errors_out_b: Sender(PanicRecord), errors_b: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+            with a: SinkHandle = register(Adder())
+                with root: TaskScope = Task.scope()
+                    Concurrent.detach(root, raise_oops, panic_to = errors_out)
+                    first = append(first, receive(errors))
+                    Concurrent.detach(root, raise_shaky, panic_to = errors_out_b)
+                    first = append(first, receive(errors_b))
+                end with
+            end with
+        end with
+    end with
+    oops: PanicRecord = first[1]
+    Io.print_line(f"image {oops.payload_image}")
+    Io.print_line(f"annotations {count(oops.annotations)}")
+    for k, v in oops.annotations
+        Io.print_line(f"annotation {k} = {v}")
+    end for
+    Io.print_line(f"source {oops.info.source}")
+    shaky: PanicRecord = first[2]
+    Io.print_line(f"shaky {shaky.payload_image}")
+    Io.print_line(f"suppressed {count(shaky.info.suppressed)}")
+    for s in shaky.info.suppressed
+        Io.print_line(f"suppressed source {count(s.source)} line {s.line} image {count(s.payload_image)}")
+    end for
+    Io.print_line(f"shaky annotations {count(shaky.annotations)}")
+end main

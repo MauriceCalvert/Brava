@@ -1,0 +1,565 @@
+# svg.brava
+#
+# §17.47 Svg: converts between Drawing.Picture and SVG 1.1 text
+# (docs/graphics/05_svg.md). Pure. Writing covers the whole drawing
+# model (R-17-SVG-2..4); reading accepts a stated static subset of SVG
+# as hostile input (R-17-SVG-5..9, R-00-INPUT-1..7): any text gives a
+# Picture or an Err, never a panic, and the work and memory of a call
+# are bounded by the text's length and the limits.
+#
+# This file holds the public surface and the writer; svg_read.brava
+# the reader, svg_number.brava the number conversion, svg_colour.brava
+# the colour keywords.
+#
+# Base64, ImageCodec, Utf8 and Xml export overlapping names (`decode`,
+# `encode`): the body calls them qualified, so no bare name is
+# ambiguous (R-12-COLL-2).
+
+package Svg is
+    use Collections
+    use Discrete
+    use Drawing
+    use Fonts
+    use Image
+    use ImageCodec
+    use Base64
+    use Math
+    use Memory
+    use Si
+    use Xml
+public
+
+    type TextOutput is (TextAsOutlines, TextAsSvgText)
+    type BlendOutput is (RejectUnrepresentable, RasterizeUnrepresentable)
+
+    group WriteOptions is Equatable, Formattable
+        text:  TextOutput  = TextAsOutlines
+        blend: BlendOutput = RejectUnrepresentable
+    end WriteOptions
+
+    type SvgErrorKind is
+        (NotSvg, XmlError, Unsupported, Malformed, ExternalReference,
+         TooLarge, Unrepresentable, EmbeddedImage)
+
+    group SvgError is Equatable, Formattable
+        kind:    SvgErrorKind
+        element: String          # local name of the element at fault, or ""
+        detail:  String          # fixed English text naming the rule
+    end SvgError
+
+    # (Not ElementCount: Collections exports that name.)
+    type ElementTotal is 1..Drawing.MAX_ITEMS
+
+    group ReadLimits is Equatable, Formattable
+        elements: ElementTotal     = 1_048_576   # = Drawing.MAX_ITEMS
+        pixels:   Image.PixelTotal = Image.MAX_PIXELS   # all embedded images together
+    end ReadLimits
+
+    # R-17-SVG-2..4.
+    function write(p: Picture, options: WriteOptions) return Result(String, SvgError)
+        require none
+        ensure  none
+    is
+        size: Extent = picture_size(p)
+        items: List(Item) = picture_items(p)
+        mutable defs: String = ""
+        mutable body: String = ""
+        mutable next_id: DefinitionCount = 0
+        first: ItemIndex = 1
+        last_rejected: ItemIndex = 0
+        for k in 1..count(items)
+            if unrepresentable(items[k])
+                last_rejected = k
+            end if
+        end for
+        if last_rejected > 0
+            case options.blend is
+                when RejectUnrepresentable
+                    return Result.Err(error = svg_error(SvgErrorKind.Unrepresentable, "g",
+                        "SVG 1.1 has no Source, DestinationIn or DestinationOut compositing for a group"))
+                when RasterizeUnrepresentable
+                    mutable prefix: List(Item) = List()
+                    for k in 1..last_rejected
+                        prefix = append(prefix, items[k])
+                    end for
+                    done_prefix: List(Item) = prefix
+                    layer: Result(Picture, DrawingError) = Drawing.picture(size, picture_background(p), done_prefix)
+                    case layer is
+                        when Err
+                            return Result.Err(error = svg_error(SvgErrorKind.Unrepresentable, "g",
+                                "the items up to the last unrepresentable group do not form a picture"))
+                        when Ok
+                            flat: Raster = Drawing.rasterize(layer.value)
+                            body = body & ("<image width=""" & f"{size.width}" &
+                                          """ height=""" & f"{size.height}" &
+                                          """ image-rendering=""optimizeSpeed"" xlink:href=""" &
+                                          data_uri(flat) & """/>" & newline())
+                    end case
+                    first = last_rejected + 1
+            end case
+        else
+            background: Pixel = picture_background(p)
+            if background.alpha > 0
+                body = body & ("<rect width=""" & f"{size.width}" &
+                              """ height=""" & f"{size.height}" & """ " &
+                              solid_attributes("fill", background) & "/>" & newline())
+            end if
+        end if
+        for k in first..count(items)
+            problem: @SvgError = write_item(mutable defs, mutable body, mutable next_id, items[k], options)
+            if problem?
+                return Result.Err(error = problem)
+            end if
+        end for
+        mutable out: String = "<?xml version=""1.0"" encoding=""UTF-8""?>" & newline()
+        out = out & ("<svg xmlns=""http://www.w3.org/2000/svg"" xmlns:xlink=""http://www.w3.org/1999/xlink"" version=""1.1"" width=""" &
+              f"{size.width}" & """ height=""" & f"{size.height}" & """ viewBox=""0 0 " &
+              f"{size.width}" & " " & f"{size.height}" & """>" & newline())
+        if count(defs) > 0
+            out = out & ("<defs>" & newline() & defs & "</defs>" & newline())
+        end if
+        out = out & (body & "</svg>" & newline())
+        done: String = out
+        return Result.Ok(value = done)
+    end write
+
+    # R-17-SVG-5..9. `size` is the extent to render at; the document's
+    # viewBox (or width and height) is fitted into it (R-17-SVG-8).
+    function read(text: String, size: Extent, limits: ReadLimits) return Result(Picture, SvgError)
+        require none
+        ensure  none
+    is
+        return read_document(text, size, limits)
+    end read
+
+internal
+
+    SVG_NAMESPACE: String = "http://www.w3.org/2000/svg"
+    MAX_DEFINITIONS = 4 * Drawing.MAX_ITEMS
+    type DefinitionCount is 0..MAX_DEFINITIONS
+    type ItemIndex is 0..MAX_LENGTH
+
+
+    function svg_error(kind: SvgErrorKind, element: String, detail: String) return SvgError
+        require none
+        ensure  none
+    is
+        return SvgError(kind = kind, element = element, detail = detail)
+    end svg_error
+
+    function newline() return String
+        require none
+        ensure  none
+    is
+        return "" & CodePoint'code(10)
+    end newline
+
+    # ---- Writing (R-17-SVG-2, R-17-SVG-3) ------------------------------------
+
+    # Whether the item is, or holds, a group SVG 1.1 cannot composite
+    # (R-17-SVG-4).
+    function unrepresentable(item: Item) return Boolean
+        require none
+        ensure  none
+    is
+        case item is
+            when FillItem | StrokeItem | PictureItem | TextItem
+                return FALSE
+            when GroupItem
+                case item.blend is
+                    when Source | DestinationIn | DestinationOut
+                        return TRUE
+                    when SourceOver | Multiply
+                        for inner in item.items
+                            if unrepresentable(inner)
+                                return TRUE
+                            end if
+                        end for
+                        return FALSE
+                end case
+        end case
+    end unrepresentable
+
+    function new_id(mutable defs: String, mutable body: String, mutable next_id: DefinitionCount) return String
+        require none
+        ensure  none
+    is
+        if next_id < MAX_DEFINITIONS
+            next_id = next_id + 1
+        end if
+        return "p" & f"{next_id}"
+    end new_id
+
+    function write_item(mutable defs: String, mutable body: String, mutable next_id: DefinitionCount, item: Item, options: WriteOptions) return @SvgError
+        require none
+        ensure  none
+    is
+        case item is
+            when FillItem
+                paint: String = paint_attributes(mutable defs, mutable body, mutable next_id, "fill", item.paint)
+                body = body & ("<path d=""" & path_data(item.shape) & """ " &
+                              paint & " fill-rule=""" & rule_name(item.rule) & """ stroke=""none""/>" & newline())
+            when StrokeItem
+                paint: String = paint_attributes(mutable defs, mutable body, mutable next_id, "stroke", item.paint)
+                body = body & ("<path d=""" & path_data(item.shape) &
+                              """ fill=""none"" " & paint & stroke_attributes(item.style) & "/>" & newline())
+            when PictureItem
+                body = body & ("<image width=""" & f"{width(item.picture)}" &
+                              """ height=""" & f"{height(item.picture)}" & """" &
+                              transform_attribute("transform", item.placement) &
+                              " image-rendering=""" & sampling_name(item.sampling) & """ xlink:href=""" &
+                              data_uri(item.picture) & """/>" & newline())
+            when TextItem
+                case options.text is
+                    when TextAsOutlines
+                        shape: Result(Path, DrawingError) = Drawing.outline(item.run)
+                        case shape is
+                            when Err
+                                return svg_error(SvgErrorKind.Unrepresentable, "path", "the text item has no outline")
+                            when Ok
+                                paint: String = paint_attributes(mutable defs, mutable body, mutable next_id, "fill", item.paint)
+                                body = body & ("<path d=""" & path_data(shape.value) &
+                                              """ " & paint & " fill-rule=""nonzero"" stroke=""none""/>" & newline())
+                        end case
+                    when TextAsSvgText
+                        family: @String = escaped(family_name(item.run.font))
+                        content: @String = escaped(item.run.content)
+                        if (not family?) or (not content?)
+                            return svg_error(SvgErrorKind.Unrepresentable, "text",
+                                "XML 1.0 cannot hold a control character of the text or font name")
+                        end if
+                        paint: String = paint_attributes(mutable defs, mutable body, mutable next_id, "fill", item.paint)
+                        body = body & ("<text xml:space=""preserve"" x=""" &
+                                      f"{item.run.baseline.across / Pel}" & """ y=""" & f"{item.run.baseline.down / Pel}" &
+                                      """ font-family=""" & family & """ font-size=""" & f"{item.run.size / Pel}" &
+                                      """ " & paint & " stroke=""none"">" & content & "</text>" & newline())
+                end case
+            when GroupItem
+                case item.blend is
+                    when Source | DestinationIn | DestinationOut
+                        return svg_error(SvgErrorKind.Unrepresentable, "g",
+                            "SVG 1.1 has no Source, DestinationIn or DestinationOut compositing for a group")
+                    when SourceOver | Multiply
+                end case
+                mutable open: String = "<g" & transform_attribute("transform", item.placement)
+                if item.opacity < 255
+                    open = open & (" opacity=""" & opacity_text(item.opacity) & """")
+                end if
+                clip: @Path = item.clip
+                if clip?
+                    id: String = new_id(mutable defs, mutable body, mutable next_id)
+                    defs = defs & ("<clipPath id=""" & id &
+                                  """ clipPathUnits=""userSpaceOnUse""><path d=""" & path_data(clip) &
+                                  """ clip-rule=""" & rule_name(item.clip_rule) & """/></clipPath>" & newline())
+                    open = open & (" clip-path=""url(#" & id & ")""")
+                end if
+                case item.blend is
+                    when Multiply
+                        open = open & " style=""mix-blend-mode:multiply"""
+                    when SourceOver | Source | DestinationIn | DestinationOut
+                end case
+                done_open: String = open
+                body = body & (done_open & ">" & newline())
+                for inner in item.items
+                    problem: @SvgError = write_item(mutable defs, mutable body, mutable next_id, inner, options)
+                    if problem?
+                        return problem
+                    end if
+                end for
+                body = body & ("</g>" & newline())
+        end case
+        return NONE
+    end write_item
+
+    # `fill="…"` or `stroke="…"` with its opacity; gradients and patterns
+    # go to the definitions.
+    function paint_attributes(mutable defs: String, mutable body: String, mutable next_id: DefinitionCount, property: String, paint: Paint) return String
+        require none
+        ensure  none
+    is
+        case paint is
+            when Solid
+                return solid_attributes(property, paint.colour)
+            when LinearGradient
+                id: String = new_id(mutable defs, mutable body, mutable next_id)
+                defs = defs & ("<linearGradient id=""" & id &
+                              """ gradientUnits=""userSpaceOnUse"" x1=""" & f"{paint.start.across / Pel}" &
+                              """ y1=""" & f"{paint.start.down / Pel}" & """ x2=""" & f"{paint.finish.across / Pel}" &
+                              """ y2=""" & f"{paint.finish.down / Pel}" & """ spreadMethod=""" &
+                              spread_name(paint.spread) & """>" & newline() & stop_elements(paint.stops) &
+                              "</linearGradient>" & newline())
+                return property & "=""url(#" & id & ")"""
+            when RadialGradient
+                id: String = new_id(mutable defs, mutable body, mutable next_id)
+                defs = defs & ("<radialGradient id=""" & id &
+                              """ gradientUnits=""userSpaceOnUse"" cx=""" & f"{paint.centre.across / Pel}" &
+                              """ cy=""" & f"{paint.centre.down / Pel}" & """ r=""" & f"{paint.radius / Pel}" &
+                              """ fx=""" & f"{paint.focus.across / Pel}" & """ fy=""" & f"{paint.focus.down / Pel}" &
+                              """ spreadMethod=""" & spread_name(paint.spread) & """>" & newline() &
+                              stop_elements(paint.stops) & "</radialGradient>" & newline())
+                return property & "=""url(#" & id & ")"""
+            when Pattern
+                id: String = new_id(mutable defs, mutable body, mutable next_id)
+                tile_width: String = f"{width(paint.tile)}"
+                tile_height: String = f"{height(paint.tile)}"
+                defs = defs & ("<pattern id=""" & id &
+                              """ patternUnits=""userSpaceOnUse"" width=""" & tile_width & """ height=""" &
+                              tile_height & """" & transform_attribute("patternTransform", paint.placement) &
+                              "><image width=""" & tile_width & """ height=""" & tile_height &
+                              """ image-rendering=""" & sampling_name(paint.sampling) & """ xlink:href=""" &
+                              data_uri(paint.tile) & """/></pattern>" & newline())
+                return property & "=""url(#" & id & ")"""
+        end case
+    end paint_attributes
+
+    function solid_attributes(property: String, colour: Pixel) return String
+        require none
+        ensure  none
+    is
+        text: String = property & "=""" & hex_colour(colour) & """"
+        if colour.alpha < 255
+            return text & " " & property & "-opacity=""" & opacity_text(colour.alpha) & """"
+        end if
+        return text
+    end solid_attributes
+
+    # k / 255 in the shortest round-trip form; read back as
+    # round(v · 255, HalfEven) = k (R-17-SVG-7).
+    function opacity_text(level: Integral) return String
+        require none
+        ensure  none
+    is
+        value: Real64 = Real64(level) / 255.0
+        return f"{value}"
+    end opacity_text
+
+    function stop_elements(stops: List(Stop)) return String
+        require none
+        ensure  none
+    is
+        mutable out: String = ""
+        for each_stop in stops
+            out = out & ("<stop offset=""" & f"{each_stop.offset}" & """ stop-color=""" &
+                  hex_colour(each_stop.colour) & """")
+            if each_stop.colour.alpha < 255
+                out = out & (" stop-opacity=""" & opacity_text(each_stop.colour.alpha) & """")
+            end if
+            out = out & ("/>" & newline())
+        end for
+        done: String = out
+        return done
+    end stop_elements
+
+    function stroke_attributes(style: StrokeStyle) return String
+        require none
+        ensure  none
+    is
+        mutable out: String = " stroke-width=""" & f"{style.width / Pel}" & """"
+        case style.join is
+            when MiterJoin
+                out = out & (" stroke-linejoin=""miter"" stroke-miterlimit=""" & f"{style.join.limit}" & """")
+            when RoundJoin
+                out = out & " stroke-linejoin=""round"""
+            when BevelJoin
+                out = out & " stroke-linejoin=""bevel"""
+        end case
+        case style.cap is
+            when ButtCap
+                out = out & " stroke-linecap=""butt"""
+            when RoundCap
+                out = out & " stroke-linecap=""round"""
+            when SquareCap
+                out = out & " stroke-linecap=""square"""
+        end case
+        if count(style.dashes) > 0
+            out = out & " stroke-dasharray="""
+            for k in 1..count(style.dashes)
+                if k > 1
+                    out = out & " "
+                end if
+                out = out & f"{style.dashes[k] / Pel}"
+            end for
+            out = out & (""" stroke-dashoffset=""" & f"{style.dash_offset / Pel}" & """")
+        end if
+        done: String = out
+        return done
+    end stroke_attributes
+
+    # ` name="matrix(a b c d e f)"`, or nothing for the identity.
+    function transform_attribute(name: String, t: Transform) return String
+        require none
+        ensure  none
+    is
+        if is_identity(t)
+            return ""
+        end if
+        return " " & name & "=""matrix(" & f"{t.xx}" & " " & f"{t.yx}" & " " & f"{t.xy}" & " " &
+               f"{t.yy}" & " " & f"{t.dx / Pel}" & " " & f"{t.dy / Pel}" & ")"""
+    end transform_attribute
+
+    function is_identity(t: Transform) return Boolean
+        require none
+        ensure  none
+    is
+        return is_one(Real64(t.xx)) and is_zero(Real64(t.xy)) and is_zero(Real64(t.yx)) and
+               is_one(Real64(t.yy)) and is_zero(Real64(t.dx / Pel)) and is_zero(Real64(t.dy / Pel))
+    end is_identity
+
+    # Exact comparisons (digits types have no ==): -0 counts as 0.
+    function is_zero(value: Real64) return Boolean
+        require none
+        ensure  none
+    is
+        return not (value < 0.0 or value > 0.0)
+    end is_zero
+
+    function is_one(value: Real64) return Boolean
+        require none
+        ensure  none
+    is
+        return not (value < 1.0 or value > 1.0)
+    end is_one
+
+    # Absolute commands only (M L Q C A Z), numbers in the shortest
+    # round-trip form (R-17-SVG-3).
+    function path_data(p: Path) return String
+        require none
+        ensure  none
+    is
+        mutable out: String = ""
+        for piece in segments(p)
+            if count(out) > 0
+                out = out & " "
+            end if
+            case piece is
+                when MoveTo
+                    out = out & ("M " & point_text(piece.to))
+                when LineTo
+                    out = out & ("L " & point_text(piece.to))
+                when QuadraticTo
+                    out = out & ("Q " & point_text(piece.control) & " " & point_text(piece.to))
+                when CubicTo
+                    out = out & ("C " & point_text(piece.first) & " " & point_text(piece.second) & " " &
+                          point_text(piece.to))
+                when ArcTo
+                    out = out & ("A " & f"{piece.radius_x / Pel}" & " " & f"{piece.radius_y / Pel}" & " " &
+                          f"{piece.rotation / Degree}" & " " & flag_text(piece.large) & " " & flag_text(piece.sweep) &
+                          " " & point_text(piece.to))
+                when Close
+                    out = out & "Z"
+            end case
+        end for
+        done: String = out
+        return done
+    end path_data
+
+    function point_text(at: Point) return String
+        require none
+        ensure  none
+    is
+        return f"{at.across / Pel}" & " " & f"{at.down / Pel}"
+    end point_text
+
+    function flag_text(flag: Boolean) return String
+        require none
+        ensure  none
+    is
+        if flag
+            return "1"
+        end if
+        return "0"
+    end flag_text
+
+    function rule_name(rule: FillRule) return String
+        require none
+        ensure  none
+    is
+        case rule is
+            when NonZero
+                return "nonzero"
+            when EvenOdd
+                return "evenodd"
+        end case
+    end rule_name
+
+    function spread_name(spread: Spread) return String
+        require none
+        ensure  none
+    is
+        case spread is
+            when Pad
+                return "pad"
+            when Repeat
+                return "repeat"
+            when Reflect
+                return "reflect"
+        end case
+    end spread_name
+
+    function sampling_name(sampling: Sampling) return String
+        require none
+        ensure  none
+    is
+        case sampling is
+            when NearestSample
+                return "optimizeSpeed"
+            when BilinearSample
+                return "optimizeQuality"
+        end case
+    end sampling_name
+
+    function hex_colour(colour: Pixel) return String
+        require none
+        ensure  none
+    is
+        return "#" & hex_byte(colour.red) & hex_byte(colour.green) & hex_byte(colour.blue)
+    end hex_colour
+
+    function hex_byte(value: Byte) return String
+        require none
+        ensure  none
+    is
+        digits: String = "0123456789abcdef"
+        high: Byte = Math.quotient(value, 16)
+        low: Byte = value - 16 * high
+        return "" & digits[high + 1] & digits[low + 1]
+    end hex_byte
+
+    # A raster as a PNG data URI (lossless, R-17-SVG-10).
+    function data_uri(picture: Raster) return String
+        require none
+        ensure  none
+    is
+        return "data:image/png;base64," & Base64.encode(ImageCodec.encode_png(picture, PngOptions()))
+    end data_uri
+
+    # Text escaped for XML 1.0 character data and attribute values; NONE
+    # when it holds a character XML 1.0 cannot carry (R-17-SVG-3).
+    function escaped(text: String) return @String
+        require none
+        ensure  none
+    is
+        mutable out: String = ""
+        for glyph in text
+            value: CodeValue = Discrete.code(glyph)
+            case value is
+                when 38
+                    out = out & "&amp;"
+                when 60
+                    out = out & "&lt;"
+                when 62
+                    out = out & "&gt;"
+                when 34
+                    out = out & "&quot;"
+                when 9 | 10 | 13
+                    out = out & ("&#" & f"{value}" & ";")
+                when 0..8 | 11..12 | 14..31 | 0xD800..0xDFFF | 0xFFFE..0xFFFF
+                    return NONE
+                when others
+                    out = out & glyph
+            end case
+        end for
+        done: String = out
+        return done
+    end escaped
+end Svg

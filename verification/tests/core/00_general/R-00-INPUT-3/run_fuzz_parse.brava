@@ -1,0 +1,180 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-parse
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     parse subjects: 2000 mutated subjects searched
+#@expect-stdout:     parse patterns: 2000 mutated pattern texts and counts built and searched
+
+# R-00-INPUT-3 / R-00-INPUT-4, the deterministic fuzz driver of #2067 over
+# Parse. The subject is hostile: a fixed-seed generator mutates a text and
+# four fixed patterns (a nested star, an overlapping alternation, a counted
+# capture, an alternation of a set and a literal) search it with match_in,
+# find_all, replace_all and split, each answering for every mutant with no
+# panic, and a match never longer than the subject. The pattern is hostile:
+# a literal drawn from a mutant, and repetition counts drawn from the
+# state, are built with build (an Err for a parser over the limit, never a
+# panic) and searched over a mutant.
+
+use Collections
+use Bits
+use Io
+use Memory
+use Parse
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+DQ: String = """"
+ALPHABET: String = "{}[]<>=&;:,/ -0aeE.+MJ,%#*?()" & DQ & "'"
+
+function piece_text(source: String, from: Integral, stop: Integral) return String
+    require none
+    ensure none
+is
+    out: String = ""
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = out & source[walk]
+        walk = walk + 1
+    end while
+    return out
+end piece_text
+
+# One mutation of text, chosen and placed by the state.
+function mutate_text(text: String, state: Seed) return String require none ensure none is
+    if count(text) == 0 or count(text) > 1_000_000
+        return text
+    end if
+    at: Place = place_in(state, count(text))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            glyph: Place = place_in(next_seed(next_seed(state)), count(ALPHABET))
+            return piece_text(text, 1, at) & piece_text(ALPHABET, glyph, glyph + 1) & piece_text(text, at + 1, count(text) + 1)
+        when 2
+            return piece_text(text, 1, at)
+        when 3
+            return piece_text(text, 1, at) & piece_text(text, 1, count(text) + 1) & piece_text(text, at, count(text) + 1)
+        when 4
+            return piece_text(text, at, count(text) + 1) & piece_text(text, 1, at)
+    end case
+end mutate_text
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant_text(corpus: String, state: Seed) return String require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: String = mutate_text(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: String = mutate_text(once, second_state)
+    return mutate_text(twice, next_seed(second_state))
+end mutant_text
+
+type Digit is "0".."9"
+type Count16 is 0..40
+
+NESTED: Parser(Match) = zero_or_more(zero_or_more(char("a"))) & char("b")
+EITHER: Parser(Match) = zero_or_more(either(char("a"), text("aa"))) & char("b")
+COUNTED: Parser(Match) = between(member_of(Digit).capture("d"), 1, 8)
+SPAN: Parser(Match) = one_or_more(either(member_of(Digit), text("ab")))
+
+function search_all(subject: Subject, plain: String) return Tally require none ensure none is
+    mutable seen: Tally = 0
+    first: @Match = match_in(subject, NESTED, 1)
+    if first? and length(first) > count(plain)
+        panic "a match longer than the subject"
+    end if
+    second: @Match = match_in(subject, EITHER, 1)
+    if second? and length(second) > count(plain)
+        panic "a match longer than the subject"
+    end if
+    third: @Match = find_in(subject, COUNTED, 1)
+    if third? and length(third) > 8
+        panic "a counted match over its count"
+    end if
+    seen = seen + count(find_all(plain, SPAN))
+    pieces: List(String) = split(plain, SPAN)
+    if count(pieces) < 1
+        panic "split returned no piece"
+    end if
+    swapped: String = replace_all(plain, SPAN, "x")
+    if count(swapped) > count(plain) + 1
+        panic "replace_all grew the text"
+    end if
+    return seen
+end search_all
+
+function fuzz_subjects(seed: Seed) return Tally require none ensure none is
+    corpus: String = "aaaab 12 ab7 aab 9ab" & Collections.repeat("a", 24) & "b ab12ab"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        plain: String = mutant_text(corpus, state)
+        subject: Subject = subject_of(plain)
+        found: Tally = search_all(subject, plain)
+        if found >= 0
+            done = done + 1
+        end if
+    end for
+    return done
+end fuzz_subjects
+
+function fuzz_patterns(seed: Seed) return Tally require none ensure none is
+    corpus: String = "ab12 a(b)* [x-z]+ 7aab"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        literal: String = mutant_text(corpus, state)
+        low: Count16 = Count16(bit_and(shift_right(next_seed(state), 10), 31))
+        high: Count16 = Count16(bit_and(shift_right(next_seed(next_seed(state)), 10), 31))
+        lowest: Count16 = low
+        if high < low
+            lowest = high
+        end if
+        pattern: Parser(Match) = between(text(literal), lowest, lowest + 3)
+        built: Result(BuiltParser(Match), ParseBuildError) = build(pattern)
+        case built is
+            when Ok
+                hit: @Match = find(literal & literal, built.value)
+                if hit? and length(hit) > count(literal) * 2
+                    panic "a match longer than the subject"
+                end if
+            when Err
+                refused: Boolean = TRUE
+        end case
+        done = done + 1
+    end for
+    return done
+end fuzz_patterns
+
+function main() require none ensure none is
+    Io.print_line(f"parse subjects: {fuzz_subjects(20261214)} mutated subjects searched")
+    Io.print_line(f"parse patterns: {fuzz_patterns(20261214)} mutated pattern texts and counts built and searched")
+end main

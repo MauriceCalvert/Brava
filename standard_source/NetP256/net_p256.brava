@@ -1,0 +1,630 @@
+# P-256 ECDH, ECDSA/SHA-256 verification for the TLS 1.3 profile, and
+# ECDSA/SHA-256 signing for the server role (R-17-NET-18).
+package NetP256 is
+    use Bits
+    use Collections
+    use Hash
+    use Memory
+    use NetDer
+    use NetMontgomery
+    use Random
+
+public
+    P256_SCALAR_BYTES = 32
+    # Octets of fresh entropy in a hedged nonce (RFC 6979 section 3.6).
+    P256_FRESH_BYTES = 32
+
+    class P256Domain is
+    public
+        function p256_domain() return @P256Domain require none ensure none is
+            field: @Montgomery = montgomery(PRIME)
+            order: @Montgomery = montgomery(ORDER)
+            if not field? or not order?
+                return NONE
+            end if
+            coefficient: @List(ModWord) = from_bytes(field, CURVE_B)
+            base_x: @List(ModWord) = from_bytes(field, BASE_X)
+            base_y: @List(ModWord) = from_bytes(field, BASE_Y)
+            if not coefficient? or not base_x? or not base_y?
+                return NONE
+            end if
+            base: JacobianPoint = JacobianPoint(x_coordinate = base_x, y_coordinate = base_y, z_coordinate = residue_one(field))
+            return P256Domain(field, order, coefficient, base)
+        end p256_domain
+
+        function p256_public(domain: P256Domain, secret: List(Byte)) return @List(Byte) require none ensure none is
+            if not valid_scalar(domain, secret)
+                return NONE
+            end if
+            point: JacobianPoint = scalar_multiply(domain.field, domain.base, secret)
+            result: @AffinePoint = affine(domain.field, point)
+            if result?
+                return List(UNCOMPRESSED) & result.x_coordinate & result.y_coordinate
+            end if
+            return NONE
+        end p256_public
+
+        function p256_agree(domain: P256Domain, secret: List(Byte), peer: List(Byte))
+            return @List(Byte) require none ensure none is
+            if not valid_scalar(domain, secret)
+                return NONE
+            end if
+            public_point: @JacobianPoint = public_key_point(domain, peer)
+            if not public_point?
+                return NONE
+            end if
+            shared: @AffinePoint = affine(domain.field, scalar_multiply(domain.field, public_point, secret))
+            if shared?
+                return shared.x_coordinate
+            end if
+            return NONE
+        end p256_agree
+
+        # TRUE when `peer` is an uncompressed SEC 1 point on the curve: the
+        # check verify_ecdsa_sha256 and p256_agree apply to a peer key.
+        function valid_public_key(domain: P256Domain, peer: List(Byte)) return Boolean require none ensure none is
+            point: @JacobianPoint = public_key_point(domain, peer)
+            return point?
+        end valid_public_key
+
+        function verify_ecdsa_sha256(domain: P256Domain, peer: List(Byte), message: List(Byte), signature: List(Byte))
+            return Boolean require none ensure none is
+            signer: @JacobianPoint = public_key_point(domain, peer)
+            top: @DerItem = read_der(signature)
+            if not signer? or not top? or not universal(top, TAG_SEQUENCE, TRUE)
+                return FALSE
+            end if
+            found_parts: @List(DerItem) = children(signature, top)
+            if not found_parts?
+                return FALSE
+            end if
+            parts: List(DerItem) = found_parts
+            if count(parts) <> ECDSA_COMPONENTS
+                return FALSE
+            end if
+            raw_r: @List(Byte) = unsigned_integer(signature, parts[1])
+            raw_s: @List(Byte) = unsigned_integer(signature, parts[ECDSA_COMPONENTS])
+            if not raw_r? or not raw_s?
+                return FALSE
+            end if
+            component_r: @List(ModWord) = from_bytes(domain.order, raw_r)
+            component_s: @List(ModWord) = from_bytes(domain.order, raw_s)
+            if not component_r? or not component_s? or zero_mask(component_r) == 1 or zero_mask(component_s) == 1
+                return FALSE
+            end if
+            hashed: Digest = sha_256(message)
+            digest: @List(ModWord) = from_bytes_reduced(domain.order, hashed.bytes)
+            if not digest?
+                return FALSE
+            end if
+            inverse: List(ModWord) = residue_power(domain.order, component_s, ORDER_MINUS_TWO)
+            u_first: @List(Byte) = to_bytes(domain.order, multiply(domain.order, digest, inverse), P256_SCALAR_BYTES)
+            u_second: @List(Byte) = to_bytes(domain.order, multiply(domain.order, component_r, inverse), P256_SCALAR_BYTES)
+            if not u_first? or not u_second?
+                return FALSE
+            end if
+            first: JacobianPoint = scalar_multiply(domain.field, domain.base, u_first)
+            second: JacobianPoint = scalar_multiply(domain.field, signer, u_second)
+            sum: @AffinePoint = affine(domain.field, add_points(domain.field, first, second))
+            if not sum?
+                return FALSE
+            end if
+            coordinate: @List(ModWord) = from_bytes_reduced(domain.order, sum.x_coordinate)
+            return coordinate? and coordinate == component_r
+        end verify_ecdsa_sha256
+
+        # The SEC 1 uncompressed public key of `secret`, by the constant-time
+        # complete-formula ladder that signing uses; NONE for a scalar outside
+        # 1 .. n - 1.
+        function p256_signing_public(domain: P256Domain, secret: List(Byte)) return @List(Byte)
+            require none ensure none is
+            if not valid_scalar(domain, secret)
+                return NONE
+            end if
+            point: @AffinePoint = projective_affine(domain.field,
+                multiply_complete(domain.field, domain.curve_b, projective_base(domain), secret))
+            if not point?
+                return NONE
+            end if
+            return List(UNCOMPRESSED) & point.x_coordinate & point.y_coordinate
+        end p256_signing_public
+
+        # ECDSA P-256 with SHA-256 (FIPS 186-5 section 6.4.1), DER-encoded as
+        # TLS carries it. The nonce is RFC 6979 section 3.2 with `fresh` as
+        # the additional data k' of section 3.6: sign_p256 passes 32 fresh
+        # octets (the hedge); empty `fresh` is the deterministic nonce of
+        # section 3.2, which the RFC's vectors check. The scalar multiples
+        # use complete formulas with no branch or address that depends on
+        # the key or the nonce, and the inverse is Fermat's. The signature is
+        # verified with the public key before it is returned: a signature
+        # that fails is never returned (R-17-NET-18). NONE for a scalar
+        # outside 1 .. n - 1 and for a failed verification.
+        function p256_sign(domain: P256Domain, secret: List(Byte), message: List(Byte), fresh: List(Byte))
+            return @List(Byte) require none ensure none is
+            public_key: @List(Byte) = p256_signing_public(domain, secret)
+            key: @List(ModWord) = from_bytes(domain.order, secret)
+            hashed: Digest = sha_256(message)
+            digest: @List(ModWord) = from_bytes_reduced(domain.order, hashed.bytes)
+            if not public_key? or not key? or not digest?
+                return NONE
+            end if
+            digest_octets: @List(Byte) = to_bytes(domain.order, digest, P256_SCALAR_BYTES)
+            if not digest_octets?
+                return NONE
+            end if
+            mutable state: NonceState = nonce_start(secret & digest_octets & fresh)
+            for _ in 1..MAX_NONCE_CANDIDATES
+                state = nonce_candidate(state)
+                signature: @List(Byte) = sign_with_nonce(domain, key, digest, state.value)
+                if signature?
+                    if verify_ecdsa_sha256(domain, public_key, message, signature)
+                        return signature
+                    end if
+                    return NONE
+                end if
+                state = nonce_reseed(state)
+            end for
+            return NONE
+        end p256_sign
+
+    private
+        constructor P256Domain(field_arithmetic: Montgomery, scalar_arithmetic: Montgomery,
+                               coefficient_b: List(ModWord), generator: JacobianPoint) require none is
+            field = field_arithmetic
+            order = scalar_arithmetic
+            curve_b = coefficient_b
+            base = generator
+        end P256Domain
+
+        field: Montgomery
+        order: Montgomery
+        curve_b: List(ModWord)
+        base: JacobianPoint
+
+        function valid_scalar(domain: P256Domain, scalar: List(Byte)) return Boolean require none ensure none is
+            if count(scalar) <> P256_SCALAR_BYTES
+                return FALSE
+            end if
+            value: @List(ModWord) = from_bytes(domain.order, scalar)
+            return value? and zero_mask(value) == 0
+        end valid_scalar
+
+        function public_key_point(domain: P256Domain, peer: List(Byte)) return @JacobianPoint require none ensure none is
+            if count(peer) <> SEC1_BYTES or peer[1] <> UNCOMPRESSED
+                return NONE
+            end if
+            coordinate_x: @List(ModWord) = from_bytes(domain.field, slice(peer, 2..P256_SCALAR_BYTES + 1))
+            coordinate_y: @List(ModWord) = from_bytes(domain.field, right(peer, P256_SCALAR_BYTES))
+            if not coordinate_x? or not coordinate_y?
+                return NONE
+            end if
+            xx: List(ModWord) = square(domain.field, coordinate_x)
+            xxx: List(ModWord) = multiply(domain.field, coordinate_x, xx)
+            tripled: List(ModWord) = residue_add(domain.field, twice(domain.field, coordinate_x), coordinate_x)
+            on_curve: List(ModWord) = residue_add(domain.field, residue_subtract(domain.field, xxx, tripled), domain.curve_b)
+            if square(domain.field, coordinate_y) <> on_curve
+                return NONE
+            end if
+            return JacobianPoint(x_coordinate = coordinate_x, y_coordinate = coordinate_y, z_coordinate = residue_one(domain.field))
+        end public_key_point
+
+        # One nonce candidate (RFC 6979 section 3.2 step h): k = bits2int(T),
+        # with r = x(kG) mod n and s = k^-1 (e + r d) mod n. NONE when k is
+        # outside 1 .. n - 1 or r or s is zero: the caller draws the next
+        # candidate (step h.3).
+        function sign_with_nonce(domain: P256Domain, key: List(ModWord), digest: List(ModWord), candidate: List(Byte))
+            return @List(Byte) require none ensure none is
+            nonce: @List(ModWord) = from_bytes(domain.order, candidate)
+            if not nonce? or zero_mask(nonce) == 1
+                return NONE
+            end if
+            point: @AffinePoint = projective_affine(domain.field,
+                multiply_complete(domain.field, domain.curve_b, projective_base(domain), candidate))
+            if not point?
+                return NONE
+            end if
+            component_r: @List(ModWord) = from_bytes_reduced(domain.order, point.x_coordinate)
+            if not component_r? or zero_mask(component_r) == 1
+                return NONE
+            end if
+            inverse: List(ModWord) = residue_power(domain.order, nonce, ORDER_MINUS_TWO)
+            component_s: List(ModWord) = multiply(domain.order, inverse,
+                residue_add(domain.order, digest, multiply(domain.order, component_r, key)))
+            if zero_mask(component_s) == 1
+                return NONE
+            end if
+            raw_r: @List(Byte) = to_bytes(domain.order, component_r, P256_SCALAR_BYTES)
+            raw_s: @List(Byte) = to_bytes(domain.order, component_s, P256_SCALAR_BYTES)
+            if not raw_r? or not raw_s?
+                return NONE
+            end if
+            return der_signature(raw_r, raw_s)
+        end sign_with_nonce
+
+        function projective_base(domain: P256Domain) return ProjectivePoint require none ensure none is
+            return ProjectivePoint(x_coordinate = domain.base.x_coordinate, y_coordinate = domain.base.y_coordinate,
+                                   z_coordinate = residue_one(domain.field))
+        end projective_base
+    end P256Domain
+
+    # Server-role entry points (R-17-NET-18). `private_key` is the 32-octet
+    # big-endian P-256 scalar.
+
+    # Signs `message` with a hedged nonce: 32 fresh octets from the system
+    # entropy source. Every value the signing computes is allocated in
+    # secret memory and erased when it is released; the scope ends, and the
+    # release queue is drained, before this returns.
+    function sign_p256(private_key: List(Byte), message: List(Byte)) return Result(List(Byte), String)
+        require none ensure none is
+        prepare_secret_scope()
+        with protected: SecretMemoryScope = new_secret_scope()
+            enter_secret_scope()
+            return sign_protected(private_key, message)
+        end with
+    end sign_p256
+
+    # The SEC 1 uncompressed public key of `private_key`; empty for a key
+    # outside 1 .. n - 1.
+    function p256_public_key(private_key: List(Byte)) return List(Byte) require none ensure none is
+        prepare_secret_scope()
+        with protected: SecretMemoryScope = new_secret_scope()
+            enter_secret_scope()
+            return public_protected(private_key)
+        end with
+    end p256_public_key
+
+    function verify_p256(public_key: List(Byte), message: List(Byte), signature: List(Byte)) return Boolean
+        require none ensure none is
+        domain: @P256Domain = p256_domain()
+        return domain? and verify_ecdsa_sha256(domain, public_key, message, signature)
+    end verify_p256
+
+private
+    ECDSA_COMPONENTS = 2
+    UNCOMPRESSED: Byte = 0x04
+    SEC1_BYTES = 1 + 2 * P256_SCALAR_BYTES
+    OCTET_BITS = 8
+    WORD_BITS = 32
+    WORD_RADIX: Word64 = 2 ** WORD_BITS
+    ONE_OCTET: Byte = 1
+
+    PRIME: List(Byte) = List(0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
+    ORDER: List(Byte) = List(0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51)
+    CURVE_B: List(Byte) = List(0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55,
+        0x76, 0x98, 0x86, 0xbc, 0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6,
+        0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b)
+    BASE_X: List(Byte) = List(0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5,
+        0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
+        0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96)
+    BASE_Y: List(Byte) = List(0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a,
+        0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+        0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5)
+    PRIME_MINUS_TWO: List(Byte) = List(0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd)
+    ORDER_MINUS_TWO: List(Byte) = List(0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x4f)
+
+    group JacobianPoint is
+        x_coordinate: List(ModWord)
+        y_coordinate: List(ModWord)
+        z_coordinate: List(ModWord)
+    end JacobianPoint
+
+    group AffinePoint is
+        x_coordinate: List(Byte)
+        y_coordinate: List(Byte)
+    end AffinePoint
+
+    function affine(ring: Montgomery, point: JacobianPoint) return @AffinePoint require none ensure none is
+        if zero_mask(point.z_coordinate) == 1
+            return NONE
+        end if
+        inverse: List(ModWord) = residue_power(ring, point.z_coordinate, PRIME_MINUS_TWO)
+        squared: List(ModWord) = square(ring, inverse)
+        coordinate_x: @List(Byte) = to_bytes(ring, multiply(ring, point.x_coordinate, squared), P256_SCALAR_BYTES)
+        coordinate_y: @List(Byte) = to_bytes(ring, multiply(ring, point.y_coordinate, multiply(ring, squared, inverse)), P256_SCALAR_BYTES)
+        if coordinate_x? and coordinate_y?
+            return AffinePoint(x_coordinate = coordinate_x, y_coordinate = coordinate_y)
+        end if
+        return NONE
+    end affine
+
+    function scalar_multiply(ring: Montgomery, base: JacobianPoint, scalar: List(Byte))
+        return JacobianPoint require none ensure none is
+        zero: List(ModWord) = residue_zero(ring)
+        one: List(ModWord) = residue_one(ring)
+        result: JacobianPoint = JacobianPoint(x_coordinate = one, y_coordinate = one, z_coordinate = zero)
+        for octet in scalar
+            for i in 0..OCTET_BITS - 1
+                bit: CarryBit = CarryBit(bit_and(shift_right(octet, OCTET_BITS - 1 - i), ONE_OCTET))
+                doubled: JacobianPoint = double_point(ring, result)
+                added: JacobianPoint = add_points(ring, doubled, base)
+                result = choose_point(ring, doubled, added, bit)
+            end for
+        end for
+        return result
+    end scalar_multiply
+
+    function double_point(ring: Montgomery, point: JacobianPoint) return JacobianPoint require none ensure none is
+        zz: List(ModWord) = square(ring, point.z_coordinate)
+        yy: List(ModWord) = square(ring, point.y_coordinate)
+        xy: List(ModWord) = multiply(ring, point.x_coordinate, yy)
+        crossed: List(ModWord) = multiply(ring, residue_subtract(ring, point.x_coordinate, zz),
+                                         residue_add(ring, point.x_coordinate, zz))
+        triple: List(ModWord) = residue_add(ring, twice(ring, crossed), crossed)
+        four_xy: List(ModWord) = twice(ring, twice(ring, xy))
+        next_x: List(ModWord) = residue_subtract(ring, square(ring, triple), twice(ring, four_xy))
+        next_z: List(ModWord) = residue_subtract(ring,
+            residue_subtract(ring, square(ring, residue_add(ring, point.y_coordinate, point.z_coordinate)), yy), zz)
+        yyyy: List(ModWord) = square(ring, yy)
+        next_y: List(ModWord) = residue_subtract(ring,
+            multiply(ring, triple, residue_subtract(ring, four_xy, next_x)), twice(ring, twice(ring, twice(ring, yyyy))))
+        return JacobianPoint(x_coordinate = next_x, y_coordinate = next_y, z_coordinate = next_z)
+    end double_point
+
+    function add_points(ring: Montgomery, left: JacobianPoint, right: JacobianPoint)
+        return JacobianPoint require none ensure none is
+        left_zz: List(ModWord) = square(ring, left.z_coordinate)
+        right_zz: List(ModWord) = square(ring, right.z_coordinate)
+        left_x: List(ModWord) = multiply(ring, left.x_coordinate, right_zz)
+        right_x: List(ModWord) = multiply(ring, right.x_coordinate, left_zz)
+        left_y: List(ModWord) = multiply(ring, left.y_coordinate, multiply(ring, right.z_coordinate, right_zz))
+        right_y: List(ModWord) = multiply(ring, right.y_coordinate, multiply(ring, left.z_coordinate, left_zz))
+        difference: List(ModWord) = residue_subtract(ring, right_x, left_x)
+        four_squared: List(ModWord) = square(ring, twice(ring, difference))
+        cubed: List(ModWord) = multiply(ring, difference, four_squared)
+        rise: List(ModWord) = twice(ring, residue_subtract(ring, right_y, left_y))
+        shifted: List(ModWord) = multiply(ring, left_x, four_squared)
+        next_x: List(ModWord) = residue_subtract(ring, residue_subtract(ring, square(ring, rise), cubed), twice(ring, shifted))
+        next_y: List(ModWord) = residue_subtract(ring,
+            multiply(ring, rise, residue_subtract(ring, shifted, next_x)), twice(ring, multiply(ring, left_y, cubed)))
+        z_square: List(ModWord) = square(ring, residue_add(ring, left.z_coordinate, right.z_coordinate))
+        z_diff: List(ModWord) = residue_subtract(ring, residue_subtract(ring, z_square, left_zz), right_zz)
+        next_z: List(ModWord) = multiply(ring, z_diff, difference)
+        ordinary: JacobianPoint = JacobianPoint(x_coordinate = next_x, y_coordinate = next_y, z_coordinate = next_z)
+        equal: CarryBit = bit_and(zero_mask(difference), zero_mask(rise))
+        combined: JacobianPoint = choose_point(ring, ordinary, double_point(ring, left), equal)
+        combined = choose_point(ring, combined, left, zero_mask(right.z_coordinate))
+        return choose_point(ring, combined, right, zero_mask(left.z_coordinate))
+    end add_points
+
+    function square(ring: Montgomery, value: List(ModWord)) return List(ModWord) require none ensure none is
+        return multiply(ring, value, value)
+    end square
+
+    function twice(ring: Montgomery, value: List(ModWord)) return List(ModWord) require none ensure none is
+        return residue_add(ring, value, value)
+    end twice
+
+    function zero_mask(value: List(ModWord)) return CarryBit require none ensure none is
+        aggregate: ModWord = 0
+        for word in value
+            aggregate = bit_or(aggregate, word)
+        end for
+        inverted: Word64 = Word64(WORD_RADIX - aggregate)
+        return CarryBit(shift_right(inverted, WORD_BITS))
+    end zero_mask
+
+    function choose_point(ring: Montgomery, left: JacobianPoint, right: JacobianPoint, flag: CarryBit) return JacobianPoint
+        require none ensure none is
+        return JacobianPoint(x_coordinate = residue_select(ring, left.x_coordinate, right.x_coordinate, flag),
+                             y_coordinate = residue_select(ring, left.y_coordinate, right.y_coordinate, flag),
+                             z_coordinate = residue_select(ring, left.z_coordinate, right.z_coordinate, flag))
+    end choose_point
+
+    # ---- Signing (R-17-NET-18) ----
+
+    MAX_NONCE_CANDIDATES = 64
+    ZERO_OCTET: Byte = 0
+    HIGH_BIT: Byte = 0x80
+    DER_SEQUENCE: Byte = 0x30
+    DER_INTEGER: Byte = 0x02
+
+    # Homogeneous projective coordinates (X : Y : Z), x = X / Z, y = Y / Z;
+    # the point at infinity is (0 : 1 : 0).
+    group ProjectivePoint is
+        x_coordinate: List(ModWord)
+        y_coordinate: List(ModWord)
+        z_coordinate: List(ModWord)
+    end ProjectivePoint
+
+    # The HMAC-DRBG state K, V of RFC 6979 section 3.2.
+    group NonceState is
+        key: List(Byte)
+        value: List(Byte)
+    end NonceState
+
+    function sign_protected(private_key: List(Byte), message: List(Byte)) return Result(List(Byte), String)
+        require none ensure none is
+        domain: @P256Domain = p256_domain()
+        if not domain?
+            return Result.Err(error = "P-256 is unavailable")
+        end if
+        fresh: @List(Byte) = fresh_entropy()
+        if not fresh?
+            return Result.Err(error = "the system entropy source failed")
+        end if
+        signed: @List(Byte) = p256_sign(domain, private_key, message, fresh)
+        if not signed?
+            return Result.Err(error = "P-256 signing failed: an invalid key or a signature that does not verify")
+        end if
+        return Result.Ok(value = signed)
+    end sign_protected
+
+    function public_protected(private_key: List(Byte)) return List(Byte) require none ensure none is
+        domain: @P256Domain = p256_domain()
+        if not domain?
+            return List()
+        end if
+        derived: @List(Byte) = p256_signing_public(domain, private_key)
+        if not derived?
+            return List()
+        end if
+        return derived
+    end public_protected
+
+    function fresh_entropy() return @List(Byte) require none ensure none is
+        try
+            bytes: List(Byte) = Random.system_entropy()
+            if count(bytes) < P256_FRESH_BYTES
+                return NONE
+            end if
+            return slice(bytes, 1..P256_FRESH_BYTES)
+        when panic(failure)
+            return NONE
+        end try
+    end fresh_entropy
+
+    # RFC 6979 section 3.2 steps b to g, with `seed` = int2octets(x) ||
+    # bits2octets(h1) || k'.
+    function nonce_start(seed: List(Byte)) return NonceState require none ensure none is
+        initial_value: List(Byte) = repeat(List(ONE_OCTET), P256_SCALAR_BYTES)
+        initial_key: List(Byte) = repeat(List(ZERO_OCTET), P256_SCALAR_BYTES)
+        first_key: Digest = hmac_256(initial_key, initial_value, List(ZERO_OCTET), seed)
+        first_value: Digest = hmac_256(first_key.bytes, initial_value)
+        second_key: Digest = hmac_256(first_key.bytes, first_value.bytes, List(ONE_OCTET), seed)
+        second_value: Digest = hmac_256(second_key.bytes, first_value.bytes)
+        return NonceState(key = second_key.bytes, value = second_value.bytes)
+    end nonce_start
+
+    # Step h.2: V = HMAC_K(V); T = V, since qlen = hlen = 256.
+    function nonce_candidate(state: NonceState) return NonceState require none ensure none is
+        next_value: Digest = hmac_256(state.key, state.value)
+        return NonceState(key = state.key, value = next_value.bytes)
+    end nonce_candidate
+
+    # Step h.3: K = HMAC_K(V || 0x00); V = HMAC_K(V).
+    function nonce_reseed(state: NonceState) return NonceState require none ensure none is
+        next_key: Digest = hmac_256(state.key, state.value, List(ZERO_OCTET), List())
+        next_value: Digest = hmac_256(next_key.bytes, state.value)
+        return NonceState(key = next_key.bytes, value = next_value.bytes)
+    end nonce_reseed
+
+    # The ECDSA-Sig-Value SEQUENCE of two INTEGERs (RFC 5480, RFC 8446
+    # section 4.2.3). r and s are public once computed.
+    function der_signature(raw_r: List(Byte), raw_s: List(Byte)) return List(Byte) require none ensure none is
+        first: List(Byte) = der_integer(raw_r)
+        second: List(Byte) = der_integer(raw_s)
+        return List(DER_SEQUENCE, Byte(count(first) + count(second))) & first & second
+    end der_signature
+
+    # The minimal two's-complement INTEGER of a nonzero unsigned value.
+    function der_integer(raw: List(Byte)) return List(Byte) require none ensure none is
+        mutable start: ElementCount = 1
+        while start < count(raw) and raw[start] == ZERO_OCTET
+            start += 1
+        end while
+        digits: List(Byte) = slice(raw, start..count(raw))
+        if bit_and(digits[1], HIGH_BIT) <> 0
+            return List(DER_INTEGER, Byte(count(digits) + 1), ZERO_OCTET) & digits
+        end if
+        return List(DER_INTEGER, Byte(count(digits))) & digits
+    end der_integer
+
+    # The complete addition of Renes, Costello and Batina (2016) for a = -3,
+    # as `addC` of lean/featherweight/NetCrypto/P256Group.lean states it:
+    # one formula for every pair of points, the point at infinity and equal
+    # inputs included, with no branch. `b` is the curve coefficient.
+    function add_complete(ring: Montgomery, b: List(ModWord), left: ProjectivePoint, right: ProjectivePoint)
+        return ProjectivePoint require none ensure none is
+        xy: List(ModWord) = residue_add(ring, multiply(ring, left.x_coordinate, right.y_coordinate),
+                                        multiply(ring, right.x_coordinate, left.y_coordinate))
+        yz: List(ModWord) = residue_add(ring, multiply(ring, left.y_coordinate, right.z_coordinate),
+                                        multiply(ring, right.y_coordinate, left.z_coordinate))
+        xz: List(ModWord) = residue_add(ring, multiply(ring, left.x_coordinate, right.z_coordinate),
+                                        multiply(ring, right.x_coordinate, left.z_coordinate))
+        zz: List(ModWord) = multiply(ring, left.z_coordinate, right.z_coordinate)
+        xx: List(ModWord) = multiply(ring, left.x_coordinate, right.x_coordinate)
+        yy: List(ModWord) = multiply(ring, left.y_coordinate, right.y_coordinate)
+        xz_three: List(ModWord) = residue_add(ring, twice(ring, xz), xz)
+        b_zz: List(ModWord) = multiply(ring, b, zz)
+        b_zz_three: List(ModWord) = residue_add(ring, twice(ring, b_zz), b_zz)
+        b_xz: List(ModWord) = multiply(ring, b, xz)
+        xx_three: List(ModWord) = residue_add(ring, twice(ring, xx), xx)
+        zz_three: List(ModWord) = residue_add(ring, twice(ring, zz), zz)
+        zz_nine: List(ModWord) = residue_add(ring, twice(ring, zz_three), zz_three)
+        sum_u: List(ModWord) = residue_subtract(ring, residue_add(ring, yy, xz_three), b_zz_three)
+        sum_v: List(ModWord) = residue_add(ring, residue_subtract(ring, yy, xz_three), b_zz_three)
+        sum_w: List(ModWord) = residue_subtract(ring,
+            residue_subtract(ring, residue_add(ring, twice(ring, b_xz), b_xz), xx_three), zz_nine)
+        sum_t: List(ModWord) = residue_subtract(ring, xx_three, zz_three)
+        next_x: List(ModWord) = residue_subtract(ring, multiply(ring, xy, sum_u), multiply(ring, yz, sum_w))
+        next_y: List(ModWord) = residue_add(ring, multiply(ring, sum_v, sum_u), multiply(ring, sum_t, sum_w))
+        next_z: List(ModWord) = residue_add(ring, multiply(ring, yz, sum_v), multiply(ring, xy, sum_t))
+        return ProjectivePoint(x_coordinate = next_x, y_coordinate = next_y, z_coordinate = next_z)
+    end add_complete
+
+    function choose_projective(ring: Montgomery, left: ProjectivePoint, right: ProjectivePoint, flag: CarryBit)
+        return ProjectivePoint require none ensure none is
+        return ProjectivePoint(x_coordinate = residue_select(ring, left.x_coordinate, right.x_coordinate, flag),
+                               y_coordinate = residue_select(ring, left.y_coordinate, right.y_coordinate, flag),
+                               z_coordinate = residue_select(ring, left.z_coordinate, right.z_coordinate, flag))
+    end choose_projective
+
+    # Double and always add over every bit of the 32-octet scalar, most
+    # significant first, with complete additions and a masked selection:
+    # the sequence of operations and addresses is the same for every scalar.
+    function multiply_complete(ring: Montgomery, b: List(ModWord), base: ProjectivePoint, scalar: List(Byte))
+        return ProjectivePoint require none ensure none is
+        result: ProjectivePoint = ProjectivePoint(x_coordinate = residue_zero(ring), y_coordinate = residue_one(ring),
+                                                  z_coordinate = residue_zero(ring))
+        for octet in scalar
+            for i in 0..OCTET_BITS - 1
+                bit: CarryBit = CarryBit(bit_and(shift_right(octet, OCTET_BITS - 1 - i), ONE_OCTET))
+                doubled: ProjectivePoint = add_complete(ring, b, result, result)
+                added: ProjectivePoint = add_complete(ring, b, doubled, base)
+                result = choose_projective(ring, doubled, added, bit)
+            end for
+        end for
+        return result
+    end multiply_complete
+
+    # The affine point of (X : Y : Z): x = X Z^(p-2), y = Y Z^(p-2) (Fermat);
+    # NONE at infinity. The exponent is the public p - 2.
+    function projective_affine(ring: Montgomery, point: ProjectivePoint) return @AffinePoint require none ensure none is
+        if zero_mask(point.z_coordinate) == 1
+            return NONE
+        end if
+        inverse: List(ModWord) = residue_power(ring, point.z_coordinate, PRIME_MINUS_TWO)
+        coordinate_x: @List(Byte) = to_bytes(ring, multiply(ring, point.x_coordinate, inverse), P256_SCALAR_BYTES)
+        coordinate_y: @List(Byte) = to_bytes(ring, multiply(ring, point.y_coordinate, inverse), P256_SCALAR_BYTES)
+        if coordinate_x? and coordinate_y?
+            return AffinePoint(x_coordinate = coordinate_x, y_coordinate = coordinate_y)
+        end if
+        return NONE
+    end projective_affine
+
+    class SecretMemoryScope is Releasable
+    public
+        function new_secret_scope() return SecretMemoryScope require none ensure none is
+            return SecretMemoryScope(TRUE)
+        end new_secret_scope
+
+        function release(scope: SecretMemoryScope) require none ensure none is
+            if scope.active
+                leave_secret_scope()
+            end if
+        end release
+    private
+        constructor SecretMemoryScope(active_scope: Boolean) require none is
+            active = active_scope
+        end SecretMemoryScope
+        active: Boolean
+    end SecretMemoryScope
+
+    function prepare_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_prepare"
+
+    function enter_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_enter"
+
+    function leave_secret_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_leave"
+
+end NetP256

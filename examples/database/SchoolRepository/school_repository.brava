@@ -1,0 +1,328 @@
+# SchoolRepository package — the queries (see ../database.brava,
+# section 4).
+#
+# Every SQL string in this package is validated at compile time.
+# The compiler reads the DDL schema, parses each SQL string,
+# and checks:
+#   - table names exist
+#   - column names exist in their tables
+#   - column types match group field types
+#   - SELECT covers the target group
+#   - @parameters match the params map
+#
+# If you misspell a column name, the compiler tells you before
+# the programme exists. If the schema changes and a column is
+# renamed, every query that references it fails to compile.
+#
+# This is brava's answer to ORMs: you write SQL (the language
+# designed for databases), the compiler checks it (the job
+# designed for compilers).
+
+package SchoolRepository is
+
+    use Db
+    use SchoolTypes
+    use Collections
+    use Discrete     # try_parse()
+    use Memory       # @R, NONE
+
+public
+
+    # #-------------------------------------------------------------
+    # SELECT queries
+    # #-------------------------------------------------------------
+
+    # All active students, ordered by surname.
+    function all_students(c: Connection) return List(Student)
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT id, surname, first_name, email, score, active
+            FROM student
+            WHERE active = 1
+            ORDER BY surname, first_name
+            """
+        return query(c, Student, SQL, NO_PARAMS, student_from_row)
+    end all_students
+
+    # Top N students by score. Demonstrates parameterised LIMIT
+    # and partial group mapping (StudentSummary, not full Student).
+    function top_students(c: Connection,
+                          n: Tally) return List(StudentSummary)
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT TOP(@n) surname, first_name, score
+            FROM student
+            WHERE active = 1
+            ORDER BY score DESC
+            """
+        return query(c, StudentSummary, SQL,
+            Map("n" = f"{n}"), summary_from_row)
+    end top_students
+
+    # Find a student by ID. Returns NONE if not found.
+    function find_student(c: Connection,
+                          id: StudentId) return @Student
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT id, surname, first_name, email, score, active
+            FROM student
+            WHERE id = @id
+            """
+        return query_optional(c, Student, SQL,
+            Map("id" = f"{id}"), student_from_row)
+    end find_student
+
+    # Search students by surname prefix.
+    function search_students(c: Connection,
+                             prefix: String) return List(StudentSummary)
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT surname, first_name, score
+            FROM student
+            WHERE surname LIKE @prefix
+            AND active = 1
+            ORDER BY surname
+            """
+        return query(c, StudentSummary, SQL,
+            Map("prefix" = prefix & "%"), summary_from_row)
+    end search_students
+
+    # #-------------------------------------------------------------
+    # JOIN queries
+    # #-------------------------------------------------------------
+
+    # A student's enrolments with course details.
+    # The compiler validates column names against both the
+    # student and course tables (via the JOIN).
+    function student_courses(c: Connection,
+                             student_id: StudentId) return List(StudentEnrolment)
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT s.surname, s.first_name,
+                   c.name AS course_name, c.credits,
+                   e.grade
+            FROM enrolment e
+            INNER JOIN student s ON s.id = e.student_id
+            INNER JOIN course c ON c.id = e.course_id
+            WHERE e.student_id = @student_id
+            ORDER BY c.name
+            """
+        return query(c, StudentEnrolment, SQL,
+            Map("student_id" = f"{student_id}"), enrolment_from_row)
+    end student_courses
+
+    # #-------------------------------------------------------------
+    # AGGREGATE queries
+    # #-------------------------------------------------------------
+
+    # Courses per department with total credits.
+    function department_summary(c: Connection) return List(DepartmentStats)
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT department,
+                   COUNT(*) AS course_count,
+                   SUM(credits) AS total_credits
+            FROM course
+            GROUP BY department
+            ORDER BY department
+            """
+        return query(c, DepartmentStats, SQL, NO_PARAMS, stats_from_row)
+    end department_summary
+
+    # Average score of active students (integer average).
+    function average_score(c: Connection) return Score
+        require none ensure none
+    is
+        SQL: String = """
+            SELECT CAST(AVG(score) AS INT) AS avg_score
+            FROM student
+            WHERE active = 1
+            """
+        return score_of(query_scalar(c, SQL, NO_PARAMS))
+    end average_score
+
+    # #-------------------------------------------------------------
+    # INSERT / UPDATE / DELETE
+    # #-------------------------------------------------------------
+
+    # Add a new student. Returns the generated ID.
+    function add_student(c: Connection,
+                         surname: String,
+                         first_name: String,
+                         email: String) return StudentId
+        require none ensure none
+    is
+        SQL: String = """
+            INSERT INTO student (surname, first_name, email)
+            VALUES (@surname, @first_name, @email)
+            """
+        new_id: RowId = execute_returning_id(c, SQL,
+            Map("surname" = surname,
+                "first_name" = first_name,
+                "email" = email))
+        return StudentId(new_id)
+    end add_student
+
+    # Update a student's score. Returns rows affected.
+    function update_score(c: Connection,
+                          id: StudentId,
+                          new_score: Score) return Affected
+        require none ensure none
+    is
+        SQL: String = """
+            UPDATE student
+            SET score = @score
+            WHERE id = @id
+            """
+        return execute(c, SQL,
+            Map("id" = f"{id}",
+                "score" = f"{new_score}"))
+    end update_score
+
+    # Soft-delete: deactivate a student. Returns rows affected.
+    function deactivate_student(c: Connection,
+                                id: StudentId) return Affected
+        require none ensure none
+    is
+        SQL: String = """
+            UPDATE student
+            SET active = 0
+            WHERE id = @id
+            """
+        return execute(c, SQL, Map("id" = f"{id}"))
+    end deactivate_student
+
+    # Enrol a student in a course within a transaction.
+    function enrol(c: Connection,
+                   student_id: StudentId,
+                   course_id: CourseId)
+        require none ensure none
+    is
+        ENROL_SQL: String = """
+            INSERT INTO enrolment (student_id, course_id, enrolled)
+            VALUES (@student_id, @course_id, GETDATE())
+            """
+        UPDATE_SQL: String = """
+            UPDATE student
+            SET score = score + 1
+            WHERE id = @student_id
+            """
+        # Transaction: either both succeed or neither does.
+        # If we panic between the INSERT and UPDATE, the
+        # transaction is rolled back by Releasable.release().
+        with txn: Transaction = transaction(c)
+            execute(txn, ENROL_SQL,
+                Map("student_id" = f"{student_id}",
+                    "course_id" = f"{course_id}"))
+            execute(txn, UPDATE_SQL,
+                Map("student_id" = f"{student_id}"))
+            commit(txn)
+        end with
+        # If commit succeeds, release() is still called but
+        # the rollback is a no-op on a committed transaction.
+    end enrol
+
+private
+
+    # #-------------------------------------------------------------
+    # Row mapping — one result row to one group
+    # #-------------------------------------------------------------
+    #
+    # Columns arrive as text in SELECT order; the compiler's SQL
+    # check guarantees the order and types match the group.
+
+    # Each mapper is a function value (query takes it), so it holds for
+    # every Row: a row with fewer columns than the SELECT names, or a
+    # number column that does not parse, stops the program (the SQL
+    # check above makes neither happen).
+
+    function student_from_row(r: Row) return Student is
+        if count(r.columns) < 6
+            panic f"student row with {count(r.columns)} columns"
+        end if
+        return Student(id = student_id_of(r.columns[1]),
+                       surname = r.columns[2],
+                       first_name = r.columns[3],
+                       email = r.columns[4],
+                       score = score_of(r.columns[5]),
+                       active = r.columns[6] == "1")
+    end student_from_row
+
+    function summary_from_row(r: Row) return StudentSummary is
+        if count(r.columns) < 3
+            panic f"summary row with {count(r.columns)} columns"
+        end if
+        return StudentSummary(surname = r.columns[1],
+                              first_name = r.columns[2],
+                              score = score_of(r.columns[3]))
+    end summary_from_row
+
+    function enrolment_from_row(r: Row) return StudentEnrolment is
+        if count(r.columns) < 5
+            panic f"enrolment row with {count(r.columns)} columns"
+        end if
+        return StudentEnrolment(surname = r.columns[1],
+                                first_name = r.columns[2],
+                                course_name = r.columns[3],
+                                credits = credits_of(r.columns[4]),
+                                grade = r.columns[5])
+    end enrolment_from_row
+
+    function stats_from_row(r: Row) return DepartmentStats is
+        if count(r.columns) < 3
+            panic f"department row with {count(r.columns)} columns"
+        end if
+        return DepartmentStats(department = r.columns[1],
+                               course_count = tally_of(r.columns[2]),
+                               total_credits = tally_of(r.columns[3]))
+    end stats_from_row
+
+    # A number column arrives as text: data, read by try_parse.
+
+    function student_id_of(text: String) return StudentId is
+        value_r: Result(StudentId, String) = try_parse(StudentId, text)
+        case value_r is
+            when Ok
+                return value_r.value
+            when Err
+                panic f"'{text}' is not a student id"
+        end case
+    end student_id_of
+
+    function score_of(text: String) return Score is
+        value_r: Result(Score, String) = try_parse(Score, text)
+        case value_r is
+            when Ok
+                return value_r.value
+            when Err
+                panic f"'{text}' is not a score"
+        end case
+    end score_of
+
+    function credits_of(text: String) return Credits is
+        value_r: Result(Credits, String) = try_parse(Credits, text)
+        case value_r is
+            when Ok
+                return value_r.value
+            when Err
+                panic f"'{text}' is not a credit count"
+        end case
+    end credits_of
+
+    function tally_of(text: String) return Tally is
+        value_r: Result(Tally, String) = try_parse(Tally, text)
+        case value_r is
+            when Ok
+                return value_r.value
+            when Err
+                panic f"'{text}' is not a count"
+        end case
+    end tally_of
+
+end SchoolRepository

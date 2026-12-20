@@ -1,0 +1,321 @@
+#@test_id:           T-17-DISPLAY-X11-2-strips
+#@spec:              R-17-DISPLAY-X11-2
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     setup: auth names 0 bytes, data 0 bytes
+#@expect-stdout:     PutImage 100x40 at 0,0, 16000 bytes, first pixel 1 128 255 0
+#@expect-stdout:     PutImage 100x10 at 0,40, 4000 bytes, first pixel 1 128 255 0
+#@expect-stdout:     server: the connection ended
+#@expect-stdout:     setup: auth names 0 bytes, data 0 bytes
+#@expect-stdout:     PutImage 4090x1 at 0,0, 16360 bytes, first pixel 0 1 128 255
+#@expect-stdout:     PutImage 910x1 at 4090,0, 3640 bytes, first pixel 0 1 128 255
+#@expect-stdout:     PutImage 4090x1 at 0,1, 16360 bytes, first pixel 0 1 128 255
+#@expect-stdout:     PutImage 910x1 at 4090,1, 3640 bytes, first pixel 0 1 128 255
+#@expect-stdout:     server: the connection ended
+#@expect-stdout:     Opened(size = Extent(width = 100, height = 50), scale = 100)
+#@expect-stdout:     FrameShown(number = 1)
+#@expect-stdout:     Opened(size = Extent(width = 5000, height = 2), scale = 100)
+#@expect-stdout:     FrameShown(number = 1)
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@prove:             off
+
+# Sec. 17.49.9 R-17-DISPLAY-X11-2: a frame reaches the server as PutImage
+# strips of whole rows within its maximum request length (4 096 units
+# here: 16 360 bytes of pixels per request): a 100 x 50 window takes two
+# strips of 40 and 10 rows, and a row of 5 000 pixels, longer than one
+# request holds, goes in pieces of 4 090 and 910 pixels. The second
+# server orders pixel bytes MSBFirst with red in the low byte, so the
+# pixel (255, 128, 1) is sent as 0 1 128 255; the first, LSBFirst with red
+# in bits 16..23, as 1 128 255 0.
+use Channel
+use Clock
+use Collections
+use Display
+use File
+use Image
+use Io
+use Math
+use Net
+use Task
+use Time
+use Utf8
+
+type Wide is -2 ** 62..2 ** 62
+
+function put8(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return append(out, Byte(Math.remainder(value, 256)))
+end put8
+
+function put16(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return append(append(out, Byte(Math.remainder(value, 256))), Byte(Math.remainder(Math.quotient(value, 256), 256)))
+end put16
+
+function put32(out: List(Byte), value: Wide) return List(Byte) require none ensure none is
+    return put16(put16(out, Math.remainder(value, 65_536)), Math.quotient(value, 65_536))
+end put32
+
+function zeros(out: List(Byte), size: Wide) return List(Byte) require none ensure none is
+    mutable more: List(Byte) = out
+    for place in 1..size
+        more = append(more, Byte(0))
+    end for
+    done: List(Byte) = more
+    return done
+end zeros
+
+function word16(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    return Wide(bytes[at]) + 256 * Wide(bytes[at + 1])
+end word16
+
+function word32(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    return word16(bytes, at) + 65_536 * word16(bytes, at + 2)
+end word32
+
+function signed16(bytes: List(Byte), at: Wide) return Wide require none ensure none is
+    value: Wide = word16(bytes, at)
+    if value >= 32_768
+        return value - 65_536
+    end if
+    return value
+end signed16
+
+function padded(size: Wide) return Wide require none ensure none is
+    return Math.quotient(size + 3, 4) * 4
+end padded
+
+function gather(events: Receiver(ConnectionEvent), held: List(Byte), wanted: Wide) return List(Byte)
+    require none ensure none is
+    mutable got: List(Byte) = held
+    ended: Boolean = FALSE
+    while count(got) < wanted and (not ended)
+        event: ConnectionEvent = receive(events)
+        case event is
+            when Received
+                got = got & to_list(event.bytes)
+            when PeerFinished | Net.Lost | Finished
+                ended = TRUE
+            when Accepted
+        end case
+    end while
+    done: List(Byte) = got
+    return done
+end gather
+
+function send_bytes(output: Sender(ByteChunk), bytes: List(Byte)) require none ensure none is
+    at: Wide = 1
+    while at <= count(bytes)
+        last: Wide = Math.min(at + 65_535, Wide(count(bytes)))
+        empty: ByteChunk = List()
+        send(output, empty & slice(bytes, at..last))
+        at = last + 1
+    end while
+end send_bytes
+
+function rest_after(bytes: List(Byte), used: Wide) return List(Byte) require none ensure none is
+    if used >= count(bytes)
+        return List()
+    end if
+    return slice(bytes, used + 1..count(bytes))
+end rest_after
+
+
+ROOT = 0x100
+
+# What the fake server does: its port, its setup answer (status, the
+# visual's class, masks and byte order, a vendor length that overruns the
+# answer), the length of its InternAtom reply, and what it sends after
+# the first frame's round trip (0 nothing, 1 an error for PutImage, 2 a
+# ConfigureNotify of width 0).
+group Scenario is
+    port:         Wide
+    status:       Wide = 1
+    visual_class: Wide = 4
+    red_mask:     Wide = 0xFF_0000
+    green_mask:   Wide = 0xFF00
+    blue_mask:    Wide = 0xFF
+    image_order:  Wide = 0
+    vendor:       Wide = 4
+    atom_length:  Wide = 0
+    after_frame:  Wide = 0
+end Scenario
+
+function setup_answer(scenario: Scenario) return List(Byte) require none ensure none is
+    if scenario.status == 0
+        reason: List(Byte) = Utf8.encode("no way")
+        return put16(put16(put16(List(Byte(0), Byte(count(reason))), 11), 0), 2) & reason & List(Byte(0), Byte(0))
+    end if
+    out: List(Byte) = put16(put16(put16(List(Byte(1), Byte(0)), 11), 0), 29)
+    out = put32(put32(put32(put32(out, 0), 0x0040_0000), 0x001F_FFFF), 0)
+    out = put16(put16(out, scenario.vendor), 4_096)
+    out = put8(put8(put8(put8(put8(put8(put8(put8(out, 1), 1), scenario.image_order), 0), 32), 32), 8), 9)
+    out = put32(out, 0) & Utf8.encode("test")
+    out = zeros(put8(put8(put8(out, 24), 32), 32), 5)
+    out = put32(put32(put32(put32(put32(out, ROOT), 0x20), 0xFF_FFFF), 0), 0)
+    out = put16(put16(put16(put16(put16(put16(out, 1_024), 768), 300), 200), 1), 1)
+    out = put8(put8(put8(put8(put32(out, 0x21), 0), 0), 24), 1)
+    out = zeros(put16(put8(put8(out, 24), 0), 1), 4)
+    out = put32(put16(put8(put8(put32(out, 0x21), scenario.visual_class), 8), 256), scenario.red_mask)
+    out = put32(put32(put32(out, scenario.green_mask), scenario.blue_mask), 0)
+    done: List(Byte) = out
+    return done
+end setup_answer
+
+function reply_head(sequence: Wide, detail: Wide, length: Wide) return List(Byte) require none ensure none is
+    return put32(put16(put8(List(Byte(1)), detail), Math.remainder(sequence, 65_536)), length)
+end reply_head
+
+function server(ready: Sender(Boolean), scenario: Scenario) return Boolean require none ensure none is
+    with listener: TcpListener = listen_loopback(Port(scenario.port))
+        send(ready, TRUE)
+        with connection: TcpConnection = accept(listener, Clock.mark() + seconds(20))
+            with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+                with output: Sender(ByteChunk) = take_output(connection)
+                    serve(events, output, scenario)
+                when Err(error)
+                    Io.print_line("server: no output")
+                end with
+            when Err(error)
+                Io.print_line("server: no events")
+            end with
+        when Err(error)
+            Io.print_line("server: no connection")
+        end with
+    when Err(error)
+        Io.print_line("server: cannot listen")
+        send(ready, FALSE)
+    end with
+    return TRUE
+end server
+
+function serve(events: Receiver(ConnectionEvent), output: Sender(ByteChunk), scenario: Scenario)
+    require none ensure none is
+    held: List(Byte) = gather(events, List(), 12)
+    if count(held) < 12
+        Io.print_line("server: no setup request")
+        return
+    end if
+    name_size: Wide = word16(held, 7)
+    data_size: Wide = word16(held, 9)
+    total: Wide = 12 + padded(name_size) + padded(data_size)
+    held = gather(events, held, total)
+    if count(held) < total
+        Io.print_line("server: a short setup request")
+        return
+    end if
+    Io.print_line(f"setup: auth names {name_size} bytes, data {data_size} bytes")
+    send_bytes(output, setup_answer(scenario))
+    held = rest_after(held, total)
+    sequence: Wide = 0
+    window: Wide = 0
+    while TRUE
+        held = gather(events, held, 4)
+        if count(held) < 4
+            Io.print_line("server: the connection ended")
+            return
+        end if
+        length: Wide = 4 * word16(held, 3)
+        held = gather(events, held, length)
+        if length < 4 or count(held) < length
+            Io.print_line("server: the connection ended")
+            return
+        end if
+        request: List(Byte) = slice(held, 1..length)
+        held = rest_after(held, length)
+        sequence = sequence + 1
+        opcode: Wide = Wide(request[1])
+        case opcode is
+            when 16
+                send_bytes(output, zeros(put32(reply_head(sequence, 0, scenario.atom_length), 100 + sequence),
+                                         20 + 4 * scenario.atom_length))
+            when 101
+                keycodes: Wide = Wide(request[6])
+                reply: List(Byte) = zeros(reply_head(sequence, 2, 2 * keycodes), 24)
+                reply = put32(put32(put32(put32(reply, 0x61), 0x41), 0xFF0D), 0)
+                send_bytes(output, reply)
+            when 20
+                send_bytes(output, zeros(reply_head(sequence, 0, 0), 24))
+            when 1
+                window = word32(request, 5)
+            when 8
+                send_bytes(output, zeros(put32(put32(put16(List(Byte(19), Byte(0)), sequence), window), window), 20))
+            when 72
+                Io.print_line(f"PutImage {word16(request, 13)}x{word16(request, 15)} at {signed16(request, 17)},{signed16(request, 19)}, {length - 24} bytes, first pixel {request[25]} {request[26]} {request[27]} {request[28]}")
+            when 43
+                send_bytes(output, zeros(put32(reply_head(sequence, 1, 0), window), 20))
+                case scenario.after_frame is
+                    when 1
+                        send_bytes(output, zeros(put8(put16(put32(put16(List(Byte(0), Byte(8)), sequence), 0), 0), 72), 21))
+                    when 2
+                        configure: List(Byte) = put32(put32(put32(put16(List(Byte(22), Byte(0)), sequence), window), window), 0)
+                        send_bytes(output, zeros(put16(put16(put16(put16(put16(configure, 0), 0), 0), 4), 0), 6))
+                    when others
+                end case
+            when others
+        end case
+    end while
+end serve
+
+# Opens a window of `size` on the scenario's server, sends one frame and
+# returns what happened: the open error, or the events until FrameShown,
+# CloseRequested or Lost.
+function attempt(scenario: Scenario, size: Extent, authority: String) return List(String)
+    require none ensure none is
+    seen: List(String) = List()
+    with workers: TaskScope = Task.scope()
+        with ready_out: Sender(Boolean), ready_in: Receiver(Boolean) = Channel.channel(1)
+            peer: Task(Boolean) = Task.start(workers, server, ready_out, scenario)
+            if receive(ready_in)
+                spec: WindowSpec = WindowSpec(title = "strips", size = size,
+                                              settings = DisplaySettings(x11_display = f"127.0.0.1:{scenario.port - 6_000}",
+                                                                         x11_authority = authority))
+                with window: Window = Display.open(spec)
+                    with frames: Sender(FramePart) = take_frames(window)
+                        with events: Receiver(DisplayEvent) = Display.take_events(window)
+                            for turn in 1..10
+                                event: DisplayEvent = receive(events)
+                                seen = append(seen, describe(event))
+                                case event is
+                                    when Opened
+                                        send_frame(frames, Frame.RasterFrame(image = blank(size,
+                                                                             Pixel(red = 255, green = 128, blue = 1))))
+                                    when CloseRequested | Display.Lost
+                                        exit
+                                    when FrameShown
+                                        if scenario.after_frame == 0
+                                            exit
+                                        end if
+                                    when Resized | FocusChanged | KeyPressed | KeyReleased |
+                                         TextEntered | PointerMoved | PointerPressed | PointerReleased | Wheel |
+                                         EventsDropped
+                                end case
+                            end for
+                        when Err(error)
+                            seen = append(seen, "no events")
+                        end with
+                    when Err(error)
+                        seen = append(seen, "no frames")
+                    end with
+                when Err(error)
+                    seen = append(seen, f"open: {error.kind}: {error.detail}")
+                end with
+            end if
+            _ = Task.join(peer)
+        end with
+    end with
+    done: List(String) = seen
+    return done
+end attempt
+
+function main() require none ensure none is
+    mutable lines: List(String) = List()
+    lines = lines & attempt(Scenario(port = 6_061), Extent(width = 100, height = 50), "")
+    lines = lines & attempt(Scenario(port = 6_062, image_order = 1, red_mask = 0xFF, blue_mask = 0xFF_0000),
+                            Extent(width = 5_000, height = 2), "")
+    for line in lines
+        Io.print_line(line)
+    end for
+end main

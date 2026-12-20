@@ -1,0 +1,81 @@
+#@test_id:           T-13-FIBER-2-run_depth_beyond_limit
+#@spec:              R-13-FIBER-2, R-15-CAT-8, R-13-JOIN-1
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     task caught StackExhausted
+#@expect-stdout:     second task still runs: 7
+#@expect-stdout:     join re-raised StackExhausted
+#@expect-stdout:     main continues
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.2.6 R-13-FIBER-2: a nest of calls that needs more than the task's
+# stack raises StackExhausted in that task (the task's own `try` catches
+# it); the same nest in a task that does not catch it ends the task and
+# the join re-raises it in the caller. A task started afterwards runs on a
+# stack of its own, unharmed (the stack of the one that overflowed went
+# back to the Store).
+use Io
+use Panic
+use Task
+
+type Depth is 0..1_000_000_000
+
+function nest(n: Depth) return Depth require none ensure none is
+    if n == 0
+        return 0
+    end if
+    return nest(n - 1) + 1
+end nest
+
+function guarded() return Depth require none ensure none is
+    try
+        value_r: Depth = nest(50_000_000)
+        return value_r
+    when panic(e)
+        case e is
+            when StackExhausted
+                Io.print_line("task caught StackExhausted")
+                return 1
+            when others
+                return 2
+        end case
+    end try
+    return 3
+end guarded
+
+function unguarded() return Depth require none ensure none is
+    return nest(50_000_000)
+end unguarded
+
+function small() return Depth require none ensure none is
+    return nest(7)
+end small
+
+function main() require none ensure none is
+    with root: TaskScope = Task.scope()
+        value_a: Task(Depth) = Task.start(root, guarded)
+        value_x: Depth = Task.join(value_a)
+        value_b: Task(Depth) = Task.start(root, small)
+        value_y: Depth = Task.join(value_b)
+        Io.print_line("second task still runs: " & to_string(value_y))
+    end with
+    try
+        with scope: TaskScope = Task.scope()
+            value_c: Task(Depth) = Task.start(scope, unguarded)
+            value_z: Depth = Task.join(value_c)
+            Io.print_line("no panic " & to_string(value_z))
+        end with
+    when panic(e)
+        case e is
+            when StackExhausted
+                Io.print_line("join re-raised StackExhausted")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+    Io.print_line("main continues")
+end main

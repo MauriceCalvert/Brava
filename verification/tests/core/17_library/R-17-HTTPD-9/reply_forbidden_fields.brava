@@ -1,0 +1,191 @@
+#@test_id:           T-17-HTTPD-9-reply_forbidden_fields
+#@spec:              R-17-HTTPD-9, R-17-HTTPD-15, R-17-HTTPD-17, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Content-Length: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Transfer-Encoding: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Connection: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Date: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Upgrade: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Keep-Alive: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Access-Control-Allow-Origin: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     access-control-max-age: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     TE: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Trailer: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     Proxy-Connection: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     X Space: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     X-Leading: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     two Content-Types: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     allowed fields: HTTP/1.1 200 OK
+#@expect-stdout:     record names the reason
+# R-17-HTTPD-9: a worker sets no framing, connection or Access-Control-*
+# field, and every field is a token with a valid value; otherwise 500.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""host" &
+        "s"":[""example.test""]},{""address"":""0.0.0.0"",""port"":8443,""hosts"":[""ex" &
+        "ample.test"",""other.test""],""identities"":[{""chain"":""example.pem"",""ke" &
+        "y"":""example.key""},{""chain"":""other.pem"",""key"":""other.key""}]}],""serv" &
+        "ices"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/" &
+        "orders/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/" &
+        "json"",""body_limit"":1024,""pool"":{""program"":""orders"",""arguments"":[]," &
+        """workers"":1,""queue"":4,""queue_deadline_milliseconds"":1000},""reply_d" &
+        "eadline_milliseconds"":5000,""cors"":{""origins"":[""https://app.example" &
+        ".test""],""methods"":[""GET"",""POST""],""fields"":[],""credentials"":false,""" &
+        "max_age_seconds"":600}},{""name"":""account"",""routes"":[{""host"":""exampl" &
+        "e.test"",""path"":""/account""}],""methods"":[""GET""],""authentication"":{""t" &
+        "oken_verifier"":""11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=""},""po" &
+        "ol"":{""program"":""account"",""arguments"":[],""workers"":1,""queue"":4,""que" &
+        "ue_deadline_milliseconds"":1000}},{""name"":""site"",""routes"":[{""host"":" &
+        """example.test"",""path"":""/site/{file}""}],""methods"":[""GET"",""HEAD""],""s" &
+        "tatic"":""site""}]}"
+
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+# The status line of the first response, the last record, and whether the
+# output holds a field line of that name.
+function first_status(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    return line
+                end if
+            end for
+            return "no response"
+    end case
+end first_status
+
+function statuses(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    mutable found: String = ""
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    if count(found) > 0
+                        found = found & ", "
+                    end if
+                    found = found & right(line, count(line) - 9)
+                end if
+            end for
+    end case
+    result: String = found
+    return result
+end statuses
+
+function has_field(outcome: Result(ScriptedOutcome, String), name: String) return Boolean
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return FALSE
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, name & ":")
+                    return TRUE
+                end if
+            end for
+            return FALSE
+    end case
+end has_field
+
+function records_of(outcome: Result(ScriptedOutcome, String)) return List(String)
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return List()
+        when Ok
+            return outcome.value.records
+    end case
+end records_of
+
+function refusal(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            return "accepted"
+    end case
+end refusal
+
+function answered(label: String, reply: ServiceReply) require none ensure none is
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("GET /orders/1 HTTP/1.1", "Host: example.test", "")), workers = List(Answer(reply = reply))))
+    print_line(label & ": " & first_status(outcome))
+end answered
+
+function main() require none ensure none is
+    answered("Content-Length", ServiceReply(status = 200, fields = List(Field(name = "Content-Length", value = "2")), content = List()))
+    answered("Transfer-Encoding", ServiceReply(status = 200, fields = List(Field(name = "Transfer-Encoding", value = "chunked")), content = List()))
+    answered("Connection", ServiceReply(status = 200, fields = List(Field(name = "Connection", value = "keep-alive")), content = List()))
+    answered("Date", ServiceReply(status = 200, fields = List(Field(name = "Date", value = "Thu, 01 Jan 2026 00:00:00 GMT")), content = List()))
+    answered("Upgrade", ServiceReply(status = 200, fields = List(Field(name = "Upgrade", value = "h2c")), content = List()))
+    answered("Keep-Alive", ServiceReply(status = 200, fields = List(Field(name = "Keep-Alive", value = "timeout=5")), content = List()))
+    answered("Access-Control-Allow-Origin", ServiceReply(status = 200, fields = List(Field(name = "Access-Control-Allow-Origin", value = "https://evil.test")), content = List()))
+    answered("access-control-max-age", ServiceReply(status = 200, fields = List(Field(name = "access-control-max-age", value = "600")), content = List()))
+    answered("TE", ServiceReply(status = 200, fields = List(Field(name = "TE", value = "trailers")), content = List()))
+    answered("Trailer", ServiceReply(status = 200, fields = List(Field(name = "Trailer", value = "X-Sum")), content = List()))
+    answered("Proxy-Connection", ServiceReply(status = 200, fields = List(Field(name = "Proxy-Connection", value = "close")), content = List()))
+    answered("X Space", ServiceReply(status = 200, fields = List(Field(name = "X Space", value = "a")), content = List()))
+    answered("X-Leading", ServiceReply(status = 200, fields = List(Field(name = "X-Leading", value = " a")), content = List()))
+    answered("two Content-Types", ServiceReply(status = 200, fields = List(Field(name = "Content-Type", value = "a/b"),
+                                                                           Field(name = "Content-Type", value = "c/d")),
+                                               content = List()))
+    answered("allowed fields", ServiceReply(status = 200, fields = List(Field(name = "Content-Type", value = "text/plain"),
+                                                                        Field(name = "Set-Cookie", value = "a=1"),
+                                                                        Field(name = "Set-Cookie", value = "b=2")),
+                                            content = List(104, 105)))
+    # A refused reply is logged with its reason, never its content or a
+    # field value (R-17-HTTPD-9, R-17-HTTPD-15).
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("GET /orders/1 HTTP/1.1", "Host: example.test", "")),
+        workers = List(Answer(reply = ServiceReply(status = 200,
+                                                   fields = List(Field(name = "Connection", value = "leak-value")),
+                                                   content = List(108, 101, 97, 107))))))
+    for record in records_of(outcome)
+        if includes(record, "leak")
+            panic "the record holds the refused reply's data"
+        end if
+        if includes(record, "status=500") and
+           includes(record, "refused_reply=""field connection is written by the front end only""")
+            print_line("record names the reason")
+        end if
+    end for
+end main

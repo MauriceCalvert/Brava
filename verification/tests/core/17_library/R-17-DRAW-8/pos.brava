@@ -1,0 +1,158 @@
+#@test_id:           T-17-DRAW-8-pos
+#@spec:              R-17-DRAW-8
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     TooLarge|ok|TooDeep|BadPaint
+#@expect-stdout:     ok|OutOfRange|ok|OutOfRange
+#@expect-stdout:     TooDeep
+#@requires-backend:  llvm
+
+# §17.46 R-17-DRAW-8: validity. 65535 x 65535 pixels exceed MAX_PIXELS
+# (TooLarge); 64 nested groups are allowed and 65 are TooDeep; a
+# gradient with no stops is BadPaint. Under scaling(4,1) the rectangle
+# at x 999990..999995 reaches 3999980 < DEVICE_LIMIT, but its stroke of
+# width 100 reaches (999995 + 50) * 4 > 4e6 (OutOfRange). A scale of 1e-7
+# is fine for a solid paint, but a gradient needs the inverse, 1e7,
+# outside Factor (OutOfRange). rasterize_onto applies the same checks.
+use Drawing
+use Image
+use Io
+use Collections
+use Memory
+
+function made(shape: Result(Path, DrawingError)) return Path require none ensure none is
+    case shape is
+        when Err
+            panic "a shape failed"
+        when Ok
+            return shape.value
+    end case
+end made
+
+function at(across: Coordinate, down: Coordinate) return Point require none ensure none is
+    return Point(across = across, down = down)
+end at
+
+function pen(width: Length, join: LineJoin, cap: LineCap) return StrokeStyle require none ensure none is
+    return StrokeStyle(width = width, join = join, cap = cap, dashes = List(), dash_offset = 0.0)
+end pen
+
+function drawn(size: Extent, background: Pixel, items: List(Item)) return Raster require none ensure none is
+    built: Result(Picture, DrawingError) = picture(size, background, items)
+    case built is
+        when Err
+            panic "a picture failed"
+        when Ok
+            return rasterize(built.value)
+    end case
+end drawn
+
+function verdict(built: Result(Picture, DrawingError)) return String require none ensure none is
+    case built is
+        when Err
+            return f"{built.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end verdict
+
+function shown(value: Pixel) return String require none ensure none is
+    return f"{value.red},{value.green},{value.blue},{value.alpha}"
+end shown
+
+function pixel_at(image: Raster, column: PixelIndex, row: PixelIndex) return Pixel require none ensure none is
+    for placed in pixels(image)
+        if placed.at.column == column and placed.at.row == row
+            return placed.value
+        end if
+    end for
+    return Image.TRANSPARENT
+end pixel_at
+
+function row_of(image: Raster, row: PixelIndex) return String require none ensure none is
+    mutable text: String = ""
+    for placed in pixels(image)
+        if placed.at.row == row
+            if placed.at.column > 1
+                text = text & "|"
+            end if
+            text = text & shown(placed.value)
+        end if
+    end for
+    done: String = text
+    return done
+end row_of
+
+function reds(image: Raster, row: PixelIndex) return String require none ensure none is
+    mutable text: String = ""
+    for placed in pixels(image)
+        if placed.at.row == row
+            if placed.at.column > 1
+                text = text & ","
+            end if
+            text = text & f"{placed.value.red}"
+        end if
+    end for
+    done: String = text
+    return done
+end reds
+
+function alphas(image: Raster, row: PixelIndex) return String require none ensure none is
+    mutable text: String = ""
+    for placed in pixels(image)
+        if placed.at.row == row
+            if placed.at.column > 1
+                text = text & ","
+            end if
+            text = text & f"{placed.value.alpha}"
+        end if
+    end for
+    done: String = text
+    return done
+end alphas
+
+function fill(shape: Path, colour: Pixel) return Item require none ensure none is
+    return Item.FillItem(shape = shape, paint = Paint.Solid(colour = colour), rule = FillRule.NonZero)
+end fill
+
+function group(items: List(Item), placement: Transform, opacity: Opacity, clip: @Path, mode: BlendMode)
+    return Item require none ensure none
+is
+    return Item.GroupItem(items = items, placement = placement, opacity = opacity, clip = clip,
+                          clip_rule = FillRule.NonZero, blend = mode)
+end group
+
+type Nesting is 0..100
+
+function nest(levels: Nesting, leaf: Item) return Item require none ensure none is
+    if levels == 0
+        return leaf
+    end if
+    inner: Item = nest(levels - 1, leaf)
+    return group(List(inner), Drawing.IDENTITY, 255, NONE, BlendMode.SourceOver)
+end nest
+
+function main() require none ensure none is
+    small: Extent = Extent(width = 2, height = 2)
+    square: Path = made(rectangle(at(0.0, 0.0), 1.0 * Pel, 1.0 * Pel))
+    leaf: Item = fill(square, Image.BLACK)
+    no_stops: Item = Item.FillItem(shape = square, paint = Paint.LinearGradient(start = at(0.0, 0.0), finish = at(1.0 * Pel, 0.0), stops = List(), spread = Spread.Pad), rule = FillRule.NonZero)
+    Io.print_line(f"{verdict(picture(Extent(width = 65535, height = 65535), Image.WHITE, List()))}|{verdict(picture(small, Image.WHITE, List(nest(64, leaf))))}|{verdict(picture(small, Image.WHITE, List(nest(65, leaf))))}|{verdict(picture(small, Image.WHITE, List(no_stops)))}")
+    far: Path = made(rectangle(at(999990.0 * Pel, 0.0), 5.0 * Pel, 1.0 * Pel))
+    filled_far: Item = group(List(fill(far, Image.BLACK)), scaling(4.0, 1.0), 255, NONE, BlendMode.SourceOver)
+    stroked_far: Item = group(List(Item.StrokeItem(shape = far, paint = Paint.Solid(colour = Image.BLACK), style = pen(100.0 * Pel, LineJoin.MiterJoin(limit = 4.0), LineCap.ButtCap))), scaling(4.0, 1.0), 255, NONE, BlendMode.SourceOver)
+    gradient: Paint = Paint.LinearGradient(start = at(0.0, 0.0), finish = at(1.0 * Pel, 0.0), stops = List(Stop(offset = 0.0, colour = Image.BLACK)), spread = Spread.Pad)
+    thin_solid: Item = group(List(fill(square, Image.BLACK)), scaling(0.0000001, 1.0), 255, NONE, BlendMode.SourceOver)
+    thin_gradient: Item = group(List(Item.FillItem(shape = square, paint = gradient, rule = FillRule.NonZero)), scaling(0.0000001, 1.0), 255, NONE, BlendMode.SourceOver)
+    Io.print_line(f"{verdict(picture(small, Image.WHITE, List(filled_far)))}|{verdict(picture(small, Image.WHITE, List(stroked_far)))}|{verdict(picture(small, Image.WHITE, List(thin_solid)))}|{verdict(picture(small, Image.WHITE, List(thin_gradient)))}")
+    onto: Result(Raster, DrawingError) = rasterize_onto(blank(small, Image.WHITE), List(nest(65, leaf)))
+    case onto is
+        when Err
+            Io.print_line(f"{onto.error.kind}")
+        when Ok
+            Io.print_line("ok")
+    end case
+end main

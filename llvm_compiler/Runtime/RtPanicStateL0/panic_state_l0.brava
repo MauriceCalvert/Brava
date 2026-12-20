@@ -1,0 +1,372 @@
+-- runtime/panic_state_l0.brava -- a layer of panic_state.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicStateL0 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- (the context is CTX_BYTES, sched.brava: the longjmp mode's try
+    -- stack that once led it is gone, R9)
+    PS_VALUE:       Count = 0
+
+    PS_INFO:        Count = 8
+
+    PS_TYPE:        Count = 16
+
+    PS_FLAGS:       Count = 24
+
+    PS_SINK_COUNT:  Count = 32
+
+    PS_SINK_STACK:  Count = 40
+
+    PS_KIND:        Count = 1064
+
+    PS_SITE_COUNT:  Count = 1072
+
+    PS_SITE_STACK:  Count = 1080
+
+    PS_WALK_ACTIVE: Count = 2104
+
+    SB_VALUE:       Count = 0
+
+    SB_INFO:        Count = 8
+
+    SB_KIND:        Count = 16
+
+    SB_SITE_COUNT:  Count = 24
+
+    SB_SITE_STACK:  Count = 32
+
+    SB_TYPE:        Count = 1056
+
+    SB_OWNED:       Count = 1064
+
+    PANIC_STATE_BYTES: Count = 1072
+
+    SINK_STACK_BYTES:  Count = 1024
+
+    SINK_SLOTS:        Count = 16
+
+    SINK_SLOT_BYTES:   Count = 64
+
+    -- a sink slot's owned word: set when the slot's instance word is a
+    -- counted reference the registry (and each copy of the stack) holds
+    SINK_OWNED:        Count = 40
+
+    -- (wp(off), the address of the running thread's panic-state field at
+    -- off, is sched.brava's)
+
+    -- The `owned` half of the word at PS_FLAGS.
+    function state_owned() return Boolean is
+        return raw_shift_right(load_i64(wp(PS_FLAGS)), 32) <> 0
+    end state_owned
+
+    function set_state_owned(owned: Boolean) is
+        w: Count = raw_bit_and(load_i64(wp(PS_FLAGS)), 4294967295)
+        if owned
+            w = raw_bit_or(w, raw_shift_left(1, 32))
+        end if
+        store_i64(wp(PS_FLAGS), w)
+    end set_state_owned
+
+    -- The `in_progress` half of the word at PS_FLAGS: a raise is storing
+    -- the state (the recursion guard of an allocation failure while it
+    -- makes the PanicInfo).
+    function in_progress() return Boolean is
+        return raw_bit_and(load_i64(wp(PS_FLAGS)), 4294967295) <> 0
+    end in_progress
+
+    function set_in_progress(on: Boolean) is
+        w: Count = raw_bit_and(load_i64(wp(PS_FLAGS)), raw_shift_left(4294967295, 32))
+        if on
+            w = raw_bit_or(w, 1)
+        end if
+        store_i64(wp(PS_FLAGS), w)
+    end set_in_progress
+
+    -- walk_active (a 32-bit flag at PS_WALK_ACTIVE): the sink walk runs; a
+    -- raise inside a sink keeps the snapshot of the panic being delivered.
+    function walk_active() return Boolean is
+        return raw_bit_and(load_i64(wp(PS_WALK_ACTIVE)), 4294967295) <> 0
+    end walk_active
+
+    function set_walk_active() is
+        w: Count = raw_bit_and(load_i64(wp(PS_WALK_ACTIVE)), raw_shift_left(4294967295, 32))
+        store_i64(wp(PS_WALK_ACTIVE), raw_bit_or(w, 1))
+    end set_walk_active
+
+    -- sinks_dup(stack, n) / sinks_release(stack, n): one counted
+    -- reference taken / given back to the instance of each of the first n
+    -- slots of the sink stack at `stack` whose owned word is set (a copy of
+    -- the stack owns references of its own, so the sink a `with` registered
+    -- outlives the release of its handle while a copy still names it).
+    function sinks_dup(stack: @Byte, n: Count) is
+        i: Count = 0
+        while i < n
+            at: @Byte = ptr_add(stack, raw_shift_left(i, 6))
+            if load_i64(ptr_add(at, SINK_OWNED)) <> 0
+                dup(load_ptr(at))
+            end if
+            i = raw_add(i, 1)
+        end while
+    end sinks_dup
+
+    function sinks_release(stack: @Byte, n: Count) is
+        i: Count = 0
+        while i < n
+            at: @Byte = ptr_add(stack, raw_shift_left(i, 6))
+            if load_i64(ptr_add(at, SINK_OWNED)) <> 0
+                store_release(load_ptr(at))
+            end if
+            i = raw_add(i, 1)
+        end while
+    end sinks_release
+
+    -- The snapshot's token (the high half of the word at PS_WALK_ACTIVE):
+    -- 0 while the snapshot owns no references, else a number no other
+    -- snapshot of the process has (31 bits, never 0): a buffer that saved
+    -- the state knows whether the live snapshot is still its panic's.
+    function live_site_token() return Count is
+        return raw_shift_right(load_i64(wp(PS_WALK_ACTIVE)), 32)
+    end live_site_token
+
+    function set_live_site_token(tk: Count) is
+        w: Count = raw_bit_and(load_i64(wp(PS_WALK_ACTIVE)), 4294967295)
+        store_i64(wp(PS_WALK_ACTIVE), raw_bit_or(w, raw_shift_left(tk, 32)))
+    end set_live_site_token
+
+    function fresh_site_token() return Count is
+        tk: Count = raw_bit_and(raw_add(atomic_add(ptr_add(static_block(), STATIC_SITE_SEQ), 1), 1), 2147483647)
+        if tk == 0
+            tk = 1
+        end if
+        return tk
+    end fresh_site_token
+
+    -- site_release_live(): the references the live snapshot owns given
+    -- back (the panic it belongs to is over, or a new one replaces it).
+    function site_release_live() is
+        if live_site_token() == 0
+            return
+        end if
+        sinks_release(wp(PS_SITE_STACK), load_i64(wp(PS_SITE_COUNT)))
+        set_live_site_token(0)
+    end site_release_live
+
+    -- snapshot_sinks(): the live sink stack copied at the raise, before
+    -- any unwind runs (finding #43 M2, R-15-SINK-4): the walk delivers to
+    -- the sinks live at the panic site. Not during the walk (a raise in a
+    -- sink keeps the delivered panic's snapshot). The snapshot owns a
+    -- reference to each registered instance it names; the one it replaces
+    -- gives its references back (a handler or an unwind that still needs
+    -- the earlier panic's snapshot saved a copy that owns its own).
+    function snapshot_sinks() is
+        if walk_active()
+            return
+        end if
+        site_release_live()
+        n: Count = load_i64(wp(PS_SINK_COUNT))
+        store_i64(wp(PS_SITE_COUNT), n)
+        Kernel32.rtl_move_memory(wp(PS_SITE_STACK), wp(PS_SINK_STACK), SINK_STACK_BYTES)
+        sinks_dup(wp(PS_SITE_STACK), n)
+        set_live_site_token(fresh_site_token())
+    end snapshot_sinks
+
+    -- raised(): the panic leaves the raise: the raise returns the status
+    -- that a panic travels back, and every frame back to the handler takes
+    -- its panic edge (propagation by return, D-RC-14; the status ABI).
+    function raised() is
+        raise_status()
+    end raised
+
+public
+
+    -- panic_resume(): the panic of the state as it stands goes on (a
+    -- re-raise after a handler's restore, a `with`'s unwind, a join of a
+    -- task that panicked): no new snapshot, no new payload.
+    function panic_resume() is
+        raised()
+    end panic_resume
+
+public
+
+    -- panic_save_state(dst): the state copied into a handler's buffer,
+    -- before the handler or an unwind's releases run (finding #43 M6): a
+    -- panic they raise cannot change the one being handled.
+    function panic_save_state(dst: @Byte) is
+        store_ptr(ptr_add(dst, SB_VALUE), load_ptr(wp(PS_VALUE)))
+        store_ptr(ptr_add(dst, SB_INFO), load_ptr(wp(PS_INFO)))
+        store_i64(ptr_add(dst, SB_KIND), load_i64(wp(PS_KIND)))
+        store_i64(ptr_add(dst, SB_SITE_COUNT), load_i64(wp(PS_SITE_COUNT)))
+        Kernel32.rtl_move_memory(ptr_add(dst, SB_SITE_STACK), wp(PS_SITE_STACK), SINK_STACK_BYTES)
+        store_ptr(ptr_add(dst, SB_TYPE), load_ptr(wp(PS_TYPE)))
+        owned: Count = 0
+        if state_owned()
+            owned = 1
+        end if
+        -- the copy of the snapshot owns references of its own
+        tk: Count = live_site_token()
+        if tk <> 0
+            sinks_dup(ptr_add(dst, SB_SITE_STACK), load_i64(ptr_add(dst, SB_SITE_COUNT)))
+            owned = raw_bit_or(owned, raw_shift_left(tk, 32))
+        end if
+        store_i64(ptr_add(dst, SB_OWNED), owned)
+    end panic_save_state
+
+public
+
+    -- panic_restore_state(src): the saved state back (a re-raise, the end
+    -- of an unwind): the payload's reference goes with it.
+    function panic_restore_state(src: @Byte) is
+        -- (the live snapshot, replaced below, gives its references back;
+        -- the buffer's copy moves in with the references it owns)
+        site_release_live()
+        store_ptr(wp(PS_VALUE), load_ptr(ptr_add(src, SB_VALUE)))
+        store_ptr(wp(PS_INFO), load_ptr(ptr_add(src, SB_INFO)))
+        store_i64(wp(PS_KIND), load_i64(ptr_add(src, SB_KIND)))
+        store_i64(wp(PS_SITE_COUNT), load_i64(ptr_add(src, SB_SITE_COUNT)))
+        Kernel32.rtl_move_memory(wp(PS_SITE_STACK), ptr_add(src, SB_SITE_STACK), SINK_STACK_BYTES)
+        store_ptr(wp(PS_TYPE), load_ptr(ptr_add(src, SB_TYPE)))
+        w: Count = load_i64(ptr_add(src, SB_OWNED))
+        set_state_owned(raw_bit_and(w, 1) <> 0)
+        set_live_site_token(raw_shift_right(w, 32))
+        store_i64(ptr_add(src, SB_OWNED), raw_bit_and(w, 1))
+    end panic_restore_state
+
+public
+
+    -- panic_discard_saved(buf): the references the copy of the snapshot in
+    -- the buffer owns given back (its panic is recovered, or goes on
+    -- without the buffer). With `recovered`, when the live snapshot is the
+    -- same panic's, it is given back too (the panic is over).
+    function panic_discard_saved(buf: @Byte, recovered: Boolean) is
+        w: Count = load_i64(ptr_add(buf, SB_OWNED))
+        tk: Count = raw_shift_right(w, 32)
+        if tk == 0
+            return
+        end if
+        sinks_release(ptr_add(buf, SB_SITE_STACK), load_i64(ptr_add(buf, SB_SITE_COUNT)))
+        store_i64(ptr_add(buf, SB_OWNED), raw_bit_and(w, 1))
+        if recovered and live_site_token() == tk
+            site_release_live()
+        end if
+    end panic_discard_saved
+
+public
+
+    -- panic_release_current(): the panic in flight is recorded as
+    -- suppressed in another one (R-15-WITH-14), which keeps its PanicInfo
+    -- only: its payload's reference is released.
+    function panic_release_current() is
+        if state_owned()
+            set_state_owned(FALSE)
+            store_release(load_ptr(wp(PS_VALUE)))
+        end if
+    end panic_release_current
+
+public
+
+    -- panic_state_is(state, name): does the saved panic's type have the
+    -- bare name `name` (R-15-TRY-2/3/9)? A typed payload compares its
+    -- recorded type name; a catalogue panic (a String panic with no type)
+    -- the leading token of its message.
+    function panic_state_is(state: @Byte, name: @Byte) return Boolean is
+        t: @Byte = load_ptr(ptr_add(state, SB_TYPE))
+        if t?
+            return seq_eq(t, name)
+        end if
+        if load_i64(ptr_add(state, SB_KIND)) == 0
+            return panic_msg_is(load_ptr(ptr_add(state, SB_VALUE)), name)
+        end if
+        return FALSE
+    end panic_state_is
+
+public
+
+    -- panic_msg_is(m, name): is `name` the leading catalogue token of the
+    -- message m (NONE: no), ended by the message's end or a ':'?
+    function panic_msg_is(m: @Byte, name: @Byte) return Boolean is
+        if not m?
+            return FALSE
+        end if
+        lm: Count = seq_length(m)
+        ln: Count = seq_length(name)
+        if raw_ult(lm, ln)
+            return FALSE
+        end if
+        if not seq_match_at(m, 0, name)
+            return FALSE
+        end if
+        if ln == lm
+            return TRUE
+        end if
+        return seq_slot(m, ln) == 58
+    end panic_msg_is
+
+public
+
+    function panic_state_catches(state: @Byte) return Boolean is
+        if load_ptr(ptr_add(state, SB_TYPE))?
+            return TRUE
+        end if
+        if load_i64(ptr_add(state, SB_KIND)) <> 0
+            return TRUE
+        end if
+        m: @Byte = load_ptr(ptr_add(state, SB_VALUE))
+        return panic_msg_is(m, "AllocationFailure") or panic_msg_is(m, "StackExhausted") or
+            panic_msg_is(m, "DuplicateKey") or panic_msg_is(m, "ChannelClosed") or panic_msg_is(m, "Deadlock") or
+            panic_msg_is(m, "TaskCancelled") or panic_msg_is(m, "SinkTimeout") or
+            panic_msg_is(m, "SinkReleaseFailed")
+    end panic_state_catches
+
+public
+
+    -- The handler's accessors: the payload and its type name (NONE outside
+    -- a panic), the kind, the snapshot's sink count (the walk's view).
+    function panic_get_value() return @Byte is
+        return load_ptr(wp(PS_VALUE))
+    end panic_get_value
+
+public
+
+    function panic_get_type() return @Byte is
+        return load_ptr(wp(PS_TYPE))
+    end panic_get_type
+
+public
+
+    function panic_kind() return Count is
+        return load_i64(wp(PS_KIND))
+    end panic_kind
+
+public
+
+    function panic_sink_count() return Count is
+        return load_i64(wp(PS_SITE_COUNT))
+    end panic_sink_count
+
+public
+
+    -- panic_suppressed_count(info): the length of info.suppressed (0 when
+    -- none was recorded).
+    function panic_suppressed_count(info: @Byte) return Count is
+        if not info?
+            return 0
+        end if
+        l: @Byte = load_ptr(ptr_add(info, 32))
+        if not l?
+            return 0
+        end if
+        return load_i64(l)
+    end panic_suppressed_count
+
+end Runtime.RtPanicStateL0

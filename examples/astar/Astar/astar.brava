@@ -1,0 +1,233 @@
+# Astar package — the A* search algorithm (see ../astar.brava).
+#
+# Pure function. Takes a grid, an origin, and a destination.
+# Returns a path or EMPTY_PATH if no route exists.
+#
+# The three mutable locals are the core of the algorithm:
+#
+#   mutable open    — cells to explore, ordered by estimated
+#                     total cost (priority queue / min-heap)
+#
+#   mutable closed  — cells already explored (set)
+#
+#   mutable scores  — for each visited cell: the best-known
+#                     cost to reach it (g_score), the estimated
+#                     total cost through it (f_score), and the
+#                     cell it was reached from (came_from)
+#
+# These are large data structures updated on every iteration.
+# 'mutable' guarantees in-place update. Without it, a 500×500
+# grid search could copy the entire map on every neighbour
+# visit — millions of copies, each O(n).
+#
+# Despite the mutable locals, this function is pure. It takes
+# immutable inputs (grid, origin, destination), performs local
+# computation, and returns an immutable output (path). The
+# mutable variables cannot escape — the compiler enforces this.
+# They CAN be passed to helper functions that declare their
+# parameters as mutable (see process_neighbour below). During
+# the call, the caller's variable is on loan — it cannot be
+# used until the helper returns. This allows clean factoring
+# of large algorithms without losing in-place mutation.
+
+package Astar is
+
+    use GridTypes
+    use GridMap
+    use Collections
+    use Memory
+
+public
+
+    # Scoring record for a single cell.
+    group Scoring is
+        came_from: @Cell       # the cell we reached this one from
+        g_score: Cost          # cost from origin to this cell
+        f_score: Cost          # g_score + heuristic to destination
+    end Scoring
+
+    # An entry of the open set. The priority queue is a min-heap
+    # over Comparable elements, so the entry orders by f_score
+    # first: dequeue yields the most promising cell.
+    group OpenEntry is Equatable, Comparable(f_score, cell)
+        f_score: Cost
+        cell: Cell
+    end OpenEntry
+
+    # Find the shortest path from origin to destination.
+    # Returns EMPTY_PATH if no route exists.
+    # Pure: no gateway calls, no I/O.
+    function find_path(g: Grid,
+                       origin: Point,
+                       destination: Point) return Path is
+
+        # Look up the origin and destination cells.
+        orig: Cell = cell_at(g, origin)
+        dest: Cell = cell_at(g, destination)
+
+        # The three mutable working sets.
+        # These are the reason 'mutable' exists.
+        mutable open: PriorityQueue(OpenEntry) = priority_queue()
+        mutable closed: Set(Cell) = Set()
+        mutable scores: Map(Cell, Scoring) = Map()
+
+        # Seed the open set with the origin.
+        scores = put(scores, orig, Scoring(
+            came_from = NONE,
+            g_score = Cost(0),
+            f_score = heuristic(origin, destination)))
+        open = enqueue(open, OpenEntry(
+            f_score = heuristic(origin, destination), cell = orig))
+
+        # Main loop.
+        while count(open) > 0
+
+            # Take the most promising cell.
+            current: Cell = dequeue(mutable open).cell
+
+            # A cell may be queued more than once (each time its
+            # score improves); later copies are stale.
+            next when contains(closed, current)
+
+            # Reached the destination?
+            if current == dest
+                return reconstruct(scores, orig, dest)
+            end if
+
+            # Mark as explored.
+            closed = add(closed, current)
+
+            # Examine each navigable neighbour.
+            for neighbour in neighbours(g, current)
+                process_neighbour(
+                    mutable open, mutable closed, mutable scores,
+                    current, neighbour, destination)
+            end for
+        end while
+
+        # Open set exhausted: no path exists.
+        return EMPTY_PATH
+    end find_path
+
+private
+
+    # The distance between two coordinates along one axis.
+    type Gap is 0..9999
+
+    # Process a single neighbour of the current cell: if it is not
+    # yet explored and the route through current is cheaper, record
+    # the better score and queue it.
+    # Takes the three mutable working sets as mutable parameters.
+    # During this call, find_path's variables are "on loan" —
+    # the caller cannot use them until this function returns.
+    # This is how large algorithms are factored into helpers
+    # without losing in-place mutation.
+    function process_neighbour(
+        mutable open: PriorityQueue(OpenEntry),
+        mutable closed: Set(Cell),
+        mutable scores: Map(Cell, Scoring),
+        current: Cell,
+        neighbour: Cell,
+        destination: Point) is
+        move_cost: Cost = movement_cost(
+            current.position, neighbour.position)
+        current_g: Cost = get_score(scores, current).g_score
+        neighbour_g: Cost = MAX_COST
+        known: @Scoring = get(scores, neighbour)
+        if known?
+            neighbour_g = known.g_score
+        end if
+        # An explored cell already has its best score.
+        if current_g + move_cost < neighbour_g and not contains(closed, neighbour)
+            tentative_g: Cost = current_g + move_cost
+            # f saturates at MAX_COST, which no path reaches
+            estimate: Cost = heuristic(neighbour.position, destination)
+            value_f: Cost = MAX_COST
+            if tentative_g + estimate < MAX_COST
+                value_f = tentative_g + estimate
+            end if
+            scores = put(scores, neighbour, Scoring(
+                came_from = current,
+                g_score = tentative_g,
+                f_score = value_f))
+            open = enqueue(open, OpenEntry(f_score = value_f, cell = neighbour))
+        end if
+    end process_neighbour
+
+    # Octile distance heuristic for 8-connected grids.
+    # Uses integer arithmetic: cardinal cost = 10,
+    # diagonal cost = 14 (sqrt(2) * 10 ≈ 14.14).
+    # Admissible and consistent:
+    #   10 * (larger gap) + 4 * (smaller gap).
+    function heuristic(a: Point, b: Point) return Cost is
+        dn: Gap = gap(a.field_y, b.field_y)
+        de: Gap = gap(a.field_x, b.field_x)
+        lo: Gap = de
+        hi: Gap = dn
+        if dn < de
+            lo = dn
+            hi = de
+        end if
+        return 10 * hi + 4 * lo
+    end heuristic
+
+    # Distance between two coordinates along one axis.
+    # (Math.abs/min on integer ranges, §17 R-17-MATH, are not yet
+    # in the standard library, so the gap is computed directly.)
+    function gap(a: Coord, b: Coord) return Gap is
+        if a >= b
+            return a - b
+        end if
+        return b - a
+    end gap
+
+    # Movement cost between adjacent cells.
+    # Diagonal (dx <> 0 and dy <> 0) = 14.
+    # Cardinal (dx == 0 or dy == 0) = 10.
+    function movement_cost(a: Point, b: Point) return Cost is
+        if a.field_x <> b.field_x and a.field_y <> b.field_y
+            return Cost(14)
+        end if
+        return Cost(10)
+    end movement_cost
+
+    # Score lookup. Panics if the cell has no score entry.
+    function get_score(scores: Map(Cell, Scoring),
+                       c: Cell) return Scoring is
+        found: @Scoring = get(scores, c)
+        if found?
+            return found
+        end if
+        panic "astar: a cell of the open set has no score"
+    end get_score
+
+    # Reconstruct the path by walking came_from pointers
+    # from destination back to origin. Each step prepends, so the
+    # path comes out origin-first.
+    #
+    # The came_from chain is a list of @Cell references.
+    # Each is immutable — once recorded, never changed.
+    # We just walk the chain and collect cells.
+    function reconstruct(scores: Map(Cell, Scoring),
+                         origin: Cell,
+                         destination: Cell) return Path is
+        path: List(Cell) = List()
+        current: Cell = destination
+        path = prepend(path, current)
+
+        while current <> origin
+            previous: @Cell = get_score(scores, current).came_from
+            if previous?
+                current = previous
+                path = prepend(path, current)
+            else
+                exit
+            end if
+        end while
+
+        total: Cost = get_score(scores, destination).g_score
+
+        return Path(cells = path, total_cost = total)
+    end reconstruct
+
+end Astar

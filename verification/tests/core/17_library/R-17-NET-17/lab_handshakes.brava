@@ -1,0 +1,119 @@
+#@test_id:           T-17-NET-17-lab-handshakes
+#@spec:              R-17-NET-17, R-17-NET-16
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     aes x25519 p256: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, alpn http/1.1, name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     aes x25519 p256: server: connected, identity 1, protocol 1, name a.brava.test, got ping
+#@expect-stdout:     chacha x25519 p256: lab: connected, chacha20-poly1305, x25519, ecdsa_secp256r1_sha256, alpn http/1.1, name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     chacha x25519 p256: server: connected, identity 1, protocol 1, name a.brava.test, got ping
+#@expect-stdout:     aes p256 ed25519: lab: connected, aes128-gcm, p256, ed25519, alpn http/1.1, name ack, leaf c.brava.test, got echo:ping
+#@expect-stdout:     aes p256 ed25519: server: connected, identity 2, protocol 1, name c.brava.test, got ping
+#@expect-stdout:     chacha p256 ed25519: lab: connected, chacha20-poly1305, p256, ed25519, alpn http/1.1, name ack, leaf c.brava.test, got echo:ping
+#@expect-stdout:     chacha p256 ed25519: server: connected, identity 2, protocol 1, name c.brava.test, got ping
+#@expect-stdout:     client suite order: lab: connected, chacha20-poly1305, x25519, ed25519, alpn http/1.1, name ack, leaf c.brava.test, got echo:ping
+#@expect-stdout:     client suite order: server: connected, identity 2, protocol 1, name c.brava.test, got ping
+#@expect-stdout:     retry for x25519: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, retried, alpn http/1.1, name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     retry for x25519: server: connected, identity 1, protocol 1, name a.brava.test, got ping
+#@expect-stdout:     retry for p256: lab: connected, chacha20-poly1305, p256, ed25519, retried, alpn http/1.1, name ack, leaf c.brava.test, got echo:ping
+#@expect-stdout:     retry for p256: server: connected, identity 2, protocol 1, name c.brava.test, got ping
+#@expect-stdout:     retry without compatibility mode: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, retried, no alpn, no name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     retry without compatibility mode: server: connected, identity 1, no protocol, no name, got ping
+#@expect-stdout:     no server name: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, alpn http/1.1, no name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     no server name: server: connected, identity 1, protocol 1, no name, got ping
+#@expect-stdout:     unknown name: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, alpn http/1.1, no name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     unknown name: server: connected, identity 1, protocol 1, name z.brava.test, got ping
+#@expect-stdout:     wildcard name, upper case: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, alpn http/1.1, name ack, leaf *.w.brava.test, got echo:ping
+#@expect-stdout:     wildcard name, upper case: server: connected, identity 3, protocol 1, name x.w.brava.test, got ping
+#@expect-stdout:     scheme picks the identity: lab: connected, aes128-gcm, x25519, ed25519, alpn http/1.1, no name ack, leaf c.brava.test, got echo:ping
+#@expect-stdout:     scheme picks the identity: server: connected, identity 2, protocol 1, no name, got ping
+#@expect-stdout:     server protocol order: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, alpn h2, name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     server protocol order: server: connected, identity 1, protocol 2, name a.brava.test, got ping
+#@expect-stdout:     no alpn offered: lab: connected, aes128-gcm, x25519, ecdsa_secp256r1_sha256, no alpn, name ack, leaf a.brava.test b.brava.test, got echo:ping
+#@expect-stdout:     no alpn offered: server: connected, identity 1, no protocol, name a.brava.test, got ping
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-17: the TLS 1.3 server against the lab client of
+# fixture/TlsLab, which builds each ClientHello field itself and checks
+# what the server sends (ServerHello, EncryptedExtensions, the chain, the
+# CertificateVerify signature against the leaf's key, the server
+# Finished), sends its Finished and one application message, and reads
+# the echo. Every suite (AES-128-GCM, ChaCha20-Poly1305), every group
+# (X25519, P-256) and every key type (P-256, Ed25519) is negotiated, by a
+# key share and after a HelloRetryRequest, with and without the middlebox
+# compatibility mode; the identity follows SNI (an unknown name: the first
+# identity, no acknowledgement; a wildcard; upper case is canonicalised)
+# and the signature schemes; the suite follows the client's order, ALPN
+# the server's.
+use Collections
+use Io
+use Memory
+use NetSystem
+use NetTlsHello
+use NetTlsServer
+use Task
+use TlsLab
+use Utf8
+
+function run_client(port: SocketPort, script: LabScript) return String require none ensure none is
+    return lab_client(port, script)
+end run_client
+
+function run_lab(title: String, credentials: List(ServerCredential), protocols: List(String), script: LabScript)
+    require none ensure none is
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_client, port.value, script)
+                    report: ServeReport = serve_once(listener, credentials, protocol_bytes(protocols), lab_deadline())
+                    Io.print_line(title & ": " & Task.join(client))
+                    Io.print_line(title & ": " & serve_text(report))
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end run_lab
+
+function main() require none ensure none is
+    all: List(ServerCredential) = List(p256_credential(), ed25519_credential(), wild_credential())
+    web: List(String) = List("http/1.1")
+    none_listed: List(String) = List()
+    base: LabHello = standard_hello("a.brava.test")
+    edwards: LabHello = standard_hello("c.brava.test")
+    run_lab("aes x25519 p256", all, web, lab_script(LabHello(from base, suites = List(AES_SUITE))))
+    run_lab("chacha x25519 p256", all, web, lab_script(LabHello(from base, suites = List(CHACHA_SUITE))))
+    run_lab("aes p256 ed25519", all, web,
+            lab_script(LabHello(from edwards, suites = List(AES_SUITE), groups = List(P256_WORD), shares = List(P256))))
+    run_lab("chacha p256 ed25519", all, web,
+            lab_script(LabHello(from edwards, suites = List(CHACHA_SUITE), groups = List(P256_WORD),
+                                shares = List(P256))))
+    run_lab("client suite order", all, web, lab_script(LabHello(from edwards, suites = List(CHACHA_SUITE, AES_SUITE))))
+    no_shares: List(KeyGroup) = List()
+    run_lab("retry for x25519", all, web, lab_script(LabHello(from base, shares = no_shares)))
+    run_lab("retry for p256", all, web,
+            lab_script(LabHello(from edwards, suites = List(CHACHA_SUITE), groups = List(P256_WORD),
+                                shares = no_shares)))
+    no_names: List(String) = List()
+    run_lab("retry without compatibility mode", all, none_listed,
+            lab_script(LabHello(from base, shares = no_shares, compat = FALSE, server_name = NONE,
+                                schemes = List(ED25519_WORD, ECDSA_SCHEME), protocols = no_names)))
+    run_lab("no server name", all, web, lab_script(standard_hello(NONE)))
+    run_lab("unknown name", all, web, lab_script(standard_hello("z.brava.test")))
+    run_lab("wildcard name, upper case", all, web, lab_script(standard_hello("X.W.Brava.Test")))
+    run_lab("scheme picks the identity", all, web,
+            lab_script(LabHello(from standard_hello(NONE), schemes = List(ED25519_WORD))))
+    run_lab("server protocol order", all, List("spdy/3", "h2", "http/1.1"),
+            lab_script(LabHello(from base, protocols = List("http/1.1", "h2"))))
+    run_lab("no alpn offered", all, web, lab_script(LabHello(from base, protocols = no_names)))
+end main

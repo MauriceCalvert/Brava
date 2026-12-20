@@ -1,0 +1,1307 @@
+-- runtime/sequences.brava — Brava Sequence (List) primitive operations.
+--
+-- Layout: [0..7]   length: i64
+--         [8..15]  capacity: i64, in the low 56 bits; the top byte is the
+--                  slot tag (finding #1540): the width of the seq's slots,
+--                  which its element type gives (check/slot_tag.go): 0 the
+--                  8-byte word, 1 / 2 / 3 the 4 / 2 / 1-byte slots read as
+--                  unsigned, 5 / 6 / 7 the same widths read as signed (a
+--                  String's slots are 4 bytes, a List(Byte)'s one)
+--         [16..23] data_ptr: @Byte → heap block of capacity slots of that
+--                  width, or, for a seq made with a known capacity
+--                  (seq_new_cap), the room just past this header in the
+--                  seq's own block (seq_data_inline; finding #1284)
+-- The holders of the value (finding #784) are counted in the Store's
+-- header (D-RC-1, phase P2): a new seq has one, its builder; its descriptor
+-- is its type's record (seq_new_desc) or the raw kind STORE_RAW_SEQ
+-- (seq_new_raw). A seq in frame or interior storage (an inline bounded
+-- value, the panic records' Lists) carries the immortal count.
+
+package Runtime.RtSequences is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+public
+
+    -- seq_new_tagged(desc, tag): an empty seq with one holder (its
+    -- builder), described by `desc`: the address of the collection's
+    -- descriptor record (store_kinds.brava: its name and the kinds of its
+    -- slots, emitted by the lowerer, lower/store.go collDescriptor), or the
+    -- kind code STORE_RAW_SEQ for a seq of raw slots (phase P3, D-RC-2); its
+    -- slots have the width of the tag.
+    function seq_new_tagged(desc: Count, tag: Count) return @Byte is
+        s: @Byte = acquire(desc, SEQ_HEADER)
+        store_i64(s, 0)
+        store_i64(ptr_add(s, 8), raw_shift_left(tag, SEQ_TAG_SHIFT))
+        store_ptr(ptr_add(s, 16), NONE)
+        return s
+    end seq_new_tagged
+
+    -- seq_new_desc(desc): an empty seq described by desc, its slots of the
+    -- width the description gives (seq_desc_tag).
+    function seq_new_desc(desc: Count) return @Byte is
+        return seq_new_tagged(desc, seq_desc_tag(desc))
+    end seq_new_desc
+
+    -- seq_new_raw(): an empty seq of raw word slots, which own nothing: a
+    -- builder's chunks, a multi-value pack, a keys scratch. Every other seq
+    -- carries its type's record.
+    function seq_new_raw() return @Byte is
+        return seq_new_tagged(STORE_RAW_SEQ, 0)
+    end seq_new_raw
+
+    -- seq_new_raw_tag(tag): an empty seq of raw slots of the width of the
+    -- tag: the code points of a String (1), the Bytes of a List(Byte) (3).
+    function seq_new_raw_tag(tag: Count) return @Byte is
+        return seq_new_tagged(STORE_RAW_SEQ, tag)
+    end seq_new_raw_tag
+
+    -- seq_new_like(s): an empty seq of the same type as s, carrying s's
+    -- descriptor and slot width. Every operation that builds its result from
+    -- a source of the result's own type (a copy, a persistent update, a
+    -- slice, set algebra) starts from it.
+    function seq_new_like(s: @Byte) return @Byte is
+        return seq_new_tagged(store_descriptor(s), seq_tag(s))
+    end seq_new_like
+
+    -- set_new_like(a): an empty Set built from the operand a, which may be a
+    -- List of narrow slots (a stream, a query result: the Iterable a Set is
+    -- collected from, R-09-IDX-8): it carries a's descriptor but word slots,
+    -- as every Set's are (check.listSlotTag), so a reader that takes a Set's
+    -- slots for words (the in-frame `for x in set` step, finding #1774) never
+    -- misreads one.
+    function set_new_like(a: @Byte) return @Byte is
+        return seq_new_tagged(store_descriptor(a), 0)
+    end set_new_like
+
+    -- The slots of a seq own what they hold by its descriptor record
+    -- (D-RC-2, phase P3): a part function takes (dup) or gives back
+    -- (drop) one slot's reference; a raw slot, or a seq with no record,
+    -- has none. Every operation that builds a seq from slots of its
+    -- sources takes the result's own reference to each slot it copies
+    -- (D-RC-12: it borrows its sources and returns its result owned); an
+    -- element argument the operation stores is moved in, persistent and
+    -- in-place forms alike (the lowerer gives a borrowed one its reference,
+    -- the OIR emitter's dup); every in-place operation gives
+    -- back the reference of each slot it removes or overwrites.
+
+    -- seq_each_part(s, from, which): the dup (which 0) or drop (8) of every
+    -- slot of s from index `from` on.
+    function seq_each_part(s: @Byte, from: Count, which: Count) is
+        if seq_tag(s) <> 0
+            -- narrow slots (a range, a code point, a Byte, an enumeration)
+            -- own nothing (check.SlotTag): no record to consult
+            return
+        end if
+        if store_descriptor(s) == STORE_SEQ_SEQ
+            -- a seq of seqs the runtime built: each slot's seq, by the
+            -- Store's own count (no part function)
+            sn: Count = load_i64(s)
+            sdata: @Byte = load_ptr(ptr_add(s, 16))
+            k: Count = from
+            while k < sn
+                str: @Byte = int_to_ptr(load_i64(ptr_add(sdata, raw_shift_left(k, 3))))
+                if which == 0
+                    dup(str)
+                else
+                    seq_release(str)
+                end if
+                k = raw_add(k, 1)
+            end while
+            return
+        end if
+        f0: @Byte = seq_part_fn(s, 0, which)
+        f1: @Byte = seq_part_fn(s, 1, which)
+        if not f0? and not f1?
+            return
+        end if
+        n: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = from
+        while i < n
+            f: @Byte = f0
+            if raw_bit_and(i, 1) == 1
+                f = f1
+            end if
+            if f?
+                call_part(f, load_i64(ptr_add(data, raw_shift_left(i, 3))))
+            end if
+            i = raw_add(i, 1)
+        end while
+    end seq_each_part
+
+    -- seq_dup_last(s): the slot just appended to s (a slot word copied out
+    -- of another collection, lower/typed_collections.go emitAppendSlot)
+    -- takes s's reference.
+    function seq_dup_last(s: @Byte) is
+        n: Count = load_i64(s)
+        if n > 0
+            seq_dup_slot(s, n - 1, seq_slot(s, n - 1))
+        end if
+    end seq_dup_last
+
+    -- seq_dup_all(s): every slot of the fresh seq s takes its reference.
+    function seq_dup_all(s: @Byte) is
+        seq_each_part(s, 0, 0)
+    end seq_dup_all
+
+    -- Finding #159 — mutable clear() for List / Set / Map. All three
+    -- are seq-backed and store the element count as the leading i64
+    -- (the same field seq_append grows and set_remove_inplace shrinks),
+    -- so resetting it to 0 empties the collection in place; the backing
+    -- buffer is left for reuse. clear() was unrouted in the lowerer and
+    -- silently did nothing.
+    function seq_clear(s: @Byte) is
+        seq_each_part(s, 0, 8)
+        store_i64(s, 0)
+    end seq_clear
+
+    -- Findings #141, #142, #143 — shallow copy of a seq. Allocates
+    -- a fresh seq header + data buffer and copies every i64 slot
+    -- from `s`. Shared helper for the persistent collection ops:
+    -- #141 seq_append_persistent (List append), #142 seq_insert_
+    -- persistent (List/Map insert), #143 coll_put_persistent (Map
+    -- put). i64-slot-agnostic; element-type narrowing is the
+    -- caller's job, mirroring seq_at. Used by both List(T) and
+    -- (seq-backed) Map(K,V) shapes — the source is never mutated.
+    function seq_clone(s: @Byte) return @Byte is
+        return seq_clone_room(s, 0)
+    end seq_clone
+
+    -- seq_clone_room(s, extra): seq_clone with room for `extra` more slots,
+    -- so a persistent operation that appends that many to its copy
+    -- allocates once, before the copy holds anything (AllocationFailure
+    -- leaves nothing allocated).
+    function seq_clone_room(s: @Byte, extra: Count) return @Byte is
+        -- A Map's tree index is not copied: the copy is a plain ascending
+        -- run. A source only its caller holds is flattened in place; a
+        -- shared one is never written (finding #2091), its copy sorted
+        -- instead when the tree left its pairs in any order.
+        tree: Count = raw_bit_and(load_i64(ptr_add(s, 8)), SEQ_TAIL_MASK)
+        if tree >= TREE_DIRTY_BITS and unique(s)
+            coll_tree_flatten(s)
+            tree = 0
+        end if
+        n: Count = seq_length(s)
+        result: @Byte = seq_new_cap_tag(store_descriptor(s), n + extra, seq_tag(s))
+        seq_put_slots(result, s, 0, n)
+        if seq_tag(s) == 0
+            seq_dup_all(result)  -- (narrow slots own nothing)
+        end if
+        if tree >= TREE_DIRTY_BITS
+            if tree == TREE_DIRTY_BITS
+                coll_sort_ord(result)
+            end if
+            return result
+        end if
+        -- a Map's pending run is part of its layout: the copy keeps it
+        store_i64(ptr_add(result, 8), raw_bit_or(load_i64(ptr_add(result, 8)), raw_bit_and(load_i64(ptr_add(s, 8)), SEQ_TAIL_MASK)))
+        return result
+    end seq_clone_room
+
+    -- seq_put_slots(dst, src, from, n): src's slots from .. from + n - 1
+    -- (in range) appended to dst, one block copy (dst reserves room first);
+    -- the caller gives the copies their references. The slots of one List
+    -- type have one width, so the copy is every element type's; two seqs of
+    -- different widths (a seq a type-erased body made) are copied slot by
+    -- slot.
+    function seq_put_slots(dst: @Byte, src: @Byte, from: Count, n: Count) is
+        if n <= 0
+            return
+        end if
+        len:   Count = load_i64(dst)
+        dcapw: Count = load_i64(ptr_add(dst, 8))
+        if raw_add(len, n) > raw_bit_and(dcapw, SEQ_CAP_MASK)
+            seq_reserve(dst, n)
+        end if
+        tag: Count = raw_shift_right(dcapw, SEQ_TAG_SHIFT)
+        ddata: @Byte = load_ptr(ptr_add(dst, 16))
+        sdata: @Byte = load_ptr(ptr_add(src, 16))
+        if seq_tag(src) == tag
+            sh: Count = seq_slot_shift(tag)
+            -- (raw: len + n <= capacity once reserved, from + n <= count(src))
+            seq_copy_bytes(ptr_add(ddata, raw_shift_left(len, sh)),
+                           ptr_add(sdata, raw_shift_left(from, sh)),
+                           raw_shift_left(n, sh))
+        else
+            stag: Count = seq_tag(src)
+            k: Count = 0
+            while k < n
+                slot_store(ddata, raw_add(len, k), tag, slot_load(sdata, raw_add(from, k), stag))
+                k = raw_add(k, 1)
+            end while
+        end if
+        store_i64(dst, raw_add(len, n))
+    end seq_put_slots
+
+    -- Finding #289 cluster A4 — List(T).fill(n, v): a fresh seq of n
+    -- copies of v, backing Collections.List(T).fill (§7.8.3). The element
+    -- value is an i64 slot, exactly like seq_append; the caller slot-
+    -- encodes v before the call. n is a runtime Count (the spec example
+    -- uses 1000), so this is a loop, not a compile-time unroll.
+    -- The result is described by `desc` (the List's record); every slot
+    -- takes its own reference to v, and v, moved in, gives its back.
+    function seq_fill_desc(desc: Count, n: Count, v: Count) return @Byte is
+        result: @Byte = seq_new_cap(desc, n)
+        i: Count = 0
+        while i < n
+            seq_append(result, v)
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        seq_drop_slot(result, 0, v)
+        return result
+    end seq_fill_desc
+
+    -- seq_new_cap(desc, cap): an empty seq as seq_new_desc, with room for
+    -- cap slots, so cap appends allocate nothing. The header and the room
+    -- are ONE block: the data pointer is the address just past the header
+    -- (seq_data_inline), so a List built with a known capacity (a literal,
+    -- a number's text, a clone, a slice) costs one allocation and one free
+    -- (finding #1284). The block's room is given up at the first growth
+    -- past it (seq_reserve moves the slots to a block of their own and
+    -- leaves the header block's room unused until the seq is freed).
+    -- AllocationFailure leaves nothing allocated (D-RC-14: a raise in a
+    -- construction leaks nothing; the clone and fill below make every
+    -- allocation here, before their first slot).
+    function seq_new_cap(desc: Count, cap: Count) return @Byte is
+        return seq_new_cap_tag(desc, cap, seq_desc_tag(desc))
+    end seq_new_cap
+
+    -- seq_new_cap_tag(desc, cap, tag): seq_new_cap for slots of the width
+    -- of the tag (a raw seq of code points or bytes, a copy of a seq whose
+    -- width the caller read).
+    function seq_new_cap_tag(desc: Count, cap: Count, tag: Count) return @Byte is
+        if cap <= 0
+            return seq_new_tagged(desc, tag)
+        end if
+        room: Count = seq_room_offset(tag)
+        size: Count = room + raw_shift_left(cap, seq_slot_shift(tag))
+        -- (the block's share of the release queue's work, as acquire
+        -- does: release.brava, R-00-PERF-4)
+        s: @Byte = seq_acquire(desc, size, seq_slot_align(tag))
+        store_i64(s, 0)
+        store_i64(ptr_add(s, 8), raw_bit_or(raw_shift_left(tag, SEQ_TAG_SHIFT), cap))
+        store_ptr(ptr_add(s, 16), ptr_add(s, room))
+        return s
+    end seq_new_cap_tag
+
+    -- seq_acquire(desc, size, align): the block of a seq whose room is in
+    -- it, on the boundary its slots need: the plain acquire up to 16 (every
+    -- block's alignment), acquire_aligned above (value-representation
+    -- design 3.2).
+    function seq_acquire(desc: Count, size: Count, align: Count) return @Byte is
+        if align <= STORE_HEADER
+            return acquire(desc, size)
+        end if
+        return acquire_aligned(desc, size, align)
+    end seq_acquire
+
+    -- seq_data_alloc(bytes, tag): a data area of `bytes` bytes for slots of
+    -- the tag, on the boundary they need (seq_slot_align): every growth of a
+    -- seq's slots goes through it, so a moved area keeps its alignment.
+    function seq_data_alloc(bytes: Count, tag: Count) return @Byte is
+        align: Count = seq_slot_align(tag)
+        if align <= STORE_HEADER
+            return heap_new(bytes)
+        end if
+        return heap_new_aligned(bytes, align)
+    end seq_data_alloc
+
+    -- seq_reserve(s, extra): room for `extra` more slots, so the next
+    -- `extra` appends allocate nothing and cannot raise. AllocationFailure
+    -- leaves s as it was (a raise before any slot is written: the
+    -- callers that put several slots, seq_append2 and the lowerer's
+    -- literals under propagation by return, consume nothing on it).
+    function seq_reserve(s: @Byte, extra: Count) is
+        len:   Count = load_i64(s)
+        capw:  Count = load_i64(ptr_add(s, 8))
+        cap:   Count = raw_bit_and(capw, SEQ_CAP_MASK)
+        if len + extra <= cap
+            return
+        end if
+        tag: Count = raw_shift_right(capw, SEQ_TAG_SHIFT)
+        sh:  Count = seq_slot_shift(tag)
+        mutable new_cap: Count = cap * 2
+        if new_cap < 4
+            new_cap = 4
+        end if
+        if new_cap < len + extra
+            new_cap = len + extra
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        new_data: @Byte = seq_data_alloc(raw_shift_left(new_cap, sh), tag)
+        if cap > 0 and data?
+            Kernel32.rtl_move_memory(new_data, data, raw_shift_left(len, sh))
+            if not seq_data_inline(s)
+                free(data)
+            end if
+        end if
+        store_i64(ptr_add(s, 8), raw_bit_or(raw_bit_or(raw_shift_left(tag, SEQ_TAG_SHIFT), raw_bit_and(capw, SEQ_TAIL_MASK)), new_cap))
+        store_ptr(ptr_add(s, 16), new_data)
+    end seq_reserve
+
+    function seq_append(s: @Byte, v: Count) is
+        len:  Count = load_i64(s)
+        capw: Count = load_i64(ptr_add(s, 8))
+        -- (the room test is inline: the common append calls nothing)
+        if len >= raw_bit_and(capw, SEQ_CAP_MASK)
+            seq_reserve(s, 1)
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        -- (raw: len < capacity once reserved, so the slot's offset and the
+        -- new length fit the word; growing keeps the tag)
+        slot_store(data, len, raw_shift_right(capw, SEQ_TAG_SHIFT), v)
+        store_i64(s, raw_add(len, 1))
+    end seq_append
+
+    -- seq_append2(s, a, b): a and b appended as one operation: both or
+    -- neither (a Map entry's key and value; AllocationFailure before
+    -- either is written; a Map's slots are words).
+    function seq_append2(s: @Byte, a: Count, b: Count) is
+        seq_reserve(s, 2)
+        len:  Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        -- (raw: len + 2 <= capacity once reserved)
+        tag: Count = seq_tag(s)
+        slot_store(data, len, tag, a)
+        slot_store(data, raw_add(len, 1), tag, b)
+        store_i64(s, raw_add(len, 2))
+    end seq_append2
+
+    function seq_at(s: @Byte, index: Count) return Count is
+        len:  Count = load_i64(s)
+        data: @Byte   = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        -- (raw: 0 <= index < len)
+        return slot_load(data, index, seq_tag(s))
+    end seq_at
+
+    function seq_set(s: @Byte, index: Count, v: Count) is
+        len:  Count = load_i64(s)
+        data: @Byte   = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        -- (raw: 0 <= index < len)
+        slot_store(data, index, seq_tag(s), v)
+    end seq_set
+
+    -- Omnibus stage A2 — `remove(xs, i)` builtin: shifts every
+    -- subsequent element down by one and decrements length.
+    -- Panics IndexOutOfRange when i is out of bounds. Returns
+    -- the removed value so callers can chain (the bravac lowerer
+    -- ignores the return for the builtin form `remove(xs, i)`).
+    function seq_remove(s: @Byte, index: Count) return Count is
+        len:  Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        tag: Count = seq_tag(s)
+        removed: Count = slot_load(data, index, tag)
+        seq_drop_slot(s, index, removed)
+        i: Count = index
+        while i < len - 1
+            slot_store(data, i, tag, slot_load(data, i + 1, tag))
+            i = i + 1
+        end while
+        store_i64(s, len - 1)
+        return removed
+    end seq_remove
+
+    function seq_append_persistent(s: @Byte, v: Count) return @Byte is
+        tag: Count = seq_tag(s)
+        if tag <> 0
+            -- narrow slots own nothing: the copy and the new slot in one
+            -- block, no calls between (finding #1774)
+            n: Count = load_i64(s)
+            r: @Byte = seq_new_cap_tag(store_descriptor(s), raw_add(n, 1), tag)
+            rdata: @Byte = load_ptr(ptr_add(r, 16))
+            -- (raw: the new block has room for n + 1 slots)
+            seq_copy_bytes(rdata, load_ptr(ptr_add(s, 16)), raw_shift_left(n, seq_slot_shift(tag)))
+            slot_store(rdata, n, tag, v)
+            store_i64(r, raw_add(n, 1))
+            return r
+        end if
+        result: @Byte = seq_clone_room(s, 1)
+        seq_append(result, v)
+        return result
+    end seq_append_persistent
+
+    -- Finding #258 — persistent List remove. Returns a fresh List with
+    -- the element at 0-based index `i` dropped; the source is not
+    -- mutated (the in-place sibling seq_remove shifts the tail down and
+    -- returns the removed value). The lowerer applies the 1-based→0-based
+    -- conversion before calling, so `i` here is already 0-based; the
+    -- bounds are [0, n). Panics IndexOutOfRange otherwise.
+    function seq_remove_persistent(s: @Byte, i: Count) return @Byte is
+        n: Count = load_i64(s)
+        if i < 0 or i >= n
+            panic_index_out_of_range()
+        end if
+        result: @Byte = seq_new_like(s)
+        j: Count = 0
+        while j < n
+            if j <> i
+                seq_append(result, seq_at(s, j))
+            end if
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end seq_remove_persistent
+
+    -- A debugger edit borrows the new element. Positive positions
+    -- replace, negative positions remove and zero appends.
+    function seq_edit_borrowed(s: @Byte, position: Count, v: Count) return @Byte is
+        n: Count = seq_length(s)
+        remove: Boolean = position < 0
+        index: Count = position
+        if remove
+            index = raw_sub(0, position)
+        end if
+        if position <> 0 and (index < 1 or index > n)
+            panic_index_out_of_range()
+        end if
+        size: Count = n
+        if position == 0
+            size = n + 1
+        elsif remove
+            size = n - 1
+        end if
+        result: @Byte = seq_new_cap_tag(store_descriptor(s), size, seq_tag(s))
+        i: Count = 0
+        while i < n
+            if raw_add(i, 1) <> index
+                seq_append(result, seq_slot(s, i))
+            elsif not remove
+                seq_append(result, v)
+            end if
+            i = raw_add(i, 1)
+        end while
+        if position == 0
+            seq_append(result, v)
+        end if
+        seq_dup_all(result)
+        return result
+    end seq_edit_borrowed
+
+    -- Finding #149 — List merge (concatenation). Returns a fresh
+    -- List holding every element of a followed by every element of
+    -- b (order preserved); neither source is mutated. Mirrors the
+    -- §17.1 ordered-sequence merge. i64-slot-agnostic like seq_clone
+    -- (element-type narrowing is the caller's job). Before this,
+    -- merge(list, list) fell through every lowering arm to vZero, so
+    -- the result bound to null and the next access segfaulted.
+    function seq_concat(a: @Byte, b: @Byte) return @Byte is
+        result: @Byte = seq_clone_room(a, seq_length(b))
+        from: Count = seq_length(result)
+        seq_put_slots(result, b, 0, seq_length(b))
+        seq_each_part(result, from, 0)
+        return result
+    end seq_concat
+
+    -- seq_extend(dst, src): src's elements appended to dst in place (dst
+    -- a List its caller holds alone, growing geometrically, R-17-LIST-14),
+    -- each copy taking its own reference; src only read. An f-string's
+    -- text is built so, one piece after another.
+    function seq_extend(dst: @Byte, src: @Byte) is
+        from: Count = seq_length(dst)
+        seq_put_slots(dst, src, 0, seq_length(src))
+        seq_each_part(dst, from, 0)
+    end seq_extend
+
+    -- seq_widen(src, desc, tag): the List described by `desc`, whose slots
+    -- have the width of `tag`, holding src's elements: src itself with one
+    -- more holder when its slots already have that width, else a copy (the
+    -- widening of a List of a glyph subset to a wider type, R-02-SUBSET-3:
+    -- an Ascii's one-byte slots where a String's four are expected, R-17-LIST-15).
+    -- A seq is never shared under a type whose values need more bits than
+    -- its slots hold: a store into it would drop them. The copy is made
+    -- with room for every element, so it allocates once and raises before
+    -- anything is held; src is only read.
+    function seq_widen(src: @Byte, desc: Count, tag: Count) return @Byte is
+        if seq_tag(src) == tag
+            dup(src)
+            return src
+        end if
+        out: @Byte = seq_new_cap_tag(desc, seq_length(src), tag)
+        seq_extend(out, src)
+        return out
+    end seq_widen
+
+    -- User-level `first(xs)` / `last(xs)` lower to these; an empty
+    -- list violates the stdlib `require count(s) >= 1` and panics
+    -- AssertError (R-17-LIST-2, operator decision #694).
+    function seq_first(s: @Byte) return Count is
+        len:  Count = load_i64(s)
+        if len == 0
+            panic("AssertError: require precondition violated in first (count(s) >= 1)", 0)
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        return slot_load(data, 0, seq_tag(s))
+    end seq_first
+
+    function seq_last(s: @Byte) return Count is
+        len:  Count = load_i64(s)
+        if len == 0
+            panic("AssertError: require precondition violated in last (count(s) >= 1)", 0)
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        -- (raw: len >= 1)
+        return slot_load(data, raw_sub(len, 1), seq_tag(s))
+    end seq_last
+
+    -- Finding #142: persistent insert at index i. Returns a fresh
+    -- List with v slotted between s[i-1] and s[i] (1-based indexing
+    -- in the user surface; the runtime sees the converted 0-based i
+    -- because the lowerer's coercion path already does the bias).
+    -- Panics IndexOutOfRange if i is outside [0, count]. Insert
+    -- at i==count is the persistent equivalent of append.
+    function seq_insert_persistent(s: @Byte, i: Count, v: Count) return @Byte is
+        n: Count = load_i64(s)
+        if i < 0 or i > n
+            panic_index_out_of_range()
+        end if
+        result: @Byte = seq_new_like(s)
+        j: Count = 0
+        while j < i
+            seq_append(result, seq_at(s, j))
+            j = j + 1
+        end while
+        seq_append(result, v)
+        while j < n
+            seq_append(result, seq_at(s, j))
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        seq_drop_slot(result, i, v)
+        return result
+    end seq_insert_persistent
+
+    -- Finding #160 — List.prepend (mutable shape). Inserts v at the
+    -- front in place: grow the seq by one slot (seq_append handles
+    -- capacity), shift every existing element up one index, then store
+    -- v at index 0. The persistent prepend form reuses
+    -- seq_insert_persistent(s, 0, v) at the lowerer. prepend was
+    -- unrouted in the lowerer and folded to a null pointer, so the
+    -- first downstream op dereferenced null and segfaulted.
+    function seq_prepend_inplace(s: @Byte, v: Count) is
+        n: Count = seq_length(s)
+        seq_append(s, 0)
+        j: Count = n
+        while j > 0
+            seq_set(s, j, seq_at(s, j - 1))
+            j = j - 1
+        end while
+        seq_set(s, 0, v)
+    end seq_prepend_inplace
+
+    -- Finding #238 — List.insert (mutable shape). Inserts v at index i
+    -- in place, the in-place sibling of seq_insert_persistent (which
+    -- shares the same i convention: i counts existing elements to the
+    -- left of the new slot, so i in [0, n], and i == n is append).
+    -- Grow by one slot (seq_append handles capacity), shift the tail
+    -- [i, n) up one index, then store v at i. Panics IndexOutOfRange
+    -- if i is outside [0, n]. seq_prepend_inplace is the i == 0 case.
+    function seq_insert_inplace(s: @Byte, i: Count, v: Count) is
+        n: Count = seq_length(s)
+        if i < 0 or i > n
+            panic_index_out_of_range()
+        end if
+        seq_append(s, 0)
+        j: Count = n
+        while j > i
+            seq_set(s, j, seq_at(s, j - 1))
+            j = j - 1
+        end while
+        seq_set(s, i, v)
+    end seq_insert_inplace
+
+    -- Finding #47 M9 — reverse a List(T) value. Returns a fresh
+    -- List containing the same i64-slot values in reverse order;
+    -- the caller is free to mutate the result without affecting
+    -- the source. Element-type narrowing (slot to actual element
+    -- shape) happens at the user-side IndexExpr / iteration site,
+    -- as with seq_at — the reverse helper is type-agnostic.
+    function seq_reverse(s: @Byte) return @Byte is
+        result: @Byte = seq_new_like(s)
+        n: Count = load_i64(s)
+        if n == 0
+            return result
+        end if
+        i: Count = n - 1
+        while TRUE
+            seq_append(result, seq_at(s, i))
+            exit when i == 0
+            i = i - 1
+        end while
+        seq_dup_all(result)
+        return result
+    end seq_reverse
+
+    function seq_slice(s: @Byte, lo: Count, hi: Count) return @Byte is
+        -- Finding #100: lo and hi are 1-based per the Brava subscript
+        -- spec (§7.8 / §9.4.1). The internal storage is 0-based, so
+        -- bounds-check against [1, len] and subtract 1 when indexing
+        -- into the underlying slot array.
+        -- An empty range (lo > hi) is an empty run and never panics
+        -- (R-09-IDX-12: "an empty range gives an empty result").
+        len:    Count = load_i64(s)
+        if lo > hi
+            result_empty: @Byte = seq_new_cap_tag(store_descriptor(s), 0, seq_tag(s))
+            return result_empty
+        end if
+        if lo < 1 or hi > len
+            panic_index_out_of_range()
+        end if
+        result: @Byte = seq_new_cap_tag(store_descriptor(s), hi + 1 - lo, seq_tag(s))
+        seq_put_slots(result, s, lo - 1, hi + 1 - lo)
+        seq_dup_all(result)
+        return result
+    end seq_slice
+
+    -- seq_slice_inplace(s, lo, hi): `xs = slice(xs, lo..hi)` (`xs[lo..hi]`)
+    -- rebinding a List its caller holds alone (D-RC-4, R-00-MUTABLE-18,
+    -- finding #2272): the slots outside lo..hi (1-based, seq_slice's
+    -- bounds) give back their references, the kept run moves down to the
+    -- front within s's own storage, the count becomes the run's. The
+    -- bounds are checked before s is touched, and nothing after raises.
+    function seq_slice_inplace(s: @Byte, lo: Count, hi: Count) is
+        len: Count = load_i64(s)
+        if lo < 1 or hi > len or lo > hi
+            panic_index_out_of_range()
+        end if
+        tag: Count = seq_tag(s)
+        owns: Boolean = tag == 0 and (store_descriptor(s) == STORE_SEQ_SEQ or seq_part_fn(s, 0, 8)? or seq_part_fn(s, 1, 8)?)
+        if owns
+            i: Count = 0
+            while i < len
+                if i < lo - 1 or i >= hi
+                    seq_drop_slot(s, i, seq_slot(s, i))
+                end if
+                i = raw_add(i, 1)
+            end while
+        end if
+        if lo > 1
+            sh: Count = seq_slot_shift(tag)
+            data: @Byte = load_ptr(ptr_add(s, 16))
+            -- (raw: lo - 1 + (hi - lo + 1) <= len, the moved run is in s)
+            seq_copy_bytes(data, ptr_add(data, raw_shift_left(lo - 1, sh)), raw_shift_left(hi - lo + 1, sh))
+        end if
+        store_i64(s, hi - lo + 1)
+    end seq_slice_inplace
+
+    -- Finding #47 M8e (2026-05-21) — short-circuit `take(n)`. Returns
+    -- a fresh List containing the first n slot-values of s. Bounded
+    -- on both sides: a negative n is clamped to 0 (empty result);
+    -- an n larger than the source length yields a copy of the whole
+    -- source. No panic. Element-type narrowing (slot to element
+    -- shape) happens at the consumer site, as with seq_slice.
+    function seq_take(s: @Byte, n: Count) return @Byte is
+        result: @Byte    = seq_new_like(s)
+        len:    Count    = load_i64(s)
+        bound: Count = n
+        if bound < 0
+            bound = 0
+        end if
+        if bound > len
+            bound = len
+        end if
+        i: Count = 0
+        while i < bound
+            seq_append(result, seq_at(s, i))
+            i = i + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end seq_take
+
+    -- Finding #47 M5 (2026-05-20) — gather elements by list of
+    -- positions. `items[sel]` where `sel` is a List(Index) returns
+    -- a freshly-allocated List with items[sel[0]], items[sel[1]],
+    -- ... in order. Each position is bounds-checked via seq_at,
+    -- which panics IndexOutOfRange on miss. The result list is
+    -- always fresh — callers may freely mutate it without
+    -- affecting `items`.
+    function seq_gather(items: @Byte, positions: @Byte) return @Byte is
+        -- Finding #258: each gather position is 1-based — items[List(p1,
+        -- p2, ...)] uses the same 1-based subscript convention as scalar
+        -- [] and seq_slice. seq_at is the single 0-based primitive, so
+        -- bounds-check every position against [1, len_items] and subtract
+        -- 1 when indexing, mirroring seq_slice. The `j` cursor over the
+        -- positions list stays a 0-based internal offset (it walks storage,
+        -- not a user-facing position).
+        result: @Byte = seq_new_like(items)
+        len_items: Count = load_i64(items)
+        len_pos: Count = load_i64(positions)
+        j: Count = 0
+        while j < len_pos
+            pos: Count = seq_at(positions, j)
+            if pos < 1 or pos > len_items
+                panic_index_out_of_range()
+            end if
+            v:   Count = seq_at(items, pos - 1)
+            seq_append(result, v)
+            j = j + 1
+        end while
+        seq_dup_all(result)
+        return result
+    end seq_gather
+
+    -- Finding #258 — linear search for the first slot whose i64 value
+    -- equals `target`. Returns the 1-based position of the first match
+    -- (the user-facing index convention), or 0 when absent — the lowerer
+    -- maps the 0 sentinel to NONE for the @Count result, so a real
+    -- match (position >= 1) is never confused with "not found".
+    -- Scalar / Count / Byte / enum / range elements compare by i64
+    -- identity (the seq storage form); List elements (a String among
+    -- them) route to seq_index_of_nested the same way seq_eq splits.
+    function seq_index_of(s: @Byte, target: Count) return Count is
+        n: Count = load_i64(s)
+        i: Count = 0
+        while i < n
+            if seq_at(s, i) == target
+                return i + 1
+            end if
+            i = i + 1
+        end while
+        return 0
+    end seq_index_of
+
+    -- Iterator (fresh on every .iterator() call; 05x).
+    --
+    -- Iterator layout (24 bytes):
+    --   [0..7]   source_ptr: @Byte    pointer to the Iterable
+    --   [8..15]  cursor: i64          next index to read
+    --   [16]     exhausted: Byte      0 = live, 1 = next() returned none
+    --   [17..23] padding (reserved, zero-init)
+    --
+    -- Multiple calls on the same source are legal and produce
+    -- independent iterators; each is positioned at the start.
+    function seq_iterator(source: @Byte) return @Byte is
+        it: @Byte = heap_new(24)
+        store_ptr(it, source)
+        store_i64(ptr_add(it, 8), 0)
+        store_byte(ptr_add(it, 16), 0)
+        return it
+    end seq_iterator
+
+    -- Advance the iterator. Returns the value at the current cursor
+    -- and increments. When the cursor reaches the source's length,
+    -- sets exhausted = 1 and returns 0 (the caller distinguishes
+    -- "exhausted" from "value 0" via has_next).
+    -- Calling next() on an exhausted iterator returns 0 idempotently;
+    -- to re-traverse, obtain a fresh iterator from the source.
+    function seq_iter_next(it: @Byte) return Count is
+        if load_byte(ptr_add(it, 16)) == 1
+            return 0
+        end if
+        source: @Byte = load_ptr(it)
+        cursor: Count = load_i64(ptr_add(it, 8))
+        length: Count = seq_length(source)
+        if cursor >= length
+            store_byte(ptr_add(it, 16), 1)
+            return 0
+        end if
+        v: Count = seq_at(source, cursor)
+        store_i64(ptr_add(it, 8), cursor + 1)
+        return v
+    end seq_iter_next
+
+    -- The sort kernels order 8-byte words in place. seq_wide_buf(s) is the
+    -- block they work on: s's own data block when its slots are words, else
+    -- a block of words holding s's slots widened (finding #1540: the
+    -- narrow slots of a List(Byte), a String, a small range); seq_wide_done
+    -- writes the ordered words back to s's slots and frees the block.
+    function seq_wide_buf(s: @Byte) return @Byte is
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        tag: Count = seq_tag(s)
+        if tag == 0
+            return data
+        end if
+        n: Count = load_i64(s)
+        w: @Byte = heap_new(raw_shift_left(n, 3))
+        i: Count = 0
+        while i < n
+            store_i64(ptr_add(w, raw_shift_left(i, 3)), slot_load(data, i, tag))
+            i = raw_add(i, 1)
+        end while
+        return w
+    end seq_wide_buf
+
+    -- Stable insertion sort of [lo, hi): shift elements strictly greater
+    -- than v up, so equal elements keep source order.
+    function seq_insertion(buf: @Byte, lo: Count, hi: Count, kind: Count) is
+        i: Count = raw_add(lo, 1)
+        while i < hi
+            v: Count = load_i64(ptr_add(buf, raw_shift_left(i, 3)))
+            j: Count = i
+            while j > lo
+                prev: Count = load_i64(ptr_add(buf, raw_shift_left(raw_sub(j, 1), 3)))
+                exit when not seq_less(v, prev, kind)
+                store_i64(ptr_add(buf, raw_shift_left(j, 3)), prev)
+                j = raw_sub(j, 1)
+            end while
+            store_i64(ptr_add(buf, raw_shift_left(j, 3)), v)
+            i = raw_add(i, 1)
+        end while
+    end seq_insertion
+
+    -- key_kind (lowerer → kernel): 0 integer scalar, 1 String,
+    -- 2 List-scalar, 3 List-of-String, 4 List-of-List, 5 Real64,
+    -- 6 delta/i128 (boxed key pointers), 7 unsigned 64-bit word.
+    --
+    -- seq_sort_minrun takes the run length as a parameter: production
+    -- callers use seq_minrun(length), but a verification harness can force
+    -- a tiny minrun (1 or 2) so the bottom-up merge tree is exercised — and
+    -- exhaustively checkable — even on short inputs (where seq_minrun would
+    -- otherwise pick minrun == length and skip merging entirely).
+    public function seq_sort_minrun(s: @Byte, key_kind: Count,
+                                    minrun_in: Count) is
+        length: Count = load_i64(s)
+        if length < 2
+            return
+        end if
+        minrun: Count = minrun_in
+        if minrun < 1
+            minrun = 1
+        end if
+        buf:     @Byte = seq_wide_buf(s)
+
+        -- a list that one minrun block covers is sorted by the insertion
+        -- sort alone and needs no scratch: the sort of a small value takes
+        -- no memory from the Store (R-14-NOALLOC-3, R-14-NOALLOC-10)
+        if minrun >= length
+            seq_insertion(buf, 0, length, key_kind)
+            seq_wide_done(s, buf)
+            return
+        end if
+        scratch: @Byte = heap_new(raw_shift_left(length, 3))
+
+        -- phase 1: insertion-sort each minrun-sized block
+        lo: Count = 0
+        while lo < length
+            hi: Count = raw_add(lo, minrun)
+            if hi > length
+                hi = length
+            end if
+            seq_insertion(buf, lo, hi, key_kind)
+            lo = hi
+        end while
+
+        -- phase 2: bottom-up merge of adjacent runs, width doubling
+        width: Count = minrun
+        while width < length
+            start: Count = 0
+            while start < length
+                mid: Count = raw_add(start, width)
+                if mid > length
+                    mid = length
+                end if
+                rhi: Count = raw_add(mid, width)
+                if rhi > length
+                    rhi = length
+                end if
+                -- merge [start,mid) and [mid,rhi): copy left to scratch,
+                -- then merge back taking left on ties (stable).
+                t: Count = start
+                n: Count = 0
+                while t < mid
+                    store_i64(ptr_add(scratch, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(buf, raw_shift_left(t, 3))))
+                    t = raw_add(t, 1)
+                    n = raw_add(n, 1)
+                end while
+                i:   Count = 0
+                j:   Count = mid
+                out: Count = start
+                while i < n and j < rhi
+                    lv: Count = load_i64(ptr_add(scratch, raw_shift_left(i, 3)))
+                    rv: Count = load_i64(ptr_add(buf, raw_shift_left(j, 3)))
+                    if seq_less(rv, lv, key_kind)
+                        store_i64(ptr_add(buf, raw_shift_left(out, 3)), rv)
+                        j = raw_add(j, 1)
+                    else
+                        store_i64(ptr_add(buf, raw_shift_left(out, 3)), lv)
+                        i = raw_add(i, 1)
+                    end if
+                    out = raw_add(out, 1)
+                end while
+                while i < n
+                    store_i64(ptr_add(buf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(scratch, raw_shift_left(i, 3))))
+                    i = raw_add(i, 1)
+                    out = raw_add(out, 1)
+                end while
+                start = raw_add(start, raw_shift_left(width, 1))
+            end while
+            width = raw_shift_left(width, 1)
+        end while
+        seq_wide_done(s, buf)
+        free(scratch)
+    end seq_sort_minrun
+
+    -- Production entry: pick the Timsort minrun from the length.
+    public function seq_sort(s: @Byte, key_kind: Count) is
+        seq_sort_minrun(s, key_kind, seq_minrun(load_i64(s)))
+    end seq_sort
+
+    -- Keyed sort for order_by: sort the `keys` buffer ascending while
+    -- permuting `payload` in lockstep (decorate–sort–undecorate). Same
+    -- adaptive stable merge as seq_sort, but every move carries both the
+    -- key slot and its payload slot, and comparisons read keys only. The
+    -- caller extracts each key once (O(n)) into the parallel `keys` list;
+    -- the result is `payload` reordered by key. key_kind selects the
+    -- comparator exactly as in seq_less.
+    public function seq_sort_keyed(payload: @Byte, keys: @Byte, key_kind: Count,
+                                   descending: Count) is
+        length: Count = load_i64(payload)
+        if length < 2
+            return
+        end if
+        kbuf: @Byte = load_ptr(ptr_add(keys, 16))
+        pbuf: @Byte = seq_wide_buf(payload)
+        scratch: @Byte = heap_new(raw_shift_left(length, 4))   -- 2 * length * 8
+        skeys: @Byte = scratch
+        spay:  @Byte = ptr_add(scratch, raw_shift_left(length, 3))
+        minrun: Count = seq_minrun(length)
+
+        -- phase 1: stable insertion sort of each minrun block, by key
+        lo: Count = 0
+        while lo < length
+            hi: Count = raw_add(lo, minrun)
+            if hi > length
+                hi = length
+            end if
+            i: Count = raw_add(lo, 1)
+            while i < hi
+                kv: Count = load_i64(ptr_add(kbuf, raw_shift_left(i, 3)))
+                pv: Count = load_i64(ptr_add(pbuf, raw_shift_left(i, 3)))
+                j: Count = i
+                while j > lo
+                    jm1: Count = raw_sub(j, 1)
+                    kp: Count = load_i64(ptr_add(kbuf, raw_shift_left(jm1, 3)))
+                    exit when not seq_less_dir(kv, kp, key_kind, descending)
+                    store_i64(ptr_add(kbuf, raw_shift_left(j, 3)), kp)
+                    store_i64(ptr_add(pbuf, raw_shift_left(j, 3)),
+                              load_i64(ptr_add(pbuf, raw_shift_left(jm1, 3))))
+                    j = jm1
+                end while
+                store_i64(ptr_add(kbuf, raw_shift_left(j, 3)), kv)
+                store_i64(ptr_add(pbuf, raw_shift_left(j, 3)), pv)
+                i = raw_add(i, 1)
+            end while
+            lo = hi
+        end while
+
+        -- phase 2: bottom-up merge of adjacent runs, by key, width doubling
+        width: Count = minrun
+        while width < length
+            start: Count = 0
+            while start < length
+                mid: Count = raw_add(start, width)
+                if mid > length
+                    mid = length
+                end if
+                rhi: Count = raw_add(mid, width)
+                if rhi > length
+                    rhi = length
+                end if
+                t: Count = start
+                n: Count = 0
+                while t < mid
+                    store_i64(ptr_add(skeys, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(kbuf, raw_shift_left(t, 3))))
+                    store_i64(ptr_add(spay, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(pbuf, raw_shift_left(t, 3))))
+                    t = raw_add(t, 1)
+                    n = raw_add(n, 1)
+                end while
+                i: Count = 0
+                j: Count = mid
+                out: Count = start
+                while i < n and j < rhi
+                    lk: Count = load_i64(ptr_add(skeys, raw_shift_left(i, 3)))
+                    rk: Count = load_i64(ptr_add(kbuf, raw_shift_left(j, 3)))
+                    if seq_less_dir(rk, lk, key_kind, descending)
+                        store_i64(ptr_add(kbuf, raw_shift_left(out, 3)), rk)
+                        store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                                  load_i64(ptr_add(pbuf, raw_shift_left(j, 3))))
+                        j = raw_add(j, 1)
+                    else
+                        store_i64(ptr_add(kbuf, raw_shift_left(out, 3)), lk)
+                        store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                                  load_i64(ptr_add(spay, raw_shift_left(i, 3))))
+                        i = raw_add(i, 1)
+                    end if
+                    out = raw_add(out, 1)
+                end while
+                while i < n
+                    store_i64(ptr_add(kbuf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(skeys, raw_shift_left(i, 3))))
+                    store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(spay, raw_shift_left(i, 3))))
+                    i = raw_add(i, 1)
+                    out = raw_add(out, 1)
+                end while
+                start = raw_add(start, raw_shift_left(width, 1))
+            end while
+            width = raw_shift_left(width, 1)
+        end while
+        seq_wide_done(payload, pbuf)
+        free(scratch)
+    end seq_sort_keyed
+
+    -- ====================================================================
+    -- Finding #239 — general comparator path: sort by any Comparable key
+    -- via the key type's own `<`, passed as a function pointer.
+    -- ====================================================================
+    --
+    -- The kind-discriminant kernels above stay the inline fast path for the
+    -- common kinds (scalar icmp, Real64 fcmp, String/List content
+    -- comparators). For a group / class element with its own `<` the lowerer
+    -- resolves that type's `<` operator to its function and passes it here;
+    -- each comparison is one indirect call through `compare`. `compare(a, b)`
+    -- is strict-less; the kernel takes the left/earlier element on a tie
+    -- (neither `a<b` nor `b<a`), so the sort is stable exactly as the
+    -- kind-dispatch kernels are. The slot value handed to `compare` is the
+    -- element as stored in the i64 slot — for a group / class object that is
+    -- the `ptrtoint` of the object pointer, which the user `<` (a `ptr, ptr`
+    -- function) receives unchanged. (order_by's keyed comparator sibling is
+    -- deferred to the #239 successor: group order_by keys are blocked
+    -- upstream by a pre-existing key-extraction panic.)
+
+    -- Stable insertion sort of [lo, hi) by `compare`, the seq_insertion
+    -- sibling for the comparator path.
+    function seq_insertion_cmp(buf: @Byte, lo: Count, hi: Count,
+                               compare: function(Count, Count) return Boolean) is
+        i: Count = raw_add(lo, 1)
+        while i < hi
+            v: Count = load_i64(ptr_add(buf, raw_shift_left(i, 3)))
+            j: Count = i
+            while j > lo
+                prev: Count = load_i64(ptr_add(buf, raw_shift_left(raw_sub(j, 1), 3)))
+                exit when not compare(v, prev)
+                store_i64(ptr_add(buf, raw_shift_left(j, 3)), prev)
+                j = raw_sub(j, 1)
+            end while
+            store_i64(ptr_add(buf, raw_shift_left(j, 3)), v)
+            i = raw_add(i, 1)
+        end while
+    end seq_insertion_cmp
+
+    -- In-place adaptive stable merge sort by `compare` (the element is its
+    -- own key). The seq_sort sibling for List.sort on a Comparable group /
+    -- class element. `compare` is a function value, i.e. a closure record
+    -- { code, env } called as code(env, a, b) (finding #322): the lowerer
+    -- passes the derived `<` wrapped in a constant record.
+    public function seq_sort_cmp(s: @Byte,
+                                 compare: function(Count, Count) return Boolean) is
+        length: Count = load_i64(s)
+        if length < 2
+            return
+        end if
+        minrun:  Count = seq_minrun(length)
+        buf:     @Byte = seq_wide_buf(s)
+        scratch: @Byte = heap_new(raw_shift_left(length, 3))
+
+        -- phase 1: insertion-sort each minrun-sized block
+        lo: Count = 0
+        while lo < length
+            hi: Count = raw_add(lo, minrun)
+            if hi > length
+                hi = length
+            end if
+            seq_insertion_cmp(buf, lo, hi, compare)
+            lo = hi
+        end while
+
+        -- phase 2: bottom-up merge of adjacent runs, width doubling
+        width: Count = minrun
+        while width < length
+            start: Count = 0
+            while start < length
+                mid: Count = raw_add(start, width)
+                if mid > length
+                    mid = length
+                end if
+                rhi: Count = raw_add(mid, width)
+                if rhi > length
+                    rhi = length
+                end if
+                t: Count = start
+                n: Count = 0
+                while t < mid
+                    store_i64(ptr_add(scratch, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(buf, raw_shift_left(t, 3))))
+                    t = raw_add(t, 1)
+                    n = raw_add(n, 1)
+                end while
+                i:   Count = 0
+                j:   Count = mid
+                out: Count = start
+                while i < n and j < rhi
+                    lv: Count = load_i64(ptr_add(scratch, raw_shift_left(i, 3)))
+                    rv: Count = load_i64(ptr_add(buf, raw_shift_left(j, 3)))
+                    if compare(rv, lv)
+                        store_i64(ptr_add(buf, raw_shift_left(out, 3)), rv)
+                        j = raw_add(j, 1)
+                    else
+                        store_i64(ptr_add(buf, raw_shift_left(out, 3)), lv)
+                        i = raw_add(i, 1)
+                    end if
+                    out = raw_add(out, 1)
+                end while
+                while i < n
+                    store_i64(ptr_add(buf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(scratch, raw_shift_left(i, 3))))
+                    i = raw_add(i, 1)
+                    out = raw_add(out, 1)
+                end while
+                start = raw_add(start, raw_shift_left(width, 1))
+            end while
+            width = raw_shift_left(width, 1)
+        end while
+        seq_wide_done(s, buf)
+        free(scratch)
+    end seq_sort_cmp
+
+    -- Keyed comparator path: sort `payload` by a parallel `keys` array,
+    -- ordering the keys through `compare` and permuting the payload in
+    -- lockstep. The seq_sort_keyed sibling for the function-pointer path
+    -- (finding #246 item 2): order_by on a group / class key extracts each
+    -- element's key (the key object pointer, as an i64 slot) into `keys`,
+    -- then sorts by the key type's own `<` passed as `compare`, exactly as
+    -- seq_sort_cmp does for List.sort on a group element. `compare(a, b)` is
+    -- strict-less on the two key slots; the kernel takes the left/earlier
+    -- element on a tie, so the sort is stable like the kind-dispatch
+    -- seq_sort_keyed. The two scratch halves mirror seq_sort_keyed: skeys
+    -- holds the merged-run key copies, spay the matching payload copies.
+    -- descending swaps the operands of `compare`, exactly as seq_less_dir
+    -- does for the kind path (#249).
+    function compare_dir(compare: function(Count, Count) return Boolean,
+                         a: Count, b: Count, descending: Count) return Boolean is
+        if descending == 1
+            return compare(b, a)
+        end if
+        return compare(a, b)
+    end compare_dir
+
+    public function seq_sort_keyed_cmp(payload: @Byte, keys: @Byte,
+                                       compare: function(Count, Count) return Boolean,
+                                       descending: Count) is
+        length: Count = load_i64(payload)
+        if length < 2
+            return
+        end if
+        kbuf: @Byte = load_ptr(ptr_add(keys, 16))
+        pbuf: @Byte = seq_wide_buf(payload)
+        scratch: @Byte = heap_new(raw_shift_left(length, 4))   -- 2 * length * 8
+        skeys: @Byte = scratch
+        spay:  @Byte = ptr_add(scratch, raw_shift_left(length, 3))
+        minrun: Count = seq_minrun(length)
+
+        -- phase 1: stable insertion sort of each minrun block, by key
+        lo: Count = 0
+        while lo < length
+            hi: Count = raw_add(lo, minrun)
+            if hi > length
+                hi = length
+            end if
+            i: Count = raw_add(lo, 1)
+            while i < hi
+                kv: Count = load_i64(ptr_add(kbuf, raw_shift_left(i, 3)))
+                pv: Count = load_i64(ptr_add(pbuf, raw_shift_left(i, 3)))
+                j: Count = i
+                while j > lo
+                    jm1: Count = raw_sub(j, 1)
+                    kp: Count = load_i64(ptr_add(kbuf, raw_shift_left(jm1, 3)))
+                    exit when not compare_dir(compare, kv, kp, descending)
+                    store_i64(ptr_add(kbuf, raw_shift_left(j, 3)), kp)
+                    store_i64(ptr_add(pbuf, raw_shift_left(j, 3)),
+                              load_i64(ptr_add(pbuf, raw_shift_left(jm1, 3))))
+                    j = jm1
+                end while
+                store_i64(ptr_add(kbuf, raw_shift_left(j, 3)), kv)
+                store_i64(ptr_add(pbuf, raw_shift_left(j, 3)), pv)
+                i = raw_add(i, 1)
+            end while
+            lo = hi
+        end while
+
+        -- phase 2: bottom-up merge of adjacent runs, by key, width doubling
+        width: Count = minrun
+        while width < length
+            start: Count = 0
+            while start < length
+                mid: Count = raw_add(start, width)
+                if mid > length
+                    mid = length
+                end if
+                rhi: Count = raw_add(mid, width)
+                if rhi > length
+                    rhi = length
+                end if
+                t: Count = start
+                n: Count = 0
+                while t < mid
+                    store_i64(ptr_add(skeys, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(kbuf, raw_shift_left(t, 3))))
+                    store_i64(ptr_add(spay, raw_shift_left(n, 3)),
+                              load_i64(ptr_add(pbuf, raw_shift_left(t, 3))))
+                    t = raw_add(t, 1)
+                    n = raw_add(n, 1)
+                end while
+                i: Count = 0
+                j: Count = mid
+                out: Count = start
+                while i < n and j < rhi
+                    lk: Count = load_i64(ptr_add(skeys, raw_shift_left(i, 3)))
+                    rk: Count = load_i64(ptr_add(kbuf, raw_shift_left(j, 3)))
+                    if compare_dir(compare, rk, lk, descending)
+                        store_i64(ptr_add(kbuf, raw_shift_left(out, 3)), rk)
+                        store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                                  load_i64(ptr_add(pbuf, raw_shift_left(j, 3))))
+                        j = raw_add(j, 1)
+                    else
+                        store_i64(ptr_add(kbuf, raw_shift_left(out, 3)), lk)
+                        store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                                  load_i64(ptr_add(spay, raw_shift_left(i, 3))))
+                        i = raw_add(i, 1)
+                    end if
+                    out = raw_add(out, 1)
+                end while
+                while i < n
+                    store_i64(ptr_add(kbuf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(skeys, raw_shift_left(i, 3))))
+                    store_i64(ptr_add(pbuf, raw_shift_left(out, 3)),
+                              load_i64(ptr_add(spay, raw_shift_left(i, 3))))
+                    i = raw_add(i, 1)
+                    out = raw_add(out, 1)
+                end while
+                start = raw_add(start, raw_shift_left(width, 1))
+            end while
+            width = raw_shift_left(width, 1)
+        end while
+        seq_wide_done(payload, pbuf)
+        free(scratch)
+    end seq_sort_keyed_cmp
+
+end Runtime.RtSequences

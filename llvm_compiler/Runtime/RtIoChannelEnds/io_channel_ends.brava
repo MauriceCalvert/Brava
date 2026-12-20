@@ -1,0 +1,257 @@
+package Runtime.RtIoChannelEnds is
+    use Runtime.RtChannels
+    use Runtime.RtChannelsL0
+    use Runtime.RtChannelsL1
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreCount
+    use Memory
+
+public
+    IO_END_OUTGOING: Count = 0
+    IO_END_EVENTS: Count = 8
+    IO_END_PUBLISHER: Count = 16
+    IO_END_LOCK: Count = 24
+    IO_END_WAKE: Count = 32
+    IO_END_LIMIT: Count = 40
+    IO_END_SEND_QUEUE: Count = 48
+
+    -- The transport retains one of each end offered to the program.
+    -- A separate publisher reference can deliver the reserved final
+    -- event even after the task servicing the transport has unwound.
+    function io_end_store(outgoing: @Byte, events: @Byte, enabled: Boolean) return Count is
+        return io_end_store_lazy(outgoing, events, enabled, NONE)
+    end io_end_store
+
+    function io_end_store_lazy(outgoing: @Byte, events: @Byte, enabled: Boolean, wake: @Byte) return Count is
+        state: @Byte = heap_new(56)
+        store_i64(ptr_add(state, IO_END_LOCK), 0)
+        store_i64(ptr_add(state, IO_END_LIMIT), -1)
+        store_ptr(ptr_add(state, IO_END_SEND_QUEUE), NONE)
+        store_ptr(ptr_add(state, IO_END_OUTGOING), NONE)
+        if enabled
+            io_channel_keep_sending(outgoing)
+            chan_retain(outgoing, 0)
+            store_ptr(ptr_add(state, IO_END_OUTGOING), outgoing)
+        end if
+        chan_retain(events, 1)
+        chan_retain(events, 0)
+        store_ptr(ptr_add(state, IO_END_EVENTS), events)
+        store_ptr(ptr_add(state, IO_END_PUBLISHER), events)
+        chan_retain(wake, 0)
+        store_ptr(ptr_add(state, IO_END_WAKE), wake)
+        return ptr_to_int(state)
+    end io_end_store_lazy
+
+    function io_end_store_tcp(outgoing: @Byte, events: @Byte, enabled: Boolean, wake: @Byte) return Count is
+        token: Count = io_end_store_lazy(outgoing, events, enabled, wake)
+        dup(outgoing)
+        store_ptr(ptr_add(int_to_ptr(token), IO_END_SEND_QUEUE), outgoing)
+        chan_lock(outgoing)
+        wr(outgoing, CH_IO_TRANSFER, IO_TRANSFER_IDLE)
+        chan_unlock(outgoing)
+        return token
+    end io_end_store_tcp
+
+    function io_end_stop_output(token: Count) return Boolean is
+        ch: @Byte = load_ptr(ptr_add(int_to_ptr(token), IO_END_SEND_QUEUE))
+        chan_lock(ch)
+        pending: Boolean = rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_BUSY or seq_length(rdp(ch, CH_QUEUE)) <> 0
+        wr(ch, CH_IO_TRANSFER, IO_TRANSFER_STOPPED)
+        chan_unlock(ch)
+        return pending
+    end io_end_stop_output
+
+    function io_end_output_sent(ch: @Byte) is
+        chan_lock(ch)
+        if rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_BUSY
+            wr(ch, CH_IO_TRANSFER, IO_TRANSFER_IDLE)
+        end if
+        chan_unlock(ch)
+    end io_end_output_sent
+
+    -- Display's window ends (§17.49): the program-side frame Sender and
+    -- event Receiver, each claimed at most once. Unlike io_end_store
+    -- the frame channel is an ordinary channel (a send after the host
+    -- is gone panics ChannelClosed, no I/O sink) and no publisher is
+    -- kept, so the event Receiver sees ChannelClosed once the host task
+    -- has ended and the queue is drained.
+    function io_end_hold(outgoing: @Byte, events: @Byte) return Count is
+        state: @Byte = heap_new(56)
+        store_i64(ptr_add(state, IO_END_LOCK), 0)
+        store_i64(ptr_add(state, IO_END_LIMIT), -1)
+        chan_retain(outgoing, 0)
+        store_ptr(ptr_add(state, IO_END_OUTGOING), outgoing)
+        chan_retain(events, 1)
+        store_ptr(ptr_add(state, IO_END_EVENTS), events)
+        store_ptr(ptr_add(state, IO_END_PUBLISHER), NONE)
+        store_ptr(ptr_add(state, IO_END_WAKE), NONE)
+        store_ptr(ptr_add(state, IO_END_SEND_QUEUE), NONE)
+        return ptr_to_int(state)
+    end io_end_hold
+
+    function io_end_claim(token: Count, slot: Count) return @Byte is
+        state: @Byte = int_to_ptr(token)
+        lock: @Byte = ptr_add(state, IO_END_LOCK)
+        address: @Byte = ptr_add(state, slot)
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        end_ref: @Byte = load_ptr(address)
+        store_ptr(address, NONE)
+        Kernel32.release_srw_lock_exclusive(lock)
+        return end_ref
+    end io_end_claim
+
+    function io_end_outgoing_word(token: Count) return Count is
+        end_ref: @Byte = io_end_claim(token, IO_END_OUTGOING)
+        if end_ref?
+            io_end_activate(token)
+        end if
+        return ptr_to_int(end_ref)
+    end io_end_outgoing_word
+
+    function io_end_events_word(token: Count) return Count is
+        end_ref: @Byte = io_end_claim(token, IO_END_EVENTS)
+        if end_ref?
+            io_end_activate(token)
+        end if
+        return ptr_to_int(end_ref)
+    end io_end_events_word
+
+    function io_end_events_with_limit_word(token: Count, limit: Count) return Count is
+        state: @Byte = int_to_ptr(token)
+        lock: @Byte = ptr_add(state, IO_END_LOCK)
+        address: @Byte = ptr_add(state, IO_END_EVENTS)
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        end_ref: @Byte = load_ptr(address)
+        if end_ref?
+            store_ptr(address, NONE)
+            io_end_set_limit(token, limit)
+        end if
+        Kernel32.release_srw_lock_exclusive(lock)
+        if end_ref?
+            io_end_activate(token)
+        end if
+        return ptr_to_int(end_ref)
+    end io_end_events_with_limit_word
+
+    function io_end_active(token: Count) return Boolean is
+        state: @Byte = int_to_ptr(token)
+        lock: @Byte = ptr_add(state, IO_END_LOCK)
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        wake: @Byte = load_ptr(ptr_add(state, IO_END_WAKE))
+        Kernel32.release_srw_lock_exclusive(lock)
+        return not wake?
+    end io_end_active
+
+    function io_end_as_channel(token: Count) return @Byte is
+        return int_to_ptr(token)
+    end io_end_as_channel
+
+    function io_end_activate(token: Count) is
+        wake: @Byte = io_end_claim(token, IO_END_WAKE)
+        if wake?
+            code: Count = chan_put_tagged(wake, 1, 0)
+            chan_changed(wake, code)
+            chan_release(wake, 0)
+        end if
+    end io_end_activate
+
+    function io_end_set_limit(token: Count, limit: Count) is
+        atomic_store(ptr_add(int_to_ptr(token), IO_END_LIMIT), limit)
+    end io_end_set_limit
+
+    function io_end_limit(token: Count) return Count is
+        return atomic_load(ptr_add(int_to_ptr(token), IO_END_LIMIT))
+    end io_end_limit
+
+    -- Used at the beginning of release: if the caller already took the
+    -- outgoing end, leaving the slot empty preserves its ownership.
+    function io_end_close_outgoing(token: Count) is
+        chan_release(io_end_claim(token, IO_END_OUTGOING), 0)
+    end io_end_close_outgoing
+
+    function io_end_finish(token: Count, event: @Byte) is
+        publisher: @Byte = io_end_claim(token, IO_END_PUBLISHER)
+        if publisher?
+            io_channel_finish(publisher, event)
+            chan_release(publisher, 0)
+        end if
+    end io_end_finish
+
+    function io_end_release(token: Count) is
+        io_end_close_outgoing(token)
+        chan_release(io_end_claim(token, IO_END_EVENTS), 1)
+        chan_release(io_end_claim(token, IO_END_PUBLISHER), 0)
+        chan_release(io_end_claim(token, IO_END_WAKE), 0)
+        ch: @Byte = io_end_claim(token, IO_END_SEND_QUEUE)
+        if ch? and drop(ch)
+            chan_free(ch)
+        end if
+        free(int_to_ptr(token))
+    end io_end_release
+
+    function io_channel_publish(ch: @Byte, event: @Byte) return Boolean is
+        if sched_end_gone(ch, 1)
+            return TRUE
+        end if
+        dup(event)
+        word: Count = ptr_to_int(event)
+        code: Count = chan_put_tagged(ch, word, 0)
+        if code == 0
+            chan_drop_value(ch, word)
+            return FALSE
+        end if
+        chan_changed(ch, chan_accepted(ch, word, code))
+        return TRUE
+    end io_channel_publish
+
+    -- Replace a queued progress record with the latest one. If there is
+    -- none queued and the channel is full, the caller retains its latest
+    -- progress until another slot is available.
+    function io_channel_progress(ch: @Byte, event: @Byte) return Boolean is
+        tag: Count = load_i64(event)
+        previous: Count = 0
+        chan_lock(ch)
+        if rd(ch, CH_DRAINED) <> 0
+            chan_unlock(ch)
+            return TRUE
+        end if
+        q: @Byte = rdp(ch, CH_QUEUE)
+        n: Count = seq_length(q)
+        cells: @Byte = load_ptr(ptr_add(q, 16))
+        index: Count = 0
+        while index < n
+            slot: @Byte = ptr_add(cells, raw_mul(index, 8))
+            candidate: Count = load_i64(slot)
+            if candidate <> 0 and load_i64(int_to_ptr(candidate)) == tag
+                dup(event)
+                store_ptr(slot, event)
+                previous = candidate
+                index = n
+            else
+                index = raw_add(index, 1)
+            end if
+        end while
+        if previous <> 0
+            chan_unlock(ch)
+            chan_drop_value(ch, previous)
+            return TRUE
+        end if
+        if chan_at_cap(ch, n)
+            chan_unlock(ch)
+            return FALSE
+        end if
+        dup(event)
+        chan_append(ch, q, ptr_to_int(event))
+        chan_tag_push(ch, 0, n)
+        chan_unlock(ch)
+        if n == 0
+            chan_changed(ch, 2)
+        end if
+        return TRUE
+    end io_channel_progress
+end Runtime.RtIoChannelEnds

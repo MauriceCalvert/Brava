@@ -1,0 +1,430 @@
+# Portaudio — the PortAudio gateway (portaudio.dll, x86-64 Windows),
+# written in Brava. PortaudioDevice, the hardware provider for
+# AudioDevice's slots, delegates to it; a hardware build binds that
+# provider in its manifest:
+#
+#   providers = List(ProviderBinding(consumer = "AudioDevice", provider = "PortaudioDevice"))
+#
+# Realisation:
+#   - Every PortAudio function is a full-form external of portaudio.dll
+#     (R-16-CIF-2); bravac builds the import library from these
+#     declarations, so the build needs no PortAudio SDK. Running needs
+#     portaudio.dll beside the executable and a sound device.
+#   - The stream callback is a request-response `callback` with
+#     PortAudio's exact PaStreamCallback signature (R-16-CB-5,
+#     R-16-CB-13): the compiler generates the C trampoline, PortAudio
+#     calls it from its audio thread (R-16-CB-16), and the stream's
+#     bridge task receives each request, fills PortAudio's output buffer
+#     from the playback channel, copies the input buffer to the capture
+#     channel, and responds paContinue. A buffer the program has not
+#     sent in time plays as silence.
+#   - Structures (PaDeviceInfo, PaStreamParameters) and the
+#     PortAudio-owned sample buffers are read and written with the
+#     runtime's raw loads and stores, which exist only inside gateways
+#     (§16).
+#   - A stream handle is the PaStream pointer's value, so the handle
+#     names the stream without a table.
+#
+# The Hardware values stay inside the gateway: every function it offers
+# its users takes and returns Brava types (R-16-HWTYPE-2).
+
+gateway Portaudio is
+    use AudioDevice
+    use AudioTypes
+    use Collections
+    use Concurrent
+    use Hardware
+    use Math
+    use Memory
+    use Task
+    use Utf8
+
+    # PaStreamCallback: int (const void* input, void* output,
+    # unsigned long frameCount, const PaStreamCallbackTimeInfo* timeInfo,
+    # PaStreamCallbackFlags statusFlags, void* userData). unsigned long
+    # is 32 bits on Windows.
+    callback on_stream(input: Hardware.Pointer,
+                       output: Hardware.Pointer,
+                       frames: Hardware.Uint32,
+                       time_info: Hardware.Pointer,
+                       status: Hardware.Uint32,
+                       user: Hardware.Pointer) return Hardware.Int32
+
+    # PortAudio (portaudio.h, v19).
+    function pa_initialize() return Hardware.Int32
+        is external "portaudio.dll" "Pa_Initialize"
+    function pa_terminate() return Hardware.Int32
+        is external "portaudio.dll" "Pa_Terminate"
+    function pa_device_count() return Hardware.Int32
+        is external "portaudio.dll" "Pa_GetDeviceCount"
+    function pa_default_output() return Hardware.Int32
+        is external "portaudio.dll" "Pa_GetDefaultOutputDevice"
+    function pa_default_input() return Hardware.Int32
+        is external "portaudio.dll" "Pa_GetDefaultInputDevice"
+    function pa_device_info(device: Hardware.Int32) return Hardware.Pointer
+        is external "portaudio.dll" "Pa_GetDeviceInfo"
+    function pa_open_stream(stream: Hardware.Pointer,
+                            input_parameters: Hardware.Pointer,
+                            output_parameters: Hardware.Pointer,
+                            sample_rate: Hardware.Float64,
+                            frames_per_buffer: Hardware.Uint32,
+                            flags: Hardware.Uint32,
+                            cb: on_stream,
+                            user: Hardware.Pointer) return Hardware.Int32
+        is external "portaudio.dll" "Pa_OpenStream"
+    function pa_start_stream(stream: Hardware.Pointer) return Hardware.Int32
+        is external "portaudio.dll" "Pa_StartStream"
+    function pa_stop_stream(stream: Hardware.Pointer) return Hardware.Int32
+        is external "portaudio.dll" "Pa_StopStream"
+    function pa_close_stream(stream: Hardware.Pointer) return Hardware.Int32
+        is external "portaudio.dll" "Pa_CloseStream"
+
+    # Raw memory: the runtime's allocator and 64-bit load, and the
+    # gateway raw-memory intrinsics (R-16-INTR-15) as the byte load, byte
+    # store and fill. A byte load reads exactly one byte, so no load reads
+    # past the end of a PortAudio buffer.
+    function raw_alloc(bytes: Hardware.Int64) return Hardware.Pointer
+        is external "" "brava_rt_alloc"
+    function raw_free(p: Hardware.Pointer)
+        is external "" "brava_rt_free"
+    function load_word(p: Hardware.Pointer) return Hardware.Uint64
+        is external "" "brava_rt_load_i64"
+    function load_pointer(p: Hardware.Pointer) return Hardware.Pointer
+        is external "" "brava_rt_load_i64"
+    function peek_byte(p: Hardware.Pointer) return Hardware.Uint8
+        is intrinsic "brava.load_byte"
+    function fill_memory(dst: Hardware.Pointer, value: Hardware.Uint8, length: Hardware.Size)
+        is intrinsic "brava.mem.fill"
+
+    function load_byte(p: Hardware.Pointer) return Byte require none ensure none is
+        return Byte(peek_byte(p))
+    end load_byte
+
+    function store_byte(p: Hardware.Pointer, v: Byte) require none ensure none is
+        fill_memory(p, Hardware.Uint8(v), Hardware.Size(1))
+    end store_byte
+
+    function zero_memory(p: Hardware.Pointer, length: BufferBytes) require none ensure none is
+        fill_memory(p, Hardware.Uint8(0), Hardware.Size(length))
+    end zero_memory
+
+    # An absent value's default is a user function (R-08-ONE-1).
+    function present_or(r: @T, d: T) return T require none ensure none is
+        if r?
+            return r
+        end if
+        return d
+    end present_or
+
+    # The device operations, one per AudioDevice slot.
+
+    function initialise() return Boolean
+        require none
+        ensure  none
+    is
+        return pa_initialize() == Hardware.Int32(0)
+    end initialise
+
+    function terminate() return Boolean
+        require none
+        ensure  none
+    is
+        return pa_terminate() == Hardware.Int32(0)
+    end terminate
+
+    function device_count() return DeviceCount
+        require none
+        ensure  none
+    is
+        # A negative count is a PortAudio error code: no devices.
+        return present_or(DeviceCount'try(pa_device_count()), 0)
+    end device_count
+
+    function default_output_device() return @DeviceId
+        require none
+        ensure  none
+    is
+        # paNoDevice (-1) is outside DeviceId: NONE.
+        return DeviceId'try(pa_default_output())
+    end default_output_device
+
+    function default_input_device() return @DeviceId
+        require none
+        ensure  none
+    is
+        return DeviceId'try(pa_default_input())
+    end default_input_device
+
+    function device_name(id: DeviceId) return String
+        require none
+        ensure  none
+    is
+        info: Hardware.Pointer = pa_device_info(Hardware.Int32(id))
+        if info == Hardware.Pointer(0)
+            return ""
+        end if
+        # PaDeviceInfo.name (const char*, offset 8), UTF-8.
+        text: Hardware.Pointer = load_pointer(info + Hardware.Pointer(INFO_NAME))
+        bytes: List(Byte) = List()
+        value_n: NameLength = 0
+        while value_n < NameLength'last
+            value_b: Byte = Byte(load_byte(text + Hardware.Pointer(value_n)))
+            exit when value_b == 0
+            bytes = append(bytes, value_b)
+            value_n += 1
+        end while
+        # the name's UTF-8, decoded
+        decoded: Result(String, Utf8.DecodeError) = Utf8.decode(bytes)
+        case decoded is
+            when Err
+                return "PortAudio device " & to_string(id)
+            when Ok
+                name: String = decoded.value
+                return name
+        end case
+    end device_name
+
+    function device_max_input(id: DeviceId) return DeviceChannels
+        require none
+        ensure  none
+    is
+        return info_channels(id, INFO_MAX_INPUT)
+    end device_max_input
+
+    function device_max_output(id: DeviceId) return DeviceChannels
+        require none
+        ensure  none
+    is
+        return info_channels(id, INFO_MAX_OUTPUT)
+    end device_max_output
+
+    function device_default_rate(id: DeviceId) return SampleRate
+        require none
+        ensure  none
+    is
+        info: Hardware.Pointer = pa_device_info(Hardware.Int32(id))
+        if info == Hardware.Pointer(0)
+            return RATE_44100
+        end if
+        return present_or(SampleRate'try(load_whole_double(info + Hardware.Pointer(INFO_RATE))),
+                        RATE_44100)
+    end device_default_rate
+
+    function open_stream(parent: TaskScope,
+                         config: StreamConfig,
+                         playback: SharedReceiver(PcmBytes),
+                         capture: SharedSender(PcmBytes)) return @StreamHandle
+        require none
+        ensure  none
+    is
+        info: Hardware.Pointer = pa_device_info(Hardware.Int32(config.device_id))
+        if info == Hardware.Pointer(0)
+            return NONE
+        end if
+        outputs: Hardware.Pointer = stream_parameters(info, config.device_id,
+            config.output_channels, INFO_LOW_OUTPUT_LATENCY)
+        inputs: Hardware.Pointer = Hardware.Pointer(0)
+        input_channels: DeviceChannels = 0
+        if info_channels(config.device_id, INFO_MAX_INPUT) >= config.input_channels
+            inputs = stream_parameters(info, config.device_id,
+                config.input_channels, INFO_LOW_INPUT_LATENCY)
+            input_channels = DeviceChannels(config.input_channels)
+        end if
+        cell: Hardware.Pointer = raw_alloc(Hardware.Int64(8))
+        zero_memory(cell, 8)
+        requests: on_stream = on_stream()
+        err: Hardware.Int32 = pa_open_stream(cell, inputs, outputs,
+            Hardware.Float64(Wide(config.sample_rate)),
+            Hardware.Uint32(config.buffer_size), Hardware.Uint32(0),
+            requests, Hardware.Pointer(0))
+        stream: Hardware.Pointer = load_pointer(cell)
+        raw_free(cell)
+        raw_free(outputs)
+        if inputs <> Hardware.Pointer(0)
+            raw_free(inputs)
+        end if
+        if err <> Hardware.Int32(0)
+            return NONE
+        end if
+        handle: @StreamHandle = StreamHandle'try(stream)
+        if handle?
+            Task.detach(parent, bridge, requests, playback, capture,
+                config.output_channels, input_channels)
+        end if
+        return handle
+    end open_stream
+
+    function start_stream(stream: StreamHandle) return Boolean
+        require none
+        ensure  none
+    is
+        return pa_start_stream(Hardware.Pointer(stream)) == Hardware.Int32(0)
+    end start_stream
+
+    function stop_stream(stream: StreamHandle) return Boolean
+        require none
+        ensure  none
+    is
+        return pa_stop_stream(Hardware.Pointer(stream)) == Hardware.Int32(0)
+    end stop_stream
+
+    function close_stream(stream: StreamHandle) return Boolean
+        require none
+        ensure  none
+    is
+        return pa_close_stream(Hardware.Pointer(stream)) == Hardware.Int32(0)
+    end close_stream
+
+    # Helpers.
+
+    # PaDeviceInfo field offsets (x86-64): structVersion 0, name 8,
+    # hostApi 16, maxInputChannels 20, maxOutputChannels 24, the four
+    # default latencies (double) 32..56, defaultSampleRate 64.
+    type Offset is 0..64
+    INFO_NAME:               Offset = 8
+    INFO_MAX_INPUT:          Offset = 20
+    INFO_MAX_OUTPUT:         Offset = 24
+    INFO_LOW_INPUT_LATENCY:  Offset = 32
+    INFO_LOW_OUTPUT_LATENCY: Offset = 40
+    INFO_RATE:               Offset = 64
+
+    # paInt16: interleaved 16-bit samples, the Pcm package's format.
+    PA_INT16: Word32 = 8
+
+    # paContinue: the callback's reply that keeps the stream running.
+    PA_CONTINUE: Hardware.Int32 = Hardware.Int32(0)
+
+    # Longest device name read.
+    type NameLength is 0..1_024
+
+    # Bytes in one PortAudio buffer: frames x channels x 2.
+    type BufferBytes is 0..16_777_216
+
+    # An unsigned 32-bit field, an IEEE binary64 exponent and its
+    # 53-bit significand.
+    type Word32 is 0..4_294_967_295
+    type Raw64 is 0 .. 2 ** 64 - 1
+    type Exponent is 0..2_047
+    type Significand is 0..9_007_199_254_740_991
+
+    # A little-endian unsigned 32-bit field.
+    function load_u32(p: Hardware.Pointer) return Word32 require none ensure none is
+        return Word32(load_byte(p)) +
+               Word32(load_byte(p + Hardware.Pointer(1))) * 256 +
+               Word32(load_byte(p + Hardware.Pointer(2))) * 65_536 +
+               Word32(load_byte(p + Hardware.Pointer(3))) * 16_777_216
+    end load_u32
+
+    function store_u32(p: Hardware.Pointer, v: Word32) require none ensure none is
+        rest: Word32 = v
+        for k in 0..3
+            store_byte(p + Hardware.Pointer(k), Byte(Math.remainder(rest, 256)))
+            rest = Math.quotient(rest, 256)
+        end for
+    end store_u32
+
+    # A device's channel count field; 0 for an unknown device.
+    function info_channels(id: DeviceId, field: Offset) return DeviceChannels
+        require none ensure none is
+        info: Hardware.Pointer = pa_device_info(Hardware.Int32(id))
+        if info == Hardware.Pointer(0)
+            return 0
+        end if
+        return present_or(DeviceChannels'try(load_u32(info + Hardware.Pointer(field))), 0)
+    end info_channels
+
+    # A positive whole-valued IEEE binary64 (a sample rate) read from
+    # its little-endian bytes; 0 for anything else.
+    function load_whole_double(p: Hardware.Pointer) return Significand require none ensure none is
+        top: Byte = Byte(load_byte(p + Hardware.Pointer(7)))
+        if top >= 128
+            return 0
+        end if
+        b6: Byte = Byte(load_byte(p + Hardware.Pointer(6)))
+        exponent: Exponent = Exponent(top) * 16 + Exponent(Math.quotient(b6, 16))
+        if exponent < 1_023 or exponent > 1_023 + 52
+            return 0
+        end if
+        # value = significand x 2 ** (exponent - 1023 - 52); the
+        # significand's 52 stored bits are bytes 0..5 and b6's low half.
+        # Six explicit steps (not a loop), so each bound is exact: the
+        # last is at most 2 ** 53 - 1, the Significand's upper bound.
+        significand: Significand = Significand(Math.remainder(b6, 16)) + 16
+        significand = significand * 256 + Significand(load_byte(p + Hardware.Pointer(5)))
+        significand = significand * 256 + Significand(load_byte(p + Hardware.Pointer(4)))
+        significand = significand * 256 + Significand(load_byte(p + Hardware.Pointer(3)))
+        significand = significand * 256 + Significand(load_byte(p + Hardware.Pointer(2)))
+        significand = significand * 256 + Significand(load_byte(p + Hardware.Pointer(1)))
+        significand = significand * 256 + Significand(load_byte(p))
+        for k in exponent..1_023 + 51
+            if Math.remainder(significand, 2) <> 0
+                return 0
+            end if
+            significand = Math.quotient(significand, 2)
+        end for
+        return significand
+    end load_whole_double
+
+    # A PaStreamParameters (32 bytes): device 0, channelCount 4,
+    # sampleFormat 8, suggestedLatency (double) 16, hostApiSpecific 24.
+    function stream_parameters(info: Hardware.Pointer, device: DeviceId,
+                               channels: ChannelCount, latency: Offset) return Hardware.Pointer
+        require none ensure none is
+        value_p: Hardware.Pointer = raw_alloc(Hardware.Int64(32))
+        store_u32(value_p, Word32(device))
+        store_u32(value_p + Hardware.Pointer(4), Word32(channels))
+        store_u32(value_p + Hardware.Pointer(8), PA_INT16)
+        store_u32(value_p + Hardware.Pointer(12), 0)
+        # The device's default low latency, copied bit for bit.
+        for k in 0..7
+            store_byte(value_p + Hardware.Pointer(16 + k),
+                       load_byte(info + Hardware.Pointer(latency + k)))
+        end for
+        zero_memory(value_p + Hardware.Pointer(24), 8)
+        return value_p
+    end stream_parameters
+
+    # The stream's bridge: one PortAudio request per buffer. It runs
+    # until its scope kills it (§13.2).
+    function bridge(requests: on_stream,
+                    playback: SharedReceiver(PcmBytes),
+                    capture: SharedSender(PcmBytes),
+                    output_channels: ChannelCount,
+                    input_channels: DeviceChannels)
+        require none ensure none
+    is
+        while TRUE
+            input: Hardware.Pointer, output: Hardware.Pointer, frames: Hardware.Uint32,
+                time_info: Hardware.Pointer, status: Hardware.Uint32,
+                user: Hardware.Pointer = receive(requests)
+            _ = time_info
+            _ = status
+            _ = user
+            out_bytes: BufferBytes = present_or(
+                BufferBytes'try(Count(frames) * output_channels * 2), 0)
+            pcm: List(Byte) = List()
+            pending: @PcmBytes = try_receive(playback)
+            if pending?
+                pcm = to_list(pending)
+            end if
+            for k in 0..out_bytes - 1
+                value_b: Byte = 0
+                if k < count(pcm)
+                    value_b = pcm[k + 1]
+                end if
+                store_byte(output + Hardware.Pointer(k), value_b)
+            end for
+            if input <> Hardware.Pointer(0) and input_channels > 0
+                in_bytes: BufferBytes = present_or(
+                    BufferBytes'try(Count(frames) * input_channels * 2), 0)
+                captured: List(Byte) = List()
+                for k in 0..in_bytes - 1
+                    captured = append(captured, Byte(load_byte(input + Hardware.Pointer(k))))
+                end for
+                _ = try_send(capture, pcm_bytes(captured))
+            end if
+            respond(requests, PA_CONTINUE)
+        end while
+    end bridge
+
+end Portaudio

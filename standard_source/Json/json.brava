@@ -1,0 +1,2558 @@
+# json.brava
+#
+# JSON (RFC 8259) parsing and serialisation (§17.25, §20.6).
+#
+# Two layers (§20.1): a tokeniser whose lexical classes are Parse
+# patterns, walked with find_after from a position cursor, and a
+# recursive-descent parser (parse_value, parse_object, parse_array)
+# over the token list. Errors are Parse's ParseError records (§20.2):
+# the parser never panics on malformed input, it records the problem,
+# recovers (§20.3) and returns the partial value beside every error.
+#
+# Numbers are kept as their source text (R-20-JSON-2); strings are
+# decoded from JSON's backslash escapes (R-20-JSON_ESCAPE-1) and
+# re-escaped on output (R-20-JSON_ESCAPE-2).
+#
+# Usage:
+#   use Json
+#
+#   result: ParseResult = parse(text)
+#   name: @String = get_string(result.value, "name")
+
+package Json is
+
+    # The shared error types (§20.2): TextPosition, Severity, ParseError,
+    # format_error. A program that names them says `use Parse` too
+    # (there are no re-exports, R-12-HIER-5).
+    use Discrete
+    use Parse
+    use Memory
+    use Utf8
+    use Collections
+    use Math
+
+public
+
+    # The deepest nesting of arrays and objects Json.parse accepts
+    # (R-00-INPUT-3): a deeper document records the error `nesting
+    # deeper than 256` and parsing stops. The longest number text
+    # `number` accepts.
+    MAX_JSON_DEPTH = 256
+    MAX_JSON_NUMBER_LENGTH = 4096
+
+    # A JSON value. One of six variants.
+    type JsonValue is (
+        JsonObject(members: Map(String, JsonValue)),
+        JsonArray(elements: List(JsonValue)),
+        JsonString(value: String),
+        JsonNumber(value: String),
+        JsonBool(value: Boolean),
+        JsonNull)
+
+    # The value parsed (partial when errors is not empty) and every
+    # diagnostic, in source order within each layer.
+    group ParseResult is
+        value: JsonValue
+        errors: List(ParseError)
+    end ParseResult
+
+    # ===================================================================
+    # Parsing
+    # ===================================================================
+
+    # The most characters of the input a diagnostic quotes (R-00-INPUT-7);
+    # a longer text is cut there and ends in "...".
+    MAX_ERROR_EXCERPT = 64
+
+
+    function parse(source: String) return ParseResult require none ensure none is
+        tokens: List(Token), lex_errors: List(ParseError) = tokenise(source)
+        ps: ParserState = ParserState(tokens, lex_errors)
+
+        # No token at all: empty input (or only characters the
+        # tokeniser already reported).
+        if at_end(ps)
+            if count(lex_errors) == 0
+                ps = add_error(ps, "empty input: expected a JSON value")
+            end if
+            return ParseResult(value = JsonValue.JsonNull, errors = get_errors(ps))
+        end if
+
+        after_value: ParserState, value: JsonValue = parse_value(ps)
+        ps = after_value
+
+        # Trailing content: report and stop (§20.3).
+        if not at_end(ps)
+            ps = add_error(ps, "unexpected content after JSON value: found " &
+                describe(current(ps)))
+        end if
+
+        return ParseResult(value = value, errors = get_errors(ps))
+    end parse
+
+    # A JsonNumber for text, or the error naming why it is not one
+    # (R-20-JSON-8): text is the whole of an RFC 8259 number
+    # (optional minus, integer part without a leading zero, optional
+    # fraction, optional exponent). The only route from a non-literal
+    # String to a JsonNumber outside this package.
+    function number(text: String) return Result(JsonValue, ParseError) require none ensure none is
+        if count(text) > MAX_JSON_NUMBER_LENGTH
+            return Err(lex_error(text, 1, "not a JSON number: longer than 4096 characters"))
+        end if
+        if count(text) >= 1
+            if number_length(text, 1) == count(text)
+                return Ok(JsonValue.JsonNumber(value = text))
+            end if
+        end if
+        return Err(lex_error(text, 1, "not a JSON number (RFC 8259 section 6)"))
+    end number
+
+    # ===================================================================
+    # Access helpers (R-20-JSON_ACCESS-1): NONE when the value has the
+    # wrong variant or the key / index is absent.
+    # ===================================================================
+
+    function get_member(v: JsonValue, key: String) return @JsonValue require none ensure none is
+        case v is
+            when JsonObject
+                return get(v.members, key)
+            when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                return NONE
+        end case
+    end get_member
+
+    function string_text(found: JsonValue) return @String require none ensure none is
+        case found is
+            when JsonString
+                text: String = found.value
+                return text
+            when JsonObject | JsonArray | JsonNumber | JsonBool | JsonNull
+                return NONE
+        end case
+    end string_text
+
+    function get_string(v: JsonValue, key: String) return @String require none ensure none is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            return string_text(found)
+        end if
+        return NONE
+    end get_string
+
+    function number_text(found: JsonValue) return @String require none ensure none is
+        case found is
+            when JsonNumber
+                text: String = found.value
+                return text
+            when JsonObject | JsonArray | JsonString | JsonBool | JsonNull
+                return NONE
+        end case
+    end number_text
+
+    # A number member as its source text (R-20-JSON-2).
+    function get_number(v: JsonValue, key: String) return @String require none ensure none is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            return number_text(found)
+        end if
+        return NONE
+    end get_number
+
+    function get_bool(v: JsonValue, key: String) return @Boolean require none ensure none is
+        member: @JsonValue = get_member(v, key)
+        if member?
+            found: JsonValue = member
+            case found is
+                when JsonBool
+                    flag: Boolean = found.value
+                    return flag
+                when JsonObject | JsonArray | JsonString | JsonNumber | JsonNull
+                    return NONE
+            end case
+        end if
+        return NONE
+    end get_bool
+
+    # The element at a 1-based index of an array.
+    function get_element(v: JsonValue, index: Integral) return @JsonValue require none ensure none is
+        case v is
+            when JsonArray
+                elements: List(JsonValue) = v.elements
+                if index >= 1 and index <= count(elements)
+                    at: ElementIndex = ElementIndex(index)
+                    return elements[at]
+                end if
+                return NONE
+            when JsonObject | JsonString | JsonNumber | JsonBool | JsonNull
+                return NONE
+        end case
+    end get_element
+
+    # The number of members (object) or elements (array); 0 otherwise.
+    function json_count(v: JsonValue) return Integral require none ensure none is
+        case v is
+            when JsonObject
+                return ItemCount(count(v.members))
+            when JsonArray
+                return ItemCount(count(v.elements))
+            when JsonString | JsonNumber | JsonBool | JsonNull
+                return ItemCount(0)
+        end case
+    end json_count
+
+    function is_null(v: JsonValue) return Boolean require none ensure none is
+        case v is
+            when JsonNull
+                return TRUE
+            when JsonObject | JsonArray | JsonString | JsonNumber | JsonBool
+                return FALSE
+        end case
+    end is_null
+
+    # ===================================================================
+    # Serialisation (R-20-JSON_SERIALISE-1)
+    # ===================================================================
+
+    # Compact JSON: no whitespace. Object members come out in the Map's
+    # ascending key order.
+    function to_json(v: JsonValue) return String require none ensure none is
+        case v is
+            when JsonNull
+                return "null"
+            when JsonBool
+                if v.value
+                    return "true"
+                end if
+                return "false"
+            when JsonNumber
+                return v.value
+            when JsonString
+                return escape_string(v.value)
+            when JsonArray
+                return serialise_array(v.elements)
+            when JsonObject
+                return serialise_object(v.members)
+        end case
+    end to_json
+
+    # Indented JSON: one member or element per line, 2-space indent.
+    function to_json_pretty(v: JsonValue) return String require none ensure none is
+        return pretty_value(v, 0)
+    end to_json_pretty
+
+    # ===================================================================
+    # The JSON mapping of a bounded type (R-17-JSON-7..12)
+    # ===================================================================
+
+    # Why a JSON text is not a value of the type asked for: Malformed is
+    # text that is not one JSON text (R-17-JSON-3, an HTTP 400); the others
+    # are valid JSON that does not fit the type (an HTTP 422).
+    type JsonMisfit is (Malformed, MissingMember, UnknownMember, OutsideType)
+
+    # The misfit, the member path where it was found (`items[2].price`;
+    # empty for the whole value) and a short description that repeats no
+    # input text beyond one token, cut to MAX_ERROR_EXCERPT characters.
+    group JsonTypeError is Equatable, Formattable
+        misfit: JsonMisfit
+        path:   String
+        detail: String
+    end JsonTypeError
+
+    # The value of T that source spells by T's JSON mapping
+    # (R-17-JSON-7..11), or why it does not. T has a JSON mapping
+    # (R-17-JSON-12) or the call does not compile.
+    function decode_as(of: type T, source: String) return Result(T, JsonTypeError)
+        require none
+        ensure  none
+    is
+        found: Result(JsonTape, JsonTypeError) = read_text(json_schema(T), source)
+        case found is
+            when Err
+                return Result.Err(error = found.error)
+            when Ok
+                return Result.Ok(value = from_tape(T, found.value))
+        end case
+    end decode_as
+
+    # The JSON text of value by its type's JSON mapping (R-17-JSON-11):
+    # compact, members in declaration order, UTF-8 when encoded.
+    function encode_as(value: T) return String
+        require none
+        ensure  none
+    is
+        return write_tape(json_schema(T), to_tape(value))
+    end encode_as
+
+private
+
+    # The text a diagnostic may quote: at most MAX_ERROR_EXCERPT characters.
+    function excerpt(s: String) return String require none ensure none is
+        if count(s) <= MAX_ERROR_EXCERPT
+            return s
+        end if
+        out: String = ""
+        walk: Excerpt = 1
+        while walk <= MAX_ERROR_EXCERPT and walk <= count(s)
+            out = out & s[walk]
+            walk = walk + 1
+        end while
+        return out & "..."
+    end excerpt
+
+    type Excerpt is 1..4_294_967_297
+
+    # An ASCII capital letter: the names this package folds are ASCII
+    # case-insensitive. The core maps no case (R-03-OPS_GLYPH-1).
+    type AsciiCapital is "A".."Z"
+
+    # text with each ASCII capital A-Z replaced by its small letter,
+    # every other code point kept.
+    function ascii_lowered(text: String) return String require none ensure none is
+        mutable lowered: String = ""
+        for glyph in text
+            capital: @AsciiCapital = AsciiCapital'try(glyph)
+            small: @CodePoint = NONE
+            if capital?
+                small = CodePoint'code(Discrete.code(capital) + 32)
+            end if
+            if small?
+                lowered = append(lowered, small)
+            else
+                lowered = append(lowered, glyph)
+            end if
+        end for
+        folded_value: String = lowered
+        return folded_value
+    end ascii_lowered
+
+    # A 1-based character position in the source (one past the end is
+    # a valid cursor value).
+    type CharPos is 1..4_294_967_297
+
+    # Number of members / elements in a JSON container.
+    type ItemCount is 0..4_294_967_296
+
+    # The signed distance between two character positions.
+    type CharDelta is -4_294_967_296..4_294_967_296
+
+    # A 1-based element index into a JSON array.
+    type ElementIndex is 1..4_294_967_296
+
+    # Nesting depth for pretty-printing.
+    # A nesting depth above MAX_LENGTH is unreachable: each level adds
+    # a bracket to the output String.
+    type Depth is 0..4_294_967_296
+
+    # ===================================================================
+    # Tokeniser — Parse patterns (Layer 1)
+    # ===================================================================
+
+    type TokenKind is (
+        LBrace, RBrace, LBracket, RBracket,
+        Colon, Comma,
+        StringTok, NumberTok,
+        TrueTok, FalseTok, NullTok,
+        EofTok)
+
+    group Token is
+        kind: TokenKind
+        text: String
+        pos: TextPosition
+    end Token
+
+    # The JSON quote character (a quote in a Brava literal is doubled).
+    QUOTE: String = """"
+
+    # The lexical classes are scanned by hand, each in time linear in the
+    # token it recognises (R-00-INPUT-3): a Parse pattern would convert the
+    # whole source to a character list on every call.
+
+    # JSON whitespace: space, tab, LF and CR.
+    function is_json_space(glyph: CodePoint) return Boolean require none ensure none is
+        return glyph == CodePoint'code(32) or glyph == CodePoint'code(9) or
+            glyph == CodePoint'code(10) or glyph == CodePoint'code(13)
+    end is_json_space
+
+    # The number of characters from position from up to, not including,
+    # stop. A scan only moves forward, so stop is never before from.
+    function span_between(from: CharPos, stop: CharPos) return ItemCount require none ensure none is
+        span: CharDelta = stop - from
+        if span < 0
+            panic "Json: a scan ended before it started"
+        end if
+        return ItemCount(span)
+    end span_between
+
+    # The first position at or after at that is not JSON whitespace.
+    function after_space(source: String, at: CharPos) return CharPos require none ensure none is
+        walk: CharPos = at
+        while walk <= count(source) and is_json_space(source[walk])
+            walk = walk + 1
+        end while
+        return walk
+    end after_space
+
+    function is_digit_code(glyph: CodePoint) return Boolean require none ensure none is
+        return glyph >= CodePoint'code(48) and glyph <= CodePoint'code(57)
+    end is_digit_code
+
+    # The first position at or after at that is not a decimal digit.
+    function after_digits(source: String, at: CharPos) return CharPos require none ensure none is
+        walk: CharPos = at
+        while walk <= count(source) and is_digit_code(source[walk])
+            walk = walk + 1
+        end while
+        return walk
+    end after_digits
+
+    # Whether position at holds a decimal digit.
+    function digit_at(source: String, at: CharPos) return Boolean require none ensure none is
+        if at > count(source)
+            return FALSE
+        end if
+        return is_digit_code(source[at])
+    end digit_at
+
+    # The length of the JSON number starting at position at (RFC 8259
+    # section 6: optional minus, integer part without a leading zero,
+    # optional fraction, optional exponent), longest first; 0 when none
+    # starts there.
+    function number_length(source: String, at: CharPos) return ItemCount require none ensure none is
+        walk: CharPos = at
+        if walk > count(source)
+            return 0
+        end if
+        if source[walk] == CodePoint'code(45)
+            if walk >= count(source)
+                return 0
+            end if
+            walk = walk + 1
+        end if
+        if source[walk] == CodePoint'code(48)
+            walk = walk + 1
+        elsif source[walk] > CodePoint'code(48) and source[walk] <= CodePoint'code(57)
+            walk = after_digits(source, walk)
+        else
+            return 0
+        end if
+        # Fraction: a point and at least one digit.
+        if walk < count(source)
+            if source[walk] == CodePoint'code(46)
+                after_point: CharPos = walk + 1
+                if digit_at(source, after_point)
+                    walk = after_digits(source, after_point)
+                end if
+            end if
+        end if
+        # Exponent: e or E, an optional sign, at least one digit.
+        if walk < count(source)
+            if source[walk] == CodePoint'code(101) or source[walk] == CodePoint'code(69)
+                probe: CharPos = walk + 1
+                if probe <= count(source)
+                    if source[probe] == CodePoint'code(43) or source[probe] == CodePoint'code(45)
+                        probe = probe + 1
+                    end if
+                end if
+                if digit_at(source, probe)
+                    walk = after_digits(source, probe)
+                end if
+            end if
+        end if
+        return span_between(at, walk)
+    end number_length
+
+    # The length of the string literal starting at the quote at position
+    # at: through the closing quote, a backslash taking the character after
+    # it; 0 when the literal is unterminated. A Brava literal "\" is the one
+    # backslash character (Brava strings have no escapes).
+    function string_length(source: String, at: CharPos) return ItemCount require none ensure none is
+        if at >= count(source)
+            return 0
+        end if
+        walk: CharPos = at + 1
+        while walk <= count(source)
+            glyph: CodePoint = source[walk]
+            if glyph == CodePoint'code(34)
+                return span_between(at, walk + 1)
+            end if
+            if glyph == CodePoint'code(92)
+                if walk >= count(source)
+                    return 0
+                end if
+                walk = walk + 2
+            else
+                walk = walk + 1
+            end if
+        end while
+        return 0
+    end string_length
+
+    # Whether the characters of word start at position at.
+    function word_at(source: String, at: CharPos, word: String) return Boolean require none ensure none is
+        walk: CharPos = at
+        for offset in word'range
+            if walk > count(source)
+                return FALSE
+            end if
+            if source[walk] <> word[offset]
+                return FALSE
+            end if
+            walk = walk + 1
+        end for
+        return TRUE
+    end word_at
+
+    # The characters at positions from up to, not including, stop.
+    function text_between(source: String, from: CharPos, stop: CharPos) return String
+        require none ensure none is
+        out: String = ""
+        walk: CharPos = from
+        while walk < stop and walk <= count(source)
+            out = out & source[walk]
+            walk = walk + 1
+        end while
+        return out
+    end text_between
+
+    # Line and column (both 1-based) of character position at, and its
+    # 0-based byte offset.
+    function position_of(source: String, at: CharPos) return TextPosition require none ensure none is
+        # The characters before at, and the positions of the line feeds
+        # among them: the line is one past their count, the column one
+        # past the characters after the last of them.
+        mutable breaks: List(ItemCount) = List()
+        before: String = ""
+        seen: ItemCount = 0
+        walk_pos: CharPos = 1
+        for c in source
+            exit when walk_pos >= at
+            if c == CodePoint'code(10)
+                here: ItemCount = ItemCount(walk_pos)
+                breaks = append(breaks, here)
+            end if
+            before = before & c
+            seen = ItemCount(walk_pos)
+            walk_pos = walk_pos + 1
+        end for
+        line: TextOffset = 1
+        # A String holds at most MAX_LENGTH characters.
+        if count(breaks) <= MAX_LENGTH
+            line = count(breaks) + 1
+        end if
+        last_break: ItemCount = 0
+        if count(breaks) >= 1
+            last_break = breaks[count(breaks)]
+        end if
+        col: TextOffset = 1
+        # Every line feed counted lies before at.
+        if last_break <= seen
+            col = seen - last_break + 1
+        end if
+        # the UTF-8 bytes before the position, saturating at TextOffset'last
+        offset: TextOffset = TextOffset'last
+        bytes_before: @TextOffset = TextOffset'try(Utf8.byte_length(before))
+        if bytes_before?
+            offset = bytes_before
+        end if
+        return TextPosition(line = line, column = col, offset = offset)
+    end position_of
+
+    # The cursor just past a match of size characters found at pos in a
+    # source of n characters: a match lies within the source, so the
+    # cursor stays within n + 1.
+    function past(pos: CharPos, size: Integral, n: ItemCount) return CharPos
+        require none ensure none is
+        if size >= 0 and pos + size <= n + 1
+            return pos + size
+        end if
+        return n + 1
+    end past
+
+    function lex_error(source: String, at: CharPos, msg: String) return ParseError
+        require none ensure none is
+        return ParseError(severity = Severity.Error, position = position_of(source, at), message = msg)
+    end lex_error
+
+    # The position of character `to`, given the position `base` of the
+    # earlier character `origin`: only the characters between are read, so
+    # tokenising a source costs its length, not its length times its
+    # token count (R-00-INPUT-3).
+    function advance_position(source: String, origin: CharPos, base: TextPosition, to: CharPos)
+        return TextPosition require none ensure none is
+        mutable line: TextOffset = base.line
+        mutable column: TextOffset = base.column
+        mutable offset: TextOffset = base.offset
+        stop: CharPos = to
+        if stop > count(source) + 1
+            stop = count(source) + 1
+        end if
+        walk: CharPos = origin
+        while walk < stop
+            glyph: CodePoint = source[walk]
+            if glyph == CodePoint'code(10)
+                if line < TextOffset'last
+                    line = line + 1
+                end if
+                column = 1
+            else
+                if column < TextOffset'last
+                    column = column + 1
+                end if
+            end if
+            width: Utf8.ByteWidth = Utf8.encoded_length(glyph)
+            if offset <= TextOffset'last - width
+                offset = offset + width
+            else
+                offset = TextOffset'last
+            end if
+            walk = walk + 1
+        end while
+        return TextPosition(line = line, column = column, offset = offset)
+    end advance_position
+
+    # The errors with one more recorded (R-00-INPUT-4): the first
+    # MAX_RECORDED_ERRORS are kept, the next one is replaced by the single
+    # error `too many errors`, and any later error is dropped. A list longer
+    # than MAX_RECORDED_ERRORS tells the parser to stop.
+    function capped(errors: List(ParseError), found: ParseError) return List(ParseError)
+        require none ensure none is
+        if count(errors) > MAX_RECORDED_ERRORS
+            return errors
+        end if
+        if count(errors) == MAX_RECORDED_ERRORS
+            marker: ParseError = ParseError(severity = Severity.Error, position = found.position,
+                message = "too many errors: further errors are not recorded")
+            return append(errors, marker)
+        end if
+        return append(errors, found)
+    end capped
+
+    # capped, in place: records found in a mutable list of errors.
+    function record_error(mutable errors: List(ParseError), found: ParseError)
+        require none ensure none is
+        size: Count = count(errors)
+        if size < MAX_RECORDED_ERRORS
+            errors = append(errors, found)
+        end if
+        if size == MAX_RECORDED_ERRORS
+            errors = append(errors, ParseError(severity = Severity.Error, position = found.position,
+                message = "too many errors: further errors are not recorded"))
+        end if
+    end record_error
+
+    function tokenise(source: String) return List(Token), List(ParseError) require none ensure none is
+        mutable tokens: List(Token) = List()
+        mutable errors: List(ParseError) = List()
+        pos: CharPos = 1
+        mark: CharPos = 1
+        mark_position: TextPosition = TextPosition(line = 1, column = 1, offset = 0)
+        source_total: ItemCount = ItemCount(count(source))
+        while pos <= count(source) and count(errors) <= MAX_RECORDED_ERRORS
+            pos = after_space(source, pos)
+            exit when pos > count(source)
+
+            ch: String = "" & source[pos]
+            here: TextPosition = advance_position(source, mark, mark_position, pos)
+            mark = pos
+            mark_position = here
+
+            kind: @TokenKind = structural_kind(ch)
+            if kind?
+                tokens = append(tokens, Token(kind = kind, text = ch, pos = here))
+                pos = pos + 1
+                next
+            end if
+
+            if ch == QUOTE
+                str_length: ItemCount = string_length(source, pos)
+                if str_length > 0
+                    after_string: CharPos = past(pos, str_length, source_total)
+                    tokens = append(tokens, Token(kind = TokenKind.StringTok,
+                        text = text_between(source, pos, after_string), pos = here))
+                    pos = after_string
+                    next
+                end if
+                record_error(mutable errors, ParseError(severity = Severity.Error, position = here,
+                    message = "unterminated string: opening quote has no matching close"))
+                # Recovery: skip to the next quote or the end of input.
+                pos = pos + 1
+                while pos <= count(source) and "" & source[pos] <> QUOTE
+                    pos = pos + 1
+                end while
+                if pos <= source_total
+                    pos = pos + 1
+                end if
+                next
+            end if
+
+            num_length: ItemCount = number_length(source, pos)
+            if num_length > 0
+                after_number: CharPos = past(pos, num_length, source_total)
+                if num_length > MAX_JSON_NUMBER_LENGTH
+                    record_error(mutable errors, ParseError(severity = Severity.Error, position = here,
+                        message = "number longer than 4096 characters"))
+                else
+                    tokens = append(tokens, Token(kind = TokenKind.NumberTok,
+                        text = text_between(source, pos, after_number), pos = here))
+                end if
+                pos = after_number
+                next
+            end if
+
+            if word_at(source, pos, "true")
+                tokens = append(tokens, Token(kind = TokenKind.TrueTok, text = "true", pos = here))
+                pos = past(pos, 4, source_total)
+                next
+            end if
+            if word_at(source, pos, "false")
+                tokens = append(tokens, Token(kind = TokenKind.FalseTok, text = "false", pos = here))
+                pos = past(pos, 5, source_total)
+                next
+            end if
+            if word_at(source, pos, "null")
+                tokens = append(tokens, Token(kind = TokenKind.NullTok, text = "null", pos = here))
+                pos = past(pos, 4, source_total)
+                next
+            end if
+
+            # Unrecognised character: report, skip it (§20.3).
+            record_error(mutable errors, ParseError(severity = Severity.Error, position = here,
+                message = "unexpected character: " & QUOTE & ch & QUOTE &
+                " (JSON values must be objects, arrays, strings, numbers, true, false or null)"))
+            pos = pos + 1
+        end while
+
+        if count(errors) > MAX_RECORDED_ERRORS
+            # Stopped at the error limit: the end of input is where we are.
+            pos = source_total + 1
+        end if
+        tokens = append(tokens, Token(kind = TokenKind.EofTok, text = "",
+            pos = advance_position(source, mark, mark_position, pos)))
+        all_tokens: List(Token) = tokens
+        all_errors: List(ParseError) = errors
+        return all_tokens, all_errors
+    end tokenise
+
+    function structural_kind(ch: String) return @TokenKind require none ensure none is
+        if ch == "{"
+            return TokenKind.LBrace
+        elsif ch == "}"
+            return TokenKind.RBrace
+        elsif ch == "["
+            return TokenKind.LBracket
+        elsif ch == "]"
+            return TokenKind.RBracket
+        elsif ch == ":"
+            return TokenKind.Colon
+        elsif ch == ","
+            return TokenKind.Comma
+        else
+            return NONE
+        end if
+    end structural_kind
+
+    # The token as a diagnostic names it: `number_tok '42'`.
+    function describe(t: Token) return String require none ensure none is
+        case t.kind is
+            when LBrace
+                return "'{'"
+            when RBrace
+                return "'}'"
+            when LBracket
+                return "'['"
+            when RBracket
+                return "']'"
+            when Colon
+                return "':'"
+            when Comma
+                return "','"
+            when StringTok
+                return "string_tok " & excerpt(t.text)
+            when NumberTok
+                return "number_tok '" & excerpt(t.text) & "'"
+            when TrueTok | FalseTok | NullTok
+                return "keyword '" & excerpt(t.text) & "'"
+            when EofTok
+                return "end of input"
+        end case
+    end describe
+
+    # #-------------------------------------------------------------
+    # String unescaping (R-20-JSON_ESCAPE-1)
+    # #-------------------------------------------------------------
+
+    type HexValue is 0..65_535
+    type ScalarValue is 0..1_114_111
+
+    # A cursor into a raw string token, and the characters one escape
+    # sequence spans (a surrogate pair is the longest, 12).
+    type ScanPos is 1..4_294_967_308
+    type Stride is 1..12
+
+    HEX_DIGITS: String = "0123456789abcdef"
+
+    # A hexadecimal digit's value.
+    type Nibble is 0..15
+
+    # The value of the hexadecimal digit c, NONE if c is not one.
+    function hex_digit(c: String) return @Nibble require none ensure none is
+        wanted: String = ascii_lowered(c)
+        value: Nibble = 0
+        for h in HEX_DIGITS
+            invariant value >= 0
+            invariant value <= 15
+            if "" & h == wanted
+                return value
+            end if
+            exit when value == 15
+            value = value + 1
+        end for
+        return NONE
+    end hex_digit
+
+    # Value of the four hexadecimal digits s[from .. from + 3], NONE if
+    # they run past the end of s or one is malformed.
+    function parse_hex(s: String, from: Integral) return @HexValue require none ensure none is
+        if from < 1 or from + 3 > count(s)
+            return NONE
+        end if
+        d1: @Nibble = hex_digit("" & s[from])
+        d2: @Nibble = hex_digit("" & s[from + 1])
+        d3: @Nibble = hex_digit("" & s[from + 2])
+        d4: @Nibble = hex_digit("" & s[from + 3])
+        if not d1? or not d2? or not d3? or not d4?
+            return NONE
+        end if
+        nibble_one: Nibble = d1
+        nibble_two: Nibble = d2
+        nibble_three: Nibble = d3
+        nibble_four: Nibble = d4
+        hex_total: HexValue = ((nibble_one * 16 + nibble_two) * 16 + nibble_three) * 16 + nibble_four
+        return hex_total
+    end parse_hex
+
+    # The one-character String of a Unicode scalar value (U+FFFD for a
+    # surrogate half).
+    function scalar_text(v: ScalarValue) return String require none ensure none is
+        cp: @CodePoint = CodePoint'code(v)
+        if cp?
+            found: CodePoint = cp
+            return "" & found
+        end if
+        return "" & CodePoint'code(0xFFFD)
+    end scalar_text
+
+    # The decoded value of a raw JSON string token (quotes included).
+    function unescape_string(raw: String) return String require none ensure none is
+        # The characters between the quotes are raw[2 .. count(raw) - 1].
+        out: String = ""
+        read_pos: ScanPos = 2
+        while read_pos <= count(raw) - 1
+            current_text: String = "" & raw[read_pos]
+            if current_text == "\" and read_pos < count(raw) - 1
+                next_text: String = "" & raw[read_pos + 1]
+                step: Stride = 2
+                if next_text == QUOTE or next_text == "\" or next_text == "/"
+                    out = out & next_text
+                elsif next_text == "b"
+                    out = out & CodePoint'code(8)
+                elsif next_text == "f"
+                    out = out & CodePoint'code(12)
+                elsif next_text == "n"
+                    out = out & CodePoint'code(10)
+                elsif next_text == "r"
+                    out = out & CodePoint'code(13)
+                elsif next_text == "t"
+                    out = out & CodePoint'code(9)
+                elsif next_text == "u"
+                    decoded: Boolean = FALSE
+                    if read_pos + 5 <= count(raw) - 1
+                        high: @HexValue = parse_hex(raw, read_pos + 2)
+                        if high?
+                            hv: HexValue = high
+                            step = 6
+                            decoded = TRUE
+                            pair: Boolean = FALSE
+                            # A surrogate pair \uD8xx\uDCxx is one scalar value.
+                            if hv >= 0xD800 and hv <= 0xDBFF and read_pos + 11 <= count(raw) - 1
+                                if "" & raw[read_pos + 6] == "\" and "" & raw[read_pos + 7] == "u"
+                                    low: @HexValue = parse_hex(raw, read_pos + 8)
+                                    if low?
+                                        lv: HexValue = low
+                                        if lv >= 0xDC00 and lv <= 0xDFFF
+                                            sv: ScalarValue = ScalarValue(0x10000 +
+                                                (hv - 0xD800) * 1024 + (lv - 0xDC00))
+                                            out = out & scalar_text(sv)
+                                            step = 12
+                                            pair = TRUE
+                                        end if
+                                    end if
+                                end if
+                            end if
+                            if not pair
+                                out = out & scalar_text(ScalarValue(hv))
+                            end if
+                        end if
+                    end if
+                    if not decoded
+                        out = out & "\u"
+                    end if
+                else
+                    out = out & "\" & next_text
+                end if
+                read_pos = read_pos + step
+            else
+                out = out & current_text
+                read_pos = read_pos + 1
+            end if
+        end while
+        return out
+    end unescape_string
+
+    # ===================================================================
+    # Parser — recursive descent (Layer 2)
+    # ===================================================================
+
+    # A 1-based index into the token list.
+    type TokenIndex is 1..4_294_967_297
+
+    # Nesting level of the parser: 0 outside any array or object.
+    type Nesting is 0..257
+
+    # Parser state: token list, cursor and diagnostics. Every update
+    # builds a new instance (class fields are immutable, §7.4.1); the
+    # parse functions return the next state beside their result.
+    class ParserState is
+    public
+        constructor ParserState(token_list: List(Token), error_list: List(ParseError))
+            require none
+        is
+            tokens = token_list
+            cursor = 1
+            errors = error_list
+            level = 0
+            stopped = FALSE
+        end ParserState
+
+        # Stop the parse: the cursor goes to the end-of-input token and
+        # no further error is recorded.
+        constructor ParserState(from old: ParserState, at: TokenIndex, halted: Boolean)
+            require none
+        is
+            cursor = at
+            stopped = halted
+        end ParserState
+
+
+        constructor ParserState(from old: ParserState, at: TokenIndex, depth: Nesting)
+            require none
+        is
+            cursor = at
+            level = depth
+        end ParserState
+
+        constructor ParserState(from old: ParserState, error_list: List(ParseError))
+            require none
+        is
+            errors = error_list
+        end ParserState
+
+        function get_level(ps: ParserState) return Nesting require none ensure none is
+            return ps.level
+        end get_level
+
+        function is_stopped(ps: ParserState) return Boolean require none ensure none is
+            return ps.stopped
+        end is_stopped
+
+        function token_total(ps: ParserState) return ItemCount require none ensure none is
+            return ItemCount(count(ps.tokens))
+        end token_total
+
+        function get_cursor(ps: ParserState) return TokenIndex require none ensure none is
+            return ps.cursor
+        end get_cursor
+
+        function get_errors(ps: ParserState) return List(ParseError) require none ensure none is
+            return ps.errors
+        end get_errors
+
+        function current(ps: ParserState) return Token require none ensure none is
+            toks: List(Token) = ps.tokens
+            at: TokenIndex = ps.cursor
+            if at <= count(toks)
+                return toks[at]
+            end if
+            # The cursor stays on a token: the list ends with the
+            # end-of-input token, which advance never passes.
+            return Token(kind = TokenKind.EofTok, text = "",
+                pos = TextPosition(line = 1, column = 1, offset = 0))
+        end current
+
+        function at_end(ps: ParserState) return Boolean require none ensure none is
+            return current(ps).kind == TokenKind.EofTok
+        end at_end
+
+        function peek_kind(ps: ParserState) return TokenKind require none ensure none is
+            return current(ps).kind
+        end peek_kind
+    private
+        tokens: List(Token)
+        cursor: TokenIndex
+        errors: List(ParseError)
+        level: Nesting
+        stopped: Boolean
+    end ParserState
+
+    # Advance by one token (never past the end-of-input token).
+    function advance(ps: ParserState) return ParserState require none ensure none is
+        if at_end(ps)
+            return ps
+        end if
+        at: TokenIndex = get_cursor(ps)
+        # A token list holds fewer tokens than the last TokenIndex.
+        if at >= TokenIndex'last
+            return ps
+        end if
+        return ParserState(from ps, at + 1, get_level(ps))
+    end advance
+
+    function add_diagnostic(ps: ParserState, sev: Severity, msg: String) return ParserState
+        require none ensure none is
+        if is_stopped(ps)
+            return ps
+        end if
+        diagnostic: ParseError = ParseError(severity = sev, position = current(ps).pos, message = msg)
+        errs: List(ParseError) = capped(get_errors(ps), diagnostic)
+        stopped_state: ParserState = ParserState(from ps, errs)
+        if count(errs) > MAX_RECORDED_ERRORS
+            return halt(stopped_state)
+        end if
+        return stopped_state
+    end add_diagnostic
+
+    # Stop parsing: the cursor goes to the end-of-input token (the last
+    # token) and nothing more is recorded.
+    function halt(ps: ParserState) return ParserState require none ensure none is
+        last_index: ItemCount = token_total(ps)
+        if last_index >= 1 and last_index <= TokenIndex'last
+            return ParserState(from ps, TokenIndex(last_index), TRUE)
+        end if
+        return ps
+    end halt
+
+    function add_error(ps: ParserState, msg: String) return ParserState require none ensure none is
+        return add_diagnostic(ps, Severity.Error, msg)
+    end add_error
+
+    function add_warning(ps: ParserState, msg: String) return ParserState require none ensure none is
+        return add_diagnostic(ps, Severity.Warning, msg)
+    end add_warning
+
+    # Report a token that cannot start a value and skip it (§20.3); a
+    # closing } or ] is left for the enclosing object or array.
+    function not_a_value(ps: ParserState) return ParserState, JsonValue require none ensure none is
+        reported: ParserState = add_error(ps, "expected a JSON value, found " & describe(current(ps)))
+        peeked_kind: TokenKind = peek_kind(ps)
+        if peeked_kind == TokenKind.RBrace or peeked_kind == TokenKind.RBracket
+            return reported, JsonValue.JsonNull
+        end if
+        return advance(reported), JsonValue.JsonNull
+    end not_a_value
+
+    # An array or object opens past MAX_JSON_DEPTH: record it once and stop.
+    function too_deep(ps: ParserState) return ParserState, JsonValue require none ensure none is
+        reported: ParserState = add_error(ps, "nesting deeper than 256")
+        return halt(reported), JsonValue.JsonNull
+    end too_deep
+
+    function parse_value(ps: ParserState) return ParserState, JsonValue require none ensure none is
+        tok: Token = current(ps)
+        case tok.kind is
+            when LBrace
+                level: Nesting = get_level(ps)
+                if level >= MAX_JSON_DEPTH
+                    return too_deep(ps)
+                end if
+                inner: ParserState = ParserState(from ps, get_cursor(ps), Nesting(level + 1))
+                after_object: ParserState, object_value: JsonValue = parse_object(inner)
+                return ParserState(from after_object, get_cursor(after_object), get_level(ps)), object_value
+            when LBracket
+                array_level: Nesting = get_level(ps)
+                if array_level >= MAX_JSON_DEPTH
+                    return too_deep(ps)
+                end if
+                inner_array: ParserState = ParserState(from ps, get_cursor(ps), Nesting(array_level + 1))
+                after_array: ParserState, array_value: JsonValue = parse_array(inner_array)
+                return ParserState(from after_array, get_cursor(after_array), get_level(ps)), array_value
+            when StringTok
+                return advance(ps), JsonValue.JsonString(value = unescape_string(tok.text))
+            when NumberTok
+                return advance(ps), JsonValue.JsonNumber(value = tok.text)
+            when TrueTok
+                return advance(ps), JsonValue.JsonBool(value = TRUE)
+            when FalseTok
+                return advance(ps), JsonValue.JsonBool(value = FALSE)
+            when NullTok
+                return advance(ps), JsonValue.JsonNull
+            when RBrace | RBracket | Colon | Comma | EofTok
+                return not_a_value(ps)
+        end case
+    end parse_value
+
+    # object = "{" [ member { "," member } ] "}" ; member = string ":" value
+    function parse_object(start: ParserState) return ParserState, JsonValue require none ensure none is
+        mutable members: Map(String, JsonValue) = Map()
+        ps: ParserState = advance(start)
+        closed: Boolean = FALSE
+
+        if peek_kind(ps) == TokenKind.RBrace
+            ps = advance(ps)
+            closed = TRUE
+        end if
+
+        while not closed
+            if peek_kind(ps) <> TokenKind.StringTok
+                ps = add_error(ps, "object key must be a string, found " & describe(current(ps)))
+                # Recovery: skip to the closing } (or the end of input).
+                while peek_kind(ps) <> TokenKind.RBrace and peek_kind(ps) <> TokenKind.EofTok
+                    ps = advance(ps)
+                end while
+                if peek_kind(ps) == TokenKind.RBrace
+                    ps = advance(ps)
+                    closed = TRUE
+                end if
+                exit
+            end if
+
+            key: String = unescape_string(current(ps).text)
+            ps = advance(ps)
+            if contains_key(members, key)
+                ps = add_warning(ps, f"duplicate object key '{excerpt(key)}': previous value overwritten")
+            end if
+
+            if peek_kind(ps) == TokenKind.Colon
+                ps = advance(ps)
+            else
+                ps = add_error(ps, "expected " & QUOTE & ":" & QUOTE &
+                    f" after object key '{excerpt(key)}', found " & describe(current(ps)))
+            end if
+
+            after_value: ParserState, value: JsonValue = parse_value(ps)
+            ps = after_value
+            members = put(members, key, value)
+
+            if peek_kind(ps) == TokenKind.Comma
+                ps = advance(ps)
+                if peek_kind(ps) == TokenKind.RBrace
+                    ps = add_error(ps, "trailing comma in object: JSON does not permit comma before }")
+                    ps = advance(ps)
+                    closed = TRUE
+                end if
+            elsif peek_kind(ps) == TokenKind.RBrace
+                ps = advance(ps)
+                closed = TRUE
+            else
+                # At the end of input the object is unterminated
+                # (reported below); otherwise a separator is missing.
+                if not at_end(ps)
+                    ps = add_error(ps, "expected " & QUOTE & "," & QUOTE & " or " & QUOTE & "}" & QUOTE &
+                        " after object member, found " & describe(current(ps)))
+                    # Recovery: a string next starts the next member;
+                    # skip any other token.
+                    if peek_kind(ps) <> TokenKind.StringTok
+                        ps = advance(ps)
+                    end if
+                end if
+            end if
+
+            exit when (not closed) and at_end(ps)
+        end while
+
+        if not closed
+            ps = add_error(ps, "unterminated object: expected } before end of input")
+        end if
+        result: Map(String, JsonValue) = members
+        return ps, JsonValue.JsonObject(members = result)
+    end parse_object
+
+    # array = "[" [ value { "," value } ] "]"
+    function parse_array(start: ParserState) return ParserState, JsonValue require none ensure none is
+        mutable elements: List(JsonValue) = List()
+        ps: ParserState = advance(start)
+        closed: Boolean = FALSE
+
+        if peek_kind(ps) == TokenKind.RBracket
+            ps = advance(ps)
+            closed = TRUE
+        end if
+
+        while not closed
+            exit when at_end(ps)
+            after_value: ParserState, value: JsonValue = parse_value(ps)
+            ps = after_value
+            elements = append(elements, value)
+
+            if peek_kind(ps) == TokenKind.Comma
+                ps = advance(ps)
+                if peek_kind(ps) == TokenKind.RBracket
+                    ps = add_error(ps, "trailing comma in array: JSON does not permit comma before ]")
+                    ps = advance(ps)
+                    closed = TRUE
+                end if
+            elsif peek_kind(ps) == TokenKind.RBracket
+                ps = advance(ps)
+                closed = TRUE
+            else
+                if not at_end(ps)
+                    ps = add_error(ps, "expected " & QUOTE & "," & QUOTE & " or " & QUOTE & "]" & QUOTE &
+                        " after array element, found " & describe(current(ps)))
+                    ps = advance(ps)
+                end if
+            end if
+        end while
+
+        if not closed
+            ps = add_error(ps, "unterminated array: expected ] before end of input")
+        end if
+        result: List(JsonValue) = elements
+        return ps, JsonValue.JsonArray(elements = result)
+    end parse_array
+
+    # ===================================================================
+    # Serialisation helpers (R-20-JSON_ESCAPE-2)
+    # ===================================================================
+
+    HEX_UPPER: String = "0123456789ABCDEF"
+
+    # Line break for pretty-printing.
+    NL: String = "" & CodePoint'code(10)
+
+    function indent(depth: Depth) return String require none ensure none is
+        return Collections.repeat("  ", depth)
+    end indent
+
+    # A control character's code, below U+0020.
+    type ControlCode is 0..31
+
+    # The upper-case hexadecimal digit of d.
+    function hex_upper(d: Nibble) return String require none ensure none is
+        value: Nibble = 0
+        for h in HEX_UPPER
+            invariant value >= 0
+            invariant value <= 15
+            if value == d
+                return "" & h
+            end if
+            exit when value == 15
+            value = value + 1
+        end for
+        # HEX_UPPER holds the sixteen digits.
+        return "0"
+    end hex_upper
+
+    # \u00XX for a control character below U+0020.
+    function control_escape(code: ControlCode) return String require none ensure none is
+        hi: String = "0"
+        low: Nibble = 0
+        if code >= 16
+            hi = "1"
+            low = Nibble(code - 16)
+        else
+            low = Nibble(code)
+        end if
+        return "\u00" & hi & hex_upper(low)
+    end control_escape
+
+    # s in quotes, with JSON's backslash escapes for the quote, the
+    # backslash and every control character.
+    function escape_string(s: String) return String require none ensure none is
+        out: String = QUOTE
+        for ch in s
+            char_text: String = "" & ch
+            if char_text == QUOTE
+                out = out & "\" & QUOTE
+            elsif char_text == "\"
+                out = out & "\\"
+            elsif ch == CodePoint'code(10)
+                out = out & "\n"
+            elsif ch == CodePoint'code(13)
+                out = out & "\r"
+            elsif ch == CodePoint'code(9)
+                out = out & "\t"
+            elsif ch == CodePoint'code(8)
+                out = out & "\b"
+            elsif ch == CodePoint'code(12)
+                out = out & "\f"
+            elsif ch < CodePoint'code(32)
+                # A character below U+0020: its number is its escape's.
+                code: @ControlCode = ControlCode'try(Discrete.code(ch))
+                if code?
+                    out = out & control_escape(code)
+                else
+                    out = out & char_text
+                end if
+            else
+                out = out & char_text
+            end if
+        end for
+        return out & QUOTE
+    end escape_string
+
+    function serialise_array(elements: List(JsonValue)) return String require none ensure none is
+        mutable parts: List(String) = List()
+        for element in elements
+            parts = append(parts, to_json(element))
+        end for
+        return "[" & join(parts, ",") & "]"
+    end serialise_array
+
+    function serialise_object(members: Map(String, JsonValue)) return String require none ensure none is
+        mutable parts: List(String) = List()
+        for key, val in members
+            parts = append(parts, escape_string(key) & ":" & to_json(val))
+        end for
+        return "{" & join(parts, ",") & "}"
+    end serialise_object
+
+    function pretty_value(v: JsonValue, depth: Depth) return String require none ensure none is
+        case v is
+            when JsonNull
+                return "null"
+            when JsonBool
+                if v.value
+                    return "true"
+                end if
+                return "false"
+            when JsonNumber
+                return v.value
+            when JsonString
+                return escape_string(v.value)
+            when JsonArray
+                return pretty_array(v.elements, depth)
+            when JsonObject
+                return pretty_object(v.members, depth)
+        end case
+    end pretty_value
+
+    function pretty_array(elements: List(JsonValue), depth: Depth) return String require none ensure none is
+        if count(elements) == 0
+            return "[]"
+        end if
+        deeper: Depth = depth
+        if depth < Depth'last
+            deeper = depth + 1
+        end if
+        inner: String = indent(deeper)
+        mutable parts: List(String) = List()
+        for element in elements
+            parts = append(parts, inner & pretty_value(element, deeper))
+        end for
+        return "[" & NL & join(parts, "," & NL) & NL & indent(depth) & "]"
+    end pretty_array
+
+    function pretty_object(members: Map(String, JsonValue), depth: Depth) return String require none ensure none is
+        if count(members) == 0
+            return "{}"
+        end if
+        deeper: Depth = depth
+        if depth < Depth'last
+            deeper = depth + 1
+        end if
+        inner: String = indent(deeper)
+        mutable parts: List(String) = List()
+        for key, val in members
+            parts = append(parts, inner & escape_string(key) & ": " & pretty_value(val, deeper))
+        end for
+        return "{" & NL & join(parts, "," & NL) & NL & indent(depth) & "}"
+    end pretty_object
+
+    # ===================================================================
+    # The JSON mapping of a bounded type (R-17-JSON-7..12; finding #2320)
+    # ===================================================================
+    #
+    # The compiler describes T by a schema text (json_schema; the grammar
+    # is in llvm_compiler/check/json_mapping.go) and exchanges values of T
+    # with this code as a JsonTape: one word per discrete leaf (a Boolean,
+    # a presence, a count, a case index, a stored ordinal, a code point,
+    # an integer, a delta's scaled value; two words, high first, for a
+    # 128-bit one), a real per digits value, a String per text leaf and,
+    # when encoding, per number already written. read_tape checks a parsed
+    # JSON value against the schema and spells the tape; write_tape writes
+    # the JSON text of a tape. Both walk the schema, never the input's own
+    # shape, so their depth is the type's.
+
+    # A word of the tape: an unsigned 64-bit pattern.
+    type TapeWord is 0..18_446_744_073_709_551_615
+
+    group JsonTape is
+        words: List(TapeWord)
+        reals: List(Real64)
+        texts: List(String)
+    end JsonTape
+
+    # Compiler intrinsics, lowered per concrete T (lower/json_codec.go).
+    function json_schema(of: type T) return String
+        require none
+        ensure  none
+    function from_tape(of: type T, tape: JsonTape) return T
+        require none
+        ensure  none
+    function to_tape(value: T) return JsonTape
+        require none
+        ensure  none
+
+    # The integers a schema and a tape carry: the signed 128-bit word.
+    type Wide is -170_141_183_460_469_231_731_687_303_715_884_105_728..170_141_183_460_469_231_731_687_303_715_884_105_727
+    # A magnitude up to 2 ** 127, and the magnitudes that take one more
+    # digit without passing it.
+    type Magnitude is 0..170_141_183_460_469_231_731_687_303_715_884_105_728
+    type Tenth is 0..17_014_118_346_046_923_173_168_730_371_588_410_571
+    TENTH_EDGE = 17_014_118_346_046_923_173_168_730_371_588_410_572
+    HIGHEST_WIDE = 170_141_183_460_469_231_731_687_303_715_884_105_727
+
+    type NodeKind is (GroupNode, UnionNode, EnumNode, CharNode, IntegerNode, DecimalNode,
+                      FloatNode, BoolNode, OptionalNode, ListNode, TextNode)
+    type NodeIndex is 1..1_000_000
+    type Code is 0..1_114_111
+    type NegativeWord is -9_223_372_036_854_775_808..-1
+    type Precision is 1..53
+
+    # One node of a parsed schema; children name earlier nodes.
+    group SchemaNode is
+        kind:      NodeKind
+        names:     List(String)          # fields, cases, literals
+        children:  List(NodeIndex)       # payloads; the element of a list
+        stored:    List(Wide)            # literals' stored ordinals; holes
+        low:       Wide = 0              # bounds (scaled for a delta);
+        high:      Wide = 0              # a list's capacity in high
+        wide:      Boolean = FALSE       # two words (128-bit storage)
+        scale:     Wide = 0              # a delta's places
+        bits:      Precision = 53        # a digits type's significand bits
+        real_low:  Real64 = 0.0
+        real_high: Real64 = 0.0
+    end SchemaNode
+
+    type SchemaCursor is 1..4_294_967_297
+
+    group SchemaReader is
+        text:  String
+        at:    SchemaCursor
+        nodes: List(SchemaNode)
+    end SchemaReader
+
+    type PositiveBits is 0..9_223_372_036_854_775_807
+    function positive_bits_to_real(x: PositiveBits) return Real64
+        require none ensure none is intrinsic "brava.bitcast_i64_to_f64"
+
+    # A magnitude up to 2 ** 127 (fits), or none.
+    group MagnitudeRead is
+        value: Magnitude
+        fits:  Boolean
+    end MagnitudeRead
+
+    type Digit is 0..9
+
+    # magnitude · 10 + digit, when it is at most 2 ** 127.
+    function ten_times(magnitude: Magnitude, digit: Digit) return MagnitudeRead require none ensure none is
+        if magnitude <= 17_014_118_346_046_923_173_168_730_371_588_410_571
+            small: Tenth = magnitude
+            return MagnitudeRead(value = small * 10 + digit, fits = TRUE)
+        end if
+        if magnitude == TENTH_EDGE and digit <= 8
+            edge: Magnitude = 170_141_183_460_469_231_731_687_303_715_884_105_720
+            return MagnitudeRead(value = edge + digit, fits = TRUE)
+        end if
+        return MagnitudeRead(value = 0, fits = FALSE)
+    end ten_times
+
+    function schema_code(reader: SchemaReader) return Code require none ensure none is
+        if reader.at > count(reader.text)
+            return 32
+        end if
+        return Discrete.code(reader.text[reader.at])
+    end schema_code
+
+    function schema_step(mutable reader: SchemaReader) require none ensure none is
+        if reader.at <= count(reader.text)
+            reader = SchemaReader(from reader, at = reader.at + 1)
+        end if
+    end schema_step
+
+    # The next token's letter (and the space after it).
+    function schema_letter(mutable reader: SchemaReader) return Code require none ensure none is
+        letter: Code = schema_code(reader)
+        schema_step(mutable reader)
+        schema_step(mutable reader)
+        return letter
+    end schema_letter
+
+    # The next decimal integer token.
+    function schema_integer(mutable reader: SchemaReader) return Wide require none ensure none is
+        negative: Boolean = FALSE
+        if schema_code(reader) == 45
+            negative = TRUE
+            schema_step(mutable reader)
+        end if
+        magnitude: Magnitude = 0
+        while schema_code(reader) >= 48 and schema_code(reader) <= 57
+            digit: Digit = schema_code(reader) - 48
+            grown: MagnitudeRead = ten_times(magnitude, digit)
+            if grown.fits
+                magnitude = grown.value
+            end if
+            schema_step(mutable reader)
+        end while
+        schema_step(mutable reader)
+        if negative
+            return 0 - magnitude
+        end if
+        return magnitude
+    end schema_integer
+
+    # The next text token, `<length>:<text>`.
+    function schema_text(mutable reader: SchemaReader) return String require none ensure none is
+        length: ItemCount = 0
+        while schema_code(reader) >= 48 and schema_code(reader) <= 57
+            length = length * 10 + (schema_code(reader) - 48)
+            schema_step(mutable reader)
+        end while
+        schema_step(mutable reader)
+        out: String = ""
+        taken: ItemCount = 0
+        while taken < length and reader.at <= count(reader.text)
+            out = out & reader.text[reader.at]
+            schema_step(mutable reader)
+            taken = taken + 1
+        end while
+        schema_step(mutable reader)
+        return out
+    end schema_text
+
+    function schema_real(mutable reader: SchemaReader) return Real64 require none ensure none is
+        sign: Wide = schema_integer(mutable reader)
+        bits: PositiveBits = PositiveBits(schema_integer(mutable reader))
+        magnitude: Real64 = positive_bits_to_real(bits)
+        if sign == 1
+            return 0.0 - magnitude
+        end if
+        return magnitude
+    end schema_real
+
+    # Reads one schema node and those below it; the node's index.
+    function schema_node(mutable reader: SchemaReader) return NodeIndex require none ensure none is
+        letter: Code = schema_letter(mutable reader)
+        mutable names: List(String) = List()
+        mutable children: List(NodeIndex) = List()
+        mutable stored: List(Wide) = List()
+        node: SchemaNode = SchemaNode(kind = NodeKind.BoolNode, names = List(), children = List(), stored = List())
+        case letter is
+            when 71 | 85   # G, U
+                members: Wide = schema_integer(mutable reader)
+                taken: ItemCount = 0
+                while taken < members
+                    names = append(names, schema_text(mutable reader))
+                    children = append(children, schema_node(mutable reader))
+                    taken = taken + 1
+                end while
+                kind: NodeKind = NodeKind.GroupNode
+                if letter == 85
+                    kind = NodeKind.UnionNode
+                end if
+                node = SchemaNode(kind = kind, names = names, children = children, stored = stored)
+            when 69   # E
+                members: Wide = schema_integer(mutable reader)
+                taken: ItemCount = 0
+                while taken < members
+                    stored = append(stored, schema_integer(mutable reader))
+                    names = append(names, schema_text(mutable reader))
+                    taken = taken + 1
+                end while
+                node = SchemaNode(kind = NodeKind.EnumNode, names = names, children = children, stored = stored)
+            when 67   # C
+                low: Wide = schema_integer(mutable reader)
+                high: Wide = schema_integer(mutable reader)
+                members: Wide = schema_integer(mutable reader)
+                taken: ItemCount = 0
+                while taken < members
+                    stored = append(stored, schema_integer(mutable reader))
+                    taken = taken + 1
+                end while
+                node = SchemaNode(kind = NodeKind.CharNode, names = names, children = children, stored = stored,
+                                  low = low, high = high)
+            when 73   # I
+                low: Wide = schema_integer(mutable reader)
+                high: Wide = schema_integer(mutable reader)
+                words: Wide = schema_integer(mutable reader)
+                node = SchemaNode(kind = NodeKind.IntegerNode, names = names, children = children, stored = stored,
+                                  low = low, high = high, wide = words == 2)
+            when 68   # D
+                places: Wide = schema_integer(mutable reader)
+                low: Wide = schema_integer(mutable reader)
+                high: Wide = schema_integer(mutable reader)
+                node = SchemaNode(kind = NodeKind.DecimalNode, names = names, children = children, stored = stored,
+                                  low = low, high = high, wide = TRUE, scale = places)
+            when 70   # F
+                precision: Wide = schema_integer(mutable reader)
+                low: Real64 = schema_real(mutable reader)
+                high: Real64 = schema_real(mutable reader)
+                node = SchemaNode(kind = NodeKind.FloatNode, names = names, children = children, stored = stored,
+                                  bits = Precision(precision), real_low = low, real_high = high)
+            when 79   # O
+                children = append(children, schema_node(mutable reader))
+                node = SchemaNode(kind = NodeKind.OptionalNode, names = names, children = children, stored = stored)
+            when 76 | 83   # L, S
+                capacity: Wide = schema_integer(mutable reader)
+                children = append(children, schema_node(mutable reader))
+                kind: NodeKind = NodeKind.ListNode
+                if letter == 83
+                    kind = NodeKind.TextNode
+                end if
+                node = SchemaNode(kind = kind, names = names, children = children, stored = stored, high = capacity)
+            when others
+                node = node
+        end case
+        reader = SchemaReader(from reader, nodes = append(reader.nodes, node))
+        return NodeIndex(count(reader.nodes))
+    end schema_node
+
+    function schema_nodes(schema: String) return List(SchemaNode) require none ensure none is
+        mutable reader: SchemaReader = SchemaReader(text = schema, at = 1, nodes = List())
+        root: NodeIndex = schema_node(mutable reader)
+        return reader.nodes
+    end schema_nodes
+
+    # ---- Errors ---------------------------------------------------------
+
+    function malformed_error(errors: List(ParseError)) return JsonTypeError require none ensure none is
+        detail: String = "not one JSON text"
+        if count(errors) > 0
+            detail = errors[1].message
+            if errors[1].severity == Severity.Warning
+                # the parser's one warning: the typed reading rejects a
+                # duplicate key (R-17-JSON-8)
+                detail = "a duplicate object key"
+            end if
+        end if
+        return JsonTypeError(misfit = JsonMisfit.Malformed, path = "", detail = detail)
+    end malformed_error
+
+    function misfit(kind: JsonMisfit, path: String, detail: String) return @JsonTypeError
+        require none ensure none is
+        return JsonTypeError(misfit = kind, path = path, detail = detail)
+    end misfit
+
+    function member_path(path: String, name: String) return String require none ensure none is
+        if count(path) == 0
+            return name
+        end if
+        return path & "." & name
+    end member_path
+
+    function kind_name(v: JsonValue) return String require none ensure none is
+        case v is
+            when JsonObject
+                return "an object"
+            when JsonArray
+                return "an array"
+            when JsonString
+                return "a string"
+            when JsonNumber
+                return "a number"
+            when JsonBool
+                return "a Boolean"
+            when JsonNull
+                return "null"
+        end case
+    end kind_name
+
+    function wrong_kind(path: String, wanted: String, v: JsonValue) return @JsonTypeError
+        require none ensure none is
+        return misfit(JsonMisfit.OutsideType, path, wanted & " was expected, not " & kind_name(v))
+    end wrong_kind
+
+    # ---- Words ----------------------------------------------------------
+
+    function word_of(v: Wide) return TapeWord require none ensure none is
+        if v < 0
+            negative: NegativeWord = v
+            return TapeWord(negative + 18_446_744_073_709_551_616)
+        end if
+        return TapeWord(v)
+    end word_of
+
+    function put_wide(mutable words: List(TapeWord), v: Wide, wide: Boolean) require none ensure none is
+        if wide
+            high: Wide = Math.quotient(v, 18_446_744_073_709_551_616)
+            low: TapeWord = TapeWord(Math.remainder(v, 18_446_744_073_709_551_616))
+            words = append(words, word_of(high))
+            words = append(words, low)
+        else
+            words = append(words, word_of(v))
+        end if
+    end put_wide
+
+    # ---- Numbers --------------------------------------------------------
+
+    MAX_DIGITS = 800
+    MAX_EXPONENT = 100_000
+    type DigitCount is 0..MAX_DIGITS + 2
+    type Exponent10 is -4 * MAX_EXPONENT..4 * MAX_EXPONENT
+    # An exponent below MAX_EXPONENT, and one more digit of it.
+    type ExponentStep is 0..MAX_EXPONENT - 1
+    type ExponentGrowth is 0..10 * MAX_EXPONENT
+
+    # A JSON number read exactly: (-1)^negative · digits · 10^exponent,
+    # where digits holds the significant digits without leading or
+    # trailing zeros (the empty list is zero) and a set sticky flag
+    # stands for non-zero digits past MAX_DIGITS.
+    group DecimalText is
+        negative: Boolean
+        digits:   List(Digit)
+        exponent: Exponent10
+        sticky:   Boolean
+        integer:  Boolean      # written without a fraction or exponent
+    end DecimalText
+
+    function code_of(text: String, at: CharPos) return Code require none ensure none is
+        if at > count(text)
+            return 0
+        end if
+        return Discrete.code(text[at])
+    end code_of
+
+    # The number text is RFC 8259 syntax (Json.parse checked it).
+    function read_decimal(text: String) return DecimalText require none ensure none is
+        walk: CharPos = 1
+        negative: Boolean = FALSE
+        if code_of(text, walk) == 45
+            negative = TRUE
+            walk = walk + 1
+        end if
+        mutable digits: List(Digit) = List()
+        kept: DigitCount = 0
+        sticky: Boolean = FALSE
+        scale: Exponent10 = 0
+        integer: Boolean = TRUE
+        while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+            value: Digit = code_of(text, walk) - 48
+            if kept > 0 or value > 0
+                if kept < MAX_DIGITS
+                    digits = append(digits, Digit(value))
+                    kept = kept + 1
+                else
+                    if value > 0
+                        sticky = TRUE
+                    end if
+                    if scale < MAX_EXPONENT
+                        scale = scale + 1
+                    end if
+                end if
+            end if
+            walk = walk + 1
+        end while
+        if code_of(text, walk) == 46
+            integer = FALSE
+            walk = walk + 1
+            while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+                value: Digit = code_of(text, walk) - 48
+                if kept > 0 or value > 0
+                    if kept < MAX_DIGITS
+                        digits = append(digits, Digit(value))
+                        kept = kept + 1
+                        if scale > 0 - MAX_EXPONENT
+                            scale = scale - 1
+                        end if
+                    elsif value > 0
+                        sticky = TRUE
+                    else
+                        sticky = sticky
+                    end if
+                elsif scale > 0 - MAX_EXPONENT
+                    scale = scale - 1
+                else
+                    scale = scale
+                end if
+                walk = walk + 1
+            end while
+        end if
+        written: Exponent10 = 0
+        if code_of(text, walk) == 101 or code_of(text, walk) == 69
+            integer = FALSE
+            walk = walk + 1
+            exponent_negative: Boolean = FALSE
+            if code_of(text, walk) == 45 or code_of(text, walk) == 43
+                exponent_negative = code_of(text, walk) == 45
+                walk = walk + 1
+            end if
+            while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+                if written < MAX_EXPONENT
+                    small: ExponentStep = ExponentStep(written)
+                    grown: ExponentGrowth = small * 10 + (code_of(text, walk) - 48)
+                    if grown > MAX_EXPONENT
+                        written = MAX_EXPONENT
+                    else
+                        written = Exponent10(grown)
+                    end if
+                end if
+                walk = walk + 1
+            end while
+            if exponent_negative
+                written = 0 - written
+            end if
+        end if
+        exponent: Exponent10 = scale + written
+        if not sticky
+            while count(digits) > 0 and digits[count(digits)] == 0
+                digits = remove(digits, count(digits))
+                if exponent < 2 * MAX_EXPONENT
+                    exponent = exponent + 1
+                end if
+            end while
+        end if
+        return DecimalText(negative = negative, digits = digits, exponent = exponent, sticky = sticky,
+                           integer = integer)
+    end read_decimal
+
+    # The integer digits · 10^shift spells, when it is at most 2 ** 127
+    # (fits); digits · 10^shift has count(digits) + shift digits.
+
+    function exact_magnitude(digits: List(Digit), shift: Exponent10) return MagnitudeRead require none ensure none is
+        if count(digits) + shift > 39
+            return MagnitudeRead(value = 0, fits = FALSE)
+        end if
+        magnitude: Magnitude = 0
+        steps: ItemCount = 0
+        total: ItemCount = count(digits) + shift
+        while steps < total
+            next: Digit = 0
+            if steps < count(digits)
+                next = digits[steps + 1]
+            end if
+            grown: MagnitudeRead = ten_times(magnitude, next)
+            if not grown.fits
+                return grown
+            end if
+            magnitude = grown.value
+            steps = steps + 1
+        end while
+        return MagnitudeRead(value = magnitude, fits = TRUE)
+    end exact_magnitude
+
+    # The integer a DecimalText spells scaled by 10^places: `fraction`
+    # when it has digits below 10^-places, `too_big` when it is outside
+    # the signed 128-bit word.
+    group ScaledRead is
+        value:    Wide
+        fraction: Boolean
+        too_big:  Boolean
+    end ScaledRead
+
+    function scaled_value(number: DecimalText, places: Exponent10) return ScaledRead require none ensure none is
+        if count(number.digits) == 0
+            return ScaledRead(value = 0, fraction = FALSE, too_big = FALSE)
+        end if
+        shift: Wide = number.exponent + places
+        if number.sticky or shift < 0
+            return ScaledRead(value = 0, fraction = TRUE, too_big = FALSE)
+        end if
+        if shift > 40
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        read: MagnitudeRead = exact_magnitude(number.digits, Exponent10(shift))
+        if not read.fits
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        magnitude: Magnitude = read.value
+        if number.negative
+            return ScaledRead(value = 0 - magnitude, fraction = FALSE, too_big = FALSE)
+        end if
+        if magnitude > HIGHEST_WIDE
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        return ScaledRead(value = magnitude, fraction = FALSE, too_big = FALSE)
+    end scaled_value
+
+    # The unit 10 ** -places as a decimal: 1, 0.1, 0.01, ...
+    function delta_text(places: Wide) return String require none ensure none is
+        if places <= 0
+            return "1"
+        end if
+        text: String = "0."
+        written: ItemCount = 1
+        while written < places and written < 40
+            text = text & "0"
+            written = written + 1
+        end while
+        return text & "1"
+    end delta_text
+
+    function range_text(node: SchemaNode) return String require none ensure none is
+        return f"{node.low}..{node.high}"
+    end range_text
+
+    # ---- Reals: correctly rounded decimal to binary (R-17-JSON-9) -------
+    #
+    # The conversion of Svg's reader (svg_number.brava), rounding to a
+    # significand of 53 bits (binary64) or 24 bits (binary32, the format
+    # of a digits 1..6 type) directly, so a binary32 value is rounded once.
+
+    LIMB_BASE = 268_435_456
+    type Limb      is 0..LIMB_BASE - 1
+    type LimbWide  is -2 ** 62..2 ** 62
+
+    group RealRead is
+        value:    Real64
+        overflow: Boolean
+    end RealRead
+
+    function exact_power(k: Exponent10) return Real64 require none ensure none is
+        mutable power: Real64 = 1.0
+        for factor_index in 1..k
+            if factor_index <= 22
+                power = power * 10.0
+            end if
+        end for
+        done: Real64 = power
+        return done
+    end exact_power
+
+    # The binary64 value m · 2^e, for m < 2^53 and an exponent that keeps
+    # it a binary64 value.
+    function real_of(mantissa: LimbWide, binary: LimbWide) return Real64 require none ensure none is
+        if mantissa == 0
+            return 0.0
+        end if
+        significand: LimbWide = mantissa
+        power: LimbWide = binary
+        while significand < 2 ** 52 and power > -1074
+            significand = significand * 2
+            power = power - 1
+        end while
+        if significand < 2 ** 52
+            return positive_bits_to_real(PositiveBits(significand))
+        end if
+        biased: LimbWide = power + 1075
+        return positive_bits_to_real(PositiveBits(biased * 2 ** 52 + (significand - 2 ** 52)))
+    end real_of
+
+    # The value nearest to digits · 10^exponent with a significand of
+    # `bits` bits (53: binary64, 24: binary32), ties to even; overflow
+    # when it rounds to the format's 2^1024 or 2^128 or past it.
+    function decimal_real(digits: List(Digit), exponent: Exponent10, sticky: Boolean, bits: Precision)
+        return RealRead require none ensure none is
+        used: DigitCount = count(digits)
+        if used == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        magnitude: Wide = used + exponent
+        if magnitude > 310
+            return RealRead(value = 0.0, overflow = TRUE)
+        end if
+        if magnitude < -326
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        if bits == 53 and used <= 15 and (not sticky) and exponent >= -22 and exponent <= 22
+            whole: LimbWide = 0
+            for k in 1..used
+                whole = whole * 10 + digits[k]
+            end for
+            mantissa: Real64 = Real64(whole)
+            if exponent >= 0
+                return RealRead(value = mantissa * exact_power(exponent), overflow = FALSE)
+            end if
+            return RealRead(value = mantissa / exact_power(0 - exponent), overflow = FALSE)
+        end if
+        mutable top: List(Limb) = List()
+        for k in 1..used
+            big_mul_add(mutable top, 10, LimbWide(digits[k]))
+        end for
+        exponent_left: Exponent10 = exponent
+        if sticky
+            big_mul_add(mutable top, 10, 1)
+            exponent_left = exponent_left - 1
+        end if
+        mutable bottom: List(Limb) = List(Limb(1))
+        if exponent_left >= 0
+            big_mul_pow10(mutable top, exponent_left)
+        else
+            big_mul_pow10(mutable bottom, 0 - exponent_left)
+        end if
+        shift: LimbWide = 56 - (big_bit_length(top) - big_bit_length(bottom))
+        if shift >= 0
+            big_shift_left(mutable top, shift)
+        else
+            big_shift_left(mutable bottom, 0 - shift)
+        end if
+        quotient: LimbWide, rest_nonzero: Boolean = big_divide(mutable top, bottom)
+        if quotient == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        length: LimbWide = 0
+        probe: LimbWide = quotient
+        while probe > 0
+            probe = Math.quotient(probe, 2)
+            length = length + 1
+        end while
+        drop: LimbWide = length - bits
+        binary: LimbWide = drop - shift            # value ≈ (quotient / 2^drop) · 2^binary
+        lowest: LimbWide = -1074
+        if bits == 24
+            lowest = -149
+        end if
+        if binary < lowest
+            drop = drop + (lowest - binary)
+            binary = lowest
+        end if
+        if drop > 58
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        mantissa: LimbWide = quotient
+        if drop > 0
+            unit: LimbWide = 2 ** drop
+            mantissa = Math.quotient(quotient, unit)
+            rest: LimbWide = quotient - mantissa * unit
+            half: LimbWide = Math.quotient(unit, 2)
+            if rest > half or (rest == half and (rest_nonzero or Math.remainder(mantissa, 2) == 1))
+                mantissa = mantissa + 1
+            end if
+        end if
+        if mantissa >= 2 ** bits
+            mantissa = Math.quotient(mantissa, 2)
+            binary = binary + 1
+        end if
+        if mantissa == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        top_power: LimbWide = 1024
+        if bits == 24
+            top_power = 128
+        end if
+        if binary + bits > top_power
+            return RealRead(value = 0.0, overflow = TRUE)
+        end if
+        return RealRead(value = real_of(mantissa, binary), overflow = FALSE)
+    end decimal_real
+
+    # a := a · factor + addend (factor < 2^30, addend < 2^28).
+    function big_mul_add(mutable a: List(Limb), factor: LimbWide, addend: LimbWide) require none ensure none is
+        carry: LimbWide = addend
+        for k in 1..count(a)
+            product: LimbWide = a[k] * factor + carry
+            a[k] = Limb(Math.remainder(product, LIMB_BASE))
+            carry = Math.quotient(product, LIMB_BASE)
+        end for
+        while carry > 0
+            a = append(a, Limb(Math.remainder(carry, LIMB_BASE)))
+            carry = Math.quotient(carry, LIMB_BASE)
+        end while
+    end big_mul_add
+
+    function big_mul_pow10(mutable a: List(Limb), power: Exponent10) require none ensure none is
+        left: Exponent10 = power
+        while left >= 8
+            big_mul_add(mutable a, 100_000_000, 0)
+            left = left - 8
+        end while
+        factor: LimbWide = 1
+        for k in 1..left
+            factor = factor * 10
+        end for
+        if factor > 1
+            big_mul_add(mutable a, factor, 0)
+        end if
+    end big_mul_pow10
+
+    function big_bit_length(a: List(Limb)) return LimbWide require none ensure none is
+        if count(a) == 0
+            return 0
+        end if
+        top: LimbWide = LimbWide(a[count(a)])
+        bits: LimbWide = (count(a) - 1) * 28
+        while top > 0
+            top = Math.quotient(top, 2)
+            bits = bits + 1
+        end while
+        return bits
+    end big_bit_length
+
+    function big_shift_left(mutable a: List(Limb), bits: LimbWide) require none ensure none is
+        if count(a) == 0 or bits <= 0
+            return
+        end if
+        whole: LimbWide = Math.quotient(bits, 28)
+        part: LimbWide = bits - whole * 28
+        if whole > 0
+            mutable moved: List(Limb) = repeat(List(Limb(0)), whole)
+            for k in 1..count(a)
+                moved = append(moved, a[k])
+            end for
+            a = moved
+        end if
+        if part > 0
+            big_mul_add(mutable a, 2 ** part, 0)
+        end if
+    end big_shift_left
+
+    function big_halve(mutable a: List(Limb)) require none ensure none is
+        size: LimbWide = count(a)
+        carry: LimbWide = 0
+        position: LimbWide = size
+        while position >= 1
+            current: LimbWide = a[position] + carry * LIMB_BASE
+            a[position] = Limb(Math.quotient(current, 2))
+            carry = current - 2 * Math.quotient(current, 2)
+            position = position - 1
+        end while
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_halve
+
+    function big_compare(a: List(Limb), b: List(Limb)) return LimbWide require none ensure none is
+        if count(a) <> count(b)
+            if count(a) < count(b)
+                return -1
+            end if
+            return 1
+        end if
+        position: LimbWide = count(a)
+        while position >= 1
+            if a[position] < b[position]
+                return -1
+            end if
+            if a[position] > b[position]
+                return 1
+            end if
+            position = position - 1
+        end while
+        return 0
+    end big_compare
+
+    function big_subtract(mutable a: List(Limb), b: List(Limb)) require none ensure none is
+        borrow: LimbWide = 0
+        for k in 1..count(a)
+            taken: LimbWide = borrow
+            if k <= count(b)
+                taken = taken + b[k]
+            end if
+            current: LimbWide = a[k] - taken
+            if current < 0
+                current = current + LIMB_BASE
+                borrow = 1
+            else
+                borrow = 0
+            end if
+            a[k] = Limb(current)
+        end for
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_subtract
+
+    function big_divide(mutable a: List(Limb), b: List(Limb)) return LimbWide, Boolean require none ensure none is
+        mutable divisor: List(Limb) = b
+        big_shift_left(mutable divisor, 56)
+        quotient: LimbWide = 0
+        for bit_index in 0..56
+            quotient = quotient * 2
+            if big_compare(a, divisor) >= 0
+                big_subtract(mutable a, divisor)
+                quotient = quotient + 1
+            end if
+            if bit_index < 56
+                big_halve(mutable divisor)
+            end if
+            if quotient >= 2 ** 57
+                quotient = 2 ** 57
+            end if
+        end for
+        return quotient, count(a) > 0
+    end big_divide
+
+    # ---- Reading: JSON value -> tape ------------------------------------
+
+    # Malformed when source is not one JSON text (R-17-JSON-3), else the
+    # tape of the value it spells by the schema.
+    function read_text(schema: String, source: String) return Result(JsonTape, JsonTypeError)
+        require none ensure none is
+        parsed: ParseResult = Json.parse(source)
+        if count(parsed.errors) > 0
+            return Result.Err(error = malformed_error(parsed.errors))
+        end if
+        return read_tape(schema, parsed.value)
+    end read_text
+
+    function read_tape(schema: String, value: JsonValue) return Result(JsonTape, JsonTypeError)
+        require none ensure none is
+        nodes: List(SchemaNode) = schema_nodes(schema)
+        mutable words: List(TapeWord) = List()
+        mutable reals: List(Real64) = List()
+        mutable texts: List(String) = List()
+        failed: @JsonTypeError = read_node(nodes, NodeIndex(count(nodes)), value, "",
+                                           mutable words, mutable reals, mutable texts)
+        if failed?
+            return Result.Err(error = failed)
+        end if
+        return Result.Ok(value = JsonTape(words = words, reals = reals, texts = texts))
+    end read_tape
+
+    function in_char_node(node: SchemaNode, ch: CodePoint) return Boolean require none ensure none is
+        code: Wide = Discrete.code(ch)
+        if code < node.low or code > node.high
+            return FALSE
+        end if
+        for hole in node.stored
+            if hole == code
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end in_char_node
+
+    function is_member_name(names: List(String), key: String) return Boolean require none ensure none is
+        for name in names
+            if name == key
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end is_member_name
+
+    # Checks v against node at path and spells its leaves; NONE when it fits.
+    function read_node(nodes: List(SchemaNode), index: NodeIndex, v: JsonValue, path: String,
+                       mutable words: List(TapeWord), mutable reals: List(Real64), mutable texts: List(String))
+        return @JsonTypeError require none ensure none is
+        node: SchemaNode = nodes[index]
+        case node.kind is
+            when GroupNode
+                case v is
+                    when JsonObject
+                        for key, member in v.members
+                            if not is_member_name(node.names, key)
+                                return misfit(JsonMisfit.UnknownMember, path, "unknown member " & excerpt(key))
+                            end if
+                        end for
+                        field: ItemCount = 1
+                        while field <= count(node.names)
+                            name: String = node.names[field]
+                            child: NodeIndex = node.children[field]
+                            found: @JsonValue = get(v.members, name)
+                            if found?
+                                failed: @JsonTypeError = read_node(nodes, child, found, member_path(path, name),
+                                                                   mutable words, mutable reals, mutable texts)
+                                if failed?
+                                    return failed
+                                end if
+                            elsif nodes[child].kind == NodeKind.OptionalNode
+                                words = append(words, 0)
+                            else
+                                return misfit(JsonMisfit.MissingMember, member_path(path, name), "a member is missing")
+                            end if
+                            field = field + 1
+                        end while
+                        return NONE
+                    when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "an object", v)
+                end case
+            when UnionNode
+                case v is
+                    when JsonObject
+                        if count(v.members) == 0
+                            return misfit(JsonMisfit.MissingMember, path,
+                                          "an object of one member naming a variant was expected")
+                        end if
+                        if count(v.members) > 1
+                            return misfit(JsonMisfit.OutsideType, path,
+                                          "an object of one member naming a variant was expected, not several members")
+                        end if
+                        for key, member in v.members
+                            case_index: ItemCount = 1
+                            while case_index <= count(node.names)
+                                if node.names[case_index] == key
+                                    words = append(words, word_of(case_index - 1))
+                                    return read_node(nodes, node.children[case_index], member,
+                                                     member_path(path, key), mutable words, mutable reals, mutable texts)
+                                end if
+                                case_index = case_index + 1
+                            end while
+                            return misfit(JsonMisfit.UnknownMember, path, "unknown variant " & excerpt(key))
+                        end for
+                        return NONE
+                    when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "an object of one member naming a variant", v)
+                end case
+            when EnumNode
+                case v is
+                    when JsonString
+                        literal: ItemCount = 1
+                        while literal <= count(node.names)
+                            if node.names[literal] == v.value
+                                words = append(words, word_of(node.stored[literal]))
+                                return NONE
+                            end if
+                            literal = literal + 1
+                        end while
+                        return misfit(JsonMisfit.OutsideType, path, "not a literal of the enumeration")
+                    when JsonObject | JsonArray | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "a string naming a literal", v)
+                end case
+            when CharNode
+                case v is
+                    when JsonString
+                        if count(v.value) <> 1
+                            return misfit(JsonMisfit.OutsideType, path, "a string of one character was expected")
+                        end if
+                        glyph: CodePoint = v.value[1]
+                        if not in_char_node(node, glyph)
+                            return misfit(JsonMisfit.OutsideType, path, "a character outside the type")
+                        end if
+                        words = append(words, word_of(Discrete.code(glyph)))
+                        return NONE
+                    when JsonObject | JsonArray | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "a string of one character", v)
+                end case
+            when BoolNode
+                case v is
+                    when JsonBool
+                        if v.value
+                            words = append(words, 1)
+                        else
+                            words = append(words, 0)
+                        end if
+                        return NONE
+                    when JsonObject | JsonArray | JsonString | JsonNumber | JsonNull
+                        return wrong_kind(path, "true or false", v)
+                end case
+            when IntegerNode
+                case v is
+                    when JsonNumber
+                        number: DecimalText = read_decimal(v.value)
+                        if not number.integer
+                            return misfit(JsonMisfit.OutsideType, path,
+                                          "an integer in " & range_text(node) & " was expected, not a fraction or exponent")
+                        end if
+                        read: ScaledRead = scaled_value(number, 0)
+                        if read.too_big or read.fraction or read.value < node.low or read.value > node.high
+                            return misfit(JsonMisfit.OutsideType, path, "outside " & range_text(node))
+                        end if
+                        put_wide(mutable words, read.value, node.wide)
+                        return NONE
+                    when JsonObject | JsonArray | JsonString | JsonBool | JsonNull
+                        return wrong_kind(path, "an integer in " & range_text(node), v)
+                end case
+            when DecimalNode
+                case v is
+                    when JsonNumber
+                        number: DecimalText = read_decimal(v.value)
+                        read: ScaledRead = scaled_value(number, Exponent10(node.scale))
+                        if read.fraction
+                            return misfit(JsonMisfit.OutsideType, path,
+                                          "not a multiple of the type's delta " & delta_text(node.scale))
+                        end if
+                        if read.too_big or read.value < node.low or read.value > node.high
+                            return misfit(JsonMisfit.OutsideType, path, "outside the type's range")
+                        end if
+                        put_wide(mutable words, read.value, TRUE)
+                        return NONE
+                    when JsonObject | JsonArray | JsonString | JsonBool | JsonNull
+                        return wrong_kind(path, "a number", v)
+                end case
+            when FloatNode
+                case v is
+                    when JsonNumber
+                        number: DecimalText = read_decimal(v.value)
+                        read: RealRead = decimal_real(number.digits, number.exponent, number.sticky, node.bits)
+                        if read.overflow
+                            return misfit(JsonMisfit.OutsideType, path, "outside the type's range")
+                        end if
+                        value: Real64 = read.value
+                        if number.negative and read.value > 0.0
+                            value = 0.0 - read.value
+                        end if
+                        if value < node.real_low or value > node.real_high
+                            return misfit(JsonMisfit.OutsideType, path, "outside the type's range")
+                        end if
+                        reals = append(reals, value)
+                        return NONE
+                    when JsonObject | JsonArray | JsonString | JsonBool | JsonNull
+                        return wrong_kind(path, "a number", v)
+                end case
+            when OptionalNode
+                case v is
+                    when JsonNull
+                        words = append(words, 0)
+                        return NONE
+                    when JsonObject | JsonArray | JsonString | JsonNumber | JsonBool
+                        words = append(words, 1)
+                        return read_node(nodes, node.children[1], v, path, mutable words, mutable reals, mutable texts)
+                end case
+            when ListNode
+                case v is
+                    when JsonArray
+                        if count(v.elements) > node.high
+                            return misfit(JsonMisfit.OutsideType, path, f"more than {node.high} elements")
+                        end if
+                        words = append(words, word_of(count(v.elements)))
+                        element: ItemCount = 1
+                        for item in v.elements
+                            failed: @JsonTypeError = read_node(nodes, node.children[1], item, path & f"[{element}]",
+                                                               mutable words, mutable reals, mutable texts)
+                            if failed?
+                                return failed
+                            end if
+                            element = element + 1
+                        end for
+                        return NONE
+                    when JsonObject | JsonString | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "an array", v)
+                end case
+            when TextNode
+                case v is
+                    when JsonString
+                        if count(v.value) > node.high
+                            return misfit(JsonMisfit.OutsideType, path, f"longer than {node.high} characters")
+                        end if
+                        character: SchemaNode = nodes[node.children[1]]
+                        for ch in v.value
+                            if not in_char_node(character, ch)
+                                return misfit(JsonMisfit.OutsideType, path, "a character outside the type")
+                            end if
+                        end for
+                        texts = append(texts, v.value)
+                        return NONE
+                    when JsonObject | JsonArray | JsonNumber | JsonBool | JsonNull
+                        return wrong_kind(path, "a string", v)
+                end case
+        end case
+    end read_node
+
+    # ---- Writing: tape -> JSON text -------------------------------------
+
+    type TapePosition is 1..4_294_967_297
+
+    group TapeCursor is
+        word: TapePosition = 1
+        text: TapePosition = 1
+    end TapeCursor
+
+    function write_tape(schema: String, tape: JsonTape) return String require none ensure none is
+        nodes: List(SchemaNode) = schema_nodes(schema)
+        mutable cursor: TapeCursor = TapeCursor()
+        mutable out: String = ""
+        write_node(nodes, NodeIndex(count(nodes)), tape, mutable cursor, mutable out)
+        return out
+    end write_tape
+
+    function next_word(tape: JsonTape, mutable cursor: TapeCursor) return TapeWord require none ensure none is
+        if cursor.word > count(tape.words)
+            panic "Json: a tape ended early (finding #2320)"
+        end if
+        found: TapeWord = tape.words[cursor.word]
+        cursor = TapeCursor(from cursor, word = cursor.word + 1)
+        return found
+    end next_word
+
+    function next_text(tape: JsonTape, mutable cursor: TapeCursor) return String require none ensure none is
+        if cursor.text > count(tape.texts)
+            panic "Json: a tape ended early (finding #2320)"
+        end if
+        found: String = tape.texts[cursor.text]
+        cursor = TapeCursor(from cursor, text = cursor.text + 1)
+        return found
+    end next_text
+
+    function write_member(name: String, mutable first: Boolean, mutable out: String) require none ensure none is
+        if not first
+            out = out & ","
+        end if
+        out = out & escape_string(name) & ":"
+        first = FALSE
+    end write_member
+
+    function write_node(nodes: List(SchemaNode), index: NodeIndex, tape: JsonTape,
+                        mutable cursor: TapeCursor, mutable out: String) require none ensure none is
+        node: SchemaNode = nodes[index]
+        case node.kind is
+            when GroupNode
+                out = out & "{"
+                mutable first: Boolean = TRUE
+                field: ItemCount = 1
+                while field <= count(node.names)
+                    child: NodeIndex = node.children[field]
+                    if nodes[child].kind == NodeKind.OptionalNode
+                        # an absent optional member is left out (R-17-JSON-11)
+                        present: TapeWord = next_word(tape, mutable cursor)
+                        if present <> 0
+                            write_member(node.names[field], mutable first, mutable out)
+                            write_node(nodes, nodes[child].children[1], tape, mutable cursor, mutable out)
+                        end if
+                    else
+                        write_member(node.names[field], mutable first, mutable out)
+                        write_node(nodes, child, tape, mutable cursor, mutable out)
+                    end if
+                    field = field + 1
+                end while
+                out = out & "}"
+            when UnionNode
+                tag: TapeWord = next_word(tape, mutable cursor)
+                if tag >= count(node.names)
+                    panic "Json: a tape names no case (finding #2320)"
+                end if
+                out = out & "{" & escape_string(node.names[tag + 1]) & ":"
+                write_node(nodes, node.children[tag + 1], tape, mutable cursor, mutable out)
+                out = out & "}"
+            when EnumNode
+                stored: TapeWord = next_word(tape, mutable cursor)
+                literal: ItemCount = 1
+                while literal <= count(node.names)
+                    if node.stored[literal] == stored
+                        out = out & escape_string(node.names[literal])
+                        return
+                    end if
+                    literal = literal + 1
+                end while
+                panic "Json: a tape names no literal (finding #2320)"
+            when CharNode
+                code: TapeWord = next_word(tape, mutable cursor)
+                ch: @CodePoint = CodePoint'code(code)
+                if not ch?
+                    panic "Json: a tape holds no code point (finding #2320)"
+                end if
+                out = out & escape_string("" & ch)
+            when BoolNode
+                truth: TapeWord = next_word(tape, mutable cursor)
+                if truth == 0
+                    out = out & "false"
+                else
+                    out = out & "true"
+                end if
+            when IntegerNode | DecimalNode | FloatNode
+                out = out & next_text(tape, mutable cursor)
+            when OptionalNode
+                present: TapeWord = next_word(tape, mutable cursor)
+                if present == 0
+                    out = out & "null"
+                else
+                    write_node(nodes, node.children[1], tape, mutable cursor, mutable out)
+                end if
+            when ListNode
+                elements: TapeWord = next_word(tape, mutable cursor)
+                out = out & "["
+                element: ItemCount = 0
+                while element < elements
+                    if element > 0
+                        out = out & ","
+                    end if
+                    write_node(nodes, node.children[1], tape, mutable cursor, mutable out)
+                    element = element + 1
+                end while
+                out = out & "]"
+            when TextNode
+                out = out & escape_string(next_text(tape, mutable cursor))
+        end case
+    end write_node
+
+end Json

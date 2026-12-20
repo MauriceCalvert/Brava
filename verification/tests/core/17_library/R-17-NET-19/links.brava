@@ -1,0 +1,171 @@
+#@test_id:           T-17-NET-19-links
+#@spec:              R-17-NET-19, R-17-NET-11, R-17-NET-12, R-17-NET-13, R-17-LINK-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     server leaf accepts: client: peer server.link.test, echo ping 1, echo ping 2, then Closed
+#@expect-stdout:     server leaf accepts: server: peer client.link.test, echoed 2, then Closed
+#@expect-stdout:     client leaf accepts: client: peer client.link.test, echo ping 1, echo ping 2, then Closed
+#@expect-stdout:     client leaf accepts: server: peer server.link.test, echoed 2, then Closed
+#@expect-stdout:     common name only: client: peer server.link.test, echo ping 1, echo ping 2, then Closed
+#@expect-stdout:     common name only: server: peer cn.link.test, echoed 2, then Closed
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-11, R-17-NET-19: a link over mutual TLS 1.3 on a loopback
+# connection in one process, accept_link in the main task and connect_link
+# in a started task. Each side presents its chain and checks the other's
+# against CA A; the connecting side also checks the name it asked for.
+# Then the link handshake of R-17-LINK-3 runs inside TLS, and values cross
+# both ways: the client sends two notes, the server echoes each, the
+# client ends its values and the server, having read the end (Closed),
+# ends its own. Both directions of the roles: the leaf of
+# server.link.test accepting the leaf of client.link.test, and the
+# reverse, connected by the second DNS name of client.link.test's leaf
+# (peer_name reports the first, from the certificate: R-17-NET-12). A
+# client leaf with no DNS name is named by its common name.
+use Collections
+use Concurrent
+use Io
+use LinkLab
+use LinkLabMaterial
+use Memory
+use Net
+use Streams
+
+use Task
+use Time
+
+type Note is BoundedString(64)
+
+LINKS_PORT = 47_611
+
+function kind_text(kind: LinkErrorKind) return String require none ensure none is
+    case kind is
+        when LinkErrorKind.Closed
+            return "Closed"
+        when LinkLost
+            return "LinkLost"
+        when TimedOut
+            return "TimedOut"
+        when TypeMismatch
+            return "TypeMismatch"
+        when VersionMismatch
+            return "VersionMismatch"
+        when DecodeFailed
+            return "DecodeFailed"
+        when EndUnavailable
+            return "EndUnavailable"
+    end case
+end kind_text
+
+function name_text(name: @String) return String require none ensure none is
+    if name?
+        return name
+    end if
+    return "none"
+end name_text
+
+# The connecting side: two notes out, their echoes in, the end of its
+# values, then the server's end.
+function run_client(identity: LinkIdentity, name: String) return String require none ensure none is
+    deadline: Instant = link_deadline()
+    with link: Link(Note, Note) = connect_link("127.0.0.1", Port(LINKS_PORT), identity, name, deadline)
+        text: String = "client: peer " & name_text(peer_name(link))
+        with input: RemoteReceiver(Note) = take_receiver(link)
+            with output: RemoteSender(Note) = take_sender(link)
+                first: Note = "ping 1"
+                second: Note = "ping 2"
+                for note in List(first, second)
+                    sent: Result(Streams.ByteOffset, LinkError) = send(output, note, deadline)
+                    case sent is
+                        when Err
+                            return text & ", send failed: " & kind_text(sent.error.kind)
+                        when Ok
+                    end case
+                    reply: Result(Note, LinkError) = receive(input, deadline)
+                    case reply is
+                        when Err
+                            return text & ", receive failed: " & kind_text(reply.error.kind)
+                        when Ok
+                            text = text & ", echo " & reply.value
+                    end case
+                end for
+            when Err(failure)
+                return text & ", no sender"
+            end with
+            last: Result(Note, LinkError) = receive(input, deadline)
+            case last is
+                when Err
+                    return text & ", then " & kind_text(last.error.kind)
+                when Ok
+                    return text & ", more data"
+            end case
+        when Err(failure)
+            return text & ", no receiver"
+        end with
+    when Err(failure)
+        return "client: " & failure.reason
+    end with
+end run_client
+
+# The accepting side: echo every note until the client's end.
+function serve(listener: TcpListener, identity: LinkIdentity) return String require none ensure none is
+    deadline: Instant = link_deadline()
+    with link: Link(Note, Note) = accept_link(listener, identity, deadline)
+        text: String = "server: peer " & name_text(peer_name(link))
+        with input: RemoteReceiver(Note) = take_receiver(link)
+            with output: RemoteSender(Note) = take_sender(link)
+                echoed: Count = 0
+                for _ in 1..10
+                    note: Result(Note, LinkError) = receive(input, deadline)
+                    case note is
+                        when Err
+                            return text & f", echoed {echoed}, then " & kind_text(note.error.kind)
+                        when Ok
+                            sent: Result(Streams.ByteOffset, LinkError) = send(output, note.value, deadline)
+                            case sent is
+                                when Err
+                                    return text & ", send failed: " & kind_text(sent.error.kind)
+                                when Ok
+                                    echoed = echoed + 1
+                            end case
+                    end case
+                end for
+                return text & ", too many notes"
+            when Err(failure)
+                return text & ", no sender"
+            end with
+        when Err(failure)
+            return text & ", no receiver"
+        end with
+    when Err(failure)
+        return "server: " & failure.reason
+    end with
+end serve
+
+function run_case(title: String, accepting: LinkIdentity, connecting: LinkIdentity, name: String)
+    require none ensure none is
+    with listener: TcpListener = listen_loopback(Port(LINKS_PORT))
+        with root: TaskScope = Task.scope()
+            client: Task(String) = Task.start(root, run_client, connecting, name)
+            served: String = serve(listener, accepting)
+            Io.print_line(title & ": " & Task.join(client))
+            Io.print_line(title & ": " & served)
+        end with
+    when Err(failure)
+        Io.print_line(title & ": no listener: " & failure.reason)
+    end with
+end run_case
+
+function main() require none ensure none is
+    run_case("server leaf accepts", server_identity(), client_identity(), "server.link.test")
+    run_case("client leaf accepts", client_identity(), server_identity(), "other.link.test")
+    run_case("common name only", server_identity(), identity(CN_ONLY_LEAF_PEM, CN_ONLY_KEY_PEM, CA_A_PEM),
+             "server.link.test")
+end main

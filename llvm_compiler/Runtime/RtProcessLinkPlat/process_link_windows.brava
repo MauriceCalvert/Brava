@@ -1,0 +1,82 @@
+package Runtime.RtProcessLinkPlat is
+    use Runtime.RtArgs
+    use Runtime.RtDos
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessStreamL0Plat
+    use Memory
+
+public
+    function process_link_endpoint(handle: @Byte, buffer: @Byte, status: @Byte, parent: Count) return Boolean is
+        FILE_NAME_INFORMATION: Count = 9
+        if (not process_handle_valid(handle)) or Kernel32.get_file_type(handle) <> 3  -- FILE_TYPE_PIPE
+            return FALSE
+        end if
+        info: Count = Kernel32.nt_query_file_information(handle, status, buffer, 128, FILE_NAME_INFORMATION)
+        length: Count = raw_bit_and(load_i64(buffer), 4_294_967_295)
+        if raw_bit_and(info, 4_294_967_295) <> 0 or length <> 40 * 2
+            return FALSE
+        end if
+        name: @Byte = ptr_add(buffer, 4)
+        -- NtQueryInformationFile returns the name relative to the pipe root.
+        marker: Count = 7
+        -- The relative pipe name starts with a backslash and brv-l-.
+        if u16_at(name, 0) <> 92 or u16_at(name, 1) <> 98 or u16_at(name, 2) <> 114 or
+            u16_at(name, 3) <> 118 or u16_at(name, 4) <> 45 or u16_at(name, 5) <> 108 or u16_at(name, 6) <> 45
+            return FALSE
+        end if
+        pid: Count = 0
+        for digit_at in 0..15
+            digit: Count = raw_sub(u16_at(name, raw_add(marker, digit_at)), 48)
+            if digit >= 49 and digit <= 54
+                digit = raw_sub(digit, 39)
+            end if
+            if digit < 0 or digit > 15
+                return FALSE
+            end if
+            pid = raw_bit_or(raw_shift_left(pid, 4), digit)
+        end for
+        return pid == parent
+    end process_link_endpoint
+
+    function process_link_owns_stdio(scratch: @Byte) return Boolean is
+        PROCESS_BASIC_INFORMATION: Count = 0
+        basic: @Byte = scratch
+        self: @Byte = int_to_ptr(-1)
+        queried: Count = Kernel32.nt_query_process_information(self, PROCESS_BASIC_INFORMATION, basic, 48, NONE)
+        parent: Count = load_i64(ptr_add(basic, 40))
+        if raw_bit_and(queried, 4_294_967_295) <> 0 or parent <= 0
+            return FALSE
+        end if
+        buffer: @Byte = ptr_add(scratch, 48)
+        status: @Byte = ptr_add(buffer, 128)
+        input: @Byte = Kernel32.get_std_handle(STD_INPUT_HANDLE)
+        output: @Byte = Kernel32.get_std_handle(STD_OUTPUT_HANDLE)
+        return process_link_endpoint(input, buffer, status, parent) and
+            process_link_endpoint(output, buffer, status, parent)
+    end process_link_owns_stdio
+
+    function process_duplicate_link_stdio(index: Count) return Count is
+        target: @Byte = dos_zeroed(8)
+        self: @Byte = int_to_ptr(-1)
+        slot: Count = raw_sub(STD_INPUT_HANDLE, index)
+        original: @Byte = Kernel32.get_std_handle(slot)
+        ok: Boolean = Kernel32.duplicate_handle(self, original, self, target, 0, FALSE, 2)
+        handle: @Byte = load_ptr(target)
+        free(target)
+        if (not ok) or (not process_handle_valid(handle))
+            return -1
+        end if
+        replacement: @Byte = NONE
+        if index == 1
+            replacement = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+        end if
+        if not Kernel32.set_std_handle(slot, replacement)
+            process_close_win(handle)
+            return -1
+        end if
+        process_close_win(original)
+        return ptr_to_int(handle)
+    end process_duplicate_link_stdio
+end Runtime.RtProcessLinkPlat

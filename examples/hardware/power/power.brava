@@ -1,0 +1,233 @@
+# power.brava
+#
+# Energy / smart grid — a worked example.
+#
+# This example demonstrates a smart meter aggregator with a
+# demand-response state machine. Multiple meters are polled
+# concurrently, readings are aggregated using pure reductions,
+# and the grid state machine manages transitions between normal,
+# peak, curtailment, and outage states.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - reduce for demand aggregation: total power demand is
+#     computed as a pure reduction over a list of meter
+#     readings. No mutable accumulator. No loop.
+#
+#   - select with timeout for multi-meter polling: the
+#     aggregator waits for readings from multiple channels
+#     with a timeout. If a meter doesn't respond in time,
+#     the last known value is used.
+#
+#   - Task.detach + a channel for concurrent meter reads: each
+#     meter runs in its own detached task, sending readings
+#     through a channel.
+#
+#   - Range types for voltage, current, and power: physical
+#     constraints are encoded in the type system.
+#
+#   - Exhaustive case on grid states: normal, peak, curtailment,
+#     outage. Adding a new state without handling it is a
+#     compile error.
+#
+#   - A hardware boundary of `is separate` slots that speaks only
+#     Brava types: a reading is @Voltage, @Current, ... and a
+#     provider narrows the device's raw values with Voltage'try(x)
+#     and friends, so a NaN, an infinity or an out-of-range value
+#     becomes NONE, never a bad Brava value (R-16-EXT-3).
+
+
+# ===============================================================
+# LAYOUT
+# ===============================================================
+#
+# The namespace is the source tree (§12.6): each package lives in
+# its own directory beside this program file.
+#
+#   GridTypes/          1. Grid types — pure vocabulary
+#   DemandAggregation/  2. Demand aggregation — pure reduce
+#   GridMachine/        3. Grid state machine — pure, exhaustive
+#   MeterHw/            4. Meter hardware — `is separate` slots
+#   MeterHwMocked/         their simulated provider (manifest.brava)
+#
+# The meter reader that drives the meters (section 5) is declared in
+# this program file, below.
+
+use Memory
+use Format
+use Math
+use Clock
+use Time
+use Concurrent
+use Task
+use Io
+use GridTypes
+use GridMachine
+use DemandAggregation
+use MeterHw
+
+
+# ===============================================================
+# 4. METER HARDWARE — the package MeterHw
+# ===============================================================
+#
+# The meter driver's operations are `is separate` slots in the
+# package MeterHw (MeterHw/meter_hw.brava); manifest.brava binds
+# their provider, here MeterHwMocked, a simulated bus of meters. The
+# driver is native code the application supplies, so a hardware build
+# runs it in a separate process behind a provider (R-16-CIF-1). Code
+# outside the package names its members qualified:
+# MeterHw.open_meter, MeterHw.MeterHandle.
+
+
+# ===============================================================
+# 5. METER READER — concurrent polling with select + timeout
+# ===============================================================
+
+# The polling body run as a detached task.
+function meter_loop(handle: MeterHw.MeterHandle,
+                    meter_id: MeterId,
+                    interval_ms: PollInterval,
+                    output: SharedSender(MeterReading),
+                    token: CancelToken)
+    require none ensure none
+is
+    while TRUE
+        exit when is_cancelled(token)
+
+        value_v: @Voltage = MeterHw.read_voltage(handle)
+        value_c: @Current = MeterHw.read_current(handle)
+        value_p: @Power = MeterHw.read_power(handle)
+        value_f: @Frequency = MeterHw.read_frequency(handle)
+
+        # A value the device reports outside its physical range
+        # (or as NaN) is absent: skip this sample.
+        if value_v? and value_c? and value_p? and value_f?
+            send(output, MeterReading(
+                meter_id = meter_id,
+                voltage = value_v,
+                current = value_c,
+                power = value_p,
+                frequency = value_f,
+                timestamp_ms = 0))
+        end if
+
+        sleep(Time.milliseconds(interval_ms))
+    end while
+    MeterHw.close_meter(handle)
+end meter_loop
+
+# Spawn a meter reading task that sends readings through
+# a channel at a fixed interval. The polling task is attached
+# to the caller-supplied scope so it lives as long as the scope.
+function spawn_meter(parent: TaskScope,
+                     meter_id: MeterId,
+                     address: MeterAddress,
+                     interval_ms: PollInterval,
+                     output: SharedSender(MeterReading),
+                     token: CancelToken)
+    require none ensure none
+is
+    handle: @MeterHw.MeterHandle = MeterHw.open_meter(address)
+    if not handle?
+        panic f"cannot open meter {meter_id} at address {address}"
+    end if
+
+    Task.detach(parent, meter_loop, handle, meter_id,
+        interval_ms, output, token)
+end spawn_meter
+
+# Collect readings from multiple meter channels with a timeout.
+# Uses select to wait for any channel, with a timeout to
+# avoid blocking indefinitely if a meter fails.
+function collect_readings(channels: List(SharedReceiver(MeterReading)),
+                          timeout_ms: PollInterval) return List(MeterReading) is
+    mutable readings: List(MeterReading) = List()
+    deadline: Time.Duration = Time.milliseconds(timeout_ms)
+    for ch in channels
+        # select with timeout: wait for a reading or timeout.
+        select
+            when reading: MeterReading = receive(ch)
+                readings = append(readings, reading)
+            when timeout(deadline)
+                # Meter didn't respond in time. Skip it.
+        end select
+    end for
+    result: List(MeterReading) = readings
+    return result
+end collect_readings
+
+
+# ===============================================================
+# 6. MAIN — smart meter aggregator
+# ===============================================================
+
+type MeterIndex is 1..999
+type PollInterval is 100..99_999
+type Iteration is 1..999_999
+# An iteration's phase: Math.remainder's T (§17.4) holds the divisor and 0.
+type Phase is 0..999_999
+
+METER_COUNT: MeterIndex = 5
+POLL_INTERVAL_MS: PollInterval = 100
+READ_TIMEOUT_MS: PollInterval = 100
+ITERATIONS: Iteration = 3
+
+function main() require none ensure none is
+    token: CancelToken = cancel_token()
+
+    # Scope owns task lifecycle (§13.2). All meter tasks attach
+    # here; on scope release every task is killed and joined.
+    with root: TaskScope = Task.scope()
+        # Create channels and detach meter tasks.
+        mutable channels: List(SharedReceiver(MeterReading)) = List()
+        for i in 1..METER_COUNT
+            out: SharedSender(MeterReading), ch: SharedReceiver(MeterReading) = channel(capacity = 1)
+            channels = append(channels, ch)
+            spawn_meter(root, MeterId(i), MeterAddress(i),
+                POLL_INTERVAL_MS, out, token)
+        end for
+        meter_channels: List(SharedReceiver(MeterReading)) = channels
+
+        Io.print_line(f"Monitoring {METER_COUNT} meters")
+
+        status: GridStatus = initial_status()
+
+        for iteration in 1..ITERATIONS
+
+            # Collect readings with timeout (select).
+            readings: List(MeterReading) = collect_readings(
+                meter_channels, READ_TIMEOUT_MS)
+
+            if count(readings) == 0
+                Io.print_line(f"[{iteration}] No readings received")
+            elsif count(readings) > MeterCount'last
+                Io.print_line(f"[{iteration}] More readings than meters")
+            else
+                # Advance the state machine.
+                old_state: GridState = status.state
+                status = advance(status, readings,
+                    TimestampMs(iteration * POLL_INTERVAL_MS))
+
+                # Log state transitions.
+                if status.state <> old_state
+                    Io.print_line(describe_transition(
+                        old_state, status.state, status.demand))
+                end if
+
+                # Periodic status.
+                if Math.remainder(Phase(iteration), 5) == 0
+                    Io.print_line(
+                        f"[{iteration}] State: {status.state} " &
+                        f"Demand: {fixed(status.demand.total_power, 0, HalfEven)}W " &
+                        f"Meters: {status.demand.meter_count}/{METER_COUNT}")
+                end if
+            end if
+
+            sleep(Time.milliseconds(POLL_INTERVAL_MS))
+        end for
+
+        cancel(token)
+    end with
+    Io.print_line("Monitoring complete")
+end main

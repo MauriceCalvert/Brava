@@ -1,0 +1,536 @@
+-- runtime/tasks_l0.brava -- a layer of tasks.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtTasksL0 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Runtime.RtTaskSlotsL0
+    use Memory
+
+public
+
+    -- The PanicRecord a task given panic_to sends is a tree of counted
+    -- values (finding #1371): the record, its PanicRecordInfo and each
+    -- PanicSuppressed are objects of 48 bytes (STORE_PANIC_RECORD, the
+    -- fields of the type, a tag word at +40 saying which), its Lists and
+    -- texts ordinary seqs (STORE_SEQ_SEQ, STORE_RAW_SEQ). Its holder, the
+    -- receiver, gives it back by the Store's count (panic_record_release);
+    -- no part of it points into the task's reserved block.
+    PANIC_OBJ_BYTES: Count = 48
+
+    PR_TAG:          Count = 40
+
+    PR_TAG_RECORD:   Count = 1
+
+    PR_TAG_INFO:     Count = 2
+
+    PR_TAG_SUPPRESSED: Count = 3
+
+    -- sched_standin(): the record that stands for the running worker while
+    -- it has no task: never linked, never resumed (a pool worker's own
+    -- record; the program thread's is made on first use). The lock is held.
+    function sched_standin() return @Byte is
+        w: @Byte = sched_w()
+        r: @Byte = rdp(w, WB_STANDIN)
+        if not r?
+            r = sched_alloc(STORE_WORKER, sched_task_bytes())
+            wr(r, T_IS_WORKER, 1)
+            wr(r, TASK_STATE, TASK_BLOCKED)
+            wr(r, T_ACTIVE, 1)
+            wrp(w, WB_STANDIN, r)
+        end if
+        return r
+    end sched_standin
+
+    -- panic_obj(tag): a counted object of PANIC_OBJ_BYTES with fields zero
+    -- and the tag word `tag`; NONE when the platform has no memory (never
+    -- raises: the lock may be held).
+    function panic_obj(tag: Count) return @Byte is
+        o: @Byte = try_acquire_zeroed(STORE_PANIC_RECORD, PANIC_OBJ_BYTES)
+        if o?
+            store_i64(ptr_add(o, PR_TAG), tag)
+        end if
+        return o
+    end panic_obj
+
+    -- panic_list(): an empty List of owned slots (STORE_SEQ_SEQ), or NONE.
+    function panic_list() return @Byte is
+        return try_acquire_zeroed(STORE_SEQ_SEQ, SEQ_HEADER)
+    end panic_list
+
+    -- panic_text_reserve(): an empty String with room for PANIC_TEXT_CAP
+    -- code points (header and data buffer), or NONE (nothing left
+    -- allocated) when the platform has no memory.
+    function panic_text_reserve() return @Byte is
+        c: @Byte = try_acquire_zeroed(STORE_RAW_SEQ, SEQ_HEADER)
+        data: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, raw_shift_left(PANIC_TEXT_CAP, 3))
+        if not c? or not data?
+            free(c)
+            free(data)
+            return NONE
+        end if
+        store_i64(ptr_add(c, 8), raw_bit_or(raw_shift_left(SEQ_TAG_TEXT, SEQ_TAG_SHIFT), PANIC_TEXT_CAP))
+        store_ptr(ptr_add(c, 16), data)
+        return c
+    end panic_text_reserve
+
+    -- panic_list_reserve(room): an empty List with a data buffer of
+    -- `room` slots (all NONE), or NONE.
+    function panic_list_reserve(room: Count) return @Byte is
+        l: @Byte = panic_list()
+        data: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, raw_shift_left(room, 3))
+        if not l? or not data?
+            free(l)
+            free(data)
+            return NONE
+        end if
+        store_i64(ptr_add(l, 8), room)
+        store_ptr(ptr_add(l, 16), data)
+        return l
+    end panic_list_reserve
+
+    -- panic_record_reserve(): the whole record Task.start reserves for a
+    -- task given panic_to (R-14-NOALLOC-7): the record, its info, the three
+    -- Lists with their slot buffers, 16 stack texts, 8 PanicSuppressed
+    -- groups, and every text of the tree an empty String with room for
+    -- PANIC_TEXT_CAP code points. Sending it fills it in place
+    -- (sched_panic_record) and allocates nothing. NONE (nothing left
+    -- allocated) when the platform has no memory.
+    function panic_record_reserve() return @Byte is
+        r: @Byte = panic_obj(PR_TAG_RECORD)
+        if not r?
+            return NONE
+        end if
+        info: @Byte = panic_obj(PR_TAG_INFO)
+        ann: @Byte = panic_list()
+        stack: @Byte = panic_list_reserve(16)
+        sup: @Byte = panic_list_reserve(8)
+        -- the tree is linked as it is made, so that a failure part way is
+        -- undone by the discard of what is linked
+        store_ptr(ptr_add(r, 16), info)
+        store_ptr(ptr_add(r, 24), ann)
+        if not info? or not ann? or not stack? or not sup?
+            free(stack)
+            free(sup)
+            panic_record_discard(r)
+            return NONE
+        end if
+        store_ptr(ptr_add(info, 16), stack)
+        store_ptr(ptr_add(info, 32), sup)
+        store_ptr(r, panic_text_reserve())
+        store_ptr(ptr_add(r, 8), panic_text_reserve())
+        store_ptr(info, panic_text_reserve())
+        data: @Byte = load_ptr(ptr_add(stack, 16))
+        i: Count = 0
+        while i < 16
+            store_ptr(ptr_add(data, raw_shift_left(i, 3)), panic_text_reserve())
+            i = raw_add(i, 1)
+        end while
+        sdata: @Byte = load_ptr(ptr_add(sup, 16))
+        j: Count = 0
+        while j < 8
+            g: @Byte = panic_obj(PR_TAG_SUPPRESSED)
+            store_ptr(ptr_add(sdata, raw_shift_left(j, 3)), g)
+            if g?
+                store_ptr(g, panic_text_reserve())
+                store_ptr(ptr_add(g, 16), panic_text_reserve())
+            end if
+            j = raw_add(j, 1)
+        end while
+        if not panic_record_complete(r)
+            panic_record_discard(r)
+            return NONE
+        end if
+        return r
+    end panic_record_reserve
+
+    -- panic_record_complete(r): does the reserved record r hold every
+    -- piece (no allocation of the reserve failed)?
+    function panic_record_complete(r: @Byte) return Boolean is
+        info: @Byte = load_ptr(ptr_add(r, 16))
+        if not load_ptr(r)? or not load_ptr(ptr_add(r, 8))? or not load_ptr(info)?
+            return FALSE
+        end if
+        data: @Byte = load_ptr(ptr_add(load_ptr(ptr_add(info, 16)), 16))
+        i: Count = 0
+        while i < 16
+            if not load_ptr(ptr_add(data, raw_shift_left(i, 3)))?
+                return FALSE
+            end if
+            i = raw_add(i, 1)
+        end while
+        sdata: @Byte = load_ptr(ptr_add(load_ptr(ptr_add(info, 32)), 16))
+        j: Count = 0
+        while j < 8
+            g: @Byte = load_ptr(ptr_add(sdata, raw_shift_left(j, 3)))
+            if not g? or not load_ptr(g)? or not load_ptr(ptr_add(g, 16))?
+                return FALSE
+            end if
+            j = raw_add(j, 1)
+        end while
+        return TRUE
+    end panic_record_complete
+
+    -- panic_discard_text(s): a reserved text (header and data buffer) freed.
+    function panic_discard_text(s: @Byte) is
+        if s?
+            free(load_ptr(ptr_add(s, 16)))
+            free(s)
+        end if
+    end panic_discard_text
+
+    -- panic_discard_slots(l, room, group): the reserved pieces of the List l
+    -- (its slot buffer of `room` slots, every non-NONE slot a text, or a
+    -- group when `group`), then the List itself.
+    function panic_discard_slots(l: @Byte, room: Count, group: Boolean) is
+        if not l?
+            return
+        end if
+        data: @Byte = load_ptr(ptr_add(l, 16))
+        if data?
+            i: Count = 0
+            while i < room
+                v: @Byte = load_ptr(ptr_add(data, raw_shift_left(i, 3)))
+                if group and v?
+                    panic_discard_text(load_ptr(v))
+                    panic_discard_text(load_ptr(ptr_add(v, 16)))
+                    free(v)
+                else
+                    panic_discard_text(v)
+                end if
+                i = raw_add(i, 1)
+            end while
+            free(data)
+        end if
+        free(l)
+    end panic_discard_slots
+
+    -- panic_record_discard(r): a reserved record that was never filled
+    -- (no panic, or the walk suppressed propagation, or the reserve failed
+    -- part way) is freed with the task, whole.
+    function panic_record_discard(r: @Byte) is
+        if not r?
+            return
+        end if
+        panic_discard_text(load_ptr(r))
+        panic_discard_text(load_ptr(ptr_add(r, 8)))
+        info: @Byte = load_ptr(ptr_add(r, 16))
+        free(load_ptr(ptr_add(r, 24)))
+        if info?
+            panic_discard_text(load_ptr(info))
+            panic_discard_slots(load_ptr(ptr_add(info, 16)), 16, FALSE)
+            panic_discard_slots(load_ptr(ptr_add(info, 32)), 8, TRUE)
+            free(info)
+        end if
+        free(r)
+    end panic_record_discard
+
+    -- panic_text_fill(dst, s): the reserved text dst takes the first
+    -- PANIC_TEXT_CAP code points of s (NONE: none). Allocates nothing.
+    function panic_text_fill(dst: @Byte, s: @Byte) is
+        n: Count = 0
+        if s?
+            n = seq_length(s)
+        end if
+        if raw_ult(PANIC_TEXT_CAP, n)
+            n = PANIC_TEXT_CAP
+        end if
+        if n > 0
+            -- (both are Strings: 4-byte slots, SEQ_TAG_TEXT)
+            Kernel32.rtl_move_memory(load_ptr(ptr_add(dst, 16)), load_ptr(ptr_add(s, 16)), raw_shift_left(n, 2))
+        end if
+        store_i64(dst, n)
+    end panic_text_fill
+
+    -- panic_record_info_fill(info, area): the PanicRecordInfo `info` of a
+    -- reserved record takes a copy of the bounded one built in `area`
+    -- (panic_record_info): source, line, utc, the call chain and the
+    -- suppressed entries, each text copied into its reserved String. The
+    -- reserved texts the panic does not use are given back. Allocates
+    -- nothing; never raises.
+    function panic_record_info_fill(info: @Byte, area: @Byte) is
+        from_stack: @Byte = NONE
+        from_sup: @Byte = NONE
+        n: Count = 0
+        m: Count = 0
+        if area?
+            panic_text_fill(load_ptr(info), load_ptr(area))
+            store_i64(ptr_add(info, 8), load_i64(ptr_add(area, 8)))
+            store_i64(ptr_add(info, 24), load_i64(ptr_add(area, 24)))
+            from_stack = load_ptr(ptr_add(area, 16))
+            n = load_i64(from_stack)
+            from_sup = load_ptr(ptr_add(area, 32))
+            m = load_i64(from_sup)
+        else
+            panic_text_fill(load_ptr(info), NONE)
+        end if
+        stack: @Byte = load_ptr(ptr_add(info, 16))
+        data: @Byte = load_ptr(ptr_add(stack, 16))
+        i: Count = 0
+        while i < 16
+            slot: @Byte = ptr_add(data, raw_shift_left(i, 3))
+            if i < n
+                panic_text_fill(load_ptr(slot), load_ptr(ptr_add(load_ptr(ptr_add(from_stack, 16)), raw_shift_left(i, 3))))
+            else
+                panic_discard_text(load_ptr(slot))
+                store_ptr(slot, NONE)
+            end if
+            i = raw_add(i, 1)
+        end while
+        store_i64(stack, n)
+        sup: @Byte = load_ptr(ptr_add(info, 32))
+        sdata: @Byte = load_ptr(ptr_add(sup, 16))
+        j: Count = 0
+        while j < 8
+            sslot: @Byte = ptr_add(sdata, raw_shift_left(j, 3))
+            g: @Byte = load_ptr(sslot)
+            if j < m
+                from_g: @Byte = load_ptr(ptr_add(load_ptr(ptr_add(from_sup, 16)), raw_shift_left(j, 3)))
+                panic_text_fill(load_ptr(g), load_ptr(from_g))
+                store_i64(ptr_add(g, 8), load_i64(ptr_add(from_g, 8)))
+                panic_text_fill(load_ptr(ptr_add(g, 16)), load_ptr(ptr_add(from_g, 16)))
+            else
+                panic_discard_text(load_ptr(g))
+                panic_discard_text(load_ptr(ptr_add(g, 16)))
+                free(g)
+                store_ptr(sslot, NONE)
+            end if
+            j = raw_add(j, 1)
+        end while
+        store_i64(sup, m)
+    end panic_record_info_fill
+
+    -- The PanicRecord sent on panic_to: { payload_type, payload_image,
+    -- info, annotations }, the record Task.start reserved for the task
+    -- (R-13-PANICTO-2), filled from the task's block: the texts are copies
+    -- of at most 256 code points, the info the block's bounded one copied
+    -- (panic_record_info_fill), the annotations the sinks attached
+    -- (R-15-SINK-6) moved in with the references they own. The record is
+    -- the receiver's; nothing in it points into the block, which is freed
+    -- with the task. The task's slot is cleared. The lock is held.
+    function sched_panic_record(t: @Byte) return @Byte is
+        r: @Byte = rdp(t, T_PANIC_RECORD)
+        wrp(t, T_PANIC_RECORD, NONE)
+        v: @Byte = rdp(t, T_P_VALUE)
+        ty: @Byte = rdp(t, T_P_TYPE)
+        tname: @Byte = v
+        if ty?
+            tname = ty
+        end if
+        pinfo: @Byte = rdp(t, T_P_INFO)
+        img: @Byte = panic_image(pinfo, tname)
+        if rd(t, T_P_KIND) == 0
+            img = v
+        end if
+        if not pinfo?
+            panic_record_info_fill(load_ptr(ptr_add(r, 16)), NONE)
+        else
+            area: @Byte = ptr_add(pinfo, PB_REC_AREA)
+            panic_record_info(pinfo, area)
+            panic_record_info_fill(load_ptr(ptr_add(r, 16)), area)
+            -- the sinks' annotations move into the record's Map: its slots
+            -- own the references
+            ann: @Byte = load_ptr(ptr_add(r, 24))
+            from: @Byte = ptr_add(pinfo, 368)
+            store_i64(ann, load_i64(from))
+            store_i64(ptr_add(ann, 8), load_i64(ptr_add(from, 8)))
+            store_ptr(ptr_add(ann, 16), load_ptr(ptr_add(from, 16)))
+            _ = interior_seq(ptr_add(pinfo, 352), 0, 0, NONE)
+        end if
+        panic_text_fill(load_ptr(r), tname)
+        panic_text_fill(load_ptr(ptr_add(r, 8)), img)
+        return r
+    end sched_panic_record
+
+    -- The first request starts the grace period (R-13-KILL-5) and arms the
+    -- watchdog, which ends it for a task the scheduler cannot reach.
+    function sched_kill(t: @Byte) is
+        if rd(t, TASK_STATE) == TASK_ENDED or rd(t, T_KILLED) <> 0
+            return
+        end if
+        wr(t, T_KILL, 1)
+        if rd(t, T_GRACE_DL) == 0
+            g: Count = sched_grace_setting()
+            wr(t, T_GRACE_DL, raw_add(Kernel32.get_tick_count_64(), g))
+            watchdog_arm(t, g)
+        end if
+    end sched_kill
+
+    -- Scope s is released (finding #853): each of its tasks that ended
+    -- gives back its membership (its scope becomes the dead record, which
+    -- marks a token of it as reclaimed); the scope block itself is freed
+    -- when no running task of it remains (a release that gave up on a
+    -- deadlock leaves them). The lock is held.
+    function sched_free_scope(s: @Byte) is
+        left: Boolean = FALSE
+        t: @Byte = sched_s().head
+        while t?
+            nx: @Byte = rdp(t, T_NEXT)
+            if same(rdp(t, T_SCOPE), s)
+                if rd(t, TASK_STATE) == TASK_ENDED
+                    wrp(t, T_SCOPE, sched_dead())
+                    task_drop_locked(t)
+                else
+                    left = TRUE
+                end if
+            end if
+            t = nx
+        end while
+        if not left
+            free(s)
+        end if
+    end sched_free_scope
+
+    -- task_drop_locked(t): one reference to the record goes, the lock held;
+    -- the last unlinks it (sched_free_task).
+    function task_drop_locked(t: @Byte) is
+        if drop(t)
+            sched_free_task(t)
+        end if
+    end task_drop_locked
+
+    -- The record t's last reference went: unlink it from the task list,
+    -- the run queues and any channel waiter list, and put it on the
+    -- reclaim list (its fiber was deleted when it ended: sched_reap). The
+    -- lock is held.
+    function sched_free_task(t: @Byte) is
+        watchdog_disarm(t)
+        s: @Sched = sched_s()
+        nx: @Byte = rdp(t, T_NEXT)
+        prev: @Byte = NONE
+        u: @Byte = s.head
+        while u?
+            if same(u, t)
+                if prev?
+                    wrp(prev, T_NEXT, nx)
+                else
+                    s.head = nx
+                end if
+                if same(s.tail, t)
+                    s.tail = prev
+                end if
+                u = NONE
+            else
+                prev = u
+                u = rdp(u, T_NEXT)
+            end if
+        end while
+        sched_wl_del(t)
+        sched_q_purge(t)
+        wrp(t, T_NEXT, s.reclaim)
+        s.reclaim = t
+    end sched_free_task
+
+    -- sched_reclaim(r): the records of the reclaim list r (linked through
+    -- their next word), unlinked under the lock, are given back without it:
+    -- a counted result's reference (the record's own), a panic payload it
+    -- holds (#1136), its reserved blocks, its wide result's box, itself.
+    -- Raises nothing (a drop never raises, R-00-RC-3).
+    function sched_reclaim(r: @Byte) is
+        t: @Byte = r
+        while t?
+            nx: @Byte = rdp(t, T_NEXT)
+            drop_fn: @Byte = rdp(t, T_RESULT_DROP)
+            if drop_fn? and rd(t, T_PANICKED) == 0 and rd(t, T_RESULT) <> 0
+                call_part(drop_fn, rd(t, T_RESULT))
+            end if
+            if rd(t, T_P_OWNED) <> 0
+                store_release(rdp(t, T_P_VALUE))
+            end if
+            -- a task that never ran still holds its copy of the sink stack
+            -- (a task that ran gave it back at its end, task_fiber)
+            if raw_bit_and(rd(t, T_STARTED), 1) == 0
+                cc: @Byte = ptr_add(t, T_CTX)
+                sinks_release(ptr_add(cc, PS_SINK_STACK), rd(cc, PS_SINK_COUNT))
+            end if
+            -- the annotations the sinks left in the block are the block's
+            -- (a record sent took them; sched_panic_record)
+            rsvd: @Byte = rdp(t, TASK_PANIC_BLOCK)
+            if rsvd?
+                panic_annotations_release(ptr_add(rsvd, 368))
+            end if
+            free(rsvd)
+            -- a reserved panic_to record never sent (no panic, or the walk
+            -- suppressed propagation) is still the task's
+            panic_record_discard(rdp(t, T_PANIC_RECORD))
+            -- a wide result's box is the record's (task_keep_box): every
+            -- join has copied its value out by now
+            free(rdp(t, T_RESULT_BOX))
+            task_slots_clear(t)
+            free(t)
+            t = nx
+        end while
+    end sched_reclaim
+
+    -- Replace t in every run queue by the dead record (never ready). The
+    -- lock is held.
+    function sched_q_purge(t: @Byte) is
+        n: Count = sched_s().nqueues
+        queues: @Byte = ptr_add(static_block(), STATIC_SCHED_QUEUES)
+        i: Count = 0
+        while i < n
+            ring: @Byte = rdp(rdp(queues, raw_shift_left(i, 3)), WB_RING)
+            if ring?
+                j: Count = 0
+                while j < RING_SIZE
+                    at: Count = raw_add(RING_SLOTS, raw_shift_left(j, 3))
+                    if same(rdp(ring, at), t)
+                        wrp(ring, at, sched_dead())
+                    end if
+                    j = raw_add(j, 1)
+                end while
+            end if
+            i = raw_add(i, 1)
+        end while
+    end sched_q_purge
+
+    -- clear_walk_active(): the low half of PS_WALK_ACTIVE cleared.
+    function clear_walk_active() is
+        w: Count = raw_bit_and(load_i64(wp(PS_WALK_ACTIVE)), raw_shift_left(4294967295, 32))
+        store_i64(wp(PS_WALK_ACTIVE), w)
+    end clear_walk_active
+
+public
+
+    -- task_token(t): the Task(T) token Task.start returns: a counted
+    -- reference to the record (phase P9), returned owned.
+    function task_token(t: @Byte) return @Byte is
+        dup(t)
+        return t
+    end task_token
+
+public
+
+    -- A token's dup and drop (the program's values, R-13-START-2). The last
+    -- reference unlinks the record under the lock; it is reclaimed when the
+    -- lock is released. Neither raises (a drop never raises, R-00-RC-3).
+    function task_retain(tok: @Byte) is
+        if tok?
+            dup(tok)
+        end if
+    end task_retain
+
+public
+
+    -- task_keep_result(f): the running task's result is counted: its record
+    -- owns the result's reference, given back through the part function f
+    -- when the record is reclaimed; a join takes a reference of its own
+    -- (the entry thunk, lower/concurrency.go taskThunk).
+    function task_keep_result(f: @Byte) is
+        wrp(sched_cur(), T_RESULT_DROP, f)
+    end task_keep_result
+
+end Runtime.RtTasksL0

@@ -1,0 +1,292 @@
+package Net is
+    use Channel
+    use Clock
+    use Collections
+    use Information
+    use Concurrent
+    use IoChannels
+    use Memory
+    use NetAddress
+    use NetResolver
+    use NetSystem
+    use Panic
+    use Streams
+    use Task
+    use Time
+
+internal
+    function resolution_reason(failure: ResolveFailure) return FailureReason
+        require none ensure none is
+        case failure is
+            when InvalidHostname
+                return "invalid argument"
+            when NoHostAddress
+                return "name not found"
+            when ResolverUnavailable
+                return "unreachable"
+            when ResolverTimedOut
+                return "timed out"
+        end case
+    end resolution_reason
+
+    class UdpChannels is Releasable
+    public
+        function build_udp_channels(lease: SocketLease, bound: Boolean) return Result(UdpChannels, NetError)
+            require none ensure none is
+            with workers: TaskScope = Task.scope()
+                with outgoing: Sender(Datagram), input: Receiver(Datagram) = Channel.channel()
+                    with output: Sender(DatagramEvent), incoming: Receiver(DatagramEvent) = Channel.channel(EVENT_CAPACITY)
+                        with activate: Sender(Boolean), activation: Receiver(Boolean) = Channel.channel(1)
+                            with ends: UdpEnds = make_udp_ends(outgoing, incoming, activate)
+                                with watcher: SocketWatcher = watch_socket(lease)
+                                    with channels: UdpChannels = UdpChannels(workers, ends, bound)
+                                        with started: Sender(Boolean), ready: Receiver(Boolean) = Channel.channel(1)
+                                            Task.detach(channels.workers, service_udp, watcher, input, output,
+                                                        activation, udp_end_handle(channels.ends), started)
+                                            _ = Channel.receive(ready)
+                                            return Result.Ok(value = channels)
+                                        end with
+                                    end with
+                                when Err(failure)
+                                    return Result.Err(error = NetError(reason = "resource exhausted"))
+                                end with
+                            when Err(failure)
+                                return Result.Err(error = NetError(reason = "resource exhausted"))
+                            end with
+                        end with
+                    end with
+                end with
+            end with
+        end build_udp_channels
+
+        function claim_udp_outgoing(channels: UdpChannels) return Result(Sender(Datagram), NetError)
+            require none ensure none is
+            claimed: NativeErrorCode = take_udp_outgoing(udp_end_handle(channels.ends))
+            if claimed == 0
+                return Result.Err(error = NetError(reason = "invalid argument"))
+            end if
+            with outgoing: Sender(Datagram) = adopt_udp_outgoing(claimed)
+                return Result.Ok(value = outgoing)
+            end with
+        end claim_udp_outgoing
+
+        function claim_udp_incoming(channels: UdpChannels, max_bytes: ByteCount)
+            return Result(Receiver(DatagramEvent), NetError)
+            require none ensure none is
+            if not channels.bound
+                return Result.Err(error = NetError(reason = "invalid argument"))
+            end if
+            claimed: NativeErrorCode = take_udp_incoming(udp_end_handle(channels.ends), NativeErrorCode(max_bytes / Octet))
+            if claimed == 0
+                return Result.Err(error = NetError(reason = "invalid argument"))
+            end if
+            with events: Receiver(DatagramEvent) = adopt_udp_incoming(claimed)
+                return Result.Ok(value = events)
+            end with
+        end claim_udp_incoming
+
+        function udp_uses_channels(channels: UdpChannels) return Boolean
+            require none ensure none is
+            return io_channels_active(udp_end_handle(channels.ends))
+        end udp_uses_channels
+
+        function release(channels: UdpChannels)
+            require none ensure none is
+            Task.release(channels.workers)
+            release(channels.ends)
+        end release
+    private
+        constructor UdpChannels(scope: TaskScope, store: UdpEnds, is_bound: Boolean)
+            require none is
+            workers = scope
+            ends = store
+            bound = is_bound
+        end UdpChannels
+        workers: TaskScope
+        ends: UdpEnds
+        bound: Boolean
+    end UdpChannels
+
+private
+    class UdpEnds is Releasable
+    public
+        function make_udp_ends(outgoing: Sender(Datagram), events: Receiver(DatagramEvent),
+                               activate: Sender(Boolean)) return Result(UdpEnds, NetError)
+            require none ensure none is
+            handle: NativeErrorCode = store_udp_ends(outgoing, events, TRUE, activate)
+            if handle <= 0
+                return Result.Err(error = NetError(reason = "resource exhausted"))
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with ends: UdpEnds = UdpEnds(handle)
+                    unclaimed = FALSE
+                    return Result.Ok(value = ends)
+                end with
+            when panic(failure)
+                if unclaimed
+                    close_udp_ends(handle)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected datagram channel acquisition panic"
+                end case
+            end try
+        end make_udp_ends
+
+        function udp_end_handle(ends: UdpEnds) return NativeErrorCode
+            require none ensure none is
+            return ends.handle
+        end udp_end_handle
+
+        function release(ends: UdpEnds)
+            require none ensure none is
+            close_udp_ends(ends.handle)
+        end release
+    private
+        constructor UdpEnds(native: NativeErrorCode)
+            require none is
+            handle = native
+        end UdpEnds
+        handle: NativeErrorCode
+    end UdpEnds
+
+    function service_udp(socket: SocketWatcher, input: Receiver(Datagram), output: Sender(DatagramEvent),
+                         activation: Receiver(Boolean), handle: NativeErrorCode, started: Sender(Boolean))
+        require none ensure none is
+        try
+            Channel.send(started, TRUE)
+            exchange_udp_io(socket, input, output, activation, handle)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected UDP service panic"
+            end case
+        end try
+    end service_udp
+
+    function exchange_udp_io(socket: SocketWatcher, input: Receiver(Datagram), output: Sender(DatagramEvent),
+                             activation: Receiver(Boolean), handle: NativeErrorCode)
+        require none ensure none is
+        _ = Channel.receive(activation)
+        mutable pending: @DatagramEvent = NONE
+        while TRUE
+            mutable moved: Boolean = FALSE
+            limit: NativeErrorCode = udp_incoming_limit(handle)
+            if pending?
+                if publish_udp_event(output, pending)
+                    pending = NONE
+                    moved = TRUE
+                end if
+            end if
+            if not pending?
+                next: @Datagram = Concurrent.try_receive(input)
+                if next?
+                    failure: @NetTransferError = transmit_udp(socket, next)
+                    if failure? and limit >= 0
+                        pending = DatagramEvent.SendFailed(datagram = next, error = failure)
+                    end if
+                    moved = TRUE
+                end if
+            end if
+            if limit >= 0 and (not pending?) and udp_event_room(output)
+                received: Result(SocketDatagram, TransferStatus) = try_datagram_read(socket)
+                case received is
+                    when Ok
+                        pending = incoming_datagram(received.value, limit)
+                        moved = TRUE
+                    when Err
+                end case
+            end if
+            if not moved
+                sleep(milliseconds(2))
+            end if
+        end while
+    end exchange_udp_io
+
+    function transmit_udp(socket: SocketWatcher, datagram: Datagram) return @NetTransferError
+        require none ensure none is
+        if datagram.port == 0
+            failure: NetTransferError = NetTransferError(reason = "invalid argument")
+            return failure
+        end if
+        addresses: Result(List(IpLiteral), ResolveFailure) = lookup(to_string(datagram.host), NONE)
+        case addresses is
+            when Err
+                failure: NetTransferError = NetTransferError(reason = resolution_reason(addresses.error))
+                return failure
+            when Ok
+                for address in addresses.value
+                    ip: @SocketIp = socket_address(address)
+                    if ip? and supports_watched_datagram(socket, ip)
+                        destination: SocketEndpoint = SocketEndpoint(address = ip, port = SocketPort(datagram.port))
+                        bytes: List(Byte) = to_list(datagram.data)
+                        while TRUE
+                            status: TransferStatus = try_datagram_write(socket, destination, bytes)
+                            case status is
+                                when TransferProgress
+                                    return NONE
+                                when TransferPending
+                                    sleep(milliseconds(2))
+                                when TransferClosed | TransferTimedOut | TransferExhausted | TransferTruncated | TransferFailed
+                                    return io_transfer_failure(status)
+                            end case
+                        end while
+                    end if
+                end for
+        end case
+        failure: NetTransferError = NetTransferError(reason = "unreachable")
+        return failure
+    end transmit_udp
+
+    function incoming_datagram(packet: SocketDatagram, limit: NativeErrorCode) return @DatagramEvent
+        require none ensure none is
+        name: String = format_ip(packet.sender.address)
+        mutable host: DatagramHost = ""
+        for octet in name
+            if count(host) >= DATAGRAM_HOST_CAPACITY
+                return NONE
+            end if
+            host = host & octet
+        end for
+        port: Port = Port(packet.sender.port)
+        if count(packet.data) > limit
+            return DatagramEvent.Oversized(host = host, port = port)
+        end if
+        data: @ByteChunk = bounded_chunk(packet.data)
+        if not data?
+            return DatagramEvent.Oversized(host = host, port = port)
+        end if
+        return DatagramEvent.Arrived(datagram = Datagram(data = data, host = host, port = port))
+    end incoming_datagram
+
+    function store_udp_ends(outgoing: Sender(Datagram), events: Receiver(DatagramEvent),
+                            enabled: Boolean, activate: Sender(Boolean)) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_store_lazy"
+    function close_udp_ends(handle: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_io_end_release"
+    function take_udp_outgoing(handle: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_outgoing_word"
+    function take_udp_incoming(handle: NativeErrorCode, limit: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_events_with_limit_word"
+    function udp_incoming_limit(handle: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_limit"
+    function adopt_udp_outgoing(handle: NativeErrorCode) return Sender(Datagram)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function adopt_udp_incoming(handle: NativeErrorCode) return Receiver(DatagramEvent)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function udp_event_room(output: Sender(DatagramEvent)) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_has_room"
+    function publish_udp_event(output: Sender(DatagramEvent), event: DatagramEvent) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_publish"
+end Net

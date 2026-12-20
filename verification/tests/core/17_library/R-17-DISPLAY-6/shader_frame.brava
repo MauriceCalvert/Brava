@@ -1,0 +1,93 @@
+#@test_id:           T-17-DISPLAY-6-shader-frame
+#@spec:              R-17-DISPLAY-6, R-17-KERNEL-11
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Opened(size = Extent(width = 8, height = 8), scale = 100)
+#@expect-stdout:     FrameShown(number = 1)
+#@expect-stdout:     recorded equal: TRUE
+#@requires-backend:  llvm
+
+# Sec. 17.49 R-17-DISPLAY-6: a ShaderFrame shows Kernel.run(shader, size),
+# blended onto the backdrop like a raster; the recorded frame equals
+# on_backdrop(Image.render(size, f, input)) for the shader's function f
+# (R-17-KERNEL-11).
+use Channel
+use Collections
+use Display
+use File
+use Image
+use ImageCodec
+use Io
+use Kernel
+use Math
+
+CAPS: String = "Capabilities(gpu_kernels = FALSE, input = TRUE, native_vector = FALSE, largest = Extent(width = 64, height = 64))"
+
+type Phase is 0..255
+
+group Glow is
+    phase: Phase
+    see_through: Boolean
+end Glow
+
+function glow(at: PixelPoint, input: Glow) return Pixel
+    require none
+    ensure  none
+is
+    level: Byte = Math.remainder(at.column * 40 + at.row * 7 + input.phase, 256)
+    mutable alpha: Byte = 255
+    if input.see_through
+        alpha = 128
+    end if
+    return Pixel(red = level, green = 255 - level, blue = 60, alpha = alpha)
+end glow
+
+GLOW: Shader(Glow) = Kernel.shader(glow)
+
+# A ShaderFrame shows Kernel.run of its bound shader, blended onto the
+# backdrop like a raster (R-17-DISPLAY-6).
+function main() require none ensure none is
+    directory: String = "display_shader_record"
+    cleared: Result(Boolean, FileError) = delete_tree(directory)
+    made_directory: Result(Boolean, FileError) = create_directory(directory)
+    written: Result(ByteCount, FileError) = write_text("display_shader_script.txt", CAPS)
+    backdrop: Pixel = Pixel(red = 10, green = 120, blue = 10)
+    input: Glow = Glow(phase = 17, see_through = TRUE)
+    size: Extent = Extent(width = 6, height = 5)
+    settings: DisplaySettings = DisplaySettings(script_file = "display_shader_script.txt", record_directory = directory)
+    with window: Window = Display.open(WindowSpec(size = Extent(width = 8, height = 8), backdrop = backdrop,
+                                                  settings = settings))
+        with frames: Sender(FramePart) = take_frames(window)
+            with events: Receiver(DisplayEvent) = take_events(window)
+                send_frame(frames, Frame.ShaderFrame(shader = bind(GLOW, input), size = size))
+                Io.print_line(describe(receive(events)))
+                Io.print_line(describe(receive(events)))
+            when Err(error)
+                Io.print_line("no events")
+            end with
+        when Err(error)
+            Io.print_line("no frames")
+        end with
+    when Err(error)
+        Io.print_line(f"no display: {error}")
+    end with
+    expected: Raster = on_backdrop(Image.render(size, glow, input), Extent(width = 8, height = 8), backdrop)
+    stored: Result(List(Byte), FileError) = File.read_bytes(directory & "/frame-1.png")
+    case stored is
+        when Ok
+            shown: Result(Raster, CodecError) = decode_image(stored.value, DecodeOptions())
+            case shown is
+                when Ok
+                    Io.print_line(f"recorded equal: {to_rgba(shown.value) == to_rgba(expected)}")
+                when Err
+                    Io.print_line("recorded frame does not decode")
+            end case
+        when Err
+            Io.print_line("no recorded frame")
+    end case
+    removed: Result(Boolean, FileError) = delete_tree(directory)
+    script_removed: Result(Boolean, FileError) = delete_file("display_shader_script.txt")
+end main

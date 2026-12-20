@@ -1,0 +1,227 @@
+# RSA-PSS/SHA-256 and PKCS #1 v1.5/SHA-256 public verification (RFC 8017).
+package NetRsa is
+    use Bits
+    use Collections
+    use Hash
+    use Math
+    use Memory
+    use NetDer
+    use NetMontgomery
+
+public
+    class RsaPublicKey is
+    public
+        function rsa_public_key(encoded: List(Byte)) return @RsaPublicKey require none ensure none is
+            top: @DerItem = read_der(encoded)
+            if not top? or not universal(top, TAG_SEQUENCE, TRUE)
+                return NONE
+            end if
+            fields: @List(DerItem) = children(encoded, top)
+            if not fields?
+                return NONE
+            end if
+            members: List(DerItem) = fields
+            if count(members) <> RSAPUBLICKEY_FIELDS
+                return NONE
+            end if
+            modulus: @List(Byte) = unsigned_integer(encoded, members[1])
+            exponent: @List(Byte) = unsigned_integer(encoded, members[RSAPUBLICKEY_FIELDS])
+            if not modulus? or not exponent? or count(exponent) == 0 or count(modulus) == 0
+                return NONE
+            end if
+            # The exponent bound (R-17-NET-4): the cost of a public operation must
+            # not be chosen by the peer. unsigned_integer returns the minimal
+            # octets, so at most four of them is exactly e < 2^32.
+            if count(exponent) > MAX_EXPONENT_OCTETS
+                return NONE
+            end if
+            power: List(Byte) = exponent
+            final_octet: @Byte = get(power, count(power))
+            if not final_octet? or bit_and(final_octet, ONE) == 0 or
+               (count(power) == 1 and final_octet < MIN_EXPONENT)
+                return NONE
+            end if
+            modulus_octets: @RsaOctets = RsaOctets'try(count(modulus))
+            if not modulus_octets?
+                return NONE
+            end if
+            # The profile floor (R-17-NET-4): the key decides the security of every
+            # signature it checks, so a modulus shorter than MIN_RSA_BITS is no key.
+            modulus_bits: RsaBits = bit_length(modulus, modulus_octets)
+            if modulus_bits < MIN_RSA_BITS
+                return NONE
+            end if
+            ring: @Montgomery = montgomery(modulus)
+            if not ring?
+                return NONE
+            end if
+            exponent_check: @List(ModWord) = from_bytes(ring, power)
+            if not exponent_check?
+                return NONE
+            end if
+            return RsaPublicKey(ring, power, modulus_octets, modulus_bits)
+        end rsa_public_key
+
+        function verify_pkcs1_sha256(key: RsaPublicKey, message: List(Byte), signature: List(Byte))
+            return Boolean require none ensure none is
+            hashed: Digest = sha_256(message)
+            digest_info: List(Byte) = SHA256_DIGEST_INFO & hashed.bytes
+            if key.octets < count(digest_info) + PKCS1_FRAMING_BYTES + PKCS1_MIN_PADDING
+                return FALSE
+            end if
+            encoded: @List(Byte) = public_operation(key, signature, ElementCount(key.octets))
+            if not encoded?
+                return FALSE
+            end if
+            pad_octet: List(Byte) = List(PAD_BYTE)
+            expected: List(Byte) = List(ZERO, ONE) & repeat(pad_octet, key.octets - count(digest_info) - PKCS1_FRAMING_BYTES) & List(ZERO) & digest_info
+            return constant_time_equal(Digest(bytes = encoded), Digest(bytes = expected))
+        end verify_pkcs1_sha256
+
+        function verify_pss_sha256(key: RsaPublicKey, message: List(Byte), signature: List(Byte))
+            return Boolean require none ensure none is
+            em_bits: ElementCount = ElementCount(key.bits - 1)
+            size: ElementCount = ElementCount(Math.quotient(em_bits + OCTET_BITS - 1, OCTET_BITS))
+            if size < SHA256_BYTES + PSS_SALT_BYTES + PSS_FRAMING_BYTES
+                return FALSE
+            end if
+            encoded: @List(Byte) = public_operation(key, signature, size)
+            if not encoded?
+                return FALSE
+            end if
+            discarded: Byte = Byte(Math.remainder(OCTET_BITS - Math.remainder(em_bits, OCTET_BITS), OCTET_BITS))
+            return verify_encoded_pss(encoded, message, discarded)
+        end verify_pss_sha256
+
+    private
+        constructor RsaPublicKey(arithmetic: Montgomery, public_power: List(Byte), byte_count: RsaOctets,
+                                 bit_count: RsaBits) require none is
+            ring = arithmetic
+            exponent = public_power
+            octets = byte_count
+            bits = bit_count
+        end RsaPublicKey
+
+        ring: Montgomery
+        exponent: List(Byte)
+        octets: RsaOctets
+        bits: RsaBits
+
+        function public_operation(key: RsaPublicKey, signature: List(Byte), size: ElementCount)
+            return @List(Byte) require none ensure none is
+            if count(signature) <> key.octets
+                return NONE
+            end if
+            powered: @List(ModWord) = power_from_bytes(key.ring, signature, key.exponent)
+            if not powered?
+                return NONE
+            end if
+            return to_bytes(key.ring, powered, size)
+        end public_operation
+    end RsaPublicKey
+
+private
+    MAX_RSA_OCTETS = 1_024
+    # Shortest accepted RSA modulus, in bits (R-17-NET-4).
+    MIN_RSA_BITS = 2_048
+    type RsaOctets is 1..MAX_RSA_OCTETS
+    type RsaBits is 1..MAX_RSA_OCTETS * OCTET_BITS
+    type OctetBitCount is 1..OCTET_BITS
+    RSAPUBLICKEY_FIELDS = 2
+    SHA256_BYTES = 32
+    PKCS1_FRAMING_BYTES = 3
+    PKCS1_MIN_PADDING = 8
+    PSS_SALT_BYTES = SHA256_BYTES
+    PSS_PREFIX_BYTES = 8
+    PSS_FRAMING_BYTES = 2
+    MIN_EXPONENT: Byte = 3
+    # Longest accepted public exponent, in octets: e < 2^32 (R-17-NET-4).
+    MAX_EXPONENT_OCTETS = 4
+    OCTET_BITS = 8
+    OCTET_MASK: ModWord = 255
+    ZERO: Byte = 0
+    ONE: Byte = 1
+    PAD_BYTE: Byte = 0xFF
+    PSS_TRAILER: Byte = 0xBC
+    SHA256_DIGEST_INFO: List(Byte) = List(0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60,
+        0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20)
+
+    function verify_encoded_pss(encoded: List(Byte), message: List(Byte), discarded: Byte)
+        return Boolean require none ensure none is
+        size: ElementCount = count(encoded)
+        if size < SHA256_BYTES + PSS_SALT_BYTES + PSS_FRAMING_BYTES or discarded >= OCTET_BITS
+            return FALSE
+        end if
+        if encoded[size] <> PSS_TRAILER
+            return FALSE
+        end if
+        body_size: ElementCount = ElementCount(size - SHA256_BYTES - 1)
+        masked: List(Byte) = left(encoded, body_size)
+        hash: List(Byte) = slice(encoded, body_size + 1..size - 1)
+        mask: Byte = shift_right(PAD_BYTE, discarded)
+        first: @Byte = get(masked, 1)
+        if not first? or bit_and(first, mask) <> first
+            return FALSE
+        end if
+        stream: List(Byte) = mgf1(hash, body_size)
+        padding_size: ElementCount = ElementCount(body_size - PSS_SALT_BYTES - 1)
+        mutable salt: List(Byte) = List()
+        for i in 1..body_size
+            encoded_octet: @Byte = get(masked, i)
+            mask_octet: @Byte = get(stream, i)
+            if not encoded_octet? or not mask_octet?
+                return FALSE
+            end if
+            decoded: Byte = bit_xor(encoded_octet, mask_octet)
+            if i == 1
+                decoded = bit_and(decoded, mask)
+            end if
+            if i <= padding_size
+                if decoded <> ZERO
+                    return FALSE
+                end if
+            elsif i == padding_size + 1
+                if decoded <> ONE
+                    return FALSE
+                end if
+            else
+                salt = append(salt, decoded)
+            end if
+        end for
+        hashed: Digest = sha_256(message)
+        decoded_salt: List(Byte) = salt
+        zero: List(Byte) = List(ZERO)
+        prefix: List(Byte) = repeat(zero, PSS_PREFIX_BYTES)
+        expected: Digest = sha_256(prefix & hashed.bytes & decoded_salt)
+        return constant_time_equal(expected, Digest(bytes = hash))
+    end verify_encoded_pss
+
+    function mgf1(seed: List(Byte), size: ElementCount) return List(Byte) require none ensure none is
+        mutable mask: List(Byte) = List()
+        blocks: ElementCount = ElementCount(Math.quotient(size + SHA256_BYTES - 1, SHA256_BYTES))
+        for i in 0..blocks - 1
+            counter: ModWord = ModWord(i)
+            octets: List(Byte) = List(Byte(bit_and(shift_right(counter, OCTET_BITS * 3), OCTET_MASK)),
+                                      Byte(bit_and(shift_right(counter, OCTET_BITS * 2), OCTET_MASK)),
+                                      Byte(bit_and(shift_right(counter, OCTET_BITS), OCTET_MASK)),
+                                      Byte(bit_and(counter, OCTET_MASK)))
+            part: Digest = sha_256(seed & octets)
+            mask = mask & part.bytes
+        end for
+        frozen: List(Byte) = mask
+        return left(frozen, size)
+    end mgf1
+
+    function bit_length(bytes: List(Byte), octets: RsaOctets) return RsaBits require none ensure none is
+        first: @Byte = get(bytes, 1)
+        high_bits: OctetBitCount = 1
+        if first?
+            for i in 2..OCTET_BITS
+                if shift_right(first, i - 1) <> 0
+                    high_bits = OctetBitCount(i)
+                end if
+            end for
+        end if
+        return RsaBits((octets - 1) * OCTET_BITS + high_bits)
+    end bit_length
+end NetRsa

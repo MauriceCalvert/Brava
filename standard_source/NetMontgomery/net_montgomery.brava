@@ -1,0 +1,409 @@
+# Montgomery arithmetic for odd moduli encoded as unsigned network-order bytes.
+package NetMontgomery is
+    use Bits
+    use Collections
+    use Math
+    use Memory
+
+public
+    type ModWord is 0..4_294_967_295
+
+    class Montgomery is
+    public
+        function montgomery(modulus: List(Byte)) return @Montgomery require none ensure none is
+            if count(modulus) == 0 or count(modulus) > MAX_MODULUS_BYTES or modulus[1] == 0
+                return NONE
+            end if
+            width: WordCount = WordCount(Math.quotient(count(modulus) + LIMB_BYTES - 1, LIMB_BYTES))
+            words: List(ModWord) = decode_words(modulus, width)
+            low: ModWord = words[1]
+            if bit_and(low, ONE) == 0 or (width == 1 and low <= ONE)
+                return NONE
+            end if
+            factor: ModWord = negative_inverse(low)
+            raw_one: List(ModWord) = decode_words(List(ONE_OCTET), width)
+            # R mod n for R = 2^(32 width) (finding #2220): the top limb of n is not
+            # zero and n is odd and above 1, so 2^(32 (width - 1)) is below n, and
+            # LIMB_BITS doublings take it to R. The setup cost is linear in the
+            # width; the peer that sends the key chooses the width.
+            mutable mont_one: List(ModWord) = zero_words(width)
+            mont_one[width] = ONE
+            for _ in 1..LIMB_BITS
+                invariant count(mont_one) == width
+                mont_one = add_mod(mont_one, mont_one, words, width)
+            end for
+            # R^2 mod n is the residue of R = 2^(32 width): the residue of 2, one
+            # more doubling, raised to the public power 32 width (at most 8192,
+            # two octets) by power_words, which reads only the modulus, factor and
+            # one of the ring.
+            two: List(ModWord) = add_mod(mont_one, mont_one, words, width)
+            provisional: Montgomery = Montgomery(words, factor, raw_one, mont_one, mont_one, width)
+            radix_bits: Word64 = Word64(width * LIMB_BITS)
+            radix_power: List(Byte) = List(Byte(shift_right(radix_bits, OCTET_BITS)), Byte(bit_and(radix_bits, Word64(OCTET_MASK))))
+            squared_radix: List(ModWord) = power_words(provisional, two, radix_power)
+            return Montgomery(words, factor, raw_one, mont_one, squared_radix, width)
+        end montgomery
+
+        function from_bytes(ring: Montgomery, value: List(Byte)) return @List(ModWord)
+            require none ensure none is
+            if count(value) > ring.width * LIMB_BYTES
+                return NONE
+            end if
+            words: List(ModWord) = decode_words(value, ring.width)
+            mutable borrow: CarryBit = 0
+            _ = subtract_words(words, ring.modulus, ring.width, mutable borrow)
+            if borrow == 0
+                return NONE
+            end if
+            return multiply_words(ring, words, ring.squared_radix, ring.width)
+        end from_bytes
+
+        # Accepts encodings below twice the modulus, and reduces them once.
+        function from_bytes_reduced(ring: Montgomery, value: List(Byte)) return @List(ModWord)
+            require none ensure none is
+            if count(value) > ring.width * LIMB_BYTES
+                return NONE
+            end if
+            words: List(ModWord) = reduce(decode_words(value, ring.width), ring.modulus, 0, ring.width)
+            mutable borrow: CarryBit = 0
+            _ = subtract_words(words, ring.modulus, ring.width, mutable borrow)
+            if borrow == 0
+                return NONE
+            end if
+            return multiply_words(ring, words, ring.squared_radix, ring.width)
+        end from_bytes_reduced
+
+
+        function to_bytes(ring: Montgomery, value: List(ModWord), size: Integral) return @List(Byte)
+            require none ensure none is
+            if count(value) <> ring.width or size < 0 or size > ring.width * LIMB_BYTES
+                return NONE
+            end if
+            words: List(ModWord) = multiply_words(ring, value, ring.raw_one, ring.width)
+            mutable little: List(Byte) = List()
+            for word in words
+                for i in 0..LIMB_BYTES - 1
+                    little = append(little, Byte(bit_and(shift_right(word, i * OCTET_BITS), OCTET_MASK)))
+                end for
+            end for
+            padded: List(Byte) = little
+            mutable ordered: List(Byte) = List()
+            # The octets above `size` are gathered, not tested one by one:
+            # the only branch on the value is whether it fits.
+            mutable excess: Byte = 0
+            for i in 0..count(padded) - 1
+                found: @Byte = get(padded, count(padded) - i)
+                if not found?
+                    return NONE
+                end if
+                octet: Byte = found
+                if i >= count(padded) - size
+                    ordered = append(ordered, octet)
+                else
+                    excess = bit_or(excess, octet)
+                end if
+            end for
+            if excess <> 0
+                return NONE
+            end if
+            frozen: List(Byte) = ordered
+            return frozen
+        end to_bytes
+
+        function residue_one(ring: Montgomery) return List(ModWord)
+            require none ensure count(residue_one'result) == ring.width is
+            width: WordCount = ring.width
+            return fit_words(ring.one, width)
+        end residue_one
+
+        function residue_zero(ring: Montgomery) return List(ModWord)
+            require none ensure count(residue_zero'result) == ring.width is
+            width: WordCount = ring.width
+            return zero_words(width)
+        end residue_zero
+
+        # Residue arithmetic consumes the ring's public number of limbs.
+        # Missing high limbs are zero and limbs above the ring width are ignored.
+        # The mathematical operations expect canonical residue values below the modulus.
+        function residue_add(ring: Montgomery, left: List(ModWord), right: List(ModWord)) return List(ModWord)
+            require none ensure count(residue_add'result) == ring.width is
+            width: WordCount = ring.width
+            return add_mod(left, right, ring.modulus, width)
+        end residue_add
+
+        function residue_subtract(ring: Montgomery, left: List(ModWord), right: List(ModWord)) return List(ModWord)
+            require none ensure count(residue_subtract'result) == ring.width is
+            mutable borrow: CarryBit = 0
+            difference: List(ModWord) = subtract_words(left, right, ring.width, mutable borrow)
+            mutable output: List(ModWord) = List()
+            carry: CarryBit = 0
+            width: WordCount = ring.width
+            modulus: List(ModWord) = ring.modulus
+            while count(output) < width invariant count(output) <= width
+                index: ElementCount = ElementCount(count(output) + 1)
+                sum: Word64 = Word64(limb_at(difference, index)) + Word64(limb_at(modulus, index) * borrow) + carry
+                output = append(output, low_word(sum))
+                carry = CarryBit(shift_right(sum, LIMB_BITS))
+            end while
+            frozen: List(ModWord) = output
+            return frozen
+        end residue_subtract
+
+        function multiply(ring: Montgomery, lhs: List(ModWord), rhs: List(ModWord)) return List(ModWord)
+            require none ensure count(multiply'result) == ring.width is
+            limb_count: WordCount = ring.width
+            return multiply_words(ring, lhs, rhs, limb_count)
+        end multiply
+
+
+        function residue_select(ring: Montgomery, left: List(ModWord), right: List(ModWord), flag: CarryBit)
+            return List(ModWord) require none ensure count(residue_select'result) == ring.width is
+            width: WordCount = ring.width
+            return select_words(left, right, width, flag)
+        end residue_select
+
+        # The exponent is public, or is a fixed exponent of the field.
+        function residue_power(ring: Montgomery, base: List(ModWord), exponent: List(Byte))
+            return List(ModWord) require none ensure count(residue_power'result) == ring.width is
+            return power_words(ring, base, exponent)
+        end residue_power
+
+        function power_from_bytes(ring: Montgomery, encoded: List(Byte), exponent: List(Byte))
+            return @List(ModWord) require none ensure none is
+            residue: @List(ModWord) = from_bytes(ring, encoded)
+            if not residue?
+                return NONE
+            end if
+            return power_words(ring, residue, exponent)
+        end power_from_bytes
+
+    private
+        constructor Montgomery(words: List(ModWord), inverse_factor: ModWord, unit: List(ModWord),
+                               mont_unit: List(ModWord), rr: List(ModWord), width_words: WordCount)
+            require none is
+            modulus = words
+            width = width_words
+            factor = inverse_factor
+            raw_one = unit
+            one = mont_unit
+            squared_radix = rr
+        end Montgomery
+
+        modulus: List(ModWord)
+        width: WordCount
+        factor: ModWord
+        raw_one: List(ModWord)
+        one: List(ModWord)
+        squared_radix: List(ModWord)
+
+        function power_words(ring: Montgomery, base: List(ModWord), exponent: List(Byte))
+            return List(ModWord) require none ensure count(power_words'result) == ring.width is
+            width: WordCount = ring.width
+            result: List(ModWord) = residue_one(ring)
+            for octet in exponent
+                invariant count(result) == width
+                for i in 0..OCTET_BITS - 1
+                    invariant count(result) == width
+                    result = multiply_words(ring, result, result, width)
+                    bit: Byte = bit_and(shift_right(octet, OCTET_BITS - 1 - i), Byte(1))
+                    if bit == 1
+                        result = multiply_words(ring, result, base, width)
+                    end if
+                end for
+            end for
+            return result
+        end power_words
+
+        function multiply_words(ring: Montgomery, lhs: List(ModWord), rhs: List(ModWord), limb_count: WordCount)
+            return List(ModWord) require none ensure count(multiply_words'result) == limb_count is
+            modulus_words: List(ModWord) = fit_words(ring.modulus, limb_count)
+            left_words: List(ModWord) = fit_words(lhs, limb_count)
+            right_words: List(ModWord) = fit_words(rhs, limb_count)
+            mutable result: List(ModWord) = zero_words(limb_count)
+            upper_limb: CarryBit = 0
+            for row in 1..limb_count
+                invariant count(result) == limb_count
+                invariant count(right_words) == limb_count
+                invariant count(left_words) == limb_count
+                invariant count(modulus_words) == limb_count
+                outer: ModWord = right_words[row]
+                carry: ModWord = ZERO
+                for column in 1..limb_count
+                    invariant count(result) == limb_count
+                    invariant count(left_words) == limb_count
+                    total: Word64 = Word64(left_words[column] * outer) + Word64(result[column]) + Word64(carry)
+                    result[column] = low_word(total)
+                    carry = high_word(total)
+                end for
+                extra: Word64 = Word64(upper_limb) + Word64(carry)
+
+                reduction_factor: ModWord = low_word(Word64(result[1] * ring.factor))
+                carry = ZERO
+                for column in 1..limb_count
+                    invariant count(result) == limb_count
+                    invariant count(modulus_words) == limb_count
+                    total: Word64 = Word64(reduction_factor * modulus_words[column]) + Word64(result[column]) + Word64(carry)
+                    if column > 1
+                        result[column - 1] = low_word(total)
+                    end if
+                    carry = high_word(total)
+                end for
+                # Combining the two partial carries keeps the upper word bounded by one bit.
+                combined: Word64 = extra + Word64(carry)
+                result[limb_count] = low_word(combined)
+                upper_limb = CarryBit(bit_and(shift_right(combined, LIMB_BITS), Word64(1)))
+            end for
+            frozen: List(ModWord) = result
+            return reduce(frozen, modulus_words, upper_limb, limb_count)
+        end multiply_words
+    end Montgomery
+
+private
+    MAX_MODULUS_BYTES = 1024
+    OCTET_BITS = 8
+    LIMB_BYTES = 4
+    LIMB_BITS = LIMB_BYTES * OCTET_BITS
+    LIMB_RADIX: Word64 = 2 ** LIMB_BITS
+    LIMB_MASK: Word64 = LIMB_RADIX - 1
+    OCTET_MASK: ModWord = 255
+    ZERO: ModWord = 0
+    ONE: ModWord = 1
+    ONE_OCTET: Byte = 1
+    INVERSE_REFINEMENTS = 5
+    type WordCount is 1..256
+
+    function select_words(left: List(ModWord), right: List(ModWord), width: WordCount, flag: CarryBit)
+        return List(ModWord) require none ensure count(select_words'result) == width is
+        left_words: List(ModWord) = fit_words(left, width)
+        right_words: List(ModWord) = fit_words(right, width)
+        enabled: Word64 = bit_and(Word64(flag), Word64(1))
+        mutable selected: List(ModWord) = List()
+        while count(selected) < width
+            invariant count(selected) <= width
+            invariant count(left_words) == width
+            invariant count(right_words) == width
+            index: ElementCount = ElementCount(count(selected) + 1)
+            first: Word64 = bit_and(Word64(left_words[index]), LIMB_MASK)
+            second: Word64 = bit_and(Word64(right_words[index]), LIMB_MASK)
+            difference: Word64 = Word64(bit_xor(first, second) * enabled)
+            selected = append(selected, low_word(bit_xor(first, difference)))
+        end while
+        frozen: List(ModWord) = selected
+        return frozen
+    end select_words
+
+    function zero_words(size: WordCount) return List(ModWord)
+        require none ensure count(zero_words'result) == size is
+        mutable words: List(ModWord) = List()
+        while count(words) < size invariant count(words) <= size
+            words = append(words, ZERO)
+        end while
+        frozen: List(ModWord) = words
+        return frozen
+    end zero_words
+
+    function fit_words(words: List(ModWord), width: WordCount) return List(ModWord)
+        require none ensure count(fit_words'result) == width is
+        if count(words) == width
+            return words
+        end if
+        mutable fitted: List(ModWord) = List()
+        while count(fitted) < width invariant count(fitted) <= width
+            slot: ElementCount = ElementCount(count(fitted) + 1)
+            fitted = append(fitted, limb_at(words, slot))
+        end while
+        frozen: List(ModWord) = fitted
+        return frozen
+    end fit_words
+
+    function limb_at(words: List(ModWord), index: ElementCount) return ModWord require none ensure none is
+        item: @ModWord = get(words, index)
+        if item?
+            return item
+        end if
+        return ZERO
+    end limb_at
+
+    function low_word(value: Word64) return ModWord require none ensure none is
+        return ModWord(bit_and(value, LIMB_MASK))
+    end low_word
+
+    function high_word(value: Word64) return ModWord require none ensure none is
+        return ModWord(shift_right(value, LIMB_BITS))
+    end high_word
+
+    function negative_inverse(low: ModWord) return ModWord require none ensure none is
+        estimate: ModWord = ONE
+        for _ in 1..INVERSE_REFINEMENTS
+            low_product: ModWord = low_word(Word64(low * estimate))
+            correction: ModWord = low_word(Word64(LIMB_RADIX + 2 - low_product))
+            estimate = low_word(Word64(estimate * correction))
+        end for
+        return low_word(Word64(LIMB_RADIX - estimate))
+    end negative_inverse
+
+    function decode_words(bytes: List(Byte), width: WordCount) return List(ModWord)
+        require none ensure count(decode_words'result) == width is
+        length: ElementCount = count(bytes)
+        mutable words: List(ModWord) = List()
+        index: ElementCount = 0
+        while index < width
+            invariant index <= width
+            invariant count(words) == index
+            word: ModWord = ZERO
+            for j in 0..LIMB_BYTES - 1
+                from_end: ElementCount = ElementCount(index * LIMB_BYTES + j)
+                if from_end < length
+                    word = bit_or(word, shift_left(ModWord(bytes[length - from_end]), j * OCTET_BITS))
+                end if
+            end for
+            words = append(words, word)
+            index += 1
+        end while
+        frozen: List(ModWord) = words
+        return frozen
+    end decode_words
+
+    function add_mod(a: List(ModWord), b: List(ModWord), modulus: List(ModWord), width: WordCount)
+        return List(ModWord) require none ensure count(add_mod'result) == width is
+        carry: CarryBit = 0
+        mutable words: List(ModWord) = List()
+        while count(words) < width invariant count(words) <= width
+            index: ElementCount = ElementCount(count(words) + 1)
+            sum: Word64 = limb_at(a, index) + limb_at(b, index) + carry
+            words = append(words, low_word(sum))
+            carry = CarryBit(shift_right(sum, LIMB_BITS))
+        end while
+        frozen: List(ModWord) = words
+        return reduce(frozen, modulus, carry, width)
+    end add_mod
+
+    function subtract_words(a: List(ModWord), b: List(ModWord), width: WordCount, mutable borrow: CarryBit)
+        return List(ModWord) require none ensure count(subtract_words'result) == width is
+        borrow = 0
+        mutable words: List(ModWord) = List()
+        while count(words) < width invariant count(words) <= width
+            index: ElementCount = ElementCount(count(words) + 1)
+            difference: Word64 = LIMB_RADIX + limb_at(a, index) - limb_at(b, index) - borrow
+            borrow = CarryBit(1 - shift_right(difference, LIMB_BITS))
+            words = append(words, low_word(difference))
+        end while
+        frozen: List(ModWord) = words
+        return frozen
+    end subtract_words
+
+    function reduce(value: List(ModWord), modulus: List(ModWord), high: CarryBit, width: WordCount)
+        return List(ModWord) require none ensure count(reduce'result) == width is
+        mutable borrow: CarryBit = 0
+        difference: List(ModWord) = subtract_words(value, modulus, width, mutable borrow)
+        use_difference: CarryBit = bit_or(high, CarryBit(1 - borrow))
+        mutable words: List(ModWord) = List()
+        while count(words) < width invariant count(words) <= width
+            index: ElementCount = ElementCount(count(words) + 1)
+            changed: ModWord = ModWord(bit_xor(limb_at(value, index), limb_at(difference, index)) * use_difference)
+            words = append(words, bit_xor(limb_at(value, index), changed))
+        end while
+        frozen: List(ModWord) = words
+        return frozen
+    end reduce
+end NetMontgomery

@@ -1,0 +1,105 @@
+-- runtime/budget.brava -- the memory budget (R-00-VERIFY-8: a capacity is
+-- an input with a defined result).
+--
+-- A program run with BRAVA_MEMORY_BUDGET=N in its environment has N bytes
+-- of memory the runtime may take from its arenas (R-16-REGION-1); a value
+-- above the ceiling (the fixed region's size, or the manifest's
+-- `memory_region` of an elastic program, or on Linux the control group's
+-- limit) is the ceiling (R-16-REGION-6: the variable can only lower what
+-- the program may use, the smaller of the two applies). Without the
+-- variable (or with a value that is not a decimal number of at most 18
+-- digits) the budget is 0, none, and the ceiling alone bounds the program
+-- (the system, when there is none). The program is the same binary either way: the budget is an
+-- input of the run, as a stack size is (operator ruling 2026-12-12: the
+-- environment variable, not a link word, supersedes the build-flag ruling).
+-- A child process the program starts inherits the variable, so it runs
+-- under the same limit, each process counting its own reservations. The count is of the bytes the
+-- runtime asked for, so it is the same number on every platform: a 64 KB slab of the Store's
+-- pool, a platform block of a value with the Store's size word in front of
+-- it (a task's stack is such a block: R-13-FIBER-1) and a worker thread's
+-- stack at the nominal size below. (The callback entry points are a table in the image, R-16-CB-18:
+-- the loader maps them with the program, so they charge nothing here.) A
+-- request that would pass the budget fails as the platform's own refusal
+-- does, so the caller raises AllocationFailure at the acquire
+-- (R-00-VERIFY-2). Slabs are never given back; a large block (a task's
+-- stack among them) is.
+--
+-- The unit is the footprint: a pool block freed to its class's list is
+-- still counted, as the slab it came from. Without a budget (the word is
+-- 0) every function here returns at once and nothing is counted.
+--
+-- The counter is the static block's word STATIC_STORE_BUDGET, on a cache
+-- line of its own. A reservation is a compare-and-swap loop that compares
+-- the request against the room left (limit - used, unsigned), so a request
+-- that does not fit changes nothing and a request of any size cannot wrap.
+
+package Runtime.RtBudget is
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0Plat
+    use Runtime.RtRegion
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    -- The budget in bytes: BRAVA_MEMORY_BUDGET, read on the first use and
+    -- kept in STATIC_STORE_LIMIT as limit + 1 (0 = not read). The read of
+    -- the word is all a call pays once the variable is read (the read of the
+    -- environment is store_budget_first, a call of its own: kept out of the
+    -- callers' frames, which the Store's acquire and free keep small).
+    function store_budget_limit() return Count is
+        v: Count = atomic_load(ptr_add(static_block(), STATIC_STORE_LIMIT))
+        if v == 0
+            v = store_budget_first()
+        end if
+        return raw_sub(v, 1)
+    end store_budget_limit
+
+    -- n bytes are reserved: TRUE, or FALSE when they do not fit.
+    function budget_reserve(n: Count) return Boolean is
+        limit: Count = store_budget_limit()
+        if limit == 0
+            return TRUE
+        end if
+        word: @Byte = ptr_add(static_block(), STATIC_STORE_BUDGET)
+        used: Count = atomic_load(word)
+        while TRUE
+            if raw_ult(raw_sub(limit, used), n)
+                return FALSE
+            end if
+            seen: Count = compare_swap(word, used, raw_add(used, n))
+            if seen == used
+                return TRUE
+            end if
+            used = seen
+        end while
+        return FALSE
+    end budget_reserve
+
+    -- n bytes reserved earlier are given back.
+    function budget_refund(n: Count) is
+        if store_budget_limit() == 0
+            return
+        end if
+        _ = atomic_add(ptr_add(static_block(), STATIC_STORE_BUDGET), raw_sub(0, n))
+    end budget_refund
+
+public
+
+    -- The first read of BRAVA_MEMORY_BUDGET: the limit + 1, stored in
+    -- STATIC_STORE_LIMIT. Two threads that read it first both store the
+    -- same value. Public so that it is a call, never inlined into the Store's
+    -- acquire and free (a function with external linkage is inlined on its
+    -- cost, and this one is a loop over the environment).
+    function store_budget_first() return Count is
+        limit: Count = store_budget_env()
+        region: Count = region_ceiling()
+        if limit > region and region > 0
+            limit = region
+        end if
+        v: Count = raw_add(limit, 1)
+        atomic_store(ptr_add(static_block(), STATIC_STORE_LIMIT), v)
+        return v
+    end store_budget_first
+
+end Runtime.RtBudget

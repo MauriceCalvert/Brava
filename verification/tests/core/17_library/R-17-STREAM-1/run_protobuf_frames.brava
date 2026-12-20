@@ -1,0 +1,120 @@
+#@test_id:           T-17-STREAM-1-run_protobuf_frames
+#@spec:              R-17-STREAM-1, R-17-STREAM-3, R-17-PROTOBUF-FRAME-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+
+use Collections
+use Protobuf
+use Streams
+use Information
+
+function main() require none ensure none is
+    field: List(Byte) = List(10, 128, 1)
+    data: List(Byte) = List(Byte).fill(128, 0)
+    message: List(Byte) = field & data
+    expected: List(Byte) = List(131, 1)
+    empty: List(Byte) = List()
+    mutable output: MemoryWriter = memory_writer(256 * Octet)
+    written: Result(ByteOffset, FrameError) = write_delimited(mutable output, message, 200)
+    case written is
+        when Err
+            panic "write frame failed"
+        when Ok
+            if written.value <> 133 * Octet
+                panic "wrong wire byte count"
+            end if
+    end case
+    empty_written: Result(ByteOffset, FrameError) = write_delimited(mutable output, empty, 0)
+    case empty_written is
+        when Err
+            panic "empty message failed"
+        when Ok
+            if empty_written.value <> 1 * Octet
+                panic "empty message missing length"
+            end if
+    end case
+
+    mutable wire: MemoryReader = MemoryReader(snapshot(output))
+    prefix: Result(List(Byte), ReadFailure) = read_exact(mutable wire, 2 * Octet)
+    case prefix is
+        when Err
+            panic "no wire prefix"
+        when Ok
+            if prefix.value <> expected
+                panic "wrong varint prefix"
+            end if
+    end case
+    mutable reader: MemoryReader = MemoryReader(snapshot(output))
+    step: Result(FrameStep, FrameError) = read_delimited(mutable reader, 131)
+    verify_message(step, message)
+    next: Result(FrameStep, FrameError) = read_delimited(mutable reader, 0)
+    verify_message(next, empty)
+    ended: Result(FrameStep, FrameError) = read_delimited(mutable reader, 200)
+    case ended is
+        when Err
+            panic "clean end reported as error"
+        when Ok
+            case ended.value is
+                when Message
+                    panic "unexpected third frame"
+                when EndOfFrames
+                    _ = ended.value
+            end case
+    end case
+
+    mutable limited: MemoryReader = MemoryReader(snapshot(output))
+    big: Result(FrameStep, FrameError) = read_delimited(mutable limited, 130)
+    verify_error(big, TooLarge, 2 * Octet)
+    remnant: Result(List(Byte), ReadFailure) = read_exact(mutable limited, 131 * Octet)
+    case remnant is
+        when Err
+            panic "oversize check consumed body"
+        when Ok
+            if remnant.value <> message
+                panic "oversize check changed body"
+            end if
+    end case
+
+    incomplete: List(Byte) = List(4, 16, 7)
+    mutable truncated: MemoryReader = MemoryReader(incomplete)
+    broken: Result(FrameStep, FrameError) = read_delimited(mutable truncated, 8)
+    verify_error(broken, TruncatedFrame, 3 * Octet)
+
+    overflow: List(Byte) = List(128, 128, 128, 128, 8)
+    mutable invalid: MemoryReader = MemoryReader(overflow)
+    illegal: Result(FrameStep, FrameError) = read_delimited(mutable invalid, FrameSize'last)
+    verify_error(illegal, InvalidLength, 5 * Octet)
+end main
+
+function verify_message(frame: Result(FrameStep, FrameError), expected: List(Byte))
+    require none ensure none is
+    case frame is
+        when Err
+            panic "read frame failed"
+        when Ok
+            step: FrameStep = frame.value
+            case step is
+                when Message
+                    if step.bytes <> expected
+                        panic "wrong message"
+                    end if
+                when EndOfFrames
+                    panic "message missing"
+            end case
+    end case
+end verify_message
+
+function verify_error(frame: Result(FrameStep, FrameError), kind: FrameErrorKind, transferred: ByteOffset)
+    require none ensure none is
+    case frame is
+        when Ok
+            panic "expected malformed or oversized frame"
+        when Err
+            if (frame.error.kind <> kind) or (frame.error.transferred <> transferred)
+                panic "wrong framing error"
+            end if
+    end case
+end verify_error

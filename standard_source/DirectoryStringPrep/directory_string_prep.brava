@@ -1,0 +1,278 @@
+# RFC 4518 caseIgnoreMatch for stored values, using the pinned Unicode 3.2 tables.
+package DirectoryStringPrep is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+
+public
+    function prepare_case_ignore(value: String) return @String require none ensure none is
+        mapped: @List(Scalar) = map_and_decompose(value)
+        if not mapped?
+            return NONE
+        end if
+        decomposed: List(Scalar) = mapped
+        sorted: @List(Scalar) = canonical_order(decomposed)
+        if not sorted?
+            return NONE
+        end if
+        ordered: List(Scalar) = sorted
+        composed: List(Scalar) = canonical_compose(ordered)
+        return prepare_spaces(composed)
+    end prepare_case_ignore
+
+internal
+    type Scalar is 0..0x10_FFFF
+    type PackedWord is 0..0x7FFF_FFFF_FFFF_FFFF
+
+private
+    SCALAR_RADIX: PackedWord = 0x20_0000
+    MAPPING_LENGTH_RADIX: PackedWord = 32
+    SPACE: Scalar = 0x20
+    SPACE_TEXT: String = " "
+    type CombiningClass is 0..255
+
+    # Hangul arithmetic from the Unicode normalization algorithm.
+    HANGUL_FIRST: Scalar = 0xAC00
+    LEADING_FIRST: Scalar = 0x1100
+    VOWEL_FIRST: Scalar = 0x1161
+    TRAILING_BASE: Scalar = 0x11A7
+    LEADING_COUNT = 19
+    VOWEL_COUNT = 21
+    TRAILING_COUNT = 28
+    VOWEL_TRAILING_COUNT = VOWEL_COUNT * TRAILING_COUNT
+    HANGUL_COUNT = LEADING_COUNT * VOWEL_TRAILING_COUNT
+    type HangulSyllable is HANGUL_FIRST..HANGUL_FIRST + HANGUL_COUNT - 1
+
+    function floor_word(words: List(PackedWord), key: PackedWord) return @PackedWord require none ensure none is
+        lower: ElementCount = 0
+        upper: ElementCount = count(words)
+        while lower < upper
+            position: ElementCount = ElementCount(Math.quotient(lower + upper + 1, 2))
+            if position == 0
+                return NONE
+            end if
+            word: @PackedWord = get(words, position)
+            if not word?
+                return NONE
+            end if
+            if Math.quotient(word, SCALAR_RADIX) <= key
+                lower = position
+            else
+                upper = position - 1
+            end if
+        end while
+        return get(words, lower)
+    end floor_word
+
+    function lookup(words: List(PackedWord), key: PackedWord) return @PackedWord require none ensure none is
+        word: @PackedWord = floor_word(words, key)
+        if not word? or Math.quotient(word, SCALAR_RADIX) <> key
+            return NONE
+        end if
+        return Math.remainder(word, SCALAR_RADIX)
+    end lookup
+
+    function listed(ranges: List(PackedWord), code: Scalar) return Boolean require none ensure none is
+        word: @PackedWord = floor_word(ranges, PackedWord(code))
+        return word? and code <= Math.remainder(word, SCALAR_RADIX)
+    end listed
+
+    function map_and_decompose(value: String) return @List(Scalar) require none ensure none is
+        expanded: List(Scalar) = List()
+        for glyph in value
+            original: @Scalar = Scalar'try(Discrete.code(glyph))
+            if not original?
+                return NONE
+            end if
+            code: Scalar = original
+            syllable: @HangulSyllable = HangulSyllable'try(code)
+            if syllable?
+                tail: List(Scalar) = decompose_hangul(syllable)
+                expanded = expanded & tail
+            else
+                mapping: @PackedWord = lookup(MAPPED_DECOMPOSITIONS, PackedWord(code))
+                if mapping?
+                    decoded: @List(Scalar) = mapped_scalars(mapping)
+                    if not decoded?
+                        return NONE
+                    end if
+                    mapped: List(Scalar) = decoded
+                    expanded = expanded & mapped
+                else
+                    expanded = append(expanded, code)
+                end if
+            end if
+        end for
+        return expanded
+    end map_and_decompose
+
+    function mapped_scalars(mapping: PackedWord) return @List(Scalar) require none ensure none is
+        start: PackedWord = Math.quotient(mapping, MAPPING_LENGTH_RADIX)
+        size: PackedWord = Math.remainder(mapping, MAPPING_LENGTH_RADIX)
+        scalars: List(Scalar) = List()
+        for offset in 1..size
+            index: @ElementCount = ElementCount'try(start + offset)
+            if not index?
+                return NONE
+            end if
+            code: @Scalar = get(DECOMPOSED_SCALARS, index)
+            if not code?
+                return NONE
+            end if
+            value: Scalar = code
+            scalars = append(scalars, value)
+        end for
+        return scalars
+    end mapped_scalars
+
+    function decompose_hangul(code: HangulSyllable) return List(Scalar) require none ensure none is
+        offset: Scalar = Scalar(code - HANGUL_FIRST)
+        leading: Scalar = Scalar(LEADING_FIRST + Math.quotient(offset, VOWEL_TRAILING_COUNT))
+        vowel: Scalar = Scalar(VOWEL_FIRST + Math.remainder(Math.quotient(offset, TRAILING_COUNT), VOWEL_COUNT))
+        trailing: Scalar = Scalar(Math.remainder(offset, TRAILING_COUNT))
+        if trailing == 0
+            return List(leading, vowel)
+        end if
+        trailing_glyph: Scalar = Scalar(TRAILING_BASE + trailing)
+        return List(leading, vowel, trailing_glyph)
+    end decompose_hangul
+
+    function combining_class(code: Scalar) return CombiningClass require none ensure none is
+        order: @PackedWord = lookup(COMBINING_CLASSES, PackedWord(code))
+        if order?
+            checked: @CombiningClass = CombiningClass'try(order)
+            if checked?
+                return checked
+            end if
+        end if
+        return 0
+    end combining_class
+
+    function canonical_order(values: List(Scalar)) return @List(Scalar) require none ensure none is
+        ordered: List(Scalar) = List()
+        pending: List(PackedWord) = List()
+        for glyph in values
+            order: CombiningClass = combining_class(glyph)
+            if order == 0
+                sequence: @List(Scalar) = ordered_marks(pending)
+                if not sequence?
+                    return NONE
+                end if
+                marks: List(Scalar) = sequence
+                ordered = ordered & marks
+                pending = List()
+                ordered = append(ordered, glyph)
+            else
+                # Include the original offset so equal classes retain their input order.
+                key: PackedWord = PackedWord(order * (MAX_LENGTH + 1) + count(pending))
+                pending = append(pending, PackedWord(key * SCALAR_RADIX + glyph))
+            end if
+        end for
+        final_sequence: @List(Scalar) = ordered_marks(pending)
+        if not final_sequence?
+            return NONE
+        end if
+        final_marks: List(Scalar) = final_sequence
+        return ordered & final_marks
+    end canonical_order
+
+    function ordered_marks(pending: List(PackedWord)) return @List(Scalar) require none ensure none is
+        scalars: List(Scalar) = List()
+        for item in sort(pending)
+            packed_code: @Scalar = Scalar'try(Math.remainder(item, SCALAR_RADIX))
+            if not packed_code?
+                return NONE
+            end if
+            code: Scalar = packed_code
+            scalars = append(scalars, code)
+        end for
+        return scalars
+    end ordered_marks
+
+    function composed_pair(first_code: Scalar, second_code: Scalar) return @Scalar require none ensure none is
+        if first_code >= LEADING_FIRST and first_code < LEADING_FIRST + LEADING_COUNT and
+           second_code >= VOWEL_FIRST and second_code < VOWEL_FIRST + VOWEL_COUNT
+            leading: Scalar = Scalar(first_code - LEADING_FIRST)
+            vowel: Scalar = Scalar(second_code - VOWEL_FIRST)
+            return Scalar(HANGUL_FIRST + leading * VOWEL_TRAILING_COUNT + vowel * TRAILING_COUNT)
+        end if
+        if first_code >= HANGUL_FIRST and first_code < HANGUL_FIRST + HANGUL_COUNT and
+           Math.remainder(Scalar(first_code - HANGUL_FIRST), TRAILING_COUNT) == 0 and
+           second_code > TRAILING_BASE and second_code < TRAILING_BASE + TRAILING_COUNT
+            return Scalar(first_code + second_code - TRAILING_BASE)
+        end if
+        key: PackedWord = PackedWord(first_code * SCALAR_RADIX + second_code)
+        replacement: @PackedWord = lookup(CANONICAL_COMPOSITIONS, key)
+        if not replacement?
+            return NONE
+        end if
+        return Scalar'try(replacement)
+    end composed_pair
+
+    function canonical_compose(values: List(Scalar)) return List(Scalar) require none ensure none is
+        composed: List(Scalar) = List()
+        starter_index: ElementCount = 0
+        starter: Scalar = 0
+        previous: CombiningClass = 0
+        for glyph in values
+            order: CombiningClass = combining_class(glyph)
+            if starter_index > 0 and starter_index <= count(composed) and (previous == 0 or previous < order)
+                replacement: @Scalar = composed_pair(starter, glyph)
+                if replacement?
+                    starter = replacement
+                    composed[starter_index] = starter
+                    next
+                end if
+            end if
+            composed = append(composed, glyph)
+            if order == 0
+                starter_index = count(composed)
+                starter = glyph
+            end if
+            previous = order
+        end for
+        return composed
+    end canonical_compose
+
+    function prepare_spaces(values: List(Scalar)) return @String require none ensure none is
+        prepared: String = ""
+        pending_space: Boolean = FALSE
+        for position in 1..count(values)
+            code: @Scalar = get(values, position)
+            if not code? or listed(PROHIBITED_RANGES, code)
+                return NONE
+            end if
+            if code == SPACE
+                mark_follows: Boolean = FALSE
+                if position < count(values)
+                    following: @Scalar = get(values, position + 1)
+                    mark_follows = following? and listed(COMBINING_MARK_RANGES, following)
+                end if
+                if not mark_follows
+                    pending_space = TRUE
+                    next
+                end if
+            end if
+            glyph: @CodePoint = CodePoint'code(code)
+            if not glyph?
+                return NONE
+            end if
+            if count(prepared) == 0
+                prepared = prepared & SPACE_TEXT
+            else
+                if pending_space
+                    prepared = prepared & SPACE_TEXT
+                    prepared = prepared & SPACE_TEXT
+                end if
+            end if
+            character: CodePoint = glyph
+            prepared = append(prepared, character)
+            pending_space = FALSE
+        end for
+        if count(prepared) == 0
+            prepared = prepared & SPACE_TEXT
+        end if
+        return prepared & SPACE_TEXT
+    end prepare_spaces
+end DirectoryStringPrep

@@ -1,0 +1,63 @@
+#@test_id:           T-16-CB-2-run_push_outside
+#@spec:              R-16-CB-2, R-16-CB-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      windows
+#@expect:            run-pass
+#@expect-stdout:     77
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.4.1 R-16-CB-2: the callback value is created on the Brava side,
+# outside its gateway, through the gateway-qualified type
+# (`FlsGw.on_free(capacity = 4)`), as the spec's example does, and passed
+# to the external function. FlsFree calls the trampoline, which delivers
+# the slot's value into the callback's channel. Creating it outside the
+# gateway used to fail to lower (E_LOWER: unknown function "on_free").
+use Io
+
+gateway FlsGw is
+    use Hardware
+    use Memory
+    use Concurrent
+
+    callback on_free(data: Hardware.Pointer)
+
+    type Freed is 0..1_000
+
+    function fls_alloc(cb: on_free) return Hardware.Uint32
+        is external "kernel32.dll" "FlsAlloc"
+    function fls_set(index: Hardware.Uint32, data: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "FlsSetValue"
+    function fls_free(index: Hardware.Uint32) return Hardware.Int32
+        is external "kernel32.dll" "FlsFree"
+
+    # Hands the callback to the external, then frees the slot so the
+    # C side invokes the callback once.
+    function fire(cb: on_free) require none ensure none is
+        index: Hardware.Uint32 = fls_alloc(cb)
+        set: Hardware.Int32 = fls_set(index, Hardware.Pointer(77))
+        done: Hardware.Int32 = fls_free(index)
+    end fire
+
+    # A default for an absent value is a user function (R-08-ONE-1).
+    function pointer_or(r: @Hardware.Pointer, d: Hardware.Pointer) return Hardware.Pointer require none ensure none is
+        if r?
+            return r
+        end if
+        return d
+    end pointer_or
+
+    function drain(cb: on_free) return Freed require none ensure none is
+        got: @Hardware.Pointer = try_receive(cb)
+        return Freed(pointer_or(got, Hardware.Pointer(0)))
+    end drain
+end FlsGw
+
+function main() require none ensure none is
+    frees: FlsGw.on_free = FlsGw.on_free(capacity = 4)
+    FlsGw.fire(frees)
+    Io.print_line(to_string(FlsGw.drain(frees)))
+end main

@@ -1,0 +1,183 @@
+#@test_id:           T-17-STREAM-1-run_memory
+#@spec:              R-17-STREAM-1, R-17-STREAM-2, R-17-STREAM-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     wrote chunk
+#@expect-stdout:     wrote chunk
+#@expect-stdout:     wrote chunk
+#@expect-stdout:     released reader
+
+use Collections
+use Io
+use Streams
+use Information
+
+class ConsoleWriter is ByteWriter
+public
+    constructor ConsoleWriter()
+        require none
+    is
+    end ConsoleWriter
+
+    function write_bytes(mutable target: ConsoleWriter, bytes: List(Byte))
+        return Result(WriteCount, StreamError)
+        require count(bytes) <= MAX_CHUNK_BYTES
+        ensure none
+    is
+        if count(bytes) > 0
+            Io.print_line("wrote chunk")
+        end if
+        return Ok(value = WriteCount(count(bytes)))
+    end write_bytes
+end ConsoleWriter
+
+class OwnedReader is ByteReader, Releasable
+public
+    constructor OwnedReader()
+        require none
+    is
+    end OwnedReader
+
+    function read_bytes(mutable source: OwnedReader, limit: ReadLimit)
+        return Result(ReadStep, StreamError)
+        require none
+        ensure none
+    is
+        return Ok(value = EndOfStream)
+    end read_bytes
+
+    function release(source: OwnedReader)
+        require none
+        ensure none
+    is
+        Io.print_line("released reader")
+    end release
+end OwnedReader
+
+function main() require none ensure none is
+    source_bytes: List(Byte) = List(0, 128, 255, 10)
+    suffix: List(Byte) = List(10)
+    prefix: List(Byte) = List(0, 128, 255)
+    after_seek: List(Byte) = List(128, 255, 10)
+    saved: MemoryReader = MemoryReader(source_bytes)
+    mutable input: MemoryReader = saved
+    mutable output: MemoryWriter = memory_writer(3 * Octet)
+    copied: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable input, mutable output, 4 * Octet)
+    case copied is
+        when Ok
+            panic "copy should exceed writer capacity"
+        when Err
+            if copied.error.accepted <> 3 * Octet
+                panic "copy lost its accepted byte count"
+            end if
+            if (copied.error.side <> Target) or (copied.error.error.kind <> CapacityExceeded)
+                panic "copy reported the wrong write failure"
+            end if
+            if copied.error.pending <> suffix
+                panic "copy lost the unwritten suffix"
+            end if
+    end case
+    if snapshot(output) <> prefix
+        panic "writer contents differ"
+    end if
+    moved: Result(ByteOffset, StreamError) = seek(mutable input, 1 * Octet)
+    case moved is
+        when Err
+            panic "seek failed"
+        when Ok
+            if moved.value <> 1 * Octet
+                panic "wrong seek position"
+            end if
+    end case
+    mutable next_output: MemoryWriter = memory_writer(4 * Octet)
+    next_copy: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable input, mutable next_output, 9 * Octet)
+    case next_copy is
+        when Err
+            panic "copy after seek failed"
+        when Ok
+            if (next_copy.value.accepted <> 3 * Octet) or (next_copy.value.stopped <> ObservedEnd)
+                panic "copy after seek has wrong length"
+            end if
+    end case
+    if snapshot(next_output) <> after_seek
+        panic "copy after seek has wrong bytes"
+    end if
+    eof: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable input, mutable output, 1 * Octet)
+    case eof is
+        when Err
+            panic "repeat EOF attempted a write"
+        when Ok
+            if (eof.value.accepted <> 0) or (eof.value.stopped <> ObservedEnd)
+                panic "EOF did not repeat"
+            end if
+    end case
+
+    zero: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable input, mutable output, 0)
+    case zero is
+        when Err
+            panic "zero copy performed I/O"
+        when Ok
+            if (zero.value.accepted <> 0) or (zero.value.stopped <> ReachedLimit)
+                panic "zero copy had the wrong outcome"
+            end if
+    end case
+
+    mutable console: ConsoleWriter = ConsoleWriter()
+    mutable fresh: MemoryReader = saved
+    streamed: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable fresh, mutable console, 2 * Octet)
+    case streamed is
+        when Err
+            panic "copy to user writer failed"
+        when Ok
+            if (streamed.value.accepted <> 2 * Octet) or (streamed.value.stopped <> ReachedLimit)
+                panic "copy to user writer returned the wrong outcome"
+            end if
+    end case
+
+    large: List(Byte) = List(Byte).fill(65_537, 17)
+    mutable multiple_chunks: MemoryReader = MemoryReader(large)
+    transferred: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable multiple_chunks, mutable console, 65_538 * Octet)
+    case transferred is
+        when Err
+            panic "copy across chunk boundary failed"
+        when Ok
+            if (transferred.value.accepted <> 65_537 * Octet) or (transferred.value.stopped <> ObservedEnd)
+                panic "copy across chunk boundary had the wrong outcome"
+            end if
+    end case
+
+    mutable framed: MemoryReader = saved
+    frame: Result(List(Byte), ReadFailure) = read_exact(mutable framed, 3 * Octet)
+    case frame is
+        when Err
+            panic "complete frame was rejected"
+        when Ok
+            if frame.value <> prefix
+                panic "frame has wrong bytes"
+            end if
+    end case
+    truncated: Result(List(Byte), ReadFailure) = read_exact(mutable framed, 2 * Octet)
+    case truncated is
+        when Ok
+            panic "truncated frame was accepted"
+        when Err
+            if (truncated.error.received <> suffix) or (truncated.error.error.kind <> UnexpectedEnd)
+                panic "truncation lost the next frame's prefix"
+            end if
+    end case
+
+    with mutable owned: OwnedReader = OwnedReader()
+        result: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable owned, mutable output, 1 * Octet)
+        case result is
+            when Err
+                panic "copy from owned reader failed"
+            when Ok
+                if (result.value.accepted <> 0) or (result.value.stopped <> ObservedEnd)
+                    panic "copy from owned reader missed EOF"
+                end if
+        end case
+    end with
+end main

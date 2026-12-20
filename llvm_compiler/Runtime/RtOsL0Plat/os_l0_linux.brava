@@ -1,0 +1,203 @@
+-- runtime/os_l0_linux.brava -- a layer of os_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsL0Plat is
+    use Runtime.RtBudgetL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    -- The path separator code unit of an OsName.
+    SEPARATOR_UNIT: Count = 47
+
+    SYS_OPEN:  Count = 2
+
+    SYS_CLOSE: Count = 3
+
+    READ_CHUNK: Count = 65536
+
+    -- A Linux name is bytes, which need not be UTF-8. The OsName keeps
+    -- every byte: a byte that is not part of a valid UTF-8 sequence is the
+    -- lone surrogate 0xDC00 + byte (as Python's surrogateescape), which
+    -- to_string does not decode and which converts back to the byte.
+
+    -- The byte at p[i] as a Count.
+    function byte_at(p: @Byte, i: Count) return Count is
+        return Count(load_byte(ptr_add(p, i)))
+    end byte_at
+
+    -- The length of the NUL-terminated string at p.
+    function c_length(p: @Byte) return Count is
+        n: Count = 0
+        while Count(load_byte(ptr_add(p, n))) <> 0
+            n = raw_add(n, 1)
+        end while
+        return n
+    end c_length
+
+    -- Whether the NUL-terminated string `candidate` is `key` (key_bytes long)
+    -- followed by '='.
+    function env_entry_is(candidate: @Byte, key: @Byte, key_bytes: Count) return Boolean is
+        i: Count = 0
+        while i < key_bytes
+            if load_byte(ptr_add(candidate, i)) <> load_byte(ptr_add(key, i))
+                return FALSE
+            end if
+            i = raw_add(i, 1)
+        end while
+        return Count(load_byte(ptr_add(candidate, key_bytes))) == 61
+    end env_entry_is
+
+    -- The envp entry i (a pointer to "NAME=value"), NONE past the end.
+    function env_entry(i: Count) return @Byte is
+        envp: @Byte = int_to_ptr(load_i64(ptr_add(static_block(), STATIC_LX_ENVP)))
+        return load_ptr(ptr_add(envp, raw_mul(i, 8)))
+    end env_entry
+
+    -- The budget in BRAVA_MEMORY_BUDGET (budget.brava): the decimal value,
+    -- 0 when the variable is absent or is not 1 to 18 digits. Allocates
+    -- nothing: the first reservation may be the runtime's first allocation.
+    function store_budget_env() return Count is
+        i: Count = 0
+        e: @Byte = env_entry(0)
+        while e?
+            if budget_entry_is(e)
+                p: @Byte = ptr_add(e, raw_add(BUDGET_KEY_LEN, 1))
+                value: Count = 0
+                n: Count = 0
+                c: Count = Count(load_byte(p))
+                while c >= 48 and c <= 57 and n < 19
+                    value = raw_add(raw_mul(value, 10), raw_sub(c, 48))
+                    n = raw_add(n, 1)
+                    c = Count(load_byte(ptr_add(p, n)))
+                end while
+                if c <> 0 or n == 0 or n > 18
+                    return 0
+                end if
+                return value
+            end if
+            i = raw_add(i, 1)
+            e = env_entry(i)
+        end while
+        return 0
+    end store_budget_env
+
+    -- Whether the NUL-terminated string e begins "BRAVA_MEMORY_BUDGET=".
+    function budget_entry_is(e: @Byte) return Boolean is
+        i: Count = 0
+        while i < BUDGET_KEY_LEN
+            if Count(load_byte(ptr_add(e, i))) <> budget_key_unit(i)
+                return FALSE
+            end if
+            i = raw_add(i, 1)
+        end while
+        return Count(load_byte(ptr_add(e, BUDGET_KEY_LEN))) == 61
+    end budget_entry_is
+
+    SYS_STAT:      Count = 4
+
+    SYS_FSTAT:     Count = 5
+
+    SYS_FTRUNCATE: Count = 77
+
+    SYS_FCHMOD:    Count = 91
+
+    SYS_MKDIR:     Count = 83
+
+    SYS_RENAME:    Count = 82
+
+    SYS_UNLINK:    Count = 87
+
+    SYS_RMDIR:     Count = 84
+
+    SYS_GETDENTS64: Count = 217
+
+    O_WRONLY:    Count = 1
+
+    O_CREAT:     Count = 64
+
+    O_TRUNC:     Count = 512
+
+    O_APPEND:    Count = 1024
+
+    O_DIRECTORY: Count = 65536
+
+    MODE_FILE:   Count = 438
+
+    MODE_DIR:    Count = 511
+
+    S_IFMT:  Count = 61440
+
+    S_IFDIR: Count = 16384
+
+    S_IFREG: Count = 32768
+
+    STAT_BYTES:     Count = 144
+
+    STAT_DEVICE:    Count = 0
+
+    STAT_INODE:     Count = 8
+
+    COPY_NEW_MODE:  Count = 384  -- 0600 until the copy succeeds
+
+    COPY_MODE_MASK: Count = 511  -- owner, group and other rwx bits
+
+    STAT_MODE:      Count = 24
+
+    STAT_SIZE:      Count = 48
+
+    DIRENT_BYTES:   Count = 32768
+
+    -- The error class of a failed system call's result (-errno).
+    function plat_error(result: Count) return Count is
+        e: Count = raw_sub(0, result)
+        if e == 2
+            return ERR_NOT_FOUND
+        elsif e == 13 or e == 1 or e == 26
+            return ERR_ACCESS
+        elsif e == 17
+            return ERR_EXISTS
+        elsif e == 20
+            return ERR_NOT_DIR
+        elsif e == 21
+            return ERR_IS_DIR
+        elsif e == 39
+            return ERR_NOT_EMPTY
+        elsif e == 18
+            return ERR_CROSS_DEVICE
+        elsif e == 22 or e == 36
+            return ERR_INVALID
+        elsif e == 28 or e == 122
+            return ERR_NO_SPACE
+        end if
+        return ERR_IO
+    end plat_error
+
+    -- Write the n bytes at block to the open descriptor.
+    function plat_write_fd(fd: Count, block: @Byte, n: Count) return Count is
+        done: Count = 0
+        while done < n
+            got: Count = syscall3(SYS_WRITE, fd, ptr_to_int(ptr_add(block, done)), raw_sub(n, done))
+            if got == -4
+                got = 0
+            elsif got < 0
+                return plat_error(got)
+            elsif got == 0
+                return ERR_IO
+            end if
+            done = raw_add(done, got)
+        end while
+        return 0
+    end plat_write_fd
+
+    function copy_file_kind_error(mode: Count) return Count is
+        if raw_bit_and(mode, S_IFMT) == S_IFDIR
+            return ERR_IS_DIR
+        end if
+        return ERR_INVALID
+    end copy_file_kind_error
+
+end Runtime.RtOsL0Plat

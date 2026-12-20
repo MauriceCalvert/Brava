@@ -1,0 +1,180 @@
+# base64.brava
+#
+# §17.43 Base64: RFC 4648 §4 encoding (standard alphabet, `=` padding)
+# with strict decoding (R-17-BASE64-1..2, docs/graphics/01_inflate.md
+# §2). `decode` accepts exactly the strings `encode` produces, so
+# `encode(decode(t))` equals `t` whenever `decode` succeeds.
+#
+# Errors name one 1-based code point position (R-00-INPUT-5): the
+# length is checked first, then the code points are read from the
+# start and the first one that is outside the alphabet or a misplaced
+# `=` is reported; the unused low bits of the last glyph are checked
+# last.
+#
+# Usage:
+#   use Base64
+#
+#   text: String = Base64.encode(bytes)
+#   back: Result(List(Byte), Base64.DecodeError) = Base64.decode(text)
+
+package Base64 is
+    use Collections
+    use Math
+    use Discrete
+public
+    type Base64Glyph is ("A".."Z", "a".."z", "0".."9", "+", "/", "=")
+
+    type DecodeErrorKind is (BadLength, BadGlyph, BadPadding, NonCanonical)
+
+    # The longest input whose encoding fits MAX_LENGTH code points.
+    MAX_ENCODABLE = 3 * 2 ** 30
+
+    type TextPosition is 1..MAX_LENGTH
+
+    group DecodeError is Equatable, Formattable
+        kind:     DecodeErrorKind
+        position: TextPosition   # code point where the error was found
+    end DecodeError
+
+    function encode(data: List(Byte)) return String
+        require count(data) <= MAX_ENCODABLE
+        ensure  count(encode'result) == 4 * Math.quotient(count(data) + 2, 3)
+    is
+        alphabet: String = ALPHABET
+        mutable text: String = ""
+        total: Amount = count(data)
+        mutable at: Amount = 1
+        while at + 2 <= total
+            joined: Amount = data[at] * 65_536 + data[at + 1] * 256 + data[at + 2]
+            text = append(text, glyph(alphabet, Math.quotient(joined, 262_144)))
+            text = append(text, glyph(alphabet, Math.remainder(Math.quotient(joined, 4_096), 64)))
+            text = append(text, glyph(alphabet, Math.remainder(Math.quotient(joined, 64), 64)))
+            text = append(text, glyph(alphabet, Math.remainder(joined, 64)))
+            at = at + 3
+        end while
+        left: Amount = total - at + 1
+        if left == 1 and at >= 1 and at <= total
+            single: Amount = data[at] * 16
+            text = append(text, glyph(alphabet, Math.quotient(single, 64)))
+            text = append(text, glyph(alphabet, Math.remainder(single, 64)))
+            text = text & "=="
+        end if
+        if left == 2 and at >= 1 and at + 1 <= total
+            pair: Amount = (data[at] * 256 + data[at + 1]) * 4
+            text = append(text, glyph(alphabet, Math.quotient(pair, 4_096)))
+            text = append(text, glyph(alphabet, Math.remainder(Math.quotient(pair, 64), 64)))
+            text = append(text, glyph(alphabet, Math.remainder(pair, 64)))
+            text = text & "="
+        end if
+        result: String = text
+        return result
+    end encode
+
+    function decode(text: String) return Result(List(Byte), DecodeError)
+        require none
+        ensure  none
+    is
+        total: Amount = count(text)
+        if Math.remainder(total, 4) <> 0
+            return failed(DecodeErrorKind.BadLength, total - Math.remainder(total, 4) + 1)
+        end if
+        # Glyphs and padding, from the start.
+        mutable padding: Amount = 0
+        for k in 1..total
+            point: CodePoint = text[k]
+            if point == "="
+                last_padded: Boolean = k == total - 1 and text[total] == "="
+                if k <> total and not last_padded
+                    return failed(DecodeErrorKind.BadPadding, k)
+                end if
+                padding = padding + 1
+            else
+                if value_of(point) < 0
+                    return failed(DecodeErrorKind.BadGlyph, k)
+                end if
+            end if
+        end for
+        # The unused low bits of the last glyph before the padding.
+        if padding == 2 and total >= 4
+            if Math.remainder(value_of(text[total - 2]), 16) <> 0
+                return failed(DecodeErrorKind.NonCanonical, total - 2)
+            end if
+        end if
+        if padding == 1 and total >= 4
+            if Math.remainder(value_of(text[total - 1]), 4) <> 0
+                return failed(DecodeErrorKind.NonCanonical, total - 1)
+            end if
+        end if
+        mutable out: List(Byte) = List()
+        mutable at: Amount = 1
+        while at + 3 <= total
+            first: Amount = value_of(text[at])
+            second: Amount = value_of(text[at + 1])
+            third: Amount = value_of(text[at + 2])
+            fourth: Amount = value_of(text[at + 3])
+            out = append(out, Byte(first * 4 + Math.quotient(second, 16)))
+            if third >= 0
+                out = append(out, Byte(Math.remainder(second, 16) * 16 + Math.quotient(third, 4)))
+                if fourth >= 0
+                    out = append(out, Byte(Math.remainder(third, 4) * 64 + fourth))
+                end if
+            end if
+            at = at + 4
+        end while
+        data: List(Byte) = out
+        return Result.Ok(value = data)
+    end decode
+
+private
+
+    type Amount is -(2 ** 62)..2 ** 62
+
+    ALPHABET: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    function failed(kind: DecodeErrorKind, position: Integral) return Result(List(Byte), DecodeError)
+        require none
+        ensure  none
+    is
+        at: TextPosition = 1
+        if position >= 1 and position <= MAX_LENGTH
+            at = position
+        end if
+        return Result.Err(error = DecodeError(kind = kind, position = at))
+    end failed
+
+    function glyph(alphabet: String, value: Integral) return CodePoint
+        require none
+        ensure  none
+    is
+        if value >= 0 and value + 1 <= count(alphabet)
+            return alphabet[value + 1]
+        end if
+        return "A"
+    end glyph
+
+    # The 6-bit value of a glyph of the alphabet; -1 for `=` and for
+    # every other code point.
+    function value_of(point: CodePoint) return Amount
+        require none
+        ensure  none
+    is
+        code: Amount = Discrete.code(point)
+        if code >= 65 and code <= 90
+            return code - 65
+        end if
+        if code >= 97 and code <= 122
+            return code - 71
+        end if
+        if code >= 48 and code <= 57
+            return code + 4
+        end if
+        if code == 43
+            return 62
+        end if
+        if code == 47
+            return 63
+        end if
+        return -1
+    end value_of
+
+end Base64

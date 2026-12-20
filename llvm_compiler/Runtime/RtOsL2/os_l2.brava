@@ -1,0 +1,283 @@
+-- runtime/os_l2.brava -- a layer of os.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsL2 is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtOsL1Plat
+    use Runtime.RtPanicL2
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- An OsName of the code units w[0 .. units).
+    function os_name_of_wide(w: @Byte, units: Count) return @Byte is
+        u: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        i: Count = 0
+        while i < units
+            seq_append(u, u16_at(w, i))
+            i = i + 1
+        end while
+        return os_name_new(u)
+    end os_name_of_wide
+
+    -- An OsName of the units of name[from .. upto).
+    function os_name_slice(name: @Byte, from: Count, upto: Count) return @Byte is
+        src: @Byte = os_name_units(name)
+        u: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        i: Count = from
+        while i < upto
+            seq_append(u, seq_at(src, i))
+            i = i + 1
+        end while
+        return os_name_new(u)
+    end os_name_slice
+
+    -- from_string: NONE when s holds U+0000, which a Windows name (a
+    -- NUL-terminated string) cannot hold.
+    function os_name_from_string(s: @Byte) return @Byte is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if seq_slot(s, i) == 0
+                return NONE
+            end if
+            i = i + 1
+        end while
+        if n == 0
+            return os_name_new(seq_new_raw_tag(SEQ_TAG_UNITS))
+        end if
+        wide: @Byte = text_to_wide(s)
+        name: @Byte = os_name_of_wide(wide, text_wide_units(s))
+        free(wide)
+        return name
+    end os_name_from_string
+
+    -- to_string (lossy FALSE: NONE on an unpaired surrogate) and
+    -- display_replacing (lossy TRUE: each one becomes U+FFFD).
+    function os_name_decode(name: @Byte, lossy: Boolean) return @Byte is
+        n: Count = seq_length(os_name_units(name))
+        if n == 0
+            return seq_new_raw_tag(SEQ_TAG_TEXT)
+        end if
+        w: @Byte = os_name_wide(name)
+        s: @Byte = wide_to_text(w, n, not lossy)
+        free(w)
+        return s
+    end os_name_decode
+
+    -- File.file_name: the units after the last separator, or all.
+    function os_name_file_name(name: @Byte) return @Byte is
+        n: Count = seq_length(os_name_units(name))
+        p: Count = os_name_last(name, n, SEPARATOR_UNIT)
+        return os_name_slice(name, p, n)
+    end os_name_file_name
+
+    -- File.directory_name: the units before the last separator; the
+    -- separator itself for a root; empty without a separator.
+    function os_name_directory_name(name: @Byte) return @Byte is
+        n: Count = seq_length(os_name_units(name))
+        p: Count = os_name_last(name, n, SEPARATOR_UNIT)
+        if p == 0
+            return os_name_new(seq_new_raw_tag(SEQ_TAG_UNITS))
+        end if
+        if p == 1
+            return os_name_slice(name, 0, 1)
+        end if
+        return os_name_slice(name, 0, p - 1)
+    end os_name_directory_name
+
+    -- File.join_path over a List(OsName): the parts, a separator
+    -- between each two.
+    function os_name_join(parts: @Byte) return @Byte is
+        u: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        k: Count = seq_length(parts)
+        i: Count = 0
+        while i < k
+            if i > 0
+                seq_append(u, SEPARATOR_UNIT)
+            end if
+            src: @Byte = os_name_units(int_to_ptr(seq_at(parts, i)))
+            j: Count = 0
+            while j < seq_length(src)
+                seq_append(u, seq_at(src, j))
+                j = j + 1
+            end while
+            i = i + 1
+        end while
+        return os_name_new(u)
+    end os_name_join
+
+    -- The kind of the entry at path (KIND_*; 0 when there is none).
+    function os_file_kind(path: @Byte) return Count is
+        cell: @Byte = heap_new(16)
+        code: Count = plat_stat(path, cell)
+        kind: Count = load_i64(cell)
+        free(cell)
+        if code <> 0
+            return 0
+        end if
+        return kind
+    end os_file_kind
+
+    -- The error class of looking at the entry (0 when it exists).
+    function os_file_stat_code(path: @Byte) return Count is
+        cell: @Byte = heap_new(16)
+        code: Count = plat_stat(path, cell)
+        free(cell)
+        return code
+    end os_file_stat_code
+
+    function os_file_size(path: @Byte) return Count is
+        cell: @Byte = heap_new(16)
+        code: Count = plat_stat(path, cell)
+        size: Count = load_i64(ptr_add(cell, 8))
+        free(cell)
+        if code <> 0
+            return 0
+        end if
+        return size
+    end os_file_size
+
+    function os_file_write_bytes(path: @Byte, data: @Byte, append: Boolean) return Count is
+        if os_file_kind(path) == KIND_DIRECTORY
+            return ERR_IS_DIR
+        end if
+        n: Count = seq_length(data)
+        block: @Byte = heap_new(n + 8)
+        i: Count = 0
+        while i < n
+            masked: Count = raw_bit_and(seq_at(data, i), 255)
+            store_byte(ptr_add(block, i), Byte(masked))
+            i = i + 1
+        end while
+        code: Count = plat_write(path, block, n, append)
+        free(block)
+        return code
+    end os_file_write_bytes
+
+    function os_file_write_text(path: @Byte, content: @Byte, append: Boolean) return Count is
+        if os_file_kind(path) == KIND_DIRECTORY
+            return ERR_IS_DIR
+        end if
+        n: Count = utf8_byte_length(content)
+        block: @Byte = text_utf8_block(content)
+        code: Count = plat_write(path, block, n, append)
+        free(block)
+        return code
+    end os_file_write_text
+
+    -- The name without its trailing separators (a lone separator stays).
+    function os_name_trimmed(name: @Byte) return @Byte is
+        u: @Byte = os_name_units(name)
+        n: Count = seq_length(u)
+        while n > 1 and seq_at(u, n - 1) == SEPARATOR_UNIT
+            n = n - 1
+        end while
+        return os_name_slice(name, 0, n)
+    end os_name_trimmed
+
+    -- delete_file: the entry is a file or a link; a directory is an error.
+    function os_file_delete(path: @Byte) return Count is
+        code: Count = plat_delete(path)
+        if (code == ERR_ACCESS or code == ERR_IO) and os_file_kind(path) == KIND_DIRECTORY
+            return ERR_IS_DIR
+        end if
+        return code
+    end os_file_delete
+
+    -- Rename preserves the distinction between files and directories.
+    -- Replacing an existing directory requires platform support.
+    function os_file_rename(from: @Byte, upto: @Byte) return Count is
+        from_kind: Count = os_file_kind(from)
+        if from_kind == 0
+            return ERR_NOT_FOUND
+        end if
+        upto_kind: Count = os_file_kind(upto)
+        if from_kind == KIND_DIRECTORY and upto_kind == KIND_DIRECTORY
+            return plat_replace_directory(from, upto)
+        end if
+        if from_kind == KIND_DIRECTORY and upto_kind <> 0
+            return ERR_EXISTS
+        end if
+        if from_kind <> KIND_DIRECTORY and upto_kind == KIND_DIRECTORY
+            return ERR_IS_DIR
+        end if
+        return plat_rename(from, upto)
+    end os_file_rename
+
+    -- Form a sibling path without decoding the native parent name.
+    function os_file_rename_backup(path: @Byte, leaf: @Byte) return @Byte is
+        original: @Byte = os_name_units(path)
+        extra: @Byte = os_name_units(leaf)
+        units: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        last: Count = seq_length(original)
+        while last > 1 and (seq_at(original, last - 1) == SEPARATOR_UNIT or seq_at(original, last - 1) == 47)
+            last = last - 1
+        end while
+        parent_length: Count = last
+        while parent_length > 0
+            unit: Count = seq_at(original, parent_length - 1)
+            if unit == SEPARATOR_UNIT or unit == 47
+                exit when TRUE
+            end if
+            parent_length = parent_length - 1
+        end while
+        -- A drive-relative path such as C:target uses that drive's cwd.
+        if parent_length == 0 and last >= 2 and seq_at(original, 1) == 58
+            parent_length = 2
+        end if
+        i: Count = 0
+        while i < parent_length
+            seq_append(units, seq_at(original, i))
+            i = i + 1
+        end while
+        i = 0
+        while i < seq_length(extra)
+            seq_append(units, seq_at(extra, i))
+            i = i + 1
+        end while
+        return os_name_new(units)
+    end os_file_rename_backup
+
+    -- copy: one file over a file; a directory is an error.
+    function os_file_copy(from: @Byte, upto: @Byte) return Count is
+        from_kind: Count = os_file_kind(from)
+        if from_kind == 0
+            return ERR_NOT_FOUND
+        end if
+        if from_kind == KIND_DIRECTORY or os_file_kind(upto) == KIND_DIRECTORY
+            return ERR_IS_DIR
+        end if
+        return plat_copy(from, upto)
+    end os_file_copy
+
+    function os_file_list_code(path: @Byte) return Count is
+        code: Count = os_file_stat_code(path)
+        if code <> 0
+            return code
+        end if
+        if os_file_kind(path) <> KIND_DIRECTORY
+            return ERR_NOT_DIR
+        end if
+        return ERR_ACCESS
+    end os_file_list_code
+
+    -- read_text: the bytes as UTF-8 text, each invalid sequence one U+FFFD.
+    function os_text_of_bytes(data: @Byte) return @Byte is
+        block: @Byte = bytes_to_block(data)
+        text: @Byte = text_from_utf8(block, seq_length(data))
+        free(block)
+        return text
+    end os_text_of_bytes
+
+end Runtime.RtOsL2

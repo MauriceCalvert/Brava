@@ -1,0 +1,186 @@
+#@test_id:           T-17-SVG-5-fuzz
+#@spec:              R-17-SVG-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     base ok
+#@expect-stdout:     survived 1200
+#@requires-backend:  llvm
+
+# §17.47 R-17-SVG-5: any text gives a Picture or an Err, never a panic
+# (R-00-INPUT). A document using every accepted construct is damaged
+# 1200 times by deterministic random edits (deletions, insertions of
+# markup characters, truncations, duplications); every damaged text is
+# read, and every one read is written back.
+use Svg
+use Drawing
+use Image
+use Io
+use Collections
+use Memory
+use Math
+
+function document(inner: String) return String require none ensure none is
+    return "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'>" &
+        inner & "</svg>"
+end document
+
+function outcome(text: String) return String require none ensure none is
+    got: Result(Picture, SvgError) = read(text, Extent(width = 20, height = 20), ReadLimits())
+    case got is
+        when Err
+            return f"{got.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end outcome
+
+function rewritten(text: String) return String require none ensure none is
+    got: Result(Picture, SvgError) = read(text, Extent(width = 20, height = 20), ReadLimits())
+    case got is
+        when Err
+            return f"{got.error.kind} {got.error.element}"
+        when Ok
+            again: Result(String, SvgError) = write(got.value, WriteOptions())
+            case again is
+                when Err
+                    return f"{again.error.kind}"
+                when Ok
+                    return again.value
+            end case
+    end case
+end rewritten
+
+function written(p: Result(Picture, DrawingError), options: WriteOptions) return String require none ensure none is
+    case p is
+        when Err
+            return f"picture {p.error.kind}"
+        when Ok
+            out: Result(String, SvgError) = write(p.value, options)
+            case out is
+                when Err
+                    return f"{out.error.kind} {out.error.element}"
+                when Ok
+                    return out.value
+            end case
+    end case
+end written
+
+function square(left: Coordinate, top: Coordinate, side: Length) return Path require none ensure none is
+    made: Result(Path, DrawingError) = rectangle(Point(across = left, down = top), side, side)
+    case made is
+        when Err
+            panic "bad square"
+        when Ok
+            return made.value
+    end case
+end square
+
+function solid(red: Byte, green: Byte, blue: Byte, alpha: Byte) return Paint require none ensure none is
+    return Paint.Solid(colour = Pixel(red = red, green = green, blue = blue, alpha = alpha))
+end solid
+
+function same_raster(first: Picture, second: Picture) return Boolean require none ensure none is
+    return to_rgba(rasterize(first)) == to_rgba(rasterize(second))
+end same_raster
+
+function round_trip(p: Result(Picture, DrawingError), options: WriteOptions) return String require none ensure none is
+    case p is
+        when Err
+            return f"picture {p.error.kind}"
+        when Ok
+            out: Result(String, SvgError) = write(p.value, options)
+            case out is
+                when Err
+                    return f"write {out.error.kind}"
+                when Ok
+                    back: Result(Picture, SvgError) = read(out.value, picture_size(p.value), ReadLimits())
+                    case back is
+                        when Err
+                            return f"read {back.error.kind} {back.error.element} {back.error.detail}"
+                        when Ok
+                            if same_raster(p.value, back.value)
+                                return "same"
+                            end if
+                            return "different"
+                    end case
+            end case
+    end case
+end round_trip
+
+type Seed is 0..65_536
+type Wide is 0..5_000_000
+type Tally is 0..1_000_000
+type Spot is 1..4_294_967_296
+type Big is 0..4_294_967_296
+type Choice is 0..4
+
+# A small linear congruential generator, reduced by subtraction.
+function next_seed(seed: Seed) return Seed require none ensure none is
+    mutable wide: Wide = Wide(seed) * 75 + 74
+    while wide > 65_536
+        wide = wide - 65_537
+    end while
+    return Seed(wide)
+end next_seed
+
+function apply_edits(text: String, edits: Tally, seed: Seed) return String require none ensure none is
+    if edits == 0 or count(text) < 3
+        return text
+    end if
+    alphabet: String = "<>/=""'#:;,.-+e0123456789 ()&xMLZaz%!?[]"
+    spot: Spot = Spot(Math.remainder(Big(seed), Big(count(text))) + 1)
+    second: Seed = next_seed(seed)
+    choice: Choice = Choice(Math.remainder(second, 5))
+    third: Seed = next_seed(second)
+    symbol: String = "" & alphabet[Math.remainder(Big(third), Big(count(alphabet))) + 1]
+    mutable changed: String = text
+    case choice is
+        when 0
+            changed = left(text, spot - 1) & right(text, count(text) - spot)
+        when 1
+            changed = left(text, spot - 1) & symbol & right(text, count(text) - spot + 1)
+        when 2
+            changed = left(text, spot - 1) & symbol & right(text, count(text) - spot)
+        when 3
+            changed = left(text, spot)
+        when others
+            changed = left(text, spot) & left(right(text, count(text) - spot), 40) & right(text, count(text) - spot)
+    end case
+    result: String = changed
+    return apply_edits(result, edits - 1, next_seed(third))
+end apply_edits
+
+function main() require none ensure none is
+    base: String = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='-1 -2 40 30' width='40' height='30' preserveAspectRatio='xMidYMid slice'><defs><linearGradient id='a' x1='0' y1='0' x2='1' y2='1' gradientTransform='rotate(10)' spreadMethod='reflect'><stop offset='0' stop-color='red'/><stop offset='.5' style='stop-color:#abc;stop-opacity:.3'/></linearGradient><radialGradient id='b' xlink:href='#a' cx='10' cy='10' r='5' fx='11' gradientUnits='userSpaceOnUse'/><clipPath id='c'><rect x='1' y='1' width='20' height='20' rx='3'/></clipPath></defs><g opacity='.7' clip-path='url(#c)' transform='translate(1 2) scale(2,1) skewX(10)' style='mix-blend-mode:multiply'><path d='M0 0h10v10H0zm1 1l2 2q1 1 2 0t2 0c1 1 2 2 3 3s1 1 2 2a3 2 15 1 0 4 4' fill='url(#b)' stroke='url(#a)' stroke-width='1.5' stroke-dasharray='1,2 3' stroke-linejoin='round' stroke-linecap='square' fill-rule='evenodd'/><ellipse cx='5' cy='5' rx='3' ry='2' fill='none' stroke='teal'/><polyline points='1,1 2,3 4,4' stroke='black'/><line x1='0' y1='0' x2='9' y2='9' stroke='#00f'/><image x='1' y='1' width='4' height='4' xlink:href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='/></g></svg>"
+    first: Result(Picture, SvgError) = read(base, Extent(width = 40, height = 30), ReadLimits())
+    case first is
+        when Err
+            Io.print_line(f"base {first.error.kind}")
+        when Ok
+            Io.print_line("base ok")
+    end case
+    mutable seed: Seed = 12345
+    mutable good: Tally = 0
+    mutable bad: Tally = 0
+    for round in 1..1200
+        seed = next_seed(seed)
+        damaged: String = apply_edits(base, Tally(Math.remainder(seed, 4) + 1), next_seed(seed))
+        got: Result(Picture, SvgError) = read(damaged, Extent(width = 40, height = 30), ReadLimits())
+        case got is
+            when Err
+                bad = bad + 1
+            when Ok
+                good = good + 1
+                again: Result(String, SvgError) = write(got.value, WriteOptions())
+                case again is
+                    when Err
+                        Io.print_line("rewrite failed")
+                    when Ok
+                end case
+        end case
+    end for
+    Io.print_line(f"survived {good + bad}")
+end main

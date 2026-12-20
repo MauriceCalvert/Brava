@@ -1,0 +1,75 @@
+-- runtime/process_script_l1.brava -- a layer of process_script.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessScriptL1 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessScriptL0
+    use Runtime.RtSchedL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    function process_script_start(program: @Byte, argv: @Byte, directory: @Byte, entries: @Byte,
+                                  stdin_mode: Count, stdout_mode: Count, stderr_mode: Count, budget: Count) return Count is
+        if budget == 0
+            return PROCESS_TIMED_OUT
+        end if
+        control: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, 16)
+        if not control?
+            return -12
+        end if
+        queue: @Byte = ptr_add(static_block(), STATIC_PROCESS_SCRIPT)
+        Kernel32.acquire_srw_lock_exclusive(queue)
+        step: @Byte = load_ptr(ptr_add(queue, SCRIPT_HEAD))
+        matches: Boolean = step? and
+            process_script_name_equal(program, load_ptr(ptr_add(step, SCRIPT_PROGRAM))) and
+            process_script_names_equal(argv, load_ptr(ptr_add(step, SCRIPT_ARGS))) and
+            process_script_name_equal(directory, load_ptr(ptr_add(step, SCRIPT_DIRECTORY))) and
+            process_script_names_equal(entries, load_ptr(ptr_add(step, SCRIPT_ENV)))
+        if not matches
+            Kernel32.release_srw_lock_exclusive(queue)
+            free(control)
+            return -2
+        end if
+        next: @Byte = load_ptr(ptr_add(step, SCRIPT_NEXT))
+        store_ptr(ptr_add(queue, SCRIPT_HEAD), next)
+        if not next?
+            store_ptr(ptr_add(queue, SCRIPT_TAIL), NONE)
+        end if
+        Kernel32.release_srw_lock_exclusive(queue)
+        modes: Count = raw_bit_or(stdin_mode, raw_bit_or(raw_shift_left(stdout_mode, 2), raw_shift_left(stderr_mode, 4)))
+        if stderr_mode == 3
+            modes = raw_bit_or(modes, SCRIPT_MERGE)
+        end if
+        store_i64(ptr_add(step, SCRIPT_MODES), modes)
+        store_i64(ptr_add(step, SCRIPT_STARTED), mock_clock_read())
+        if stdin_mode <> 1
+            process_script_input_closed(step, 0)
+        end if
+        store_i64(control, raw_sub(0, ptr_to_int(step)))
+        return ptr_to_int(control)
+    end process_script_start
+
+    function process_script_take_pipe(step: @Byte, index: Count) return Count is
+        modes: Count = load_i64(ptr_add(step, SCRIPT_MODES))
+        shift: Count = raw_mul(index, 2)
+        if raw_bit_and(raw_shift_right(modes, shift), 3) <> 1
+            return -1
+        end if
+        owner: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, PROCESS_PIPE_BYTES)
+        if not owner?
+            return 0
+        end if
+        store_i64(ptr_add(step, SCRIPT_MODES), raw_sub(modes, raw_shift_left(1, shift)))
+        dup(step)
+        store_ptr(ptr_add(owner, PROCESS_PIPE_SCRIPT), step)
+        store_i64(owner, index)
+        return ptr_to_int(owner)
+    end process_script_take_pipe
+
+end Runtime.RtProcessScriptL1

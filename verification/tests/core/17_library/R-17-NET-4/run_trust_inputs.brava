@@ -1,0 +1,102 @@
+#@test_id:           T-17-NET-4-run-trust-inputs
+#@spec:              R-17-NET-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     trust inputs: 1 anchor, 1 malformed entry skipped; distrust wins over trust
+
+# R-17-NET-4 trust inputs, provider-independent: a trust bundle with one
+# malformed entry still yields its good anchor (the bad entry is skipped and
+# counted, which only removes certificates), that anchor validates a chain,
+# and an explicit distrust entry wins over the same certificate as an anchor
+# or as the leaf. The certificates are the reproducible scripted root and
+# leaf of verification/scenarios/net_providers/trust_chain (Ed25519).
+use Time
+use Collections
+use Io
+use Memory
+use NetPem
+use NetPkix
+use Utf8
+
+type Nibble is 0..15
+
+ROOT_PEM_LINES: List(String) = List("MIIBJjCB2aADAgECAgEBMAUGAytlcDApMScwJQYDVQQDDB5CcmF2YSBzY3JpcHRl",
+                         "ZCBkaXN0cnVzdGVkIHJvb3QwHhcNMjAwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAw",
+                         "WjApMScwJQYDVQQDDB5CcmF2YSBzY3JpcHRlZCBkaXN0cnVzdGVkIHJvb3QwKjAF",
+                         "BgMrZXADIQAC98zQkjR05MhmKCuKIg4SPCGebSX1tyEfYNQhR41pHaMmMCQwEgYD",
+                         "VR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwBQYDK2VwA0EAw0p5E6A+",
+                         "6z39wvZ5HMKRFLEaOQeeCa9NTEsxXgYejVDUGhNUAlL6CgKnUEkMkaqod0tsZSjF",
+                         "Kl2HSa7JhdQlAA==")
+LEAF_HEX: String = "3082014a3081fda003020102020102300506032b657030293127302506035504030c1e4272617661207363726970746564206469737472757374656420726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504030c1373637269707465642e62726176612e74657374302a300506032b657003210048945e9133cbd2479babdcac3f1baf7d58e4e0d8aeecdae0c85ef0027b4cafa1a3553053300c0603551d130101ff04023000300e0603551d0f0101ff040403020780301e0603551d1104173015821373637269707465642e62726176612e7465737430130603551d25040c300a06082b06010505070301300506032b6570034100ea06dcfad410514d4a18d12bfa462ba301b90f791157d23044794b3f785fb74dbcd2c3962a8abc0263a2d4d5df40ba2b4a53e786e1fdfbcd7050686c824a5109"
+NAME: String = "scripted.brava.test"
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    digits: String = "0123456789abcdef"
+    at: Nibble = 0
+    for candidate in digits
+        if candidate == glyph
+            return at
+        end if
+        if at < Nibble'last
+            at = Nibble(at + 1)
+        end if
+    end for
+    panic "not a lower-case hexadecimal digit"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+function expect(label: String, decision: CertificateDecision, expected: CertificateDecision) require none ensure none is
+    if decision <> expected
+        panic f"trust inputs: {label} gave {decision}, expected {expected}"
+    end if
+end expect
+
+function main() require none ensure none is
+    mutable text: String = "-----BEGIN CERTIFICATE-----" & LineFeed & "not base64 ####" & LineFeed &
+                           "-----END CERTIFICATE-----" & LineFeed & "-----BEGIN CERTIFICATE-----" & LineFeed
+    for line in ROOT_PEM_LINES
+        text = text & line & LineFeed
+    end for
+    text = text & "-----END CERTIFICATE-----" & LineFeed
+    bundle: @PemBundle = read_bundle(Utf8.encode(text))
+    if not bundle?
+        panic "a bundle within its limits was refused"
+    end if
+    if count(bundle.certificates) <> 1 or bundle.malformed <> 1
+        panic "the malformed entry was not skipped and counted"
+    end if
+    anchors: List(List(Byte)) = bundle.certificates
+    leaf: List(Byte) = from_hex(LEAF_HEX)
+    chain: List(List(Byte)) = List(leaf)
+    day: Date = Date(year = 2023, month = 2, day = 1)
+    noon: TimeOfDay = TimeOfDay(hour = 12, minute = 0, second = 0, microsecond = 0)
+    if not Time.is_valid_utc(day, noon)
+        panic "invalid fixture instant"
+    end if
+    utc: Timestamp = Time.timestamp(day, noon)
+    none_listed: List(List(Byte)) = List()
+    expect("good anchor", verify_server_chain(chain, anchors, none_listed, NAME, utc), CertificateAccepted)
+    expect("anchor distrusted", verify_server_chain(chain, anchors, anchors, NAME, utc), UntrustedCertificate)
+    expect("leaf distrusted", verify_server_chain(chain, anchors, chain, NAME, utc), RejectedCertificate)
+    Io.print_line(f"trust inputs: {count(anchors)} anchor, {bundle.malformed} malformed entry skipped; " &
+                  "distrust wins over trust")
+end main

@@ -1,0 +1,65 @@
+package Runtime.RtProcessDeadline is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL3
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessLaunchPlat
+    use Runtime.RtProcessScript
+    use Runtime.RtProcessScriptL0
+    use Runtime.RtProcessStreamL1Plat
+    use Runtime.RtProcessStreamPlat
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+    -- A lease owns the native process. Observers retain only this
+    -- control cell and cannot extend the life of the native process.
+    function process_control_launch(program: @Byte, arguments: @Byte, directory: @Byte, entries: @Byte,
+                                    stdin_mode: Count, stdout_mode: Count, stderr_mode: Count,
+                                    contained: Boolean, budget: Count) return Count is
+        launched: Count = process_spawn_native(program, arguments, directory, entries,
+            stdin_mode, stdout_mode, stderr_mode, contained, budget)
+        if launched <= 0
+            return launched
+        end if
+        cell: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, 16)
+        if not cell?
+            dos_stream_release(launched, 0)
+            panic_allocation_failure()
+            return -1
+        end if
+        store_i64(cell, launched)
+        return ptr_to_int(cell)
+    end process_control_launch
+
+    function process_pipe_read(token: Count, limit: Count) return Count is
+        if not process_pipe_open(token)
+            return 0
+        end if
+        owner: @Byte = int_to_ptr(token)
+        script: @Byte = load_ptr(ptr_add(owner, PROCESS_PIPE_SCRIPT))
+        if script?
+            return process_script_read(script, owner, limit)
+        end if
+        bytes: @Byte = process_io_read(load_i64(owner), limit)
+        if not bytes?
+            return -1
+        end if
+        n: Count = seq_length(bytes)
+        if n > 0 and n <= limit
+            return ptr_to_int(bytes)
+        end if
+        seq_release(bytes)
+        if n == 0
+            return 0
+        elsif n == raw_add(limit, 1)
+            return PROCESS_TIMED_OUT
+        elsif n == raw_add(limit, 2)
+            return -4096
+        end if
+        return -1
+    end process_pipe_read
+
+end Runtime.RtProcessDeadline

@@ -1,0 +1,135 @@
+package Net is
+    use Collections
+    use Memory
+    use NetPkcs8
+    use NetServerIdentity
+    use NetTlsServer
+    use Time
+
+public
+    type ServerName is BoundedString(253)
+    type AlpnName   is BoundedString(255)
+
+    # A TLS server's certificate chain and private key (R-17-NET-15). The
+    # key is held in Store secret storage: it is read, parsed and checked
+    # inside a secret-memory scope, so every block that holds it or any
+    # intermediate (the file bytes, the decoded DER, the signature test) is
+    # wiped when it is released, and the scope's end drains the release
+    # queue before load returns. The identity is not Formattable and has no
+    # operation that returns the key; it is Releasable, so it is not a
+    # message type. Its one owner's release drops the last reference to the
+    # key, whose block is wiped as it is freed.
+    class ServerIdentity is Releasable
+    public
+        function load(chain_path: String, key_path: String, now: Timestamp)
+            return Result(ServerIdentity, NetError)
+            require none ensure none is
+            prepare_identity_scope()
+            with protected: IdentityScope = new_identity_scope()
+                enter_identity_scope()
+                return load_protected(chain_path, key_path, now)
+            end with
+        end load
+
+        function names(identity: ServerIdentity) return List(ServerName) require none ensure none is
+            return identity.dns_names
+        end names
+
+        # The identity as the TLS handshake uses it. Only package Net can
+        # name CredentialAccess, so no program reaches the key this way.
+        function identity_credential(identity: ServerIdentity, access: CredentialAccess) return ServerCredential
+            require none ensure none is
+            return ServerCredential(kind = identity.kind, key = identity.key, chain = identity.chain)
+        end identity_credential
+
+        function release(identity: ServerIdentity) require none ensure none is
+            # The identity's fields go with it: the key's block, allocated in
+            # secret memory, is wiped as it is freed.
+        end release
+    private
+        constructor ServerIdentity(parts: IdentityParts, server_names: List(ServerName)) require none is
+            kind = parts.kind
+            key = parts.secret
+            chain = parts.chain
+            dns_names = server_names
+        end ServerIdentity
+
+        function load_protected(chain_path: String, key_path: String, now: Timestamp)
+            return Result(ServerIdentity, NetError)
+            require none ensure none is
+            read: Result(IdentityParts, IdentityRefusal) = read_identity_files(chain_path, key_path, now)
+            case read is
+                when Err
+                    case read.error is
+                        when IdentityInvalid
+                            return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+                        when IdentityTooLarge
+                            return Result.Err(error = NetError(reason = "limit exceeded"))
+                        when IdentityRejected
+                            return Result.Err(error = NetError(reason = "certificate rejected"))
+                    end case
+                when Ok
+                    parts: IdentityParts = read.value
+                    mutable server_names: List(ServerName) = List()
+                    for name in parts.names
+                        bounded: @ServerName = server_name(name)
+                        if not bounded?
+                            return Result.Err(error = NetError(reason = "certificate rejected"))
+                        end if
+                        server_names = append(server_names, bounded)
+                    end for
+                    with identity: ServerIdentity = ServerIdentity(parts, server_names)
+                        return Result.Ok(value = identity)
+                    end with
+            end case
+        end load_protected
+
+        kind: PrivateKeyKind
+        key: List(Byte)
+        chain: List(List(Byte))
+        dns_names: List(ServerName)
+    end ServerIdentity
+
+internal
+    SERVER_NAME_CAPACITY = 253
+
+    # `name` as a ServerName; NONE when it is longer.
+    function server_name(name: String) return @ServerName require none ensure none is
+        mutable bounded: ServerName = ""
+        for glyph in name
+            if count(bounded) >= SERVER_NAME_CAPACITY
+                return NONE
+            end if
+            bounded = bounded & glyph
+        end for
+        result: ServerName = bounded
+        return result
+    end server_name
+
+    class IdentityScope is Releasable
+    public
+        function new_identity_scope() return IdentityScope require none ensure none is
+            return IdentityScope(TRUE)
+        end new_identity_scope
+
+        function release(scope: IdentityScope) require none ensure none is
+            if scope.active
+                leave_identity_scope()
+            end if
+        end release
+    private
+        constructor IdentityScope(active_scope: Boolean) require none is
+            active = active_scope
+        end IdentityScope
+        active: Boolean
+    end IdentityScope
+
+    function prepare_identity_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_prepare"
+
+    function enter_identity_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_enter"
+
+    function leave_identity_scope() require none ensure none
+        is external "" "brava_rt_secret_scope_leave"
+end Net

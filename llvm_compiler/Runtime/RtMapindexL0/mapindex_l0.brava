@@ -1,0 +1,223 @@
+-- runtime/mapindex_l0.brava -- a layer of mapindex.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtMapindexL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMapindexStrL0
+    use Runtime.RtMemoryL0
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Memory
+
+public
+
+    TREE_FULL: Count = 32                -- keys of a full node
+
+    TREE_VAL: Count = 35                 -- word of a node's slots / children
+
+    TREE_NODE_BYTES: Count = 544         -- 68 words
+
+    TREE_FILL: Count = 24                -- keys a bulk-built leaf holds
+
+    TREE_CLEAN: Count = 65535            -- tail field: tree mode, pairs ascend
+
+    TREE_DIRTY: Count = 65534            -- tail field: tree mode, pairs in any order
+
+    TREE_MIN_SLOTS: Count = 16384        -- slots (8192 pairs) from which a Map builds its tree
+
+public
+
+    function tn_count(nd: @Byte) return Count is
+        return load_i64(nd)
+    end tn_count
+
+public
+
+    function tn_is_leaf(nd: @Byte) return Boolean is
+        return load_i64(ptr_add(nd, 8)) == 1
+    end tn_is_leaf
+
+public
+
+    function tn_next(nd: @Byte) return @Byte is
+        return load_ptr(ptr_add(nd, 16))
+    end tn_next
+
+public
+
+    function tn_key(nd: @Byte, i: Count) return Count is
+        return load_i64(ptr_add(nd, raw_shift_left(raw_add(3, i), 3)))
+    end tn_key
+
+public
+
+    function tn_key_set(nd: @Byte, i: Count, v: Count) is
+        store_i64(ptr_add(nd, raw_shift_left(raw_add(3, i), 3)), v)
+    end tn_key_set
+
+public
+
+    function tn_slot(nd: @Byte, i: Count) return Count is
+        return load_i64(ptr_add(nd, raw_shift_left(raw_add(TREE_VAL, i), 3)))
+    end tn_slot
+
+public
+
+    function tn_slot_set(nd: @Byte, i: Count, v: Count) is
+        store_i64(ptr_add(nd, raw_shift_left(raw_add(TREE_VAL, i), 3)), v)
+    end tn_slot_set
+
+public
+
+    function tn_child(nd: @Byte, i: Count) return @Byte is
+        return load_ptr(ptr_add(nd, raw_shift_left(raw_add(TREE_VAL, i), 3)))
+    end tn_child
+
+public
+
+    function tn_child_set(nd: @Byte, i: Count, c: @Byte) is
+        store_ptr(ptr_add(nd, raw_shift_left(raw_add(TREE_VAL, i), 3)), c)
+    end tn_child_set
+
+public
+
+    -- the key kinds the tree serves: word keys
+    function coll_tree_kind(kind: Count) return Boolean is
+        return TRUE
+    end coll_tree_kind
+
+public
+
+    -- the key order's closure (a by-function Map's `<`), else 0
+    function coll_tree_fnc(coll: @Byte, kind: Count) return Count is
+        if kind == COLL_ORD_FN
+            return load_i64(ptr_add(int_to_ptr(store_descriptor(coll)), 136))
+        end if
+        return 0
+    end coll_tree_fnc
+
+public
+
+    function tless(a: Count, b: Count, kind: Count, fnc: Count) return Boolean is
+        if kind == COLL_ORD_FN
+            return raw_call_less(fnc, a, b)
+        end if
+        return seq_less(a, b, kind)
+    end tless
+
+public
+
+    -- first index in [0, n) whose key is not less than key (n when none)
+    function tn_lower(nd: @Byte, key: Count, kind: Count, fnc: Count) return Count is
+        a: Count = 0
+        b: Count = tn_count(nd)
+        while a < b
+            mid: Count = raw_add(a, raw_shift_right(raw_sub(b, a), 1))
+            if tless(tn_key(nd, mid), key, kind, fnc)
+                a = raw_add(mid, 1)
+            else
+                b = mid
+            end if
+        end while
+        return a
+    end tn_lower
+
+public
+
+    -- first index in [0, n) whose key is greater than key: the child to take
+    function tn_upper(nd: @Byte, key: Count, kind: Count, fnc: Count) return Count is
+        a: Count = 0
+        b: Count = tn_count(nd)
+        while a < b
+            mid: Count = raw_add(a, raw_shift_right(raw_sub(b, a), 1))
+            if tless(key, tn_key(nd, mid), kind, fnc)
+                b = mid
+            else
+                a = raw_add(mid, 1)
+            end if
+        end while
+        return a
+    end tn_upper
+
+public
+
+    -- the tree header block of the Map in tree mode: the last slot of its capacity
+    function tree_aux(coll: @Byte) return @Byte is
+        cap: Count = raw_bit_and(load_i64(ptr_add(coll, 8)), SEQ_CAP_MASK)
+        return load_ptr(ptr_add(load_ptr(ptr_add(coll, 16)), raw_shift_left(raw_sub(cap, 1), 3)))
+    end tree_aux
+
+public
+
+    function tree_aux_set(coll: @Byte, aux: @Byte) is
+        cap: Count = raw_bit_and(load_i64(ptr_add(coll, 8)), SEQ_CAP_MASK)
+        store_ptr(ptr_add(load_ptr(ptr_add(coll, 16)), raw_shift_left(raw_sub(cap, 1), 3)), aux)
+    end tree_aux_set
+
+public
+
+    function tree_leaf_for(aux: @Byte, key: Count, kind: Count, fnc: Count) return @Byte is
+        nd: @Byte = load_ptr(aux)
+        while not tn_is_leaf(nd)
+            nd = tn_child(nd, tn_upper(nd, key, kind, fnc))
+        end while
+        return nd
+    end tree_leaf_for
+
+public
+
+    -- the pair slot of key, or -1
+    function tree_find(aux: @Byte, key: Count, kind: Count, fnc: Count) return Count is
+        if kind == 2
+            return trie_find(aux, key)
+        end if
+        leaf: @Byte = tree_leaf_for(aux, key, kind, fnc)
+        p: Count = tn_lower(leaf, key, kind, fnc)
+        if p < tn_count(leaf)
+            if not tless(key, tn_key(leaf, p), kind, fnc)
+                return tn_slot(leaf, p)
+            end if
+        end if
+        return -1
+    end tree_find
+
+public
+
+    -- drops key from the index; its pair slot, or -1 when absent
+    function tree_remove(aux: @Byte, key: Count, kind: Count, fnc: Count) return Count is
+        if kind == 2
+            return trie_remove(aux, key)
+        end if
+        leaf: @Byte = tree_leaf_for(aux, key, kind, fnc)
+        n: Count = tn_count(leaf)
+        p: Count = tn_lower(leaf, key, kind, fnc)
+        if p >= n
+            return -1
+        end if
+        if tless(key, tn_key(leaf, p), kind, fnc)
+            return -1
+        end if
+        slot: Count = tn_slot(leaf, p)
+        j: Count = p
+        while raw_add(j, 1) < n
+            tn_key_set(leaf, j, tn_key(leaf, raw_add(j, 1)))
+            tn_slot_set(leaf, j, tn_slot(leaf, raw_add(j, 1)))
+            j = raw_add(j, 1)
+        end while
+        store_i64(leaf, raw_sub(n, 1))
+        store_i64(ptr_add(aux, 8), raw_sub(load_i64(ptr_add(aux, 8)), 1))
+        return slot
+    end tree_remove
+
+public
+
+    -- key's entry now names the pair slot slot
+    function tree_slot_set(aux: @Byte, key: Count, slot: Count, kind: Count, fnc: Count) is
+        if kind == 2
+            trie_slot_set(aux, key, slot)
+            return
+        end if
+        leaf: @Byte = tree_leaf_for(aux, key, kind, fnc)
+        tn_slot_set(leaf, tn_lower(leaf, key, kind, fnc), slot)
+    end tree_slot_set
+
+end Runtime.RtMapindexL0

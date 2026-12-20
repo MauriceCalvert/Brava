@@ -1,0 +1,393 @@
+# The parts of a TLS server identity (R-17-NET-15): a PEM certificate chain
+# and a PKCS#8 private key read from two files, checked against each other.
+# Net.ServerIdentity.load runs this in a secret-memory scope.
+package NetServerIdentity is
+    use Collections
+    use Memory
+    use Time
+    use NetCertificateLimits
+    use NetConfigFile
+    use NetDer
+    use NetDistinguishedName
+    use NetEd25519
+    use NetP256
+    use NetPem
+    use NetPkcs8
+    use NetPkix
+    use NetX509
+    use Utf8
+
+public
+    # Each file is at most 1 MiB; the chain holds 1 to 8 certificates.
+    IDENTITY_FILE_BYTES = 1_048_576
+    MAX_IDENTITY_CERTIFICATES = MAX_CERTIFICATE_COUNT
+    MAX_SERVER_NAME_OCTETS = 253
+
+    # The three refusals of R-17-NET-15 and their NetError reasons:
+    # IdentityInvalid "invalid argument" (a file that cannot be read, a
+    # malformed or encrypted file, an unsupported key), IdentityTooLarge
+    # "limit exceeded" (a file over 1 MiB, more than 8 certificates) and
+    # IdentityRejected "certificate rejected" (a certificate that does not
+    # parse, a leaf that is not valid at the time given, lacks
+    # digitalSignature or serverAuth, or does not match the key).
+    type IdentityRefusal is (IdentityInvalid, IdentityTooLarge, IdentityRejected)
+
+    # `secret` is the private key (NetPkcs8.PrivateKeyMaterial.secret);
+    # `chain` the certificates' DER, the leaf first; `names` the leaf's DNS
+    # subject alternative names in certificate order.
+    group IdentityParts is
+        kind: PrivateKeyKind
+        secret: List(Byte)
+        chain: List(List(Byte))
+        names: List(String)
+    end IdentityParts
+
+    function read_identity_files(chain_path: String, key_path: String, utc: Timestamp)
+        return Result(IdentityParts, IdentityRefusal) require none ensure none is
+        chain_text: Result(List(Byte), ConfigFileFailure) = read_config_bytes(chain_path, IDENTITY_FILE_BYTES)
+        case chain_text is
+            when Err
+                return Result.Err(error = file_refusal(chain_text.error))
+            when Ok
+                key_text: Result(List(Byte), ConfigFileFailure) = read_config_bytes(key_path, IDENTITY_FILE_BYTES)
+                case key_text is
+                    when Err
+                        return Result.Err(error = file_refusal(key_text.error))
+                    when Ok
+                        return assemble_identity(chain_text.value, key_text.value, utc)
+                end case
+        end case
+    end read_identity_files
+
+    # The identity the two files' contents make, every check of
+    # R-17-NET-15 in order: the chain file, the key file, the key, the
+    # certificates, the leaf at `utc`, the key against the leaf (public key
+    # derived and compared, one test message signed and verified).
+    function assemble_identity(chain_text: List(Byte), key_text: List(Byte), utc: Timestamp)
+        return Result(IdentityParts, IdentityRefusal) require none ensure none is
+        if count(chain_text) > IDENTITY_FILE_BYTES or count(key_text) > IDENTITY_FILE_BYTES
+            return Result.Err(error = IdentityTooLarge)
+        end if
+        chain: Result(List(List(Byte)), IdentityRefusal) = identity_chain(chain_text)
+        case chain is
+            when Err
+                return Result.Err(error = chain.error)
+            when Ok
+                key: Result(PrivateKeyMaterial, IdentityRefusal) = identity_key(key_text)
+                case key is
+                    when Err
+                        return Result.Err(error = key.error)
+                    when Ok
+                        return matched_identity(chain.value, key.value, utc)
+                end case
+        end case
+    end assemble_identity
+
+    # The certificates' DER: 1 to 8 PEM CERTIFICATE blocks and no other block.
+    function identity_chain(text: List(Byte)) return Result(List(List(Byte)), IdentityRefusal)
+        require none ensure none is
+        read: Result(List(PemBlock), PemFailure) = read_pem_blocks(text, MAX_IDENTITY_CERTIFICATES)
+        case read is
+            when Err
+                if read.error == PemTooManyBlocks
+                    return Result.Err(error = IdentityTooLarge)
+                end if
+                return Result.Err(error = IdentityInvalid)
+            when Ok
+                if count(read.value) == 0
+                    return Result.Err(error = IdentityInvalid)
+                end if
+                mutable certificates: List(List(Byte)) = List()
+                for block in read.value
+                    if block.label <> CERTIFICATE_LABEL
+                        return Result.Err(error = IdentityInvalid)
+                    end if
+                    certificates = append(certificates, block.der)
+                end for
+                result: List(List(Byte)) = certificates
+                return Result.Ok(value = result)
+        end case
+    end identity_chain
+
+    # The private key: exactly one PEM block, labelled PRIVATE KEY, holding
+    # an unencrypted PKCS#8 key of the profile (NetPkcs8), a P-256 scalar in
+    # 1 .. n - 1, and a P-256 public key, when the encoding carries one,
+    # equal to the one the scalar gives. The result's public_key is the
+    # derived public key. An ENCRYPTED PRIVATE KEY block, a legacy EC
+    # PRIVATE KEY block and a second block are IdentityInvalid.
+    function identity_key(text: List(Byte)) return Result(PrivateKeyMaterial, IdentityRefusal)
+        require none ensure none is
+        read: Result(List(PemBlock), PemFailure) = read_pem_blocks(text, 1)
+        case read is
+            when Err
+                return Result.Err(error = IdentityInvalid)
+            when Ok
+                blocks: List(PemBlock) = read.value
+                if count(blocks) <> 1
+                    return Result.Err(error = IdentityInvalid)
+                end if
+                block: PemBlock = blocks[1]
+                if block.label <> PRIVATE_KEY_LABEL
+                    return Result.Err(error = IdentityInvalid)
+                end if
+                parsed: Result(PrivateKeyMaterial, Pkcs8Failure) = read_pkcs8(block.der)
+                case parsed is
+                    when Err
+                        return Result.Err(error = IdentityInvalid)
+                    when Ok
+                        key: PrivateKeyMaterial = parsed.value
+                        derived: List(Byte) = derived_public_key(key)
+                        carried: @List(Byte) = key.public_key
+                        if count(derived) == 0 or (carried? and carried <> derived)
+                            return Result.Err(error = IdentityInvalid)
+                        end if
+                        return Result.Ok(value = PrivateKeyMaterial(from key, public_key = derived))
+                end case
+        end case
+    end identity_key
+
+    # The leaf's DNS subject alternative names in certificate order; NONE
+    # when one is empty, longer than 253 octets or holds an octet outside
+    # printable ASCII but the space (a name no client can match).
+    function dns_names(leaf: Certificate) return @List(String) require none ensure none is
+        mutable names: List(String) = List()
+        extension: @CertificateExtension = get_extension(leaf, OID_SUBJECT_ALT_NAME)
+        if not extension?
+            empty: List(String) = names
+            return empty
+        end if
+        general: @List(DerItem) = read_general_names(extension.value)
+        if not general?
+            return NONE
+        end if
+        for item in general
+            if item.kind == ContextTag and item.tag == DNS_NAME_TAG and not item.constructed
+                octets: @List(Byte) = value_bytes(extension.value, item)
+                if not octets? or count(octets) == 0 or count(octets) > MAX_SERVER_NAME_OCTETS
+                    return NONE
+                end if
+                for octet in octets
+                    if octet <= ASCII_SPACE or octet > ASCII_LAST_PRINTABLE
+                        return NONE
+                    end if
+                end for
+                names = append(names, Utf8.decode_replacing(octets))
+            end if
+        end for
+        result: List(String) = names
+        return result
+    end dns_names
+
+    # The identity of a link (R-17-NET-11): a DER chain, leaf first, of 1 to
+    # 8 certificates and a PKCS#8 DER key, checked as load checks a server
+    # identity except for the leaf's validity period and extendedKeyUsage,
+    # which the peer checks for its role. An empty chain or a key that is
+    # not one of the profile is IdentityInvalid, more than 8 certificates
+    # IdentityTooLarge, a certificate that does not parse, a leaf without
+    # digitalSignature or a key that does not match the leaf
+    # IdentityRejected. Net runs this in a secret-memory scope.
+    function link_identity(chain: List(List(Byte)), key_der: List(Byte))
+        return Result(IdentityParts, IdentityRefusal) require none ensure none is
+        if count(chain) == 0
+            return Result.Err(error = IdentityInvalid)
+        end if
+        if count(chain) > MAX_IDENTITY_CERTIFICATES
+            return Result.Err(error = IdentityTooLarge)
+        end if
+        parsed: Result(PrivateKeyMaterial, Pkcs8Failure) = read_pkcs8(key_der)
+        case parsed is
+            when Err
+                return Result.Err(error = IdentityInvalid)
+            when Ok
+                key: PrivateKeyMaterial = parsed.value
+                derived: List(Byte) = derived_public_key(key)
+                carried: @List(Byte) = key.public_key
+                if count(derived) == 0 or (carried? and carried <> derived)
+                    return Result.Err(error = IdentityInvalid)
+                end if
+                mutable leaf: @Certificate = NONE
+                for der in chain
+                    certificate: @Certificate = read_certificate(der)
+                    if not certificate?
+                        return Result.Err(error = IdentityRejected)
+                    end if
+                    if not leaf?
+                        leaf = certificate
+                    end if
+                end for
+                if not leaf?
+                    return Result.Err(error = IdentityInvalid)
+                end if
+                first: Certificate = leaf
+                if not allows_key_usage(first, DIGITAL_SIGNATURE) or
+                   not leaf_key_matches(first.public_key, key.kind, derived) or
+                   not test_signature(key, first.public_key.bits)
+                    return Result.Err(error = IdentityRejected)
+                end if
+                no_names: List(String) = List()
+                return Result.Ok(value = IdentityParts(kind = key.kind, secret = key.secret, chain = chain,
+                                                       names = no_names))
+        end case
+    end link_identity
+
+    # The name a link peer's certificate carries (R-17-NET-12): its first
+    # DNS subject alternative name in certificate order, or, when it has
+    # none, the last common name of its subject (the most specific, RFC
+    # 6125 section 6.4.4). NONE when it has neither, or when a DNS name or
+    # the common name is not printable ASCII of 1 to 253 octets.
+    function certificate_peer_name(leaf: Certificate) return @String require none ensure none is
+        names: @List(String) = dns_names(leaf)
+        if not names?
+            return NONE
+        end if
+        first_name: @String = get(names, 1)
+        if first_name?
+            return first_name
+        end if
+        top: @DerItem = read_der(leaf.subject)
+        if not top?
+            return NONE
+        end if
+        relative_names: @List(List(NameAttribute)) = read_name(leaf.subject, top)
+        if not relative_names?
+            return NONE
+        end if
+        mutable common: @List(Byte) = NONE
+        for relative in relative_names
+            for attribute in relative
+                if attribute.oid == OID_COMMON_NAME
+                    item: @DerItem = read_der(attribute.value)
+                    if not item?
+                        return NONE
+                    end if
+                    common = value_bytes(attribute.value, item)
+                    if not common?
+                        return NONE
+                    end if
+                end if
+            end for
+        end for
+        if not common?
+            return NONE
+        end if
+        octets: List(Byte) = common
+        if count(octets) == 0 or count(octets) > MAX_SERVER_NAME_OCTETS
+            return NONE
+        end if
+        for octet in octets
+            if octet < ASCII_SPACE or octet > ASCII_LAST_PRINTABLE
+                return NONE
+            end if
+        end for
+        return Utf8.decode_replacing(octets)
+    end certificate_peer_name
+
+private
+    CERTIFICATE_LABEL: String = "CERTIFICATE"
+    OID_COMMON_NAME: List(Byte) = List(0x55, 0x04, 0x03)
+    PRIVATE_KEY_LABEL: String = "PRIVATE KEY"
+    DNS_NAME_TAG: DerTagNumber = 2
+    ASCII_SPACE: Byte = 0x20
+    ASCII_LAST_PRINTABLE: Byte = 0x7E
+
+    # The test message signed with the key and verified with the leaf's
+    # public key: "Brava server identity key check".
+    TEST_MESSAGE: List(Byte) = List(0x42, 0x72, 0x61, 0x76, 0x61, 0x20, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72,
+        0x20, 0x69, 0x64, 0x65, 0x6E, 0x74, 0x69, 0x74, 0x79, 0x20, 0x6B, 0x65, 0x79, 0x20, 0x63, 0x68,
+        0x65, 0x63, 0x6B)
+
+    function file_refusal(failure: ConfigFileFailure) return IdentityRefusal require none ensure none is
+        if failure == ConfigTooLarge
+            return IdentityTooLarge
+        end if
+        return IdentityInvalid
+    end file_refusal
+
+    function matched_identity(chain: List(List(Byte)), key: PrivateKeyMaterial, utc: Timestamp)
+        return Result(IdentityParts, IdentityRefusal) require none ensure none is
+        derived: @List(Byte) = key.public_key
+        if not derived?
+            return Result.Err(error = IdentityInvalid)
+        end if
+        mutable leaf: @Certificate = NONE
+        for der in chain
+            parsed: @Certificate = read_certificate(der)
+            if not parsed?
+                return Result.Err(error = IdentityRejected)
+            end if
+            if not leaf?
+                leaf = parsed
+            end if
+        end for
+        if not leaf?
+            return Result.Err(error = IdentityInvalid)
+        end if
+        first: Certificate = leaf
+        names: @List(String) = dns_names(first)
+        if not names? or not current_at(first, utc) or not allows_key_usage(first, DIGITAL_SIGNATURE) or
+           not lists_server_auth(first) or not leaf_key_matches(first.public_key, key.kind, derived) or
+           not test_signature(key, first.public_key.bits)
+            return Result.Err(error = IdentityRejected)
+        end if
+        return Result.Ok(value = IdentityParts(kind = key.kind, secret = key.secret, chain = chain, names = names))
+    end matched_identity
+
+    # The public key of the private key: the uncompressed SEC 1 point or the
+    # Ed25519 key; empty for a P-256 scalar outside 1 .. n - 1.
+    function derived_public_key(key: PrivateKeyMaterial) return List(Byte) require none ensure none is
+        case key.kind is
+            when P256PrivateKey
+                return p256_public_key(key.secret)
+            when Ed25519PrivateKey
+                return ed25519_public_key(key.secret)
+        end case
+    end derived_public_key
+
+    function leaf_key_matches(leaf_key: CertificateKey, kind: PrivateKeyKind, derived: List(Byte)) return Boolean
+        require none ensure none is
+        algorithm: AlgorithmIdentifier = leaf_key.algorithm
+        case kind is
+            when P256PrivateKey
+                parameters: @List(Byte) = algorithm.parameters
+                if algorithm.oid <> OID_EC_PUBLIC_KEY or not parameters?
+                    return FALSE
+                end if
+                curve: @DerItem = read_der(parameters)
+                if not curve?
+                    return FALSE
+                end if
+                named: @List(Byte) = object_identifier(parameters, curve)
+                if not named? or named <> OID_SECP256R1
+                    return FALSE
+                end if
+            when Ed25519PrivateKey
+                if algorithm.oid <> OID_ED25519 or algorithm.parameters?
+                    return FALSE
+                end if
+        end case
+        return leaf_key.bits == derived
+    end leaf_key_matches
+
+    # One signature by the key, verified with the leaf's public key.
+    function test_signature(key: PrivateKeyMaterial, public_key: List(Byte)) return Boolean
+        require none ensure none is
+        case key.kind is
+            when P256PrivateKey
+                signed: Result(List(Byte), String) = sign_p256(key.secret, TEST_MESSAGE)
+                case signed is
+                    when Err
+                        return FALSE
+                    when Ok
+                        return verify_p256(public_key, TEST_MESSAGE, signed.value)
+                end case
+            when Ed25519PrivateKey
+                signature: Result(List(Byte), String) = sign_ed25519(key.secret, TEST_MESSAGE)
+                case signature is
+                    when Err
+                        return FALSE
+                    when Ok
+                        return verify_ed25519(public_key, TEST_MESSAGE, signature.value)
+                end case
+        end case
+    end test_signature
+end NetServerIdentity

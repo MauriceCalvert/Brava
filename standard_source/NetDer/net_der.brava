@@ -1,0 +1,356 @@
+# DER identifier, definite length and primitive values used by certificates (X.690).
+package NetDer is
+    use Bits
+    use Collections
+    use Memory
+
+public
+    type DerCursor is 1..MAX_LENGTH + 1
+    type DerTagNumber is 0..4_294_967_295
+    type DerClass is (UniversalTag, ApplicationTag, ContextTag, PrivateTag)
+
+    EXPLICIT_CHILD_COUNT = 1
+
+    TAG_BOOLEAN: DerTagNumber = 1
+    TAG_INTEGER: DerTagNumber = 2
+    TAG_BIT_STRING: DerTagNumber = 3
+    TAG_OCTET_STRING: DerTagNumber = 4
+    TAG_NULL: DerTagNumber = 5
+    TAG_OID: DerTagNumber = 6
+    TAG_SEQUENCE: DerTagNumber = 16
+    TAG_SET: DerTagNumber = 17
+    TAG_UTC_TIME: DerTagNumber = 23
+    TAG_GENERALIZED_TIME: DerTagNumber = 24
+
+    group DerItem is
+        kind: DerClass
+        tag: DerTagNumber
+        constructed: Boolean
+        first: DerCursor
+        content: DerCursor
+        after: DerCursor
+    end DerItem
+
+    group DerBits is
+        octets: List(Byte)
+        unused: UnusedBits
+    end DerBits
+
+    type UnusedBits is 0..7
+
+    function read_der(bytes: List(Byte)) return @DerItem require none ensure none is
+        bound: DerCursor = DerCursor(count(bytes) + 1)
+        item: @DerItem = read_item(bytes, DerCursor'first, bound)
+        if item? and item.after == bound
+            return item
+        end if
+        return NONE
+    end read_der
+
+    function read_item(bytes: List(Byte), first: DerCursor, limit: DerCursor)
+        return @DerItem require none ensure none is
+        if first >= limit or limit > count(bytes) + 1
+            return NONE
+        end if
+        initial: Byte = bytes[first]
+        following: DerCursor = DerCursor(first + 1)
+        tail: @Identifier = read_identifier(bytes, initial, following, limit)
+        if not tail?
+            return NONE
+        end if
+        if tail.kind == UniversalTag and tail.tag == EOC_TAG
+            return NONE
+        end if
+        size: @LengthField = read_length(bytes, tail.after, limit)
+        if not size?
+            return NONE
+        end if
+        if size.length > limit - size.after
+            return NONE
+        end if
+        reached: @DerCursor = DerCursor'try(size.after + size.length)
+        if not reached?
+            return NONE
+        end if
+        return DerItem(kind = tail.kind, tag = tail.tag, constructed = bit_and(initial, CONSTRUCTED_BIT) <> 0,
+                       first = first, content = size.after, after = reached)
+    end read_item
+
+    function children(bytes: List(Byte), parent: DerItem) return @List(DerItem)
+        require none ensure none is
+        return bounded_children(bytes, parent, MAX_LENGTH)
+    end children
+
+    function bounded_children(bytes: List(Byte), parent: DerItem, limit: ElementCount) return @List(DerItem)
+        require none ensure none is
+        if not parent.constructed or parent.content > parent.after or parent.after > count(bytes) + 1
+            return NONE
+        end if
+        scratch: DerCursor = parent.content
+        mutable items: List(DerItem) = List()
+        while scratch < parent.after
+            if count(items) >= limit
+                return NONE
+            end if
+            item: @DerItem = read_item(bytes, scratch, parent.after)
+            if not item?
+                return NONE
+            end if
+            items = append(items, item)
+            scratch = item.after
+        end while
+        result: List(DerItem) = items
+        return result
+    end bounded_children
+
+
+    function universal(item: DerItem, tag: DerTagNumber, constructed: Boolean) return Boolean require none ensure none is
+        return item.kind == UniversalTag and item.tag == tag and item.constructed == constructed
+    end universal
+
+    function value_bytes(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        if item.content > item.after or item.after > count(source) + 1
+            return NONE
+        end if
+        if item.content == item.after
+            empty: List(Byte) = List()
+            return empty
+        end if
+        return slice(source, item.content..item.after - 1)
+    end value_bytes
+
+    function encoded_bytes(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        if item.first >= item.after or item.after > count(source) + 1
+            return NONE
+        end if
+        return slice(source, item.first..item.after - 1)
+    end encoded_bytes
+
+    function unsigned_integer(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        if not universal(item, TAG_INTEGER, FALSE)
+            return NONE
+        end if
+        extracted: @List(Byte) = value_bytes(source, item)
+        if not extracted?
+            return NONE
+        end if
+        bytes: List(Byte) = extracted
+        first: @Byte = get(bytes, 1)
+        if not first? or first >= CONTINUATION_BIT
+            return NONE
+        end if
+        if first == 0 and count(bytes) > 1
+            second: @Byte = get(bytes, 2)
+            if not second? or second < CONTINUATION_BIT
+                return NONE
+            end if
+            return right(bytes, count(bytes) - 1)
+        end if
+        return bytes
+    end unsigned_integer
+
+    # The content octets of a minimally encoded INTEGER of any sign, in two's
+    # complement (X.690 8.3.2: the first nine bits are neither all zero nor all one).
+    function integer_octets(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        ALL_ONES: Byte = 0xFF
+        if not universal(item, TAG_INTEGER, FALSE)
+            return NONE
+        end if
+        extracted: @List(Byte) = value_bytes(source, item)
+        if not extracted? or count(extracted) == 0
+            return NONE
+        end if
+        bytes: List(Byte) = extracted
+        if count(bytes) > 1
+            first: @Byte = get(bytes, 1)
+            second: @Byte = get(bytes, 2)
+            if not first? or not second? or (first == 0 and second < CONTINUATION_BIT) or
+               (first == ALL_ONES and second >= CONTINUATION_BIT)
+                return NONE
+            end if
+        end if
+        return bytes
+    end integer_octets
+
+    function boolean_value(source: List(Byte), item: DerItem) return @Boolean require none ensure none is
+        TRUE_OCTET: Byte = 0xFF
+        FALSE_OCTET: Byte = 0x00
+        if not universal(item, TAG_BOOLEAN, FALSE)
+            return NONE
+        end if
+        extracted: @List(Byte) = value_bytes(source, item)
+        if not extracted? or count(extracted) <> 1
+            return NONE
+        end if
+        bytes: List(Byte) = extracted
+        octet: @Byte = get(bytes, 1)
+        if not octet? or (octet <> FALSE_OCTET and octet <> TRUE_OCTET)
+            return NONE
+        end if
+        return octet == TRUE_OCTET
+    end boolean_value
+
+    function bit_string(source: List(Byte), item: DerItem) return @DerBits require none ensure none is
+        if not universal(item, TAG_BIT_STRING, FALSE)
+            return NONE
+        end if
+        extracted: @List(Byte) = value_bytes(source, item)
+        if not extracted?
+            return NONE
+        end if
+        bytes: List(Byte) = extracted
+        first: @Byte = get(bytes, 1)
+        if not first?
+            return NONE
+        end if
+        unused: @UnusedBits = UnusedBits'try(first)
+        if not unused?
+            return NONE
+        end if
+        bits: List(Byte) = right(bytes, count(bytes) - 1)
+        if count(bits) == 0
+            if unused <> 0
+                return NONE
+            end if
+        else
+            mask: Byte = Byte(shift_left(Word64(1), unused) - 1)
+            last: @Byte = get(bits, count(bits))
+            if not last? or bit_and(last, mask) <> 0
+                return NONE
+            end if
+        end if
+        return DerBits(octets = bits, unused = unused)
+    end bit_string
+
+    function object_identifier(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        if not universal(item, TAG_OID, FALSE)
+            return NONE
+        end if
+        bytes: @List(Byte) = value_bytes(source, item)
+        if not bytes? or count(bytes) == 0
+            return NONE
+        end if
+        first_digit: Boolean = TRUE
+        for octet in bytes
+            if first_digit and octet == CONTINUATION_BIT
+                return NONE
+            end if
+            first_digit = octet < CONTINUATION_BIT
+        end for
+        if first_digit
+            return bytes
+        end if
+        return NONE
+    end object_identifier
+
+private
+    CLASS_SHIFT = 6
+    CONSTRUCTED_BIT: Byte = 0x20
+    LOW_TAG_MASK: Byte = 0x1F
+    HIGH_TAG_FORM: Byte = LOW_TAG_MASK
+    CONTINUATION_BIT: Byte = 0x80
+    LOW_SEVEN_MASK: Byte = 0x7F
+    EOC_TAG: DerTagNumber = 0
+    SHORT_LENGTH_LIMIT = 128
+    LENGTH_RADIX = 256
+    LONG_LENGTH_MAX_OCTETS = 4
+    TAG_RADIX = 128
+
+    group Identifier is
+        kind: DerClass
+        tag: DerTagNumber
+        after: DerCursor
+    end Identifier
+
+    group LengthField is
+        length: ElementCount
+        after: DerCursor
+    end LengthField
+
+    function read_identifier(bytes: List(Byte), initial: Byte, start: DerCursor, limit: DerCursor)
+        return @Identifier require none ensure none is
+        kind: DerClass = read_tag_class(initial)
+        part: Byte = bit_and(initial, LOW_TAG_MASK)
+        if part <> HIGH_TAG_FORM
+            return Identifier(kind = kind, tag = DerTagNumber(part), after = start)
+        end if
+        head: @Byte = get(bytes, start)
+        if start >= limit or not head? or bit_and(head, LOW_SEVEN_MASK) == 0
+            return NONE
+        end if
+        tag: DerTagNumber = 0
+        cursor: DerCursor = start
+        while cursor < limit
+            octet: @Byte = get(bytes, cursor)
+            if not octet?
+                return NONE
+            end if
+            next: @DerTagNumber = DerTagNumber'try(tag * TAG_RADIX + bit_and(octet, LOW_SEVEN_MASK))
+            if not next?
+                return NONE
+            end if
+            tag = next
+            cursor = DerCursor(cursor + 1)
+            if octet < CONTINUATION_BIT
+                if tag < HIGH_TAG_FORM
+                    return NONE
+                end if
+                return Identifier(kind = kind, tag = tag, after = cursor)
+            end if
+        end while
+        return NONE
+    end read_identifier
+
+    function read_tag_class(octet: Byte) return DerClass require none ensure none is
+        type_code: Byte = shift_right(octet, CLASS_SHIFT)
+        case type_code is
+            when 0
+                return UniversalTag
+            when 1
+                return ApplicationTag
+            when 2
+                return ContextTag
+            when others
+                return PrivateTag
+        end case
+    end read_tag_class
+
+    function read_length(bytes: List(Byte), start: DerCursor, limit: DerCursor)
+        return @LengthField require none ensure none is
+        if start >= limit
+            return NONE
+        end if
+        initial: @Byte = get(bytes, start)
+        if not initial?
+            return NONE
+        end if
+        cursor: DerCursor = DerCursor(start + 1)
+        if initial < SHORT_LENGTH_LIMIT
+            return LengthField(length = ElementCount(initial), after = cursor)
+        end if
+        width: Byte = bit_and(initial, LOW_SEVEN_MASK)
+        if width == 0 or width > LONG_LENGTH_MAX_OCTETS or width > limit - cursor
+            return NONE
+        end if
+        length: ElementCount = 0
+        for _ in 1..width
+            if cursor >= limit
+                return NONE
+            end if
+            octet: @Byte = get(bytes, cursor)
+            if not octet? or (cursor == start + 1 and octet == 0)
+                return NONE
+            end if
+            next: @ElementCount = ElementCount'try(length * LENGTH_RADIX + octet)
+            if not next?
+                return NONE
+            end if
+            length = next
+            cursor = DerCursor(cursor + 1)
+        end for
+        if length < SHORT_LENGTH_LIMIT
+            return NONE
+        end if
+        return LengthField(length = length, after = cursor)
+    end read_length
+end NetDer

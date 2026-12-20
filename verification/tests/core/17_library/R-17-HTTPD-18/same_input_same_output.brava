@@ -1,0 +1,105 @@
+#@test_id:           T-17-HTTPD-18-same_input_same_output
+#@spec:              R-17-HTTPD-18, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     same
+# R-17-HTTPD-18: the scripted front end depends only on its connection:
+# two runs of the same connection send the same bytes.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080" &
+        ",""hosts"":[""example.test""]},{""address"":""0.0.0.0"",""port"":8443," &
+        """hosts"":[""example.test"",""other.test""],""identities"":[{""chain""" &
+        ":""example.pem"",""key"":""example.key""},{""chain"":""other.pem"",""ke" &
+        "y"":""other.key""}]}],""services"":[{""name"":""orders"",""routes"":[{""" &
+        "host"":""example.test"",""path"":""/orders/{id}""}],""methods"":[""GET" &
+        """,""POST""],""media_type"":""application/json"",""body_limit"":1024," &
+        """pool"":{""program"":""orders"",""arguments"":[],""workers"":1,""queue" &
+        """:4,""queue_deadline_milliseconds"":1000},""reply_deadline_mill" &
+        "iseconds"":5000,""cors"":{""origins"":[""https://app.example.test""" &
+        "],""methods"":[""GET"",""POST""],""fields"":[],""credentials"":false,""" &
+        "max_age_seconds"":600}},{""name"":""account"",""routes"":[{""host"":""" &
+        "example.test"",""path"":""/account""}],""methods"":[""GET""],""authent" &
+        "ication"":{""token_verifier"":""11qYAYKxCrfVS/7TyWQHOg7hcvPapiMl" &
+        "rwIaaPcHURo=""},""pool"":{""program"":""account"",""arguments"":[],""w" &
+        "orkers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""n" &
+        "ame"":""site"",""routes"":[{""host"":""example.test"",""path"":""/site/{" &
+        "file}""}],""methods"":[""GET"",""HEAD""],""static"":""site""}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+function has_field(lines: List(String), name: String) return Boolean
+    require none
+    ensure  none
+is
+    for line in lines
+        if starts_with(line, name & ":")
+            return TRUE
+        end if
+    end for
+    return FALSE
+end has_field
+
+# Prints every status line the front end sent, then each wanted field
+# that the response carries; a missing wanted field is a failure.
+function report(connection: ScriptedConnection, wanted: List(String))
+    require none
+    ensure  none
+is
+    outcome: Result(ScriptedOutcome, String) = exchange(connection)
+    case outcome is
+        when Err
+            panic "configuration refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    print_line(line)
+                end if
+            end for
+            for name in wanted
+                if not has_field(lines, name)
+                    panic "the response has no " & name & " field"
+                end if
+                print_line("field " & name)
+            end for
+    end case
+end report
+
+function main() require none ensure none is
+    connection: ScriptedConnection = ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("GET /nothing HTTP/1.1", "Host: example.test", "")))
+    first: Result(ScriptedOutcome, String) = exchange(connection)
+    second: Result(ScriptedOutcome, String) = exchange(connection)
+    case first is
+        when Err
+            panic "configuration refused: " & first.error
+        when Ok
+            case second is
+                when Err
+                    panic "configuration refused on the second run"
+                when Ok
+                    if first.value.output <> second.value.output
+                        panic "two runs differ"
+                    end if
+                    print_line("same")
+            end case
+    end case
+end main

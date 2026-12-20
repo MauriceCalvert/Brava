@@ -1,0 +1,158 @@
+# SMTP submission state transitions and envelope formatting.
+package NetSmtpSubmission is
+    use Ascii
+    use Collections
+    use Memory
+    use NetAddress
+    use NetDns
+    use NetSmtp
+    use NetSmtpWire
+    use Utf8
+
+public
+    type SubmissionStage is (GreetingReply, EhloReply, StartTlsReply, SecureEhloReply,
+                             MailReply, RecipientReply, DataReply, MessageReply)
+    type SubmissionAction is (SendEhlo, SendStartTls, BeginTls, SendMail, ChooseRecipient,
+                              AcceptRecipient, RejectRecipient, SendMessage, ServerAccepted,
+                              RejectTransaction, TlsUnavailable, UnexpectedReply)
+
+    function next_action(stage: SubmissionStage, mode: SubmissionSecurity, reply: SmtpReply)
+        return SubmissionAction require none ensure none is
+        SERVICE_READY: SmtpCode = 220
+        SERVICE_CLOSING: SmtpCode = 421
+        SEND_MESSAGE: SmtpCode = 354
+        POSITIVE_COMPLETION_LAST: SmtpCode = 259
+        TEMPORARY_REJECTION: SmtpCode = 400
+
+        if reply.code == SERVICE_CLOSING
+            return RejectTransaction
+        end if
+        if reply.code >= TEMPORARY_REJECTION
+            case stage is
+                when RecipientReply
+                    return RejectRecipient
+                when StartTlsReply
+                    return TlsUnavailable
+                when GreetingReply | EhloReply | SecureEhloReply | MailReply | DataReply | MessageReply
+                    return RejectTransaction
+            end case
+        end if
+
+        completed: Boolean = reply.code <= POSITIVE_COMPLETION_LAST
+        case stage is
+            when GreetingReply
+                if reply.code == SERVICE_READY
+                    return SendEhlo
+                end if
+            when EhloReply
+                if completed
+                    if mode == RequiredStartTls
+                        if advertises_starttls(reply.lines)
+                            return SendStartTls
+                        end if
+                        return TlsUnavailable
+                    end if
+                    return SendMail
+                end if
+            when StartTlsReply
+                if reply.code == SERVICE_READY
+                    return BeginTls
+                end if
+            when SecureEhloReply
+                if completed
+                    return SendMail
+                end if
+            when MailReply
+                if completed
+                    return ChooseRecipient
+                end if
+            when RecipientReply
+                if completed
+                    return AcceptRecipient
+                end if
+            when DataReply
+                if reply.code == SEND_MESSAGE
+                    return SendMessage
+                end if
+            when MessageReply
+                if completed
+                    return ServerAccepted
+                end if
+        end case
+        return UnexpectedReply
+    end next_action
+
+    # The first EHLO line describes the server. Only subsequent lines
+    # advertise extensions, and the extension keyword is case-insensitive.
+    function advertises_starttls(lines: List(String)) return Boolean require none ensure none is
+        if count(lines) < FIRST_EXTENSION_LINE
+            return FALSE
+        end if
+        for line in slice(lines, FIRST_EXTENSION_LINE..count(lines))
+            ascii: Result(Ascii.Ascii, NotAscii) = Ascii.parse(line)
+            case ascii is
+                when Ok
+                    extension: String = Ascii.upper(ascii.value)
+                    if extension == STARTTLS
+                        return TRUE
+                    end if
+                when Err
+            end case
+        end for
+        return FALSE
+    end advertises_starttls
+
+    function ehlo_command(host: String) return @List(Byte) require none ensure none is
+        literal: @IpLiteral = parse_ip(host)
+        if literal?
+            if literal.zone?
+                return NONE
+            end if
+            address: String = format_ip(literal.address)
+            case address_family(literal.address) is
+                when SocketIpv4
+                    return command_line("EHLO [" & address & "]")
+                when SocketIpv6
+                    return command_line("EHLO [IPv6:" & address & "]")
+            end case
+        end if
+        domain: @String = canonical_host(host)
+        if domain?
+            return command_line("EHLO " & domain)
+        end if
+        return NONE
+    end ehlo_command
+
+    function starttls_command() return List(Byte) require none ensure none is
+        return command_line(STARTTLS)
+    end starttls_command
+
+    function sender_command(sender: MailSender) return List(Byte) require none ensure none is
+        case sender is
+            when NullSender
+                return command_line("MAIL FROM:<>")
+            when MailboxSender
+                return command_line("MAIL FROM:<" & address(sender.box) & ">")
+        end case
+    end sender_command
+
+    function recipient_command(recipient: Mailbox) return List(Byte) require none ensure none is
+        return command_line("RCPT TO:<" & address(recipient) & ">")
+    end recipient_command
+
+    function data_command() return List(Byte) require none ensure none is
+        return command_line("DATA")
+    end data_command
+
+    function quit_command() return List(Byte) require none ensure none is
+        return command_line("QUIT")
+    end quit_command
+
+private
+    FIRST_EXTENSION_LINE = 2
+    STARTTLS: String = "STARTTLS"
+
+    function command_line(command: String) return List(Byte) require none ensure none is
+        return Utf8.encode(command & CarriageReturn & LineFeed)
+    end command_line
+end NetSmtpSubmission

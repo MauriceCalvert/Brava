@@ -1,0 +1,125 @@
+# Unix zoneinfo loading. Filesystem and environment reads stop here.
+package ClockZoneUnix is
+    use Clock
+    use Time
+    use ClockTzif
+    use Discrete
+    use Environment
+    use File
+    use Memory
+    use Utf8
+
+public
+
+    function load_named_zone(name: String) return Result(Zone, String) require none ensure none is
+        if name == "UTC"
+            return Result.Ok(value = utc())
+        end if
+        if not valid_zone_name(name)
+            return Result.Err(error = "invalid time zone name: " & name)
+        end if
+        directory: String = Environment.env_or("TZDIR", "/usr/share/zoneinfo")
+        return read_zone(name, directory & "/" & name, directory)
+    end load_named_zone
+
+    function load_local_zone() return Zone require none ensure none is
+        configured: @String = Environment.env("TZ")
+        directory: String = Environment.env_or("TZDIR", "/usr/share/zoneinfo")
+        if configured?
+            specification: String = configured
+            name: String = ""
+            first: Boolean = TRUE
+            for cp in specification
+                if (not first) or cp <> ":"
+                    name = append(name, cp)
+                end if
+                first = FALSE
+            end for
+            if name == ""
+                return utc()
+            end if
+            path: Result(Zone, String) = load_named_zone(name)
+            if count(name) >= 1 and name[1] == "/"
+                path = read_zone(name, name, directory)
+            end if
+            case path is
+                when Ok
+                    return path.value
+                when Err
+                    posix: Result(Zone, String) = ClockTzif.decode_posix(name)
+                    case posix is
+                        when Ok
+                            return posix.value
+                        when Err
+                            return utc()
+                    end case
+            end case
+        end if
+        system: Result(Zone, String) = read_zone("local", "/etc/localtime", directory)
+        case system is
+            when Ok
+                return system.value
+            when Err
+                return utc()
+        end case
+    end load_local_zone
+
+private
+
+    function valid_zone_name(name: String) return Boolean require none ensure none is
+        if name.count() > 255
+            return FALSE
+        end if
+        component: String = ""
+        for cp in name
+            if cp == "/"
+                if component == "" or component == "." or component == ".."
+                    return FALSE
+                end if
+                component = ""
+            else
+                valid: Boolean = (cp >= "A" and cp <= "Z") or
+                                 (cp >= "a" and cp <= "z") or
+                                 (cp >= "0" and cp <= "9") or
+                                 cp == "_" or cp == "-" or cp == "+" or cp == "."
+                if not valid
+                    return FALSE
+                end if
+                component = append(component, cp)
+            end if
+        end for
+        return component <> "" and component <> "." and component <> ".."
+    end valid_zone_name
+
+    function read_zone(name: String, path: String, directory: String)
+        return Result(Zone, String) require none ensure none is
+        data: Result(List(Byte), FileError) = File.read_bytes(path)
+        case data is
+            when Ok
+                return ClockTzif.decode_zone(name, database_version(directory), data.value)
+            when Err
+                return Result.Err(error = "could not load time zone: " & name)
+        end case
+    end read_zone
+
+    function database_version(directory: String) return String require none ensure none is
+        path: String = directory & "/tzdata.zi"
+        metadata: Result(List(Byte), FileError) = File.read_bytes(path)
+        case metadata is
+            when Err
+                return ""
+            when Ok
+                header: List(Byte) = List()
+                index: ClockInt = 0
+                for octet in metadata.value
+                    exit when octet == 10
+                    index += 1
+                    if index > 10
+                        header = append(header, octet)
+                    end if
+                end for
+                return Utf8.decode_replacing(header)
+        end case
+    end database_version
+
+end ClockZoneUnix

@@ -1,0 +1,447 @@
+-- runtime/sequences_l1.brava -- a layer of sequences.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSequencesL1 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+public
+
+    -- The part function of s's slot i (0-based): `which` 0 the dup, 8 the
+    -- drop; NONE for a raw slot.
+    function seq_part_fn(s: @Byte, i: Count, which: Count) return @Byte is
+        d: Count = store_descriptor(s)
+        if d < STORE_KINDS
+            return NONE
+        end if
+        rec: @Byte = int_to_ptr(d)
+        off: Count = 64
+        if load_i64(ptr_add(rec, 56)) == 2 and raw_bit_and(i, 1) == 1
+            off = 80
+        end if
+        return load_ptr(ptr_add(rec, raw_add(off, which)))
+    end seq_part_fn
+
+public
+
+    -- seq_dup_slot(s, i, v): the value v, bound for s's slot i, takes its
+    -- reference.
+    function seq_dup_slot(s: @Byte, i: Count, v: Count) is
+        if store_descriptor(s) == STORE_SEQ_SEQ
+            dup(int_to_ptr(v))
+            return
+        end if
+        f: @Byte = seq_part_fn(s, i, 0)
+        if f?
+            call_part(f, v)
+        end if
+    end seq_dup_slot
+
+public
+
+    -- coll_part_desc(m, off): the record a result built from the parts of
+    -- the Map m carries: the record at `off` of m's own (96 its keys'
+    -- Set(K), 104 its values' List(V), lower/store.go collDescriptorOf);
+    -- m's own kind code when m carries none.
+    function coll_part_desc(m: @Byte, off: Count) return Count is
+        d: Count = store_descriptor(m)
+        if d < STORE_KINDS
+            return d
+        end if
+        return ptr_to_int(load_ptr(ptr_add(int_to_ptr(d), off)))
+    end coll_part_desc
+
+public
+
+    -- seq_copy_bytes(dst, src, nb): nb bytes copied forward from src to
+    -- dst, the regions overlapping or not. A few bytes (a handful of
+    -- slots, the usual List) go by a byte loop, which costs less than the
+    -- platform call that moves more.
+    function seq_copy_bytes(dst: @Byte, src: @Byte, nb: Count) is
+        d: Count = ptr_to_int(dst)
+        s: Count = ptr_to_int(src)
+        if nb > 32 or (raw_ult(s, d) and raw_ult(d, raw_add(s, nb)))
+            Kernel32.rtl_move_memory(dst, src, nb)
+            return
+        end if
+        i: Count = 0
+        while raw_add(i, 8) <= nb
+            store_i64(ptr_add(dst, i), load_i64(ptr_add(src, i)))
+            i = raw_add(i, 8)
+        end while
+        while i < nb
+            store_byte(ptr_add(dst, i), load_byte(ptr_add(src, i)))
+            i = raw_add(i, 1)
+        end while
+    end seq_copy_bytes
+
+public
+
+    -- seq_slot(s, i) / seq_slot_set(s, i, v): slot i of s read or written
+    -- without the bounds check, for the runtime's own walks whose index
+    -- stays below the length they read (a `while i < n` over the slots,
+    -- n = seq_length(s)), so they raise nothing (finding #1165: under
+    -- propagation by return every checked read is followed by a test of
+    -- the panic word). User-facing reads are seq_at / seq_set.
+    function seq_slot(s: @Byte, i: Count) return Count is
+        return slot_load(load_ptr(ptr_add(s, 16)), i, seq_tag(s))
+    end seq_slot
+
+public
+
+    function seq_slot_set(s: @Byte, i: Count, v: Count) is
+        slot_store(load_ptr(ptr_add(s, 16)), i, seq_tag(s), v)
+    end seq_slot_set
+
+public
+
+    -- Finding #234 — element-wise List equality. Two Lists are equal
+    -- iff they have the same length and every pair of corresponding
+    -- elements is equal (R-17-LIST-5). Before this the lowerer reduced
+    -- `a == b` to a buffer-identity compare, so two content-equal Lists
+    -- held in distinct allocations compared FALSE — a silent wrong-
+    -- boolean. This helper does the count + i64-slot walk; the lowerer
+    -- routes scalar/Count/Byte/enum/range/CodePoint element types here
+    -- (one element per i64 slot); a String is such a List. Elements that
+    -- are Lists route to seq_eq_nested below.
+    -- It raises nothing (lower/oir_p6.go p6NoRaise): its index stays
+    -- below the length it read (seq_slot, raw).
+    function seq_eq(a: @Byte, b: @Byte) return Boolean is
+        if ptr_to_int(a) == ptr_to_int(b)
+            -- (one seq: seq_difference would compare the same bytes; identity
+            -- is public, so the element-independent timing is kept)
+            return TRUE
+        end if
+        return seq_difference(a, b) == 0
+    end seq_eq
+
+public
+
+    -- Finding #2216 (#2068 remainder): zero exactly when the two Lists of
+    -- word slots are equal, and taking a time independent of the
+    -- elements' values. Only the lengths and the storage tags, which are
+    -- public, decide early; every pair of slots is read, the differences
+    -- are gathered with `or` and nothing branches on them, so `Digest ==`
+    -- (the derived equality over a List(Byte)) and every List `==` on
+    -- secret bytes take the same time wherever the first difference lies
+    -- (R-17-HASH-5, R-17-LIST-5).
+    function seq_difference(a: @Byte, b: @Byte) return Count is
+        n: Count = seq_length(a)
+        if n <> seq_length(b)
+            return 1
+        end if
+        ta: Count = seq_tag(a)
+        tb: Count = seq_tag(b)
+        da: @Byte = load_ptr(ptr_add(a, 16))
+        db: @Byte = load_ptr(ptr_add(b, 16))
+        i: Count = 0
+        difference: Count = 0
+        if ta == tb
+            -- (slots of one width are equal exactly when their bytes are:
+            -- compare the n slots' bytes, a word at a time)
+            nb: Count = raw_shift_left(n, seq_slot_shift(ta))
+            while raw_add(i, 8) <= nb
+                difference = raw_bit_or(difference, raw_sub(load_i64(ptr_add(da, i)), load_i64(ptr_add(db, i))))
+                i = raw_add(i, 8)
+            end while
+            if raw_add(i, 4) <= nb
+                -- (a 4-byte tail, the last slot of an odd run of 4-byte slots)
+                difference = raw_bit_or(difference, raw_sub(slot_load(da, raw_shift_right(i, 2), 1),
+                                                            slot_load(db, raw_shift_right(i, 2), 1)))
+                i = raw_add(i, 4)
+            end if
+            while i < nb
+                difference = raw_bit_or(difference, raw_sub(slot_load(da, i, 3), slot_load(db, i, 3)))
+                i = raw_add(i, 1)
+            end while
+            return difference
+        end if
+        while i < n
+            difference = raw_bit_or(difference, raw_sub(slot_load(da, i, ta), slot_load(db, i, tb)))
+            i = raw_add(i, 1)
+        end while
+        return difference
+    end seq_difference
+
+public
+
+    -- Finding #234 / #154 — element-wise equality of Lists whose elements
+    -- are Lists of word slots (List(List(T)), List(String) included: a
+    -- String is a List(CodePoint), R-03-STRING-4). Each slot holds the
+    -- inner List; comparing the slots would compare identity, so each
+    -- pair compares by seq_difference, every pair whatever an earlier
+    -- pair gave (finding #2216): the time depends on the lengths only.
+    function seq_eq_nested(a: @Byte, b: @Byte) return Boolean is
+        n: Count = seq_length(a)
+        if n <> seq_length(b)
+            return FALSE
+        end if
+        i: Count = 0
+        difference: Count = 0
+        while i < n
+            difference = raw_bit_or(difference, seq_difference(int_to_ptr(seq_slot(a, i)), int_to_ptr(seq_slot(b, i))))
+            i = raw_add(i, 1)
+        end while
+        return difference == 0
+    end seq_eq_nested
+
+public
+
+    -- Finding #233 — lexicographic List ordering. `a < b` compares
+    -- element-wise from the front: the first unequal pair decides; if
+    -- one List is a proper prefix of the other, the shorter is less; two
+    -- equal Lists satisfy neither a<b nor b<a (R-17-LIST-9). Element
+    -- comparison is signed (the lowerer emits `icmp slt` for every
+    -- integral compare, so `<` / `>` on the Count slot is the element's
+    -- natural order for Count/Byte/enum/range/signed-range). The lowerer
+    -- derives `>` / `<=` / `>=` by operand swap + negation, mirroring
+    -- seq_lt. Elements that are Lists (a String among them) route to
+    -- seq_lt_nested.
+    function seq_lt(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        min_len: Count = na
+        if nb < min_len
+            min_len = nb
+        end if
+        i: Count = 0
+        while i < min_len
+            ea: Count = seq_slot(a, i)
+            eb: Count = seq_slot(b, i)
+            if ea < eb
+                return TRUE
+            end if
+            if ea > eb
+                return FALSE
+            end if
+            i = raw_add(i, 1)  -- (i < min_len: raises nothing)
+        end while
+        return na < nb
+    end seq_lt
+
+public
+
+    -- Finding #543 — lexicographic List ordering for unsigned 64-bit word
+    -- elements (Bits.Word64): the slots compare unsigned (raw_ult), not as
+    -- signed i64 as seq_lt does.
+    function seq_lt_word(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        min_len: Count = na
+        if nb < min_len
+            min_len = nb
+        end if
+        i: Count = 0
+        while i < min_len
+            ea: Count = seq_slot(a, i)
+            eb: Count = seq_slot(b, i)
+            if raw_ult(ea, eb)
+                return TRUE
+            end if
+            if raw_ult(eb, ea)
+                return FALSE
+            end if
+            i = raw_add(i, 1)  -- (i < min_len: raises nothing)
+        end while
+        return na < nb
+    end seq_lt_word
+
+public
+
+    -- Finding #543 — lexicographic List ordering for 128-bit elements (a
+    -- wide range or a delta): each slot holds a pointer to the boxed i128,
+    -- compared signed through raw_delta_lt, not by box identity.
+    function seq_lt_box(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        min_len: Count = na
+        if nb < min_len
+            min_len = nb
+        end if
+        i: Count = 0
+        while i < min_len
+            ea: Count = seq_slot(a, i)
+            eb: Count = seq_slot(b, i)
+            if raw_delta_lt(ea, eb)
+                return TRUE
+            end if
+            if raw_delta_lt(eb, ea)
+                return FALSE
+            end if
+            i = raw_add(i, 1)  -- (i < min_len: raises nothing)
+        end while
+        return na < nb
+    end seq_lt_box
+
+public
+
+    -- Finding #233 — lexicographic List ordering for nested-List
+    -- elements (List(List(E)), List(String) included). Each slot holds an inner List pointer;
+    -- element order is itself lexicographic via seq_lt on the inner
+    -- Lists (whose elements are scalar i64 slots). Comparing the slots
+    -- directly would compare inner-List buffer identity.
+    function seq_lt_nested(a: @Byte, b: @Byte) return Boolean is
+        na: Count = seq_length(a)
+        nb: Count = seq_length(b)
+        min_len: Count = na
+        if nb < min_len
+            min_len = nb
+        end if
+        da: @Byte = load_ptr(ptr_add(a, 16))
+        db: @Byte = load_ptr(ptr_add(b, 16))
+        i: Count = 0
+        while i < min_len
+            sa: @Byte = load_ptr(ptr_add(da, raw_shift_left(i, 3)))
+            sb: @Byte = load_ptr(ptr_add(db, raw_shift_left(i, 3)))
+            if seq_lt(sa, sb)
+                return TRUE
+            end if
+            if seq_lt(sb, sa)
+                return FALSE
+            end if
+            i = raw_add(i, 1)  -- (i < min_len: raises nothing)
+        end while
+        return na < nb
+    end seq_lt_nested
+
+public
+
+    -- Finding #258 — seq_index_of for elements that are Lists of word
+    -- slots (a String among them): each pair compares by seq_eq, not by
+    -- identity (#154). Returns the 1-based position or 0 when absent.
+    function seq_index_of_nested(s: @Byte, target: @Byte) return Count is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if seq_eq(int_to_ptr(seq_slot(s, i)), target)
+                return raw_add(i, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        return 0
+    end seq_index_of_nested
+
+public
+
+    -- Pure query, no side effect. Returns TRUE if the next next()
+    -- call will yield a value; FALSE if it will transition to exhausted.
+    -- Used by lowered for-loops to test the head condition without
+    -- consuming.
+    function seq_iter_has_next(it: @Byte) return Boolean is
+        if load_byte(ptr_add(it, 16)) == 1
+            return FALSE
+        end if
+        source: @Byte = load_ptr(it)
+        cursor: Count = load_i64(ptr_add(it, 8))
+        length: Count = seq_length(source)
+        return cursor < length
+    end seq_iter_has_next
+
+    -- ====================================================================
+    -- Brief 85 — List.sort: adaptive stable merge sort
+    -- ====================================================================
+    --
+    -- Sorts a List's backing buffer in place into ascending natural order.
+    -- The element is its own key. Each slot touch is a raw ptr_add +
+    -- load_i64/store_i64 (one LLVM instruction, no bounds check, never
+    -- seq_at/seq_set); index math is raw_add/raw_sub/raw_shift_* (i*8 = i<<3,
+    -- 2w = w<<1) — bare adds/shifts, no RangeOverflow prologue. So the hot
+    -- loops emit the same LLVM as hand-written IR, while staying readable.
+    --
+    -- Adaptive to count (Timsort minrun): runs shorter than minrun are built
+    -- by a stable insertion sort (the base case; a small list is one such
+    -- pass with zero merges), then a bottom-up merge combines runs through a
+    -- single O(n) scratch buffer. Stable: the merge takes the left/earlier
+    -- run unless the right key is *strictly* less.
+    --
+    -- Comparison adapts to the element type via key_kind (set by the lowerer
+    -- from the compile-time element type):
+    --   0 scalar i64 (icmp)  2 List-scalar (a String among them)
+    --   4 List-of-List (List(String) among them)  5 Real64 (fcmp via raw_real_lt)
+    --   6 delta/i128 (signed icmp on two boxed i128 keys via raw_delta_lt)
+    --   7 unsigned 64-bit word (Bits.Word64; icmp ult via raw_ult)
+    --   8 List-of-Word64 (seq_lt_word)   9 List-of-128-bit (seq_lt_box)
+
+public
+
+    -- Callback comparators for pointer-valued keys (Lists). Each
+    -- slot holds the element pointer as an i64 (ptrtoint at the user site);
+    -- int_to_ptr recovers it. This is a real call per comparison — taken
+    -- only on the pointer path, never for scalar/real keys.
+    function seq_less_ptr(a: Count, b: Count, kind: Count) return Boolean is
+        if kind == 2
+            return seq_lt(int_to_ptr(a), int_to_ptr(b))
+        end if
+        if kind == 8
+            return seq_lt_word(int_to_ptr(a), int_to_ptr(b))
+        end if
+        if kind == 9
+            return seq_lt_box(int_to_ptr(a), int_to_ptr(b))
+        end if
+        return seq_lt_nested(int_to_ptr(a), int_to_ptr(b))
+    end seq_less_ptr
+
+public
+
+    -- Strict-less by key_kind. The scalar (0) and Real64 (5) arms are a
+    -- single inline instruction (icmp / fcmp-intrinsic), so -O2 inlines
+    -- them into the sort loops — call-free per element. The delta (6) arm
+    -- loads two boxed i128 keys and compares them signed (finding #248);
+    -- its slots are box pointers, not values. Pointer keys (List-scalar 2
+    -- / List-of-List 4 / 8 / 9) delegate to
+    -- seq_less_ptr: one comparator call per comparison, the necessary cost
+    -- of the callback path.
+    function seq_less(a: Count, b: Count, kind: Count) return Boolean is
+        if kind == 0
+            return a < b
+        end if
+        if kind == 5
+            return raw_real_lt(a, b)
+        end if
+        if kind == 6
+            return raw_delta_lt(a, b)
+        end if
+        if kind == 7
+            return raw_ult(a, b)
+        end if
+        return seq_less_ptr(a, b, kind)
+    end seq_less
+
+public
+
+    -- Direction-aware strict-less for order_by / order_by_descending (#249).
+    -- descending swaps the operands, so the ascending merge logic (take the
+    -- right run only on a strict-less, left/earlier on a tie) yields a stable
+    -- descending order without reversing the output. descending=0 is exactly
+    -- seq_less(a, b, kind).
+    function seq_less_dir(a: Count, b: Count, kind: Count, descending: Count) return Boolean is
+        if descending == 1
+            return seq_less(b, a, kind)
+        end if
+        return seq_less(a, b, kind)
+    end seq_less_dir
+
+public
+
+    function seq_wide_done(s: @Byte, w: @Byte) is
+        tag: Count = seq_tag(s)
+        if tag == 0
+            return
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        n: Count = load_i64(s)
+        i: Count = 0
+        while i < n
+            slot_store(data, i, tag, load_i64(ptr_add(w, raw_shift_left(i, 3))))
+            i = raw_add(i, 1)
+        end while
+        free(w)
+    end seq_wide_done
+
+end Runtime.RtSequencesL1

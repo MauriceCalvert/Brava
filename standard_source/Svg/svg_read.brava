@@ -1,0 +1,3007 @@
+# svg_read.brava
+#
+# §17.47 Svg: reading the stated static subset of SVG 1.1 as hostile
+# input (R-17-SVG-5..9).
+#
+# Three steps. A lexical check rejects DTDs, entity declarations and
+# processing instructions before Xml sees the text (R-17-SVG-5). A
+# survey pass walks every element once: it counts elements against the
+# limit, rejects elements and attributes outside the subset
+# (R-17-SVG-6, -7), validates every property value, and records each
+# element with an `id` and the style in effect on it (paint servers
+# and clip paths are resolved through that table, whatever their place
+# in the document). A render pass then turns the rendered elements into
+# Drawing items, and Drawing.picture validates the result (R-17-SVG-5).
+#
+# Errors are reported through a `fault` loan: the first problem found
+# is kept and every caller returns as soon as it is set.
+
+package Svg is
+    use Collections
+    use Discrete
+    use Drawing
+    use Image
+    use ImageCodec
+    use Base64
+    use Math
+    use Memory
+    use Si
+    use Xml
+internal
+
+    type ElementTally is 0..MAX_LENGTH
+    type PixelBudget  is 0..Image.MAX_PIXELS
+    type ChainLength  is 0..64
+    MAX_GRADIENT_CHAIN = 32
+
+    type PaintRef is (NoPaint, ColourPaint(colour: Pixel), UrlPaint(id: String))
+    type JoinKind is (MiterKind, RoundKind, BevelKind)
+    type PropertyClass is (Handled, Ignored, NotProperty)
+    type Align is (AlignNone, XMinYMin, XMidYMin, XMaxYMin, XMinYMid, XMidYMid, XMaxYMid,
+                   XMinYMax, XMidYMax, XMaxYMax)
+
+    # The inherited properties in effect on an element (R-17-SVG-7).
+    group Style is
+        fill:           PaintRef
+        fill_opacity:   Opacity
+        fill_rule:      FillRule
+        stroke:         PaintRef
+        stroke_opacity: Opacity
+        stroke_width:   Real64
+        join:           JoinKind
+        miter_limit:    Real64
+        cap:            LineCap
+        dashes:         List(Length)
+        dash_offset:    Real64
+        clip_rule:      FillRule
+        visible:        Boolean
+        colour:         Pixel
+        sampling:       Sampling
+    end Style
+
+    # The properties that do not inherit.
+    group LocalProps is
+        opacity:      Opacity
+        clip:         String          # the clipPath id, or ""
+        hidden:       Boolean         # display: none
+        blend:        Image.BlendMode
+        stop_colour:  Pixel
+        stop_opacity: Opacity
+    end LocalProps
+
+    group Reader is
+        ids:         Map(String, XmlElement)
+        styles:      Map(String, Style)
+        view_width:  Real64
+        view_height: Real64
+        pixels_left: PixelBudget
+        elements:    ElementTally
+        limit:       ElementTotal
+        clips:       Map(String, ClipShape)   # resolved clip paths, by id
+        patterns:    Map(String, Paint)       # decoded patterns, by id
+    end Reader
+
+    # A resolved paint server: no paint (present FALSE), or the paint and
+    # whether it is a pattern. (Multiple results with an optional do not
+    # lower: a group.)
+    group ServerPaint is
+        present: Boolean
+        paint:   Paint
+        pattern: Boolean
+    end ServerPaint
+
+    # A resolved clip: the path (none: no clip) and its rule.
+    group ClipShape is
+        present: Boolean
+        shape:   Path
+        rule:    FillRule
+    end ClipShape
+
+    group Fit is
+        placement: Transform
+        identity:  Boolean
+        slice:     Boolean
+    end Fit
+
+    function initial_style() return Style
+        require none
+        ensure  none
+    is
+        return Style(fill = PaintRef.ColourPaint(colour = Image.BLACK), fill_opacity = 255,
+                     fill_rule = FillRule.NonZero, stroke = PaintRef.NoPaint, stroke_opacity = 255,
+                     stroke_width = 1.0, join = JoinKind.MiterKind, miter_limit = 4.0,
+                     cap = LineCap.ButtCap, dashes = List(), dash_offset = 0.0,
+                     clip_rule = FillRule.NonZero, visible = TRUE, colour = Image.BLACK,
+                     sampling = Sampling.BilinearSample)
+    end initial_style
+
+    function initial_local() return LocalProps
+        require none
+        ensure  none
+    is
+        return LocalProps(opacity = 255, clip = "", hidden = FALSE, blend = Image.BlendMode.SourceOver,
+                          stop_colour = Image.BLACK, stop_opacity = 255)
+    end initial_local
+
+    function fail(mutable fault: @SvgError, kind: SvgErrorKind, element: String, detail: String)
+        require none
+        ensure  none
+    is
+        if not fault?
+            fault = svg_error(kind, element, detail)
+        end if
+    end fail
+
+    # ---- The document (R-17-SVG-5, R-17-SVG-8) --------------------------------
+
+    function read_document(text: String, size: Extent, limits: ReadLimits) return Result(Picture, SvgError)
+        require none
+        ensure  none
+    is
+        mutable fault: @SvgError = NONE
+        lexical_check(text, mutable fault)
+        if fault?
+            return Result.Err(error = fault)
+        end if
+        parsed: ParseResult = Xml.parse(text)
+        if count(parsed.errors) > 0
+            return Result.Err(error = svg_error(SvgErrorKind.XmlError, "", "the document is not well-formed XML"))
+        end if
+        root: XmlElement = parsed.document.root
+        if local_name(tag_name(root)) <> "svg" or (not in_svg(root))
+            return Result.Err(error = svg_error(SvgErrorKind.NotSvg, local_name(tag_name(root)),
+                                                "the root element is an svg element in the SVG namespace"))
+        end if
+        mutable reader: Reader = Reader(ids = Map(), styles = Map(), view_width = 0.0, view_height = 0.0,
+                                        pixels_left = PixelBudget(limits.pixels), elements = 0, limit = limits.elements,
+                                        clips = Map(), patterns = Map())
+        survey(mutable reader, mutable fault, root, initial_style(), "")
+        if fault?
+            return Result.Err(error = fault)
+        end if
+        # The view box (R-17-SVG-8).
+        view_x: Real64 = 0.0
+        view_y: Real64 = 0.0
+        view_w: Real64 = 0.0
+        view_h: Real64 = 0.0
+        box_text: @String = attribute(root, "viewBox")
+        if box_text?
+            numbers: List(Real64) = number_list(box_text, mutable fault, "svg", "viewBox")
+            if (not fault?) and count(numbers) <> 4
+                fail(mutable fault, SvgErrorKind.Malformed, "svg", "viewBox is four numbers")
+            end if
+            if fault?
+                return Result.Err(error = fault)
+            end if
+            view_x = numbers[1]
+            view_y = numbers[2]
+            view_w = numbers[3]
+            view_h = numbers[4]
+            if view_w < 0.0 or view_h < 0.0
+                return Result.Err(error = svg_error(SvgErrorKind.Malformed, "svg", "a viewBox width or height is not negative"))
+            end if
+        else
+            width_text: @String = attribute(root, "width")
+            height_text: @String = attribute(root, "height")
+            if (not width_text?) or (not height_text?)
+                return Result.Err(error = svg_error(SvgErrorKind.Unsupported, "svg",
+                    "without viewBox the root has width and height in user units (the default 100% is a percentage)"))
+            end if
+            view_w = length_value(width_text, mutable fault, "svg", "width")
+            view_h = length_value(height_text, mutable fault, "svg", "height")
+            if fault?
+                return Result.Err(error = fault)
+            end if
+            if view_w < 0.0 or view_h < 0.0
+                return Result.Err(error = svg_error(SvgErrorKind.Malformed, "svg", "width and height are not negative"))
+            end if
+        end if
+        reader = Reader(from reader, view_width = view_w, view_height = view_h)
+        mutable items: List(Item) = List()
+        if view_w > 0.0 and view_h > 0.0
+            fitted: Fit = fit_box(mutable fault, "svg", attribute(root, "preserveAspectRatio"),
+                                  view_x, view_y, view_w, view_h,
+                                  0.0, 0.0, Real64(size.width), Real64(size.height))
+            if fault?
+                return Result.Err(error = fault)
+            end if
+            mutable inner: List(Item) = List()
+            render_element(mutable reader, mutable fault, root, initial_style(), mutable inner)
+            if fault?
+                return Result.Err(error = fault)
+            end if
+            done_inner: List(Item) = inner
+            if fitted.identity
+                items = done_inner
+            else
+                items = List(Item.GroupItem(items = done_inner, placement = fitted.placement, opacity = 255,
+                                            clip = NONE, clip_rule = FillRule.NonZero,
+                                            blend = Image.BlendMode.SourceOver))
+            end if
+        end if
+        done: List(Item) = items
+        made: Result(Picture, DrawingError) = Drawing.picture(size, Image.TRANSPARENT, done)
+        case made is
+            when Err
+                return Result.Err(error = drawing_fault(made.error, ""))
+            when Ok
+                return Result.Ok(value = made.value)
+        end case
+    end read_document
+
+    # Drawing's verdict on what was read (R-17-SVG-5).
+    function drawing_fault(problem: DrawingError, element: String) return SvgError
+        require none
+        ensure  none
+    is
+        case problem.kind is
+            when DrawingErrorKind.TooLarge | DrawingErrorKind.TooDeep
+                return svg_error(SvgErrorKind.TooLarge, element, problem.detail)
+            when DrawingErrorKind.OutOfRange | DrawingErrorKind.BadPath | DrawingErrorKind.BadPaint
+                return svg_error(SvgErrorKind.Malformed, element, problem.detail)
+        end case
+    end drawing_fault
+
+    # R-17-SVG-5: no DTD, entity declaration or processing instruction
+    # other than the XML declaration at the very start. The check is
+    # lexical: the markup is refused even inside a comment or CDATA.
+    function lexical_check(text: String, mutable fault: @SvgError)
+        require none
+        ensure  none
+    is
+        length: Cursor = count(text) + 1
+        walk: Cursor = 1
+        while walk < length
+            if code_at(text, walk) == 60 and walk + 1 < length      # <
+                next_code: CodeValue = code_at(text, walk + 1)
+                if next_code == 63                                    # ?
+                    if walk > 1 or (not text_at(text, walk, "<?xml")) or
+                       (not is_space_code(code_at(text, walk + 5)))
+                        fail(mutable fault, SvgErrorKind.Unsupported, "",
+                             "a processing instruction other than the XML declaration")
+                        return
+                    end if
+                end if
+                if next_code == 33                                    # !
+                    if text_at(text, walk, "<!DOCTYPE") or text_at(text, walk, "<!ENTITY") or
+                       text_at(text, walk, "<!ELEMENT") or text_at(text, walk, "<!ATTLIST")
+                        fail(mutable fault, SvgErrorKind.Unsupported, "", "a DTD or entity declaration")
+                        return
+                    end if
+                end if
+            end if
+            walk = walk + 1
+        end while
+    end lexical_check
+
+    # ---- Text helpers ----------------------------------------------------------
+
+    function is_space_code(value: CodeValue) return Boolean
+        require none
+        ensure  none
+    is
+        return value == 32 or value == 9 or value == 10 or value == 13
+    end is_space_code
+
+    # Whether `word` appears in text at `at`.
+    function text_at(text: String, at: Cursor, word: String) return Boolean
+        require none
+        ensure  none
+    is
+        for k in 1..count(word)
+            if at + k - 1 > count(text)
+                return FALSE
+            end if
+            if Discrete.code(text[at + k - 1]) <> Discrete.code(word[k])
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end text_at
+
+    # text[from .. to - 1].
+    function piece_of(text: String, from: Cursor, to: Cursor) return String
+        require none
+        ensure  none
+    is
+        mutable out: String = ""
+        walk: Cursor = from
+        while walk < to and walk <= count(text)
+            out = out & text[walk]
+            walk = walk + 1
+        end while
+        done: String = out
+        return done
+    end piece_of
+
+    function trimmed(text: String) return String
+        require none
+        ensure  none
+    is
+        first: Cursor = 1
+        last: Cursor = count(text) + 1
+        while first < last and is_space_code(code_at(text, first))
+            first = first + 1
+        end while
+        while last > first and is_space_code(code_at(text, last - 1))
+            last = last - 1
+        end while
+        return piece_of(text, first, last)
+    end trimmed
+
+    function lowered(text: String) return String
+        require none
+        ensure  none
+    is
+        mutable out: String = ""
+        for glyph in text
+            value: CodeValue = Discrete.code(glyph)
+            if value >= 65 and value <= 90
+                small: @CodePoint = CodePoint'code(value + 32)
+                if small?
+                    out = out & small
+                end if
+            else
+                out = out & glyph
+            end if
+        end for
+        done: String = out
+        return done
+    end lowered
+
+    # The part of a tag name after its prefix.
+    function local_name(tag: String) return String
+        require none
+        ensure  none
+    is
+        colon: Cursor = 1
+        found: Boolean = FALSE
+        for k in 1..count(tag)
+            if Discrete.code(tag[k]) == 58
+                colon = k + 1
+                found = TRUE
+            end if
+        end for
+        if not found
+            return tag
+        end if
+        return piece_of(tag, colon, count(tag) + 1)
+    end local_name
+
+    function has_prefix(name: String) return Boolean
+        require none
+        ensure  none
+    is
+        for glyph in name
+            if Discrete.code(glyph) == 58
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_prefix
+
+    function in_svg(e: XmlElement) return Boolean
+        require none
+        ensure  none
+    is
+        space: @String = namespace_uri(e)
+        if not space?
+            return FALSE
+        end if
+        return space == SVG_NAMESPACE
+    end in_svg
+
+    # ---- The survey (R-17-SVG-6, R-17-SVG-7) -----------------------------------
+
+    function survey(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, parent: Style,
+                    container: String)
+        require none
+        ensure  none
+    is
+        if fault?
+            return
+        end if
+        if reader.elements >= reader.limit
+            fail(mutable fault, SvgErrorKind.TooLarge, "", "the document has more elements than limits.elements")
+            return
+        end if
+        reader = Reader(from reader, elements = reader.elements + 1)
+        if not in_svg(e)
+            count_inside(mutable reader, mutable fault, e)
+            return
+        end if
+        name: String = local_name(tag_name(e))
+        if name == "title" or name == "desc" or name == "metadata"
+            count_inside(mutable reader, mutable fault, e)
+            return
+        end if
+        if not accepted_element(name)
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "the element is outside the SVG subset read")
+            return
+        end if
+        if name == "svg" and container <> ""
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "svg is accepted only as the root")
+            return
+        end if
+        if name == "stop" and container <> "linearGradient" and container <> "radialGradient"
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "stop is accepted only inside a gradient")
+            return
+        end if
+        if (container == "linearGradient" or container == "radialGradient") and name <> "stop"
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "a gradient holds only stop elements")
+            return
+        end if
+        if container == "clipPath" and (not shape_element(name))
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "a clipPath holds only shape elements")
+            return
+        end if
+        if container == "pattern" and name <> "image"
+            fail(mutable fault, SvgErrorKind.Unsupported, name, "a pattern holds exactly one image")
+            return
+        end if
+        if shape_element(name) or name == "image" or name == "stop"
+            if has_element_children(e)
+                fail(mutable fault, SvgErrorKind.Unsupported, name, "the element has no element children")
+                return
+            end if
+        end if
+        check_attributes(mutable fault, e, name)
+        if fault?
+            return
+        end if
+        decls: Map(String, String) = declarations(mutable fault, e, name)
+        style: Style = cascade(mutable fault, parent, decls, name)
+        checked_local: LocalProps = local_props(mutable fault, decls, style, name)
+        if fault? or checked_local.opacity > 255
+            return
+        end if
+        if name == "pattern"
+            pattern_form(mutable fault, e)
+        end if
+        id: @String = attribute(e, "id")
+        if id?
+            if contains_key(reader.ids, id)
+                fail(mutable fault, SvgErrorKind.Malformed, name, "an id names one element")
+                return
+            end if
+            reader = Reader(from reader, ids = put(reader.ids, id, e), styles = put(reader.styles, id, style))
+        end if
+        for node in children(e)
+            case node is
+                when ElementNode
+                    survey(mutable reader, mutable fault, node.element, style, name)
+                when TextNode | CdataNode | CommentNode | PiNode
+            end case
+        end for
+    end survey
+
+    # Elements ignored with their content still count (R-17-SVG-5).
+    function count_inside(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement)
+        require none
+        ensure  none
+    is
+        for node in children(e)
+            case node is
+                when ElementNode
+                    if fault?
+                        return
+                    end if
+                    if reader.elements >= reader.limit
+                        fail(mutable fault, SvgErrorKind.TooLarge, "", "the document has more elements than limits.elements")
+                        return
+                    end if
+                    reader = Reader(from reader, elements = reader.elements + 1)
+                    count_inside(mutable reader, mutable fault, node.element)
+                when TextNode | CdataNode | CommentNode | PiNode
+            end case
+        end for
+    end count_inside
+
+    function has_element_children(e: XmlElement) return Boolean
+        require none
+        ensure  none
+    is
+        return count(content_children(e)) > 0
+    end has_element_children
+
+    # The SVG-namespace children that are not title, desc or metadata.
+    function content_children(e: XmlElement) return List(XmlElement)
+        require none
+        ensure  none
+    is
+        mutable out: List(XmlElement) = List()
+        for node in children(e)
+            case node is
+                when ElementNode
+                    if in_svg(node.element)
+                        name: String = local_name(tag_name(node.element))
+                        if name <> "title" and name <> "desc" and name <> "metadata"
+                            out = append(out, node.element)
+                        end if
+                    end if
+                when TextNode | CdataNode | CommentNode | PiNode
+            end case
+        end for
+        done: List(XmlElement) = out
+        return done
+    end content_children
+
+    function accepted_element(name: String) return Boolean
+        require none
+        ensure  none
+    is
+        case name is
+            when "svg" | "g" | "defs" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" |
+                 "polygon" | "image" | "linearGradient" | "radialGradient" | "stop" | "clipPath" | "pattern"
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end accepted_element
+
+    function shape_element(name: String) return Boolean
+        require none
+        ensure  none
+    is
+        case name is
+            when "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end shape_element
+
+    # The element's own (non-property) attributes.
+    function own_attribute(element: String, name: String) return Boolean
+        require none
+        ensure  none
+    is
+        case element is
+            when "svg"
+                case name is
+                    when "width" | "height" | "viewBox" | "preserveAspectRatio" | "version" | "baseProfile" |
+                         "x" | "y" | "zoomAndPan" | "contentScriptType" | "contentStyleType"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "g" | "defs"
+                return name == "transform"
+            when "path"
+                return name == "d" or name == "transform"
+            when "rect"
+                case name is
+                    when "x" | "y" | "width" | "height" | "rx" | "ry" | "transform"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "circle"
+                return name == "cx" or name == "cy" or name == "r" or name == "transform"
+            when "ellipse"
+                case name is
+                    when "cx" | "cy" | "rx" | "ry" | "transform"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "line"
+                case name is
+                    when "x1" | "y1" | "x2" | "y2" | "transform"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "polyline" | "polygon"
+                return name == "points" or name == "transform"
+            when "image"
+                case name is
+                    when "x" | "y" | "width" | "height" | "href" | "xlink:href" | "preserveAspectRatio" | "transform"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "linearGradient"
+                case name is
+                    when "x1" | "y1" | "x2" | "y2" | "gradientUnits" | "gradientTransform" | "spreadMethod" |
+                         "href" | "xlink:href"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "radialGradient"
+                case name is
+                    when "cx" | "cy" | "r" | "fx" | "fy" | "gradientUnits" | "gradientTransform" | "spreadMethod" |
+                         "href" | "xlink:href"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when "stop"
+                return name == "offset"
+            when "clipPath"
+                return name == "clipPathUnits" or name == "transform"
+            when "pattern"
+                case name is
+                    when "x" | "y" | "width" | "height" | "patternUnits" | "patternContentUnits" |
+                         "patternTransform" | "preserveAspectRatio"
+                        return TRUE
+                    when others
+                        return FALSE
+                end case
+            when others
+                return FALSE
+        end case
+    end own_attribute
+
+    function property_class(name: String) return PropertyClass
+        require none
+        ensure  none
+    is
+        case name is
+            when "fill" | "fill-opacity" | "fill-rule" | "stroke" | "stroke-opacity" | "stroke-width" |
+                 "stroke-linejoin" | "stroke-miterlimit" | "stroke-linecap" | "stroke-dasharray" |
+                 "stroke-dashoffset" | "opacity" | "clip-path" | "clip-rule" | "display" | "visibility" |
+                 "color" | "stop-color" | "stop-opacity" | "mix-blend-mode" | "image-rendering"
+                return PropertyClass.Handled
+            when "cursor" | "pointer-events" | "shape-rendering" | "text-rendering" | "color-rendering" |
+                 "color-interpolation" | "enable-background" | "overflow" |
+                 "font" | "font-family" | "font-size" | "font-size-adjust" | "font-stretch" | "font-style" |
+                 "font-variant" | "font-weight" | "direction" | "letter-spacing" | "text-decoration" |
+                 "unicode-bidi" | "word-spacing" | "writing-mode" | "alignment-baseline" | "baseline-shift" |
+                 "dominant-baseline" | "glyph-orientation-horizontal" | "glyph-orientation-vertical" |
+                 "kerning" | "text-anchor"
+                return PropertyClass.Ignored
+            when others
+                return PropertyClass.NotProperty
+        end case
+    end property_class
+
+    # Every attribute is the element's own, a core attribute, a property,
+    # or in another namespace (R-17-SVG-7).
+    function check_attributes(mutable fault: @SvgError, e: XmlElement, element: String)
+        require none
+        ensure  none
+    is
+        for name, value in attributes(e)
+            if fault?
+                return
+            end if
+            if name == "id" or name == "class" or name == "xmlns" or
+               name == "xml:space" or name == "xml:lang" or name == "xml:base"
+                fault = fault
+            elsif name == "style"
+                checked_style: Map(String, String) = style_declarations(mutable fault, value, element)
+                if count(checked_style) < 0
+                    return
+                end if
+            elsif own_attribute(element, name)
+                if name == "transform"
+                    checked_transform: Transform = transform_value(mutable fault, value, element)
+                    if fault? and is_identity(checked_transform)
+                        return
+                    end if
+                end if
+            elsif property_class(name) <> PropertyClass.NotProperty
+                ignored_value_check(mutable fault, name, value, element)
+            elsif text_at(name, 1, "xmlns:") or text_at(name, 1, "xlink:")
+                # Namespace declarations; xlink attributes other than href
+                # (xlink:type, xlink:title, ...) have no rendering effect.
+                if name == "xlink:href"
+                    fail(mutable fault, SvgErrorKind.Unsupported, element, "the element takes no href")
+                end if
+            elsif has_prefix(name)
+                # An attribute in another namespace: ignored (editor metadata).
+                fault = fault
+            else
+                fail(mutable fault, SvgErrorKind.Unsupported, element, "an attribute outside the SVG subset read")
+            end if
+        end for
+    end check_attributes
+
+    # color-interpolation is ignored only as auto or sRGB, overflow only
+    # as visible (R-17-SVG-7).
+    function ignored_value_check(mutable fault: @SvgError, name: String, value: String, element: String)
+        require none
+        ensure  none
+    is
+        word: String = trimmed(value)
+        if name == "color-interpolation" and word <> "auto" and word <> "sRGB" and word <> "inherit"
+            fail(mutable fault, SvgErrorKind.Unsupported, element, "color-interpolation other than auto or sRGB")
+        end if
+        if name == "overflow" and word <> "visible" and word <> "inherit"
+            fail(mutable fault, SvgErrorKind.Unsupported, element, "overflow other than visible")
+        end if
+    end ignored_value_check
+
+    # The `style` attribute: `name: value` declarations separated by `;`.
+    function style_declarations(mutable fault: @SvgError, text: String, element: String) return Map(String, String)
+        require none
+        ensure  none
+    is
+        mutable found: Map(String, String) = Map()
+        length: Cursor = count(text) + 1
+        walk: Cursor = 1
+        while walk < length
+            finish: Cursor = walk
+            while finish < length and code_at(text, finish) <> 59      # ;
+                finish = finish + 1
+            end while
+            part: String = trimmed(piece_of(text, walk, finish))
+            if count(part) > 0
+                colon: Cursor = 1
+                while colon <= count(part) and Discrete.code(part[colon]) <> 58
+                    colon = colon + 1
+                end while
+                if colon > count(part)
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "a style declaration is name: value")
+                    done_bad: Map(String, String) = found
+                    return done_bad
+                end if
+                name: String = trimmed(piece_of(part, 1, colon))
+                value: String = trimmed(piece_of(part, colon + 1, count(part) + 1))
+                for glyph in value
+                    if Discrete.code(glyph) == 33 or Discrete.code(glyph) == 42     # ! *
+                        fail(mutable fault, SvgErrorKind.Unsupported, element, "a style declaration has no !important or comment")
+                    end if
+                end for
+                case property_class(name) is
+                    when Handled
+                        found = put(found, name, value)
+                    when Ignored
+                        ignored_value_check(mutable fault, name, value, element)
+                    when NotProperty
+                        fail(mutable fault, SvgErrorKind.Unsupported, element, "a property outside the SVG subset read")
+                end case
+            end if
+            walk = finish + 1
+        end while
+        done: Map(String, String) = found
+        return done
+    end style_declarations
+
+    # The handled properties declared on the element: presentation
+    # attributes, overridden by the style attribute.
+    function declarations(mutable fault: @SvgError, e: XmlElement, element: String) return Map(String, String)
+        require none
+        ensure  none
+    is
+        mutable found: Map(String, String) = Map()
+        for name, value in attributes(e)
+            case property_class(name) is
+                when Handled
+                    found = put(found, name, value)
+                when Ignored | NotProperty
+            end case
+        end for
+        style_text: @String = attribute(e, "style")
+        if style_text?
+            from_style: Map(String, String) = style_declarations(mutable fault, style_text, element)
+            for name, value in from_style
+                found = put(found, name, value)
+            end for
+        end if
+        done: Map(String, String) = found
+        return done
+    end declarations
+
+    # The inherited properties (R-17-SVG-7): `color` first, so that
+    # `currentColor` in this element's fill or stroke is its own colour.
+    function cascade(mutable fault: @SvgError, parent: Style, decls: Map(String, String), element: String) return Style
+        require none
+        ensure  none
+    is
+        mutable style: Style = parent
+        colour_text: @String = declared(decls, "color")
+        if colour_text?
+            colour: @Pixel = colour_value(mutable fault, colour_text, style.colour, element)
+            if colour?
+                style = Style(from style, colour = colour)
+            end if
+        end if
+        fill_text: @String = declared(decls, "fill")
+        if fill_text?
+            style = Style(from style, fill = paint_value(mutable fault, fill_text, style.colour, element))
+        end if
+        stroke_text: @String = declared(decls, "stroke")
+        if stroke_text?
+            style = Style(from style, stroke = paint_value(mutable fault, stroke_text, style.colour, element))
+        end if
+        fill_opacity_text: @String = declared(decls, "fill-opacity")
+        if fill_opacity_text?
+            style = Style(from style, fill_opacity = opacity_value(mutable fault, fill_opacity_text, element))
+        end if
+        stroke_opacity_text: @String = declared(decls, "stroke-opacity")
+        if stroke_opacity_text?
+            style = Style(from style, stroke_opacity = opacity_value(mutable fault, stroke_opacity_text, element))
+        end if
+        fill_rule_text: @String = declared(decls, "fill-rule")
+        if fill_rule_text?
+            style = Style(from style, fill_rule = rule_value(mutable fault, fill_rule_text, element))
+        end if
+        clip_rule_text: @String = declared(decls, "clip-rule")
+        if clip_rule_text?
+            style = Style(from style, clip_rule = rule_value(mutable fault, clip_rule_text, element))
+        end if
+        width_text: @String = declared(decls, "stroke-width")
+        if width_text?
+            width_value: Real64 = length_value(width_text, mutable fault, element, "stroke-width")
+            if width_value < 0.0
+                fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-width is not negative")
+            elsif width_value > Drawing.LIMIT
+                fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-width is within Length")
+            else
+                style = Style(from style, stroke_width = width_value)
+            end if
+        end if
+        join_text: @String = declared(decls, "stroke-linejoin")
+        if join_text?
+            case join_text is
+                when "miter"
+                    style = Style(from style, join = JoinKind.MiterKind)
+                when "round"
+                    style = Style(from style, join = JoinKind.RoundKind)
+                when "bevel"
+                    style = Style(from style, join = JoinKind.BevelKind)
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-linejoin is miter, round or bevel")
+            end case
+        end if
+        limit_text: @String = declared(decls, "stroke-miterlimit")
+        if limit_text?
+            limit_value: Real64 = number_value(limit_text, mutable fault, element, "stroke-miterlimit")
+            if limit_value < 1.0
+                fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-miterlimit is at least 1")
+            elsif limit_value > 100.0
+                fail(mutable fault, SvgErrorKind.Unsupported, element, "stroke-miterlimit is at most 100 (MiterLimit)")
+            else
+                style = Style(from style, miter_limit = limit_value)
+            end if
+        end if
+        cap_text: @String = declared(decls, "stroke-linecap")
+        if cap_text?
+            case cap_text is
+                when "butt"
+                    style = Style(from style, cap = LineCap.ButtCap)
+                when "round"
+                    style = Style(from style, cap = LineCap.RoundCap)
+                when "square"
+                    style = Style(from style, cap = LineCap.SquareCap)
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-linecap is butt, round or square")
+            end case
+        end if
+        dash_text: @String = declared(decls, "stroke-dasharray")
+        if dash_text?
+            style = Style(from style, dashes = dash_value(mutable fault, dash_text, element))
+        end if
+        offset_text: @String = declared(decls, "stroke-dashoffset")
+        if offset_text?
+            offset_value: Real64 = length_value(offset_text, mutable fault, element, "stroke-dashoffset")
+            if offset_value < 0.0
+                fail(mutable fault, SvgErrorKind.Unsupported, element, "a negative stroke-dashoffset")
+            elsif offset_value > Drawing.LIMIT
+                fail(mutable fault, SvgErrorKind.Malformed, element, "stroke-dashoffset is within Length")
+            else
+                style = Style(from style, dash_offset = offset_value)
+            end if
+        end if
+        visibility_text: @String = declared(decls, "visibility")
+        if visibility_text?
+            case visibility_text is
+                when "visible"
+                    style = Style(from style, visible = TRUE)
+                when "hidden" | "collapse"
+                    style = Style(from style, visible = FALSE)
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "visibility is visible, hidden or collapse")
+            end case
+        end if
+        rendering_text: @String = declared(decls, "image-rendering")
+        if rendering_text?
+            case rendering_text is
+                when "optimizeSpeed" | "pixelated"
+                    style = Style(from style, sampling = Sampling.NearestSample)
+                when "auto" | "optimizeQuality"
+                    style = Style(from style, sampling = Sampling.BilinearSample)
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "image-rendering is auto, optimizeSpeed, optimizeQuality or pixelated")
+            end case
+        end if
+        done: Style = style
+        return done
+    end cascade
+
+    # A declared value, trimmed; NONE when absent or `inherit` (an
+    # inherited property keeps its parent's value).
+    function declared(decls: Map(String, String), name: String) return @String
+        require none
+        ensure  none
+    is
+        value: @String = get(decls, name)
+        if not value?
+            return NONE
+        end if
+        word: String = trimmed(value)
+        if word == "inherit"
+            return NONE
+        end if
+        return word
+    end declared
+
+    function local_props(mutable fault: @SvgError, decls: Map(String, String), style: Style, element: String) return LocalProps
+        require none
+        ensure  none
+    is
+        mutable props: LocalProps = initial_local()
+        opacity_text: @String = local_declared(mutable fault, decls, "opacity", element)
+        if opacity_text?
+            props = LocalProps(from props, opacity = opacity_value(mutable fault, opacity_text, element))
+        end if
+        display_text: @String = local_declared(mutable fault, decls, "display", element)
+        if display_text?
+            props = LocalProps(from props, hidden = display_text == "none")
+        end if
+        clip_text: @String = local_declared(mutable fault, decls, "clip-path", element)
+        if clip_text?
+            if clip_text <> "none"
+                props = LocalProps(from props, clip = url_reference(mutable fault, clip_text, element))
+            end if
+        end if
+        blend_text: @String = local_declared(mutable fault, decls, "mix-blend-mode", element)
+        if blend_text?
+            case blend_text is
+                when "normal"
+                    props = LocalProps(from props, blend = Image.BlendMode.SourceOver)
+                when "multiply"
+                    props = LocalProps(from props, blend = Image.BlendMode.Multiply)
+                when others
+                    fail(mutable fault, SvgErrorKind.Unsupported, element, "mix-blend-mode other than normal or multiply")
+            end case
+        end if
+        stop_colour_text: @String = local_declared(mutable fault, decls, "stop-color", element)
+        if stop_colour_text?
+            colour: @Pixel = colour_value(mutable fault, stop_colour_text, style.colour, element)
+            if colour?
+                props = LocalProps(from props, stop_colour = colour)
+            end if
+        end if
+        stop_opacity_text: @String = local_declared(mutable fault, decls, "stop-opacity", element)
+        if stop_opacity_text?
+            props = LocalProps(from props, stop_opacity = opacity_value(mutable fault, stop_opacity_text, element))
+        end if
+        done: LocalProps = props
+        return done
+    end local_props
+
+    # A non-inherited property: `inherit` would need the parent's
+    # declared value, which this reader does not track (Unsupported).
+    function local_declared(mutable fault: @SvgError, decls: Map(String, String), name: String, element: String) return @String
+        require none
+        ensure  none
+    is
+        value: @String = get(decls, name)
+        if not value?
+            return NONE
+        end if
+        word: String = trimmed(value)
+        if word == "inherit"
+            fail(mutable fault, SvgErrorKind.Unsupported, element, "inherit on a property that does not inherit")
+            return NONE
+        end if
+        return word
+    end local_declared
+
+    # ---- Values ------------------------------------------------------------------
+
+    # A whole value that is one number.
+    function number_value(text: String, mutable fault: @SvgError, element: String, what: String) return Real64
+        require none
+        ensure  none
+    is
+        word: String = trimmed(text)
+        read: Scanned = scan_number(word, 1)
+        if (not read.found) or read.next <> count(word) + 1
+            fail(mutable fault, SvgErrorKind.Malformed, element, what & " is a number")
+            return 0.0
+        end if
+        return read.value
+    end number_value
+
+    # A length: a number, optionally followed by px (R-17-SVG-7).
+    function length_value(text: String, mutable fault: @SvgError, element: String, what: String) return Real64
+        require none
+        ensure  none
+    is
+        word: String = trimmed(text)
+        read: Scanned = scan_number(word, 1)
+        if not read.found
+            fail(mutable fault, SvgErrorKind.Malformed, element, what & " is a length")
+            return 0.0
+        end if
+        unit: String = piece_of(word, read.next, count(word) + 1)
+        unit_check(mutable fault, unit, element, what)
+        return read.value
+    end length_value
+
+    function unit_check(mutable fault: @SvgError, unit: String, element: String, what: String)
+        require none
+        ensure  none
+    is
+        case unit is
+            when "" | "px"
+                fault = fault
+            when "%" | "em" | "ex" | "pt" | "pc" | "cm" | "mm" | "in"
+                fail(mutable fault, SvgErrorKind.Unsupported, element, what & ": a length is in user units or px")
+            when others
+                fail(mutable fault, SvgErrorKind.Malformed, element, what & " is a length")
+        end case
+    end unit_check
+
+    # A list of lengths or numbers separated by commas and white space.
+    function number_list(text: String, mutable fault: @SvgError, element: String, what: String) return List(Real64)
+        require none
+        ensure  none
+    is
+        mutable values: List(Real64) = List()
+        length: Cursor = count(text) + 1
+        walk: Cursor = skip_space(text, 1)
+        while walk < length
+            read: Scanned = scan_number(text, walk)
+            if not read.found
+                fail(mutable fault, SvgErrorKind.Malformed, element, what & " is a list of numbers")
+                return List()
+            end if
+            values = append(values, read.value)
+            walk = read.next
+            if text_at(text, walk, "px")
+                walk = walk + 2
+            end if
+            after: Cursor = skip_space(text, walk)
+            if after < length and code_at(text, after) == 44            # ,
+                after = skip_space(text, after + 1)
+                if after >= length
+                    fail(mutable fault, SvgErrorKind.Malformed, element, what & " ends with a comma")
+                    return List()
+                end if
+            elsif after == walk and after < length and code_at(text, after) <> 45 and
+                  code_at(text, after) <> 43 and code_at(text, after) <> 46
+                fail(mutable fault, SvgErrorKind.Malformed, element, what & " is a list of numbers")
+                return List()
+            else
+                after = after
+            end if
+            walk = after
+        end while
+        done: List(Real64) = values
+        return done
+    end number_list
+
+    function skip_space(text: String, at: Cursor) return Cursor
+        require none
+        ensure  none
+    is
+        walk: Cursor = at
+        while walk <= count(text) and is_space_code(code_at(text, walk))
+            walk = walk + 1
+        end while
+        return walk
+    end skip_space
+
+    # Opacity: a number clamped to [0, 1], as round(v · 255, HalfEven).
+    function opacity_value(mutable fault: @SvgError, text: String, element: String) return Opacity
+        require none
+        ensure  none
+    is
+        value: Real64 = number_value(text, mutable fault, element, "an opacity")
+        if value <= 0.0
+            return 0
+        end if
+        if value >= 1.0
+            return 255
+        end if
+        return round(value * 255.0, HalfEven)
+    end opacity_value
+
+    function rule_value(mutable fault: @SvgError, text: String, element: String) return FillRule
+        require none
+        ensure  none
+    is
+        case text is
+            when "nonzero"
+                return FillRule.NonZero
+            when "evenodd"
+                return FillRule.EvenOdd
+            when others
+                fail(mutable fault, SvgErrorKind.Malformed, element, "a fill or clip rule is nonzero or evenodd")
+                return FillRule.NonZero
+        end case
+    end rule_value
+
+    function dash_value(mutable fault: @SvgError, text: String, element: String) return List(Length)
+        require none
+        ensure  none
+    is
+        if text == "none"
+            return List()
+        end if
+        for glyph in text
+            if Discrete.code(glyph) == 37
+                fail(mutable fault, SvgErrorKind.Unsupported, element, "stroke-dasharray: a length is in user units or px")
+                return List()
+            end if
+        end for
+        values: List(Real64) = number_list(text, mutable fault, element, "stroke-dasharray")
+        mutable dashes: List(Length) = List()
+        total: Real64 = 0.0
+        for value in values
+            if value < 0.0 or value > Drawing.LIMIT
+                fail(mutable fault, SvgErrorKind.Malformed, element, "a dash length is within Length")
+                return List()
+            end if
+            total = total + value
+            dashes = append(dashes, Length(value * Pel))
+        end for
+        # A list summing to zero is a solid line (SVG 1.1 §11.4).
+        if total <= 0.0
+            return List()
+        end if
+        done: List(Length) = dashes
+        return done
+    end dash_value
+
+    # url(#id): the id, or "" with a fault.
+    function url_reference(mutable fault: @SvgError, text: String, element: String) return String
+        require none
+        ensure  none
+    is
+        if not text_at(text, 1, "url(")
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a reference is url(#id)")
+            return ""
+        end if
+        closing: Cursor = 5
+        while closing <= count(text) and code_at(text, closing) <> 41      # )
+            closing = closing + 1
+        end while
+        if closing > count(text)
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a reference is url(#id)")
+            return ""
+        end if
+        inside: String = trimmed(piece_of(text, 5, closing))
+        if count(inside) < 2 or Discrete.code(inside[1]) <> 35         # #
+            fail(mutable fault, SvgErrorKind.ExternalReference, element, "a reference names an element of the same document")
+            return ""
+        end if
+        rest: String = trimmed(piece_of(text, closing + 1, count(text) + 1))
+        if count(rest) > 0 and rest <> "none" and rest <> "currentColor"
+            fallback: @Pixel = colour_value(mutable fault, rest, Image.BLACK, element)
+            if fallback?
+                fault = fault
+            end if
+        end if
+        return piece_of(inside, 2, count(inside) + 1)
+    end url_reference
+
+    function paint_value(mutable fault: @SvgError, text: String, current: Pixel, element: String) return PaintRef
+        require none
+        ensure  none
+    is
+        if text == "none"
+            return PaintRef.NoPaint
+        end if
+        if text_at(text, 1, "url(")
+            return PaintRef.UrlPaint(id = url_reference(mutable fault, text, element))
+        end if
+        colour: @Pixel = colour_value(mutable fault, text, current, element)
+        if not colour?
+            return PaintRef.NoPaint
+        end if
+        return PaintRef.ColourPaint(colour = colour)
+    end paint_value
+
+    # #rgb, #rrggbb, rgb(…), a keyword or currentColor (R-17-SVG-7).
+    function colour_value(mutable fault: @SvgError, text: String, current: Pixel, element: String) return @Pixel
+        require none
+        ensure  none
+    is
+        if text == "currentColor"
+            return current
+        end if
+        size: Cursor = count(text) + 1
+        if size >= 2 and Discrete.code(text[1]) == 35
+            mutable nibbles: List(Byte) = List()
+            for k in 2..count(text)
+                nibble: @Byte = hex_value(code_at(text, k))
+                if not nibble?
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "a colour is #rgb or #rrggbb")
+                    return NONE
+                end if
+                nibbles = append(nibbles, nibble)
+            end for
+            if count(nibbles) == 3
+                return Pixel(red = nibbles[1] * 17, green = nibbles[2] * 17, blue = nibbles[3] * 17, alpha = 255)
+            end if
+            if count(nibbles) == 6
+                return Pixel(red = nibbles[1] * 16 + nibbles[2], green = nibbles[3] * 16 + nibbles[4],
+                             blue = nibbles[5] * 16 + nibbles[6], alpha = 255)
+            end if
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a colour is #rgb or #rrggbb")
+            return NONE
+        end if
+        if text_at(text, 1, "rgb(")
+            return rgb_value(mutable fault, text, element)
+        end if
+        named: @Pixel = keyword_colour(lowered(text))
+        if not named?
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a colour is #rgb, #rrggbb, rgb(...), a colour keyword or currentColor")
+            return NONE
+        end if
+        return named
+    end colour_value
+
+    function hex_value(value: CodeValue) return @Byte
+        require none
+        ensure  none
+    is
+        if value >= 48 and value <= 57
+            return Byte(value - 48)
+        end if
+        if value >= 97 and value <= 102
+            return Byte(value - 87)
+        end if
+        if value >= 65 and value <= 70
+            return Byte(value - 55)
+        end if
+        return NONE
+    end hex_value
+
+    # rgb(r, g, b): three integers clamped to 0..255, or three
+    # percentages clamped to 0..100 % and scaled as round(p · 255 / 100,
+    # HalfEven), the product taken first so that 50% is exactly 127.5.
+    function rgb_value(mutable fault: @SvgError, text: String, element: String) return @Pixel
+        require none
+        ensure  none
+    is
+        if code_at(text, count(text)) <> 41
+            fail(mutable fault, SvgErrorKind.Malformed, element, "rgb(...) ends with )")
+            return NONE
+        end if
+        inside: String = piece_of(text, 5, count(text))
+        mutable channels: List(Byte) = List()
+        percent_count: ChainLength = 0
+        length: Cursor = count(inside) + 1
+        walk: Cursor = skip_space(inside, 1)
+        while walk < length and count(channels) < 4
+            read: Scanned = scan_number(inside, walk)
+            if not read.found
+                fail(mutable fault, SvgErrorKind.Malformed, element, "rgb(...) holds three numbers")
+                return NONE
+            end if
+            walk = read.next
+            value: Real64 = read.value
+            if walk < length and code_at(inside, walk) == 37
+                if percent_count < 64
+                    percent_count = percent_count + 1
+                end if
+                walk = walk + 1
+                if value < 0.0
+                    value = 0.0
+                end if
+                if value > 100.0
+                    value = 100.0
+                end if
+                channels = append(channels, Byte(round(value * 255.0 / 100.0, HalfEven)))
+            else
+                if not is_whole(value)
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "rgb(...) holds integers or percentages")
+                    return NONE
+                end if
+                if value < 0.0
+                    value = 0.0
+                end if
+                if value > 255.0
+                    value = 255.0
+                end if
+                channels = append(channels, Byte(round(value, HalfEven)))
+            end if
+            walk = skip_space(inside, walk)
+            if walk < length
+                if code_at(inside, walk) <> 44
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "rgb(...) separates its numbers by commas")
+                    return NONE
+                end if
+                walk = skip_space(inside, walk + 1)
+            end if
+        end while
+        if count(channels) <> 3 or (percent_count <> 0 and percent_count <> 3)
+            fail(mutable fault, SvgErrorKind.Malformed, element, "rgb(...) holds three integers or three percentages")
+            return NONE
+        end if
+        return Pixel(red = channels[1], green = channels[2], blue = channels[3], alpha = 255)
+    end rgb_value
+
+    function is_whole(value: Real64) return Boolean
+        require none
+        ensure  none
+    is
+        if value > 1.0e15 or value < -1.0e15
+            return TRUE
+        end if
+        return is_zero(value - Math.floor(value))
+    end is_whole
+
+    function coordinate_fits_real(value: Real64) return Boolean
+        require none
+        ensure  none
+    is
+        return value >= -Drawing.LIMIT and value <= Drawing.LIMIT
+    end coordinate_fits_real
+
+    function factor_fits_real(value: Real64) return Boolean
+        require none
+        ensure  none
+    is
+        return value >= -1.0e6 and value <= 1.0e6
+    end factor_fits_real
+
+    # A coordinate, or 0 with a fault (R-17-SVG-9).
+    function to_coordinate(mutable fault: @SvgError, value: Real64, element: String) return Coordinate
+        require none
+        ensure  none
+    is
+        if not coordinate_fits_real(value)
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a number is outside Coordinate")
+            return 0.0
+        end if
+        return Coordinate(value * Pel)
+    end to_coordinate
+
+    function to_length(mutable fault: @SvgError, value: Real64, element: String) return Length
+        require none
+        ensure  none
+    is
+        if value < 0.0 or value > Drawing.LIMIT
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a length is outside Length")
+            return 0.0
+        end if
+        return Length(value * Pel)
+    end to_length
+
+    function point_from(mutable fault: @SvgError, across: Real64, down: Real64, element: String) return Point
+        require none
+        ensure  none
+    is
+        return Point(across = to_coordinate(mutable fault, across, element),
+                     down = to_coordinate(mutable fault, down, element))
+    end point_from
+
+    # A geometry attribute: a length (NONE when absent).
+    function geometry(mutable fault: @SvgError, e: XmlElement, name: String, element: String) return @Real64
+        require none
+        ensure  none
+    is
+        text: @String = attribute(e, name)
+        if not text?
+            return NONE
+        end if
+        return length_value(text, mutable fault, element, name)
+    end geometry
+
+    function geometry_or(mutable fault: @SvgError, e: XmlElement, name: String, element: String, otherwise: Real64) return Real64
+        require none
+        ensure  none
+    is
+        value: @Real64 = geometry(mutable fault, e, name, element)
+        if not value?
+            return otherwise
+        end if
+        return value
+    end geometry_or
+
+    # ---- Transforms (R-17-SVG-9) ---------------------------------------------------
+
+    # The transform list: matrix, translate, scale, rotate (with
+    # centre), skewX, skewY. "A B" applies B first.
+    function transform_value(mutable fault: @SvgError, text: String, element: String) return Transform
+        require none
+        ensure  none
+    is
+        length: Cursor = count(text) + 1
+        walk: Cursor = skip_space(text, 1)
+        mutable total: Transform = Drawing.IDENTITY
+        started: Boolean = FALSE
+        while walk < length
+            name_start: Cursor = walk
+            while walk < length and is_letter(code_at(text, walk))
+                walk = walk + 1
+            end while
+            name: String = piece_of(text, name_start, walk)
+            walk = skip_space(text, walk)
+            if walk >= length or code_at(text, walk) <> 40          # (
+                fail(mutable fault, SvgErrorKind.Malformed, element, "a transform is name(numbers)")
+                return Drawing.IDENTITY
+            end if
+            closing: Cursor = walk + 1
+            while closing < length and code_at(text, closing) <> 41
+                closing = closing + 1
+            end while
+            if closing >= length
+                fail(mutable fault, SvgErrorKind.Malformed, element, "a transform is name(numbers)")
+                return Drawing.IDENTITY
+            end if
+            arguments: List(Real64) = number_list(piece_of(text, walk + 1, closing), mutable fault, element, "a transform")
+            if fault?
+                return Drawing.IDENTITY
+            end if
+            one_map: Transform = transform_step(mutable fault, name, arguments, element)
+            if fault?
+                return Drawing.IDENTITY
+            end if
+            if not started
+                total = one_map
+                started = TRUE
+            else
+                combined: Result(Transform, DrawingError) = Drawing.compose(one_map, total)
+                case combined is
+                    when Err
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "a transform leaves Factor or Coordinate")
+                        return Drawing.IDENTITY
+                    when Ok
+                        total = combined.value
+                end case
+            end if
+            walk = skip_space(text, closing + 1)
+            if walk < length and code_at(text, walk) == 44
+                walk = skip_space(text, walk + 1)
+                if walk >= length
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "a transform list ends with a comma")
+                    return Drawing.IDENTITY
+                end if
+            end if
+        end while
+        done: Transform = total
+        return done
+    end transform_value
+
+    function is_letter(value: CodeValue) return Boolean
+        require none
+        ensure  none
+    is
+        return (value >= 65 and value <= 90) or (value >= 97 and value <= 122)
+    end is_letter
+
+    function transform_step(mutable fault: @SvgError, name: String, values: List(Real64), element: String) return Transform
+        require none
+        ensure  none
+    is
+        given: ElementTally = count(values)
+        case name is
+            when "matrix"
+                if given == 6
+                    return checked(mutable fault, values[1], values[3], values[2], values[4], values[5], values[6], element)
+                end if
+            when "translate"
+                if given == 1
+                    return checked(mutable fault, 1.0, 0.0, 0.0, 1.0, values[1], 0.0, element)
+                end if
+                if given == 2
+                    return checked(mutable fault, 1.0, 0.0, 0.0, 1.0, values[1], values[2], element)
+                end if
+            when "scale"
+                if given == 1
+                    return checked(mutable fault, values[1], 0.0, 0.0, values[1], 0.0, 0.0, element)
+                end if
+                if given == 2
+                    return checked(mutable fault, values[1], 0.0, 0.0, values[2], 0.0, 0.0, element)
+                end if
+            when "rotate"
+                if given == 1 or given == 3
+                    if values[1] < -360.0 or values[1] > 360.0
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "a rotation angle is within Angle")
+                        return Drawing.IDENTITY
+                    end if
+                    turn: Angle = Angle(values[1] * Degree)
+                    if given == 1
+                        return Drawing.rotation(turn)
+                    end if
+                    centre: Point = point_from(mutable fault, values[2], values[3], element)
+                    if fault?
+                        return Drawing.IDENTITY
+                    end if
+                    around: Result(Transform, DrawingError) = Drawing.rotation(turn, centre)
+                    case around is
+                        when Err
+                            fail(mutable fault, SvgErrorKind.Malformed, element, "a rotation leaves Coordinate")
+                            return Drawing.IDENTITY
+                        when Ok
+                            return around.value
+                    end case
+                end if
+            when "skewX" | "skewY"
+                if given == 1
+                    if values[1] <= -90.0 or values[1] >= 90.0
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "a skew angle is within -90..90 degrees")
+                        return Drawing.IDENTITY
+                    end if
+                    slope: Real64 = Math.tan(values[1] * 0.017_453_292_519_943_295)
+                    if name == "skewX"
+                        return checked(mutable fault, 1.0, slope, 0.0, 1.0, 0.0, 0.0, element)
+                    end if
+                    return checked(mutable fault, 1.0, 0.0, slope, 1.0, 0.0, 0.0, element)
+                end if
+            when others
+                fail(mutable fault, SvgErrorKind.Malformed, element, "a transform is matrix, translate, scale, rotate, skewX or skewY")
+                return Drawing.IDENTITY
+        end case
+        fail(mutable fault, SvgErrorKind.Malformed, element, "a transform has the wrong number of values")
+        return Drawing.IDENTITY
+    end transform_step
+
+    # Transform(xx, xy, yx, yy, dx, dy) when every value is in range.
+    function checked(mutable fault: @SvgError, xx: Real64, xy: Real64, yx: Real64, yy: Real64,
+                     dx: Real64, dy: Real64, element: String) return Transform
+        require none
+        ensure  none
+    is
+        if (not factor_fits_real(xx)) or (not factor_fits_real(xy)) or (not factor_fits_real(yx)) or
+           (not factor_fits_real(yy)) or (not coordinate_fits_real(dx)) or (not coordinate_fits_real(dy))
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a transform value is outside Factor or Coordinate")
+            return Drawing.IDENTITY
+        end if
+        return Transform(xx = Factor(xx), xy = Factor(xy), yx = Factor(yx), yy = Factor(yy),
+                         dx = Coordinate(dx * Pel), dy = Coordinate(dy * Pel))
+    end checked
+
+    function element_transform(mutable fault: @SvgError, e: XmlElement, name: String, element: String) return Transform
+        require none
+        ensure  none
+    is
+        text: @String = attribute(e, name)
+        if not text?
+            return Drawing.IDENTITY
+        end if
+        return transform_value(mutable fault, text, element)
+    end element_transform
+
+    # ---- Viewports (R-17-SVG-8) ------------------------------------------------------
+
+    # Maps the box (view) into the port by preserveAspectRatio, SVG 1.1 §7.8.
+    function fit_box(mutable fault: @SvgError, element: String, ratio_text: @String,
+                     view_x: Real64, view_y: Real64, view_w: Real64, view_h: Real64,
+                     port_x: Real64, port_y: Real64, port_w: Real64, port_h: Real64) return Fit
+        require none
+        ensure  none
+    is
+        align: Align = Align.XMidYMid
+        slice: Boolean = FALSE
+        if ratio_text?
+            words: List(String) = split_words(ratio_text)
+            first: ChainLength = 1
+            if count(words) >= 1 and words[1] == "defer"
+                first = 2
+            end if
+            if count(words) < first or count(words) > first + 1
+                fail(mutable fault, SvgErrorKind.Malformed, element, "preserveAspectRatio is an alignment and meet or slice")
+                return Fit(placement = Drawing.IDENTITY, identity = TRUE, slice = FALSE)
+            end if
+            case words[first] is
+                when "none"
+                    align = Align.AlignNone
+                when "xMinYMin"
+                    align = Align.XMinYMin
+                when "xMidYMin"
+                    align = Align.XMidYMin
+                when "xMaxYMin"
+                    align = Align.XMaxYMin
+                when "xMinYMid"
+                    align = Align.XMinYMid
+                when "xMidYMid"
+                    align = Align.XMidYMid
+                when "xMaxYMid"
+                    align = Align.XMaxYMid
+                when "xMinYMax"
+                    align = Align.XMinYMax
+                when "xMidYMax"
+                    align = Align.XMidYMax
+                when "xMaxYMax"
+                    align = Align.XMaxYMax
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "preserveAspectRatio names an alignment")
+                    return Fit(placement = Drawing.IDENTITY, identity = TRUE, slice = FALSE)
+            end case
+            if count(words) == first + 1
+                case words[first + 1] is
+                    when "meet"
+                        slice = FALSE
+                    when "slice"
+                        slice = TRUE
+                    when others
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "preserveAspectRatio ends with meet or slice")
+                        return Fit(placement = Drawing.IDENTITY, identity = TRUE, slice = FALSE)
+                end case
+            end if
+        end if
+        scale_x: Real64 = port_w / view_w
+        scale_y: Real64 = port_h / view_h
+        shift_x: Real64 = 0.0
+        shift_y: Real64 = 0.0
+        case align is
+            when AlignNone
+                shift_x = port_x - view_x * scale_x
+                shift_y = port_y - view_y * scale_y
+                slice = FALSE
+            when XMinYMin | XMidYMin | XMaxYMin | XMinYMid | XMidYMid | XMaxYMid | XMinYMax | XMidYMax | XMaxYMax
+                uniform: Real64 = scale_x
+                if (slice and scale_y > uniform) or ((not slice) and scale_y < uniform)
+                    uniform = scale_y
+                end if
+                scale_x = uniform
+                scale_y = uniform
+                spare_x: Real64 = port_w - view_w * uniform
+                spare_y: Real64 = port_h - view_h * uniform
+                along_x: Real64 = 0.0
+                along_y: Real64 = 0.0
+                case align is
+                    when XMidYMin | XMidYMid | XMidYMax
+                        along_x = spare_x / 2.0
+                    when XMaxYMin | XMaxYMid | XMaxYMax
+                        along_x = spare_x
+                    when AlignNone | XMinYMin | XMinYMid | XMinYMax
+                        along_x = 0.0
+                end case
+                case align is
+                    when XMinYMid | XMidYMid | XMaxYMid
+                        along_y = spare_y / 2.0
+                    when XMinYMax | XMidYMax | XMaxYMax
+                        along_y = spare_y
+                    when AlignNone | XMinYMin | XMidYMin | XMaxYMin
+                        along_y = 0.0
+                end case
+                shift_x = port_x - view_x * uniform + along_x
+                shift_y = port_y - view_y * uniform + along_y
+                # Slice clips only when the box overflows the port.
+                if slice and is_zero(spare_x) and is_zero(spare_y)
+                    slice = FALSE
+                end if
+        end case
+        identity: Boolean = is_one(scale_x) and is_one(scale_y) and is_zero(shift_x) and is_zero(shift_y)
+        placement: Transform = checked(mutable fault, scale_x, 0.0, 0.0, scale_y, shift_x, shift_y, element)
+        return Fit(placement = placement, identity = identity, slice = slice)
+    end fit_box
+
+    function split_words(text: String) return List(String)
+        require none
+        ensure  none
+    is
+        mutable words: List(String) = List()
+        length: Cursor = count(text) + 1
+        walk: Cursor = skip_space(text, 1)
+        while walk < length
+            finish: Cursor = walk
+            while finish < length and (not is_space_code(code_at(text, finish)))
+                finish = finish + 1
+            end while
+            words = append(words, piece_of(text, walk, finish))
+            walk = skip_space(text, finish)
+        end while
+        done: List(String) = words
+        return done
+    end split_words
+
+    # ---- Rendering ---------------------------------------------------------------------
+
+    function render_element(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, parent: Style,
+                    mutable out: List(Item))
+        require none
+        ensure  none
+    is
+        if fault? or (not in_svg(e))
+            return
+        end if
+        name: String = local_name(tag_name(e))
+        case name is
+            when "svg" | "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "image"
+                fault = fault
+            when others
+                return
+        end case
+        decls: Map(String, String) = declarations(mutable fault, e, name)
+        style: Style = cascade(mutable fault, parent, decls, name)
+        local: LocalProps = local_props(mutable fault, decls, style, name)
+        if fault? or local.hidden
+            return
+        end if
+        mutable placement: Transform = Drawing.IDENTITY
+        if name <> "svg"
+            placement = element_transform(mutable fault, e, "transform", name)
+        end if
+        mutable inner: List(Item) = List()
+        is_group: Boolean = name == "svg" or name == "g"
+        if is_group
+            for node in children(e)
+                case node is
+                    when ElementNode
+                        render_element(mutable reader, mutable fault, node.element, style, mutable inner)
+                    when TextNode | CdataNode | CommentNode | PiNode
+                end case
+            end for
+        elsif name == "image"
+            render_image(mutable reader, mutable fault, e, style, mutable inner, mutable placement)
+        else
+            render_shape(mutable reader, mutable fault, e, name, style, mutable inner)
+        end if
+        if fault?
+            return
+        end if
+        done_inner: List(Item) = inner
+        clip: @Path = NONE
+        clip_rule: FillRule = FillRule.NonZero
+        if count(local.clip) > 0
+            resolved: ClipShape = clip_shape(mutable reader, mutable fault, local.clip, name)
+            if fault?
+                return
+            end if
+            if resolved.present
+                clip = resolved.shape
+                clip_rule = resolved.rule
+            end if
+        end if
+        plain: Boolean = local.opacity == 255 and (not clip?) and is_source_over(local.blend)
+        if name == "g" or ((not plain) and count(done_inner) > 0) or
+           (name <> "svg" and (not is_identity(placement)) and count(done_inner) > 0)
+            out = append(out, Item.GroupItem(items = done_inner, placement = placement, opacity = local.opacity,
+                                             clip = clip, clip_rule = clip_rule, blend = local.blend))
+        else
+            for item in done_inner
+                out = append(out, item)
+            end for
+        end if
+    end render_element
+
+    function is_source_over(mode: Image.BlendMode) return Boolean
+        require none
+        ensure  none
+    is
+        case mode is
+            when SourceOver
+                return TRUE
+            when Source | DestinationIn | DestinationOut | Multiply
+                return FALSE
+        end case
+    end is_source_over
+
+    # A shape's fill, then its stroke (SVG's painting order).
+    function render_shape(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, name: String,
+                          style: Style, mutable out: List(Item))
+        require none
+        ensure  none
+    is
+        shape: @Path = shape_path(mutable fault, e, name)
+        if fault? or (not shape?) or (not style.visible)
+            return
+        end if
+        if name <> "line"
+            fill_paint(mutable reader, mutable fault, style.fill, style.fill_opacity, shape, name,
+                       mutable out, FALSE, style)
+        end if
+        if style.stroke_width > 0.0
+            fill_paint(mutable reader, mutable fault, style.stroke, style.stroke_opacity, shape, name,
+                       mutable out, TRUE, style)
+        end if
+    end render_shape
+
+    # Appends the FillItem (or, for a stroke, the StrokeItem) of the
+    # shape painted with the reference, if it paints anything; a pattern
+    # under an opacity below 255 is wrapped in a group (R-17-SVG-11).
+    function fill_paint(mutable reader: Reader, mutable fault: @SvgError, reference: PaintRef, level: Opacity,
+                        shape: Path, element: String, mutable out: List(Item), stroking: Boolean, style: Style)
+        require none
+        ensure  none
+    is
+        paint: Paint = Paint.Solid(colour = Image.TRANSPARENT)
+        wrap: Opacity = 255
+        case reference is
+            when NoPaint
+                return
+            when ColourPaint
+                paint = Paint.Solid(colour = faded(reference.colour, level))
+            when UrlPaint
+                found: ServerPaint = server_paint(mutable reader, mutable fault, reference.id, level, shape, element)
+                if fault? or (not found.present)
+                    return
+                end if
+                paint = found.paint
+                if found.pattern
+                    wrap = level
+                end if
+        end case
+        item: Item = Item.FillItem(shape = shape, paint = paint, rule = style.fill_rule)
+        if stroking
+            join: LineJoin = LineJoin.RoundJoin
+            case style.join is
+                when MiterKind
+                    join = LineJoin.MiterJoin(limit = MiterLimit(style.miter_limit))
+                when RoundKind
+                    join = LineJoin.RoundJoin
+                when BevelKind
+                    join = LineJoin.BevelJoin
+            end case
+            item = Item.StrokeItem(shape = shape, paint = paint,
+                                   style = StrokeStyle(width = Length(style.stroke_width * Pel), join = join, cap = style.cap,
+                                                       dashes = style.dashes, dash_offset = Length(style.dash_offset * Pel)))
+        end if
+        if wrap < 255
+            out = append(out, Item.GroupItem(items = List(item), placement = Drawing.IDENTITY, opacity = wrap,
+                                             clip = NONE, clip_rule = FillRule.NonZero,
+                                             blend = Image.BlendMode.SourceOver))
+        else
+            out = append(out, item)
+        end if
+    end fill_paint
+
+    # A colour's alpha multiplied by an opacity, round(alpha · k / 255, HalfEven).
+    function faded(colour: Pixel, level: Opacity) return Pixel
+        require none
+        ensure  none
+    is
+        if level == 255
+            return colour
+        end if
+        return Pixel(from colour, alpha = Byte(half_even_ratio(colour.alpha * level, 255)))
+    end faded
+
+    type RatioValue is 0..65_025
+
+    function half_even_ratio(numerator: RatioValue, denominator: RatioValue) return RatioValue
+        require none
+        ensure  none
+    is
+        if denominator == 0
+            return 0
+        end if
+        whole: RatioValue = Math.quotient(numerator, denominator)
+        rest: RatioValue = numerator - whole * denominator
+        if 2 * rest > denominator or (2 * rest == denominator and Math.remainder(whole, 2) == 1)
+            return whole + 1
+        end if
+        return whole
+    end half_even_ratio
+
+    # ---- Shapes as paths (SVG 1.1 §9, §8) -----------------------------------------------
+
+    # The path of a shape element; NONE when the element renders nothing
+    # (an empty d, a zero width, height or radius).
+    function shape_path(mutable fault: @SvgError, e: XmlElement, name: String) return @Path
+        require none
+        ensure  none
+    is
+        mutable pieces: List(Segment) = List()
+        case name is
+            when "path"
+                d_text: @String = attribute(e, "d")
+                if not d_text?
+                    return NONE
+                end if
+                pieces = path_data_value(mutable fault, d_text, name)
+                if count(pieces) == 0
+                    return NONE
+                end if
+            when "rect"
+                left_x: Real64 = geometry_or(mutable fault, e, "x", name, 0.0)
+                top_y: Real64 = geometry_or(mutable fault, e, "y", name, 0.0)
+                span_x: Real64 = geometry_or(mutable fault, e, "width", name, 0.0)
+                span_y: Real64 = geometry_or(mutable fault, e, "height", name, 0.0)
+                given_x: @Real64 = geometry(mutable fault, e, "rx", name)
+                given_y: @Real64 = geometry(mutable fault, e, "ry", name)
+                if fault?
+                    return NONE
+                end if
+                if span_x < 0.0 or span_y < 0.0
+                    fail(mutable fault, SvgErrorKind.Malformed, name, "a rect's width and height are not negative")
+                    return NONE
+                end if
+                bend_x: Real64 = 0.0
+                bend_y: Real64 = 0.0
+                if given_x?
+                    bend_x = given_x
+                    bend_y = given_x
+                end if
+                if given_y?
+                    bend_y = given_y
+                    if not given_x?
+                        bend_x = given_y
+                    end if
+                end if
+                if bend_x < 0.0 or bend_y < 0.0
+                    fail(mutable fault, SvgErrorKind.Malformed, name, "a rect's rx and ry are not negative")
+                    return NONE
+                end if
+                if span_x <= 0.0 or span_y <= 0.0
+                    return NONE
+                end if
+                if bend_x > span_x / 2.0
+                    bend_x = span_x / 2.0
+                end if
+                if bend_y > span_y / 2.0
+                    bend_y = span_y / 2.0
+                end if
+                rect_pieces(mutable pieces, mutable fault, left_x, top_y, span_x, span_y, bend_x, bend_y)
+            when "circle" | "ellipse"
+                centre_x: Real64 = geometry_or(mutable fault, e, "cx", name, 0.0)
+                centre_y: Real64 = geometry_or(mutable fault, e, "cy", name, 0.0)
+                reach_x: Real64 = 0.0
+                reach_y: Real64 = 0.0
+                if name == "circle"
+                    reach_x = geometry_or(mutable fault, e, "r", name, 0.0)
+                    reach_y = reach_x
+                else
+                    reach_x = geometry_or(mutable fault, e, "rx", name, 0.0)
+                    reach_y = geometry_or(mutable fault, e, "ry", name, 0.0)
+                end if
+                if fault?
+                    return NONE
+                end if
+                if reach_x < 0.0 or reach_y < 0.0
+                    fail(mutable fault, SvgErrorKind.Malformed, name, "a radius is not negative")
+                    return NONE
+                end if
+                if reach_x <= 0.0 or reach_y <= 0.0
+                    return NONE
+                end if
+                # SVG 1.1 §9.3, §9.4: four arcs from (cx + rx, cy).
+                radius_x: Length = to_length(mutable fault, reach_x, name)
+                radius_y: Length = to_length(mutable fault, reach_y, name)
+                pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, centre_x + reach_x, centre_y, name)))
+                pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, centre_x, centre_y + reach_y, name)))
+                pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, centre_x - reach_x, centre_y, name)))
+                pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, centre_x, centre_y - reach_y, name)))
+                pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, centre_x + reach_x, centre_y, name)))
+                pieces = append(pieces, Segment.Close)
+            when "line"
+                start_x: Real64 = geometry_or(mutable fault, e, "x1", name, 0.0)
+                start_y: Real64 = geometry_or(mutable fault, e, "y1", name, 0.0)
+                finish_x: Real64 = geometry_or(mutable fault, e, "x2", name, 0.0)
+                finish_y: Real64 = geometry_or(mutable fault, e, "y2", name, 0.0)
+                pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, start_x, start_y, name)))
+                pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, finish_x, finish_y, name)))
+            when "polyline" | "polygon"
+                points_text: @String = attribute(e, "points")
+                if not points_text?
+                    return NONE
+                end if
+                values: List(Real64) = number_list(points_text, mutable fault, name, "points")
+                if fault?
+                    return NONE
+                end if
+                if Math.remainder(count(values), 2) == 1
+                    fail(mutable fault, SvgErrorKind.Malformed, name, "points is a list of coordinate pairs")
+                    return NONE
+                end if
+                pairs: ElementTally = Math.quotient(count(values), 2)
+                for k in 1..pairs
+                    if 2 * k <= count(values)
+                        at: Point = point_from(mutable fault, values[2 * k - 1], values[2 * k], name)
+                        if k == 1
+                            pieces = append(pieces, Segment.MoveTo(to = at))
+                        else
+                            pieces = append(pieces, Segment.LineTo(to = at))
+                        end if
+                    end if
+                end for
+                if count(pieces) == 0
+                    return NONE
+                end if
+                if name == "polygon"
+                    pieces = append(pieces, Segment.Close)
+                end if
+            when others
+                return NONE
+        end case
+        if fault?
+            return NONE
+        end if
+        done: List(Segment) = pieces
+        made: Result(Path, DrawingError) = Drawing.path(done)
+        case made is
+            when Err
+                fail(mutable fault, SvgErrorKind.Malformed, name, made.error.detail)
+                return NONE
+            when Ok
+                return made.value
+        end case
+    end shape_path
+
+    function arc_to(radius_x: Length, radius_y: Length, finish: Point) return Segment
+        require none
+        ensure  none
+    is
+        return Segment.ArcTo(radius_x = radius_x, radius_y = radius_y, rotation = 0.0, large = FALSE,
+                             sweep = TRUE, to = finish)
+    end arc_to
+
+    # SVG 1.1 §9.2: the rect's equivalent path, with arcs at rounded corners.
+    function rect_pieces(mutable pieces: List(Segment), mutable fault: @SvgError, left_x: Real64, top_y: Real64,
+                         span_x: Real64, span_y: Real64, bend_x: Real64, bend_y: Real64)
+        require none
+        ensure  none
+    is
+        right_x: Real64 = left_x + span_x
+        bottom_y: Real64 = top_y + span_y
+        if bend_x <= 0.0 or bend_y <= 0.0
+            pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, left_x, top_y, "rect")))
+            pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, right_x, top_y, "rect")))
+            pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, right_x, bottom_y, "rect")))
+            pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, left_x, bottom_y, "rect")))
+            pieces = append(pieces, Segment.Close)
+            return
+        end if
+        radius_x: Length = to_length(mutable fault, bend_x, "rect")
+        radius_y: Length = to_length(mutable fault, bend_y, "rect")
+        pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, left_x + bend_x, top_y, "rect")))
+        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, right_x - bend_x, top_y, "rect")))
+        pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, right_x, top_y + bend_y, "rect")))
+        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, right_x, bottom_y - bend_y, "rect")))
+        pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, right_x - bend_x, bottom_y, "rect")))
+        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, left_x + bend_x, bottom_y, "rect")))
+        pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, left_x, bottom_y - bend_y, "rect")))
+        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, left_x, top_y + bend_y, "rect")))
+        pieces = append(pieces, arc_to(radius_x, radius_y, point_from(mutable fault, left_x + bend_x, top_y, "rect")))
+        pieces = append(pieces, Segment.Close)
+    end rect_pieces
+
+    # ---- Path data (R-17-SVG-9) ------------------------------------------------------------
+
+    # SVG 1.1's path grammar: absolute and relative commands, implicit
+    # repeats, H V S T expanded, single-digit arc flags. A command other
+    # than M after Z starts its subpath at the closed one's start
+    # (an explicit MoveTo, R-17-DRAW-3).
+    function path_data_value(mutable fault: @SvgError, text: String, element: String) return List(Segment)
+        require none
+        ensure  none
+    is
+        mutable pieces: List(Segment) = List()
+        length: Cursor = count(text) + 1
+        walk: Cursor = skip_space(text, 1)
+        command: CodeValue = 0
+        current_x: Real64 = 0.0
+        current_y: Real64 = 0.0
+        start_x: Real64 = 0.0
+        start_y: Real64 = 0.0
+        control_x: Real64 = 0.0           # the last control point, for S and T
+        control_y: Real64 = 0.0
+        last_kind: CodeValue = 0          # 67 after C/S, 81 after Q/T, 0 otherwise
+        closed: Boolean = FALSE
+        while walk < length
+            here: CodeValue = code_at(text, walk)
+            take_set: Boolean = TRUE
+            if is_letter(here)
+                command = here
+                walk = skip_space(text, walk + 1)
+                if command == 90 or command == 122                  # Z z
+                    pieces = append(pieces, Segment.Close)
+                    current_x = start_x
+                    current_y = start_y
+                    last_kind = 0
+                    closed = TRUE
+                    take_set = FALSE
+                elsif count(pieces) == 0 and command <> 77 and command <> 109
+                    fail(mutable fault, SvgErrorKind.Malformed, element, "path data starts with a moveto")
+                    return List()
+                else
+                    take_set = TRUE
+                end if
+            elsif command == 0 or command == 90 or command == 122
+                fail(mutable fault, SvgErrorKind.Malformed, element, "path data is commands and their numbers")
+                return List()
+            else
+                take_set = TRUE
+            end if
+            if take_set
+                if command <> 77 and command <> 109 and closed
+                    pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, start_x, start_y, element)))
+                end if
+                closed = FALSE
+                relative: Boolean = command >= 97
+                upper: CodeValue = command
+                if relative
+                    upper = command - 32
+                end if
+                base_x: Real64 = 0.0
+                base_y: Real64 = 0.0
+                if relative
+                    base_x = current_x
+                    base_y = current_y
+                end if
+                arity: CodeValue = 0
+                case upper is
+                    when 77 | 76 | 84            # M L T
+                        arity = 2
+                    when 72 | 86                 # H V
+                        arity = 1
+                    when 67                      # C
+                        arity = 6
+                    when 83 | 81                 # S Q
+                        arity = 4
+                    when 65                      # A
+                        arity = 7
+                    when others
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "an unknown path command")
+                        return List()
+                end case
+                mutable values: List(Real64) = List()
+                large: Boolean = FALSE
+                sweep: Boolean = FALSE
+                for slot in 1..arity
+                    if slot > 1
+                        walk = separator(text, walk)
+                    end if
+                    if upper == 65 and (slot == 4 or slot == 5)
+                        flag: CodeValue = code_at(text, walk)
+                        if walk >= length or (flag <> 48 and flag <> 49)
+                            fail(mutable fault, SvgErrorKind.Malformed, element, "an arc flag is 0 or 1")
+                            return List()
+                        end if
+                        if slot == 4
+                            large = flag == 49
+                        else
+                            sweep = flag == 49
+                        end if
+                        values = append(values, 0.0)
+                        walk = walk + 1
+                    else
+                        read: Scanned = scan_number(text, walk)
+                        if not read.found
+                            fail(mutable fault, SvgErrorKind.Malformed, element, "a path command lacks a number")
+                            return List()
+                        end if
+                        values = append(values, read.value)
+                        walk = read.next
+                    end if
+                end for
+                if count(values) < arity
+                    return List()
+                end if
+                case upper is
+                    when 77
+                        current_x = base_x + values[1]
+                        current_y = base_y + values[2]
+                        start_x = current_x
+                        start_y = current_y
+                        pieces = append(pieces, Segment.MoveTo(to = point_from(mutable fault, current_x, current_y, element)))
+                        # Further pairs are lineto.
+                        command = command - 1
+                        last_kind = 0
+                    when 76
+                        current_x = base_x + values[1]
+                        current_y = base_y + values[2]
+                        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 0
+                    when 72
+                        current_x = base_x + values[1]
+                        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 0
+                    when 86
+                        current_y = base_y + values[1]
+                        pieces = append(pieces, Segment.LineTo(to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 0
+                    when 67 | 83
+                        first_x: Real64 = current_x
+                        first_y: Real64 = current_y
+                        rest: CodeValue = 0
+                        if upper == 67
+                            first_x = base_x + values[1]
+                            first_y = base_y + values[2]
+                            rest = 2
+                        elsif last_kind == 67
+                            first_x = 2.0 * current_x - control_x
+                            first_y = 2.0 * current_y - control_y
+                        else
+                            rest = 0
+                        end if
+                        control_x = base_x + values[rest + 1]
+                        control_y = base_y + values[rest + 2]
+                        current_x = base_x + values[rest + 3]
+                        current_y = base_y + values[rest + 4]
+                        pieces = append(pieces, Segment.CubicTo(first = point_from(mutable fault, first_x, first_y, element),
+                                                                second = point_from(mutable fault, control_x, control_y, element),
+                                                                to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 67
+                    when 81 | 84
+                        if upper == 81
+                            control_x = base_x + values[1]
+                            control_y = base_y + values[2]
+                            current_x = base_x + values[3]
+                            current_y = base_y + values[4]
+                        else
+                            if last_kind == 81
+                                control_x = 2.0 * current_x - control_x
+                                control_y = 2.0 * current_y - control_y
+                            else
+                                control_x = current_x
+                                control_y = current_y
+                            end if
+                            current_x = base_x + values[1]
+                            current_y = base_y + values[2]
+                        end if
+                        pieces = append(pieces, Segment.QuadraticTo(control = point_from(mutable fault, control_x, control_y, element),
+                                                                    to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 81
+                    when 65
+                        radius_x: Real64 = Math.abs(values[1])
+                        radius_y: Real64 = Math.abs(values[2])
+                        if values[3] < -360.0 or values[3] > 360.0
+                            fail(mutable fault, SvgErrorKind.Malformed, element, "an arc rotation is within Angle")
+                            return List()
+                        end if
+                        current_x = base_x + values[6]
+                        current_y = base_y + values[7]
+                        pieces = append(pieces, Segment.ArcTo(radius_x = to_length(mutable fault, radius_x, element),
+                                                              radius_y = to_length(mutable fault, radius_y, element),
+                                                              rotation = Angle(values[3] * Degree), large = large, sweep = sweep,
+                                                              to = point_from(mutable fault, current_x, current_y, element)))
+                        last_kind = 0
+                    when others
+                        return List()
+                end case
+                if fault?
+                    return List()
+                end if
+                if count(pieces) > Drawing.MAX_SEGMENTS
+                    fail(mutable fault, SvgErrorKind.TooLarge, element, "a path has at most MAX_SEGMENTS segments")
+                    return List()
+                end if
+                # Between argument sets: white space and at most one comma;
+                # a comma is followed by another set.
+                after: Cursor = skip_space(text, walk)
+                if after < length and code_at(text, after) == 44
+                    after = skip_space(text, after + 1)
+                    if after >= length or is_letter(code_at(text, after))
+                        fail(mutable fault, SvgErrorKind.Malformed, element, "a comma in path data separates numbers")
+                        return List()
+                    end if
+                end if
+                walk = after
+            end if
+        end while
+        done: List(Segment) = pieces
+        return done
+    end path_data_value
+
+    # White space, at most one comma, white space.
+    function separator(text: String, at: Cursor) return Cursor
+        require none
+        ensure  none
+    is
+        walk: Cursor = skip_space(text, at)
+        if walk <= count(text) and code_at(text, walk) == 44
+            walk = skip_space(text, walk + 1)
+        end if
+        return walk
+    end separator
+
+    # ---- Clip paths ------------------------------------------------------------------------
+
+    # The clip of `clip-path="url(#id)"`: a clipPath in user space units
+    # holding exactly one shape; its path (moved by the shape's and the
+    # clipPath's transforms) and clip rule. An invisible shape clips
+    # everything (the empty path).
+    # Each clip path is resolved once and shared by every reference, so
+    # a document's work stays linear in its length (R-17-SVG-5).
+    function clip_shape(mutable reader: Reader, mutable fault: @SvgError, id: String, element: String) return ClipShape
+        require none
+        ensure  none
+    is
+        known: @ClipShape = get(reader.clips, id)
+        if known?
+            return known
+        end if
+        resolved: ClipShape = resolve_clip(mutable reader, mutable fault, id, element)
+        if not fault?
+            reader = Reader(from reader, clips = put(reader.clips, id, resolved))
+        end if
+        return resolved
+    end clip_shape
+
+    function resolve_clip(mutable reader: Reader, mutable fault: @SvgError, id: String, element: String) return ClipShape
+        require none
+        ensure  none
+    is
+        target: @XmlElement = get(reader.ids, id)
+        if not target?
+            fail(mutable fault, SvgErrorKind.Malformed, element, "clip-path names an element of the document")
+            return no_clip()
+        end if
+        if local_name(tag_name(target)) <> "clipPath"
+            fail(mutable fault, SvgErrorKind.Malformed, element, "clip-path names a clipPath")
+            return no_clip()
+        end if
+        units: @String = attribute(target, "clipPathUnits")
+        if units? and units <> "userSpaceOnUse"
+            fail(mutable fault, SvgErrorKind.Unsupported, "clipPath", "clipPathUnits other than userSpaceOnUse")
+            return no_clip()
+        end if
+        inside: List(XmlElement) = content_children(target)
+        if count(inside) <> 1
+            fail(mutable fault, SvgErrorKind.Unsupported, "clipPath", "a clipPath holds exactly one shape")
+            return no_clip()
+        end if
+        shape_xml: XmlElement = inside[1]
+        name: String = local_name(tag_name(shape_xml))
+        base: @Style = get(reader.styles, id)
+        parent: Style = initial_style()
+        if base?
+            parent = base
+        end if
+        decls: Map(String, String) = declarations(mutable fault, shape_xml, name)
+        style: Style = cascade(mutable fault, parent, decls, name)
+        local: LocalProps = local_props(mutable fault, decls, style, name)
+        own_clip: @String = attribute(target, "clip-path")
+        if count(local.clip) > 0 or own_clip?
+            fail(mutable fault, SvgErrorKind.Unsupported, "clipPath", "a clip path is not itself clipped")
+            return no_clip()
+        end if
+        if local.hidden or (not style.visible)
+            return ClipShape(present = TRUE, shape = empty_path(), rule = style.clip_rule)
+        end if
+        shape: @Path = shape_path(mutable fault, shape_xml, name)
+        if fault?
+            return no_clip()
+        end if
+        if not shape?
+            return ClipShape(present = TRUE, shape = empty_path(), rule = style.clip_rule)
+        end if
+        own: Transform = element_transform(mutable fault, shape_xml, "transform", name)
+        outer: Transform = element_transform(mutable fault, target, "transform", "clipPath")
+        if fault?
+            return no_clip()
+        end if
+        if is_identity(own) and is_identity(outer)
+            return ClipShape(present = TRUE, shape = shape, rule = style.clip_rule)
+        end if
+        combined: Result(Transform, DrawingError) = Drawing.compose(own, outer)
+        case combined is
+            when Err
+                fail(mutable fault, SvgErrorKind.Malformed, "clipPath", "a clip transform leaves Factor or Coordinate")
+                return no_clip()
+            when Ok
+                moved: Result(Path, DrawingError) = Drawing.transformed(shape, combined.value)
+                case moved is
+                    when Err
+                        fail(mutable fault, SvgErrorKind.Malformed, "clipPath", "a clip shape leaves Coordinate")
+                        return no_clip()
+                    when Ok
+                        return ClipShape(present = TRUE, shape = moved.value, rule = style.clip_rule)
+                end case
+        end case
+    end resolve_clip
+
+    function no_clip() return ClipShape
+        require none
+        ensure  none
+    is
+        return ClipShape(present = FALSE, shape = empty_path(), rule = FillRule.NonZero)
+    end no_clip
+
+    function empty_path() return Path
+        require none
+        ensure  none
+    is
+        made: Result(Path, DrawingError) = Drawing.path(List())
+        case made is
+            when Ok
+                return made.value
+            when Err
+                return empty_path()
+        end case
+    end empty_path
+
+    # ---- Images (R-17-SVG-5) --------------------------------------------------------------
+
+    function href_of(mutable fault: @SvgError, e: XmlElement, element: String) return @String
+        require none
+        ensure  none
+    is
+        plain: @String = attribute(e, "href")
+        linked: @String = attribute(e, "xlink:href")
+        if plain? and linked?
+            fail(mutable fault, SvgErrorKind.Malformed, element, "an element has one href")
+            return NONE
+        end if
+        if plain?
+            return plain
+        end if
+        return linked
+    end href_of
+
+    # A data: URI of an image/png or image/jpeg in Base64, decoded within
+    # the pixel budget.
+    function embedded_image(mutable reader: Reader, mutable fault: @SvgError, href: String, element: String) return @Raster
+        require none
+        ensure  none
+    is
+        png_prefix: String = "data:image/png;base64,"
+        jpeg_prefix: String = "data:image/jpeg;base64,"
+        expected_png: Boolean = TRUE
+        payload_start: Cursor = 1
+        if text_at(href, 1, png_prefix)
+            payload_start = count(png_prefix) + 1
+        elsif text_at(href, 1, jpeg_prefix)
+            payload_start = count(jpeg_prefix) + 1
+            expected_png = FALSE
+        else
+            fail(mutable fault, SvgErrorKind.ExternalReference, element,
+                 "an image is a data: URI of image/png or image/jpeg in Base64")
+            return NONE
+        end if
+        mutable payload: String = ""
+        walk: Cursor = payload_start
+        while walk <= count(href)
+            if not is_space_code(code_at(href, walk))
+                payload = payload & href[walk]
+            end if
+            walk = walk + 1
+        end while
+        done_payload: String = payload
+        bytes: Result(List(Byte), Base64.DecodeError) = Base64.decode(done_payload)
+        case bytes is
+            when Err
+                fail(mutable fault, SvgErrorKind.EmbeddedImage, element, "the image's Base64 does not decode")
+                return NONE
+            when Ok
+                found: @ImageFormat = ImageCodec.sniff(bytes.value)
+                if not found?
+                    fail(mutable fault, SvgErrorKind.EmbeddedImage, element, "the image is not of the declared type")
+                    return NONE
+                end if
+                is_png: Boolean = FALSE
+                is_jpeg: Boolean = FALSE
+                case found is
+                    when Png
+                        is_png = TRUE
+                    when Jpeg
+                        is_jpeg = TRUE
+                    when Qoi | Netpbm | Bmp
+                        is_png = FALSE
+                end case
+                if (expected_png and (not is_png)) or ((not expected_png) and (not is_jpeg))
+                    fail(mutable fault, SvgErrorKind.EmbeddedImage, element, "the image is not of the declared type")
+                    return NONE
+                end if
+                if reader.pixels_left < 1
+                    fail(mutable fault, SvgErrorKind.TooLarge, element, "embedded images exceed limits.pixels")
+                    return NONE
+                end if
+                budget: Image.PixelTotal = Image.PixelTotal(reader.pixels_left)
+                options: DecodeOptions = DecodeOptions(limits = DecodeLimits(pixels = budget, metadata = 1_048_576),
+                                                       depth = DepthPolicy.RejectOtherDepths)
+                decoded: Result(Raster, CodecError) = ImageCodec.decode_image(bytes.value, options)
+                case decoded is
+                    when Ok
+                        used: PixelBudget = pixel_count(extent(decoded.value))
+                        if used > reader.pixels_left
+                            fail(mutable fault, SvgErrorKind.TooLarge, element, "embedded images exceed limits.pixels")
+                            return NONE
+                        end if
+                        reader = Reader(from reader, pixels_left = reader.pixels_left - used)
+                        return decoded.value
+                    when Err
+                        case decoded.error.kind is
+                            when CodecErrorKind.TooLarge
+                                fail(mutable fault, SvgErrorKind.TooLarge, element, "embedded images exceed limits.pixels")
+                            when CodecErrorKind.Unrecognised | CodecErrorKind.Truncated | CodecErrorKind.Malformed |
+                                 CodecErrorKind.Unsupported | DepthNotAllowed | ChecksumMismatch | TrailingData | Compression
+                                fail(mutable fault, SvgErrorKind.EmbeddedImage, element, "the embedded image does not decode")
+                        end case
+                        return NONE
+                end case
+        end case
+    end embedded_image
+
+    # An image element: its raster placed in (x, y, width, height) by
+    # preserveAspectRatio, then by the element's transform (applied by
+    # the caller's group, or folded into the placement here when it is
+    # all there is); slice clips to the viewport.
+    function render_image(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, style: Style,
+                          mutable out: List(Item), mutable placement: Transform)
+        require none
+        ensure  none
+    is
+        port_x: Real64 = geometry_or(mutable fault, e, "x", "image", 0.0)
+        port_y: Real64 = geometry_or(mutable fault, e, "y", "image", 0.0)
+        port_w: Real64 = geometry_or(mutable fault, e, "width", "image", 0.0)
+        port_h: Real64 = geometry_or(mutable fault, e, "height", "image", 0.0)
+        href: @String = href_of(mutable fault, e, "image")
+        if fault?
+            return
+        end if
+        if port_w < 0.0 or port_h < 0.0
+            fail(mutable fault, SvgErrorKind.Malformed, "image", "an image's width and height are not negative")
+            return
+        end if
+        if port_w <= 0.0 or port_h <= 0.0 or (not href?) or (not style.visible)
+            return
+        end if
+        picture: @Raster = embedded_image(mutable reader, mutable fault, href, "image")
+        if fault? or (not picture?)
+            return
+        end if
+        size: Extent = extent(picture)
+        fitted: Fit = fit_box(mutable fault, "image", attribute(e, "preserveAspectRatio"),
+                              0.0, 0.0, Real64(size.width), Real64(size.height),
+                              port_x, port_y, port_w, port_h)
+        if fault?
+            return
+        end if
+        if fitted.identity and (not fitted.slice)
+            # The common case: the element's transform alone places the raster.
+            out = append(out, Item.PictureItem(picture = picture, placement = placement, sampling = style.sampling))
+            placement = Drawing.IDENTITY
+            return
+        end if
+        item: Item = Item.PictureItem(picture = picture, placement = fitted.placement, sampling = style.sampling)
+        if fitted.slice
+            frame: Result(Path, DrawingError) = Drawing.rectangle(point_from(mutable fault, port_x, port_y, "image"),
+                                                                  to_length(mutable fault, port_w, "image"),
+                                                                  to_length(mutable fault, port_h, "image"))
+            case frame is
+                when Err
+                    fail(mutable fault, SvgErrorKind.Malformed, "image", "an image's viewport leaves Coordinate")
+                when Ok
+                    out = append(out, Item.GroupItem(items = List(item), placement = Drawing.IDENTITY, opacity = 255,
+                                                     clip = frame.value, clip_rule = FillRule.NonZero,
+                                                     blend = Image.BlendMode.SourceOver))
+            end case
+        else
+            out = append(out, item)
+        end if
+    end render_image
+
+    # ---- Paint servers (R-17-SVG-7, R-17-SVG-11) --------------------------------------------
+
+    # The paint a url(#id) reference makes for the shape, and whether it
+    # is a pattern (whose opacity wraps the item in a group). NONE paints
+    # nothing (no stops, an empty bounding box).
+    function server_paint(mutable reader: Reader, mutable fault: @SvgError, id: String, level: Opacity,
+                          shape: Path, element: String) return ServerPaint
+        require none
+        ensure  none
+    is
+        target: @XmlElement = get(reader.ids, id)
+        if not target?
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a paint names an element of the document")
+            return no_paint()
+        end if
+        kind: String = local_name(tag_name(target))
+        if kind == "pattern"
+            pattern_found: @Paint = pattern_paint(mutable reader, mutable fault, target, id)
+            if not pattern_found?
+                return no_paint()
+            end if
+            return ServerPaint(present = TRUE, paint = pattern_found, pattern = TRUE)
+        end if
+        if kind <> "linearGradient" and kind <> "radialGradient"
+            fail(mutable fault, SvgErrorKind.Malformed, element, "a paint names a gradient or pattern")
+            return no_paint()
+        end if
+        gradient_found: @Paint = gradient_paint(mutable reader, mutable fault, target, kind, level, shape)
+        if not gradient_found?
+            return no_paint()
+        end if
+        return ServerPaint(present = TRUE, paint = gradient_found, pattern = FALSE)
+    end server_paint
+
+    function no_paint() return ServerPaint
+        require none
+        ensure  none
+    is
+        return ServerPaint(present = FALSE, paint = Paint.Solid(colour = Image.TRANSPARENT), pattern = FALSE)
+    end no_paint
+
+    # The gradient's chain through href: the element itself first.
+    function gradient_chain(mutable reader: Reader, mutable fault: @SvgError, first: XmlElement, kind: String) return List(XmlElement)
+        require none
+        ensure  none
+    is
+        mutable chain: List(XmlElement) = List(first)
+        current: XmlElement = first
+        mutable seen: List(String) = List()
+        first_id: @String = attribute(first, "id")
+        if first_id?
+            seen = append(seen, first_id)
+        end if
+        for hop in 1..MAX_GRADIENT_CHAIN
+            link: @String = href_of(mutable fault, current, kind)
+            if fault? or (not link?)
+                done: List(XmlElement) = chain
+                return done
+            end if
+            if count(link) < 2 or Discrete.code(link[1]) <> 35
+                fail(mutable fault, SvgErrorKind.ExternalReference, kind, "a gradient's href names an element of the same document")
+                return List()
+            end if
+            name: String = piece_of(link, 2, count(link) + 1)
+            for earlier in seen
+                if earlier == name
+                    fail(mutable fault, SvgErrorKind.Malformed, kind, "gradient hrefs form a cycle")
+                    return List()
+                end if
+            end for
+            seen = append(seen, name)
+            next_element: @XmlElement = get(reader.ids, name)
+            if not next_element?
+                fail(mutable fault, SvgErrorKind.Malformed, kind, "a gradient's href names an element of the document")
+                return List()
+            end if
+            next_kind: String = local_name(tag_name(next_element))
+            if next_kind <> "linearGradient" and next_kind <> "radialGradient"
+                fail(mutable fault, SvgErrorKind.Malformed, kind, "a gradient's href names a gradient")
+                return List()
+            end if
+            if hop == MAX_GRADIENT_CHAIN
+                fail(mutable fault, SvgErrorKind.Malformed, kind, "a gradient href chain is at most 32 long")
+                return List()
+            end if
+            chain = append(chain, next_element)
+            current = next_element
+        end for
+        done: List(XmlElement) = chain
+        return done
+    end gradient_chain
+
+    # The first value of an attribute along the chain, from elements of
+    # the given kind ("" for any).
+    function chain_attribute(chain: List(XmlElement), name: String, kind: String) return @String
+        require none
+        ensure  none
+    is
+        for each_element in chain
+            if kind == "" or local_name(tag_name(each_element)) == kind
+                value: @String = attribute(each_element, name)
+                if value?
+                    return value
+                end if
+            end if
+        end for
+        return NONE
+    end chain_attribute
+
+    function gradient_paint(mutable reader: Reader, mutable fault: @SvgError, target: XmlElement, kind: String,
+                            level: Opacity, shape: Path) return @Paint
+        require none
+        ensure  none
+    is
+        chain: List(XmlElement) = gradient_chain(mutable reader, mutable fault, target, kind)
+        if fault?
+            return NONE
+        end if
+        # Stops: those of the first element in the chain that has any.
+        mutable stops: List(Stop) = List()
+        for each_element in chain
+            if count(stops) == 0
+                stops = gradient_stops(mutable reader, mutable fault, each_element, level)
+            end if
+        end for
+        if fault? or count(stops) == 0
+            return NONE
+        end if
+        if count(stops) == 1
+            return Paint.Solid(colour = stops[1].colour)
+        end if
+        units_text: @String = chain_attribute(chain, "gradientUnits", "")
+        bounding: Boolean = TRUE
+        if units_text?
+            case units_text is
+                when "userSpaceOnUse"
+                    bounding = FALSE
+                when "objectBoundingBox"
+                    bounding = TRUE
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, kind, "gradientUnits is userSpaceOnUse or objectBoundingBox")
+                    return NONE
+            end case
+        end if
+        spread: Spread = Spread.Pad
+        spread_text: @String = chain_attribute(chain, "spreadMethod", "")
+        if spread_text?
+            case spread_text is
+                when "pad"
+                    spread = Spread.Pad
+                when "repeat"
+                    spread = Spread.Repeat
+                when "reflect"
+                    spread = Spread.Reflect
+                when others
+                    fail(mutable fault, SvgErrorKind.Malformed, kind, "spreadMethod is pad, repeat or reflect")
+                    return NONE
+            end case
+        end if
+        # The map from gradient space to user space: gradientTransform,
+        # then the bounding box (when its units).
+        xx: Real64 = 1.0
+        xy: Real64 = 0.0
+        yx: Real64 = 0.0
+        yy: Real64 = 1.0
+        dx: Real64 = 0.0
+        dy: Real64 = 0.0
+        gradient_text: @String = chain_attribute(chain, "gradientTransform", "")
+        if gradient_text?
+            local_map: Transform = transform_value(mutable fault, gradient_text, kind)
+            if fault?
+                return NONE
+            end if
+            xx = Real64(local_map.xx)
+            xy = Real64(local_map.xy)
+            yx = Real64(local_map.yx)
+            yy = Real64(local_map.yy)
+            dx = Real64(local_map.dx / Pel)
+            dy = Real64(local_map.dy / Pel)
+        end if
+        if bounding
+            box: @BoundingBox = Drawing.bounds(shape)
+            if not box?
+                return NONE
+            end if
+            box_w: Real64 = Real64(box.right / Pel) - Real64(box.left / Pel)
+            box_h: Real64 = Real64(box.bottom / Pel) - Real64(box.top / Pel)
+            if box_w <= 0.0 or box_h <= 0.0
+                return NONE
+            end if
+            # [box_w 0 box.left; 0 box_h box.top] · gradientTransform.
+            xx = box_w * xx
+            xy = box_w * xy
+            dx = box_w * dx + Real64(box.left / Pel)
+            yx = box_h * yx
+            yy = box_h * yy
+            dy = box_h * dy + Real64(box.top / Pel)
+        end if
+        identity: Boolean = is_one(xx) and is_zero(xy) and is_zero(yx) and is_one(yy) and is_zero(dx) and is_zero(dy)
+        determinant: Real64 = xx * yy - xy * yx
+        if is_zero(determinant)
+            fail(mutable fault, SvgErrorKind.Malformed, kind, "a gradient's transform is invertible")
+            return NONE
+        end if
+        # Defaults: fractions of the box, or percentages of the viewport.
+        width_unit: Real64 = 1.0
+        height_unit: Real64 = 1.0
+        diagonal_unit: Real64 = 1.0
+        if not bounding
+            width_unit = reader.view_width
+            height_unit = reader.view_height
+            diagonal_unit = Math.sqrt((reader.view_width * reader.view_width + reader.view_height * reader.view_height) / 2.0)
+        end if
+        if kind == "linearGradient"
+            x1: Real64 = chain_number(mutable fault, chain, "x1", kind, 0.0)
+            y1: Real64 = chain_number(mutable fault, chain, "y1", kind, 0.0)
+            x2: Real64 = chain_number(mutable fault, chain, "x2", kind, width_unit)
+            y2: Real64 = chain_number(mutable fault, chain, "y2", kind, 0.0)
+            if fault?
+                return NONE
+            end if
+            if identity
+                return Paint.LinearGradient(start = point_from(mutable fault, x1, y1, kind),
+                                            finish = point_from(mutable fault, x2, y2, kind),
+                                            stops = stops, spread = spread)
+            end if
+            start_x: Real64 = xx * x1 + xy * y1 + dx
+            start_y: Real64 = yx * x1 + yy * y1 + dy
+            axis_x: Real64 = x2 - x1
+            axis_y: Real64 = y2 - y1
+            length2: Real64 = axis_x * axis_x + axis_y * axis_y
+            if is_zero(length2)
+                return Paint.LinearGradient(start = point_from(mutable fault, start_x, start_y, kind),
+                                            finish = point_from(mutable fault, start_x, start_y, kind),
+                                            stops = stops, spread = spread)
+            end if
+            # t(q) = a · q + c with a = M^-T (p2 − p1) / |p2 − p1|²; the
+            # finish is start + a / |a|².
+            along_x: Real64 = axis_x / length2
+            along_y: Real64 = axis_y / length2
+            gradient_x: Real64 = (yy * along_x - yx * along_y) / determinant
+            gradient_y: Real64 = (0.0 - xy * along_x + xx * along_y) / determinant
+            size2: Real64 = gradient_x * gradient_x + gradient_y * gradient_y
+            return Paint.LinearGradient(start = point_from(mutable fault, start_x, start_y, kind),
+                                        finish = point_from(mutable fault, start_x + gradient_x / size2,
+                                                            start_y + gradient_y / size2, kind),
+                                        stops = stops, spread = spread)
+        end if
+        centre_x: Real64 = chain_number(mutable fault, chain, "cx", kind, width_unit / 2.0)
+        centre_y: Real64 = chain_number(mutable fault, chain, "cy", kind, height_unit / 2.0)
+        radius: Real64 = chain_number(mutable fault, chain, "r", kind, diagonal_unit / 2.0)
+        focus_x: Real64 = chain_number(mutable fault, chain, "fx", kind, centre_x)
+        focus_y: Real64 = chain_number(mutable fault, chain, "fy", kind, centre_y)
+        if fault?
+            return NONE
+        end if
+        if radius < 0.0
+            fail(mutable fault, SvgErrorKind.Malformed, kind, "a radial gradient's r is not negative")
+            return NONE
+        end if
+        if identity
+            return Paint.RadialGradient(centre = point_from(mutable fault, centre_x, centre_y, kind),
+                                        radius = to_length(mutable fault, radius, kind),
+                                        focus = point_from(mutable fault, focus_x, focus_y, kind),
+                                        stops = stops, spread = spread)
+        end if
+        # Only a similarity keeps a circle a circle.
+        rotating: Boolean = is_zero(xy + yx) and is_zero(yy - xx)
+        mirroring: Boolean = is_zero(xy - yx) and is_zero(yy + xx)
+        if (not rotating) and (not mirroring)
+            fail(mutable fault, SvgErrorKind.Unsupported, kind,
+                 "a radial gradient's transform (with its bounding box) is a similarity")
+            return NONE
+        end if
+        scale: Real64 = Math.sqrt(xx * xx + yx * yx)
+        return Paint.RadialGradient(centre = point_from(mutable fault, xx * centre_x + xy * centre_y + dx,
+                                                        yx * centre_x + yy * centre_y + dy, kind),
+                                    radius = to_length(mutable fault, radius * scale, kind),
+                                    focus = point_from(mutable fault, xx * focus_x + xy * focus_y + dx,
+                                                       yx * focus_x + yy * focus_y + dy, kind),
+                                    stops = stops, spread = spread)
+    end gradient_paint
+
+    function chain_number(mutable fault: @SvgError, chain: List(XmlElement), name: String, kind: String,
+                          otherwise: Real64) return Real64
+        require none
+        ensure  none
+    is
+        text: @String = chain_attribute(chain, name, kind)
+        if not text?
+            return otherwise
+        end if
+        return length_value(text, mutable fault, kind, name)
+    end chain_number
+
+    # The stops of one gradient element: offsets clamped to [0, 1] and
+    # to at least the previous offset (SVG 1.1 §13.2.4); colours with
+    # stop-opacity and the paint's opacity (R-17-SVG-11).
+    function gradient_stops(mutable reader: Reader, mutable fault: @SvgError, gradient: XmlElement, level: Opacity) return List(Stop)
+        require none
+        ensure  none
+    is
+        mutable stops: List(Stop) = List()
+        base: Style = initial_style()
+        gradient_id: @String = attribute(gradient, "id")
+        if gradient_id?
+            stored: @Style = get(reader.styles, gradient_id)
+            if stored?
+                base = stored
+            end if
+        end if
+        previous: Real64 = 0.0
+        for each_stop in content_children(gradient)
+            decls: Map(String, String) = declarations(mutable fault, each_stop, "stop")
+            style: Style = cascade(mutable fault, base, decls, "stop")
+            local: LocalProps = local_props(mutable fault, decls, style, "stop")
+            offset: Real64 = 0.0
+            offset_text: @String = attribute(each_stop, "offset")
+            if offset_text?
+                word: String = trimmed(offset_text)
+                read: Scanned = scan_number(word, 1)
+                percent: Boolean = read.found and read.next == count(word) and code_at(word, count(word)) == 37
+                if (not read.found) or (read.next <> count(word) + 1 and (not percent))
+                    fail(mutable fault, SvgErrorKind.Malformed, "stop", "offset is a number or a percentage")
+                    return List()
+                end if
+                offset = read.value
+                if percent
+                    offset = offset / 100.0
+                end if
+            end if
+            if offset < 0.0
+                offset = 0.0
+            end if
+            if offset > 1.0
+                offset = 1.0
+            end if
+            if offset < previous
+                offset = previous
+            end if
+            previous = offset
+            alpha: Byte = Byte(half_even_ratio(local.stop_colour.alpha * local.stop_opacity, 255))
+            colour: Pixel = faded(Pixel(from local.stop_colour, alpha = alpha), level)
+            stops = append(stops, Stop(offset = StopOffset(offset), colour = colour))
+            if count(stops) > Drawing.MAX_STOPS
+                fail(mutable fault, SvgErrorKind.Malformed, "stop", "a gradient has at most MAX_STOPS stops")
+                return List()
+            end if
+        end for
+        done: List(Stop) = stops
+        return done
+    end gradient_stops
+
+    # R-17-SVG-6: a pattern only of the form the writer produces.
+    function pattern_form(mutable fault: @SvgError, e: XmlElement)
+        require none
+        ensure  none
+    is
+        units: @String = attribute(e, "patternUnits")
+        content_units: @String = attribute(e, "patternContentUnits")
+        if (not units?) or units <> "userSpaceOnUse" or (content_units? and content_units <> "userSpaceOnUse")
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern has patternUnits userSpaceOnUse")
+            return
+        end if
+        origin_x: Real64 = geometry_or(mutable fault, e, "x", "pattern", 0.0)
+        origin_y: Real64 = geometry_or(mutable fault, e, "y", "pattern", 0.0)
+        tile_w: Real64 = geometry_or(mutable fault, e, "width", "pattern", 0.0)
+        tile_h: Real64 = geometry_or(mutable fault, e, "height", "pattern", 0.0)
+        inside: List(XmlElement) = content_children(e)
+        if fault?
+            return
+        end if
+        if (not is_zero(origin_x)) or (not is_zero(origin_y)) or count(inside) <> 1
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern is a tile at the origin holding one image")
+            return
+        end if
+        picture: XmlElement = inside[1]
+        image_x: Real64 = geometry_or(mutable fault, picture, "x", "image", 0.0)
+        image_y: Real64 = geometry_or(mutable fault, picture, "y", "image", 0.0)
+        image_w: Real64 = geometry_or(mutable fault, picture, "width", "image", 0.0)
+        image_h: Real64 = geometry_or(mutable fault, picture, "height", "image", 0.0)
+        moved: @String = attribute(picture, "transform")
+        if fault?
+            return
+        end if
+        if (not is_zero(image_x)) or (not is_zero(image_y)) or (not is_zero(image_w - tile_w)) or
+           (not is_zero(image_h - tile_h)) or moved? or tile_w <= 0.0 or tile_h <= 0.0
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern's image covers its tile exactly")
+        end if
+    end pattern_form
+
+    # The Pattern paint of a pattern element (its form checked by the survey).
+    # Each pattern's image is decoded once (and charged to limits.pixels
+    # once) and shared by every reference (R-17-SVG-5).
+    function pattern_paint(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, id: String) return @Paint
+        require none
+        ensure  none
+    is
+        known: @Paint = get(reader.patterns, id)
+        if known?
+            return known
+        end if
+        made: @Paint = decode_pattern(mutable reader, mutable fault, e, id)
+        if made? and (not fault?)
+            reader = Reader(from reader, patterns = put(reader.patterns, id, made))
+        end if
+        return made
+    end pattern_paint
+
+    function decode_pattern(mutable reader: Reader, mutable fault: @SvgError, e: XmlElement, id: String) return @Paint
+        require none
+        ensure  none
+    is
+        inside: List(XmlElement) = content_children(e)
+        if count(inside) <> 1
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern holds exactly one image")
+            return NONE
+        end if
+        picture_element: XmlElement = inside[1]
+        tile_w: Real64 = geometry_or(mutable fault, e, "width", "pattern", 0.0)
+        tile_h: Real64 = geometry_or(mutable fault, e, "height", "pattern", 0.0)
+        placement: Transform = element_transform(mutable fault, e, "patternTransform", "pattern")
+        href: @String = href_of(mutable fault, picture_element, "image")
+        if fault?
+            return NONE
+        end if
+        if not href?
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern's image has an href")
+            return NONE
+        end if
+        tile: @Raster = embedded_image(mutable reader, mutable fault, href, "image")
+        if fault? or (not tile?)
+            return NONE
+        end if
+        size: Extent = extent(tile)
+        if (not is_zero(Real64(size.width) - tile_w)) or (not is_zero(Real64(size.height) - tile_h))
+            fail(mutable fault, SvgErrorKind.Unsupported, "pattern", "a pattern's tile is its image's size in pixels")
+            return NONE
+        end if
+        base: Style = initial_style()
+        stored: @Style = get(reader.styles, id)
+        if stored?
+            base = stored
+        end if
+        decls: Map(String, String) = declarations(mutable fault, picture_element, "image")
+        style: Style = cascade(mutable fault, base, decls, "image")
+        return Paint.Pattern(tile = tile, placement = placement, sampling = style.sampling)
+    end decode_pattern
+end Svg

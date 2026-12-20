@@ -1,0 +1,389 @@
+-- runtime/channels.brava — channels (§13.1, §13.8; D-RC-19: ported from
+-- runtime_sched.ll by R9).
+--
+-- Channel record (CH_BYTES, zeroed, the Store kind STORE_CHANNEL):
+--   0   queue      the buffered values, a seq of width-word cells
+--   8   capacity   0 = unbounded
+--   16  senders    live references to the send end (R-13-CLIFE-1)
+--   24  receivers  live references to the receive end
+--   32  lock       SRWLOCK guarding the queue (per-channel, finding #587)
+--   40  waiters    the tasks blocked on, or armed for, the channel
+--   48  wl head, 56 wl count: the waiter list (finding #695)
+--   64  width      the i64 words of one cell: 1 for a one-slot element,
+--                  1 + C for a BoundedList(T, C) value byte-copied into
+--                  its cell (finding #855)
+--   72  drained    the last Receiver went (R-13-CLIFE-7)
+--   80  tags       NONE, or a seq with one word per buffered cell: the
+--                  task record of the scoped task that sent it (0: the
+--                  owner, a runtime send, or a task of another scope).
+--                  Made at the first tagged send; its length then equals
+--                  the cell count (finding #1289)
+--   88  scope      the scope the channel is registered with, NONE before a
+--                  task of a scope first sends on it; 96 the next channel
+--                  of that scope's chain (the chain holds a reference of
+--                  its own, given back when the scope is released:
+--                  scope_release, chan_scope_sweep)
+--
+-- A callback record (callbacks.brava) starts like a channel with a NONE
+-- queue word: the operations here tell the two apart by it.
+--
+-- Per-channel locks (finding #587). A channel's queue is guarded by its
+-- own lock, always the innermost: a thread holding a channel lock takes
+-- no other lock. A send or receive that completes without waiting takes
+-- only the channel lock. The waiters word counts the tasks blocked on, or
+-- armed for, the channel. A waiter raises it under the runtime lock
+-- before it tests the channel; an operation that changed the queue reads
+-- it afterwards (both ordered by a full fence), so either the waiter sees
+-- the change or the operation sees the waiter and wakes the workers
+-- through the runtime lock (chan_changed).
+--
+-- Channel ends (R-13-CLIFE-1, R-13-CLIFE-7; D-RC-3, phase P9). A channel
+-- has a send end, Sender(T), and a receive end, Receiver(T); both are the
+-- channel record's address, the end being the static type. An end is a
+-- counted reference to the record: its dup (chan_retain) raises the
+-- record's Store count and the count of its side (senders or receivers),
+-- its drop (chan_release) lowers both. Every holder of an end holds one
+-- reference, whoever it is: a binding, a field, an element, a buffered
+-- message, a task's arguments (its pack), a task record's panic_to. A side
+-- whose count reaches 0 is closed: a send with no receive end left panics
+-- ChannelClosed when it would block (the channel is full, or unbounded);
+-- a receive on an empty channel with no send end left panics
+-- ChannelClosed. When the last Receiver goes, no buffered value can ever
+-- be received: they are dropped at once, and every value a send still
+-- accepts afterwards is dropped as it is accepted, keeping its place in the
+-- capacity (R-13-CLIFE-7: drain on close). The record's last reference
+-- frees it with its queue, whose descriptor (the List(T) of the element)
+-- releases what is still buffered.
+
+package Runtime.RtChannels is
+    use Runtime.RtChannelsL0
+    use Runtime.RtChannelsL1
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtSched
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Runtime.RtSequences
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- chan_note_sender(ch): a task of a scope is about to send on ch:
+    -- register the channel with the scope (once), so the release of the
+    -- scope can discard what its unjoined tasks sent (scope_release). Neither
+    -- the channel lock nor the runtime lock is held here. A channel already
+    -- registered with another scope stays with it.
+    function chan_note_sender(ch: @Byte) is
+        if not rdp(ch, CH_QUEUE)?
+            return
+        end if
+        cur: @Byte = sched_cur()
+        if not cur?
+            return
+        end if
+        sc: @Byte = rdp(cur, T_SCOPE)
+        if not sc?
+            return
+        end if
+        if rdp(ch, CH_SCOPE)?
+            return
+        end if
+        sched_lock()
+        if not rdp(ch, CH_SCOPE)?
+            dup(ch)
+            wrp(ch, CH_SCOPE, sc)
+            wrp(ch, CH_SCOPE_NEXT, rdp(sc, SC_CHANS))
+            wrp(sc, SC_CHANS, ch)
+        end if
+        sched_unlock_quiet()
+    end chan_note_sender
+
+    -- A transport's final event follows its existing queue even if that
+    -- queue is full when the transport closes. Event channels carry a
+    -- counted union in each one-word cell; the caller lends the event.
+    function io_channel_finish(ch: @Byte, event: @Byte) is
+        chan_lock(ch)
+        accepted: Boolean = rd(ch, CH_DRAINED) == 0 and rd(ch, CH_IO_FINAL) == 0
+        if accepted
+            dup(event)
+            wrp(ch, CH_IO_FINAL, event)
+        end if
+        chan_unlock(ch)
+        if accepted
+            chan_changed(ch, 2)
+        end if
+    end io_channel_finish
+
+    -- After a queue change made without the runtime lock (code 2 from
+    -- chan_put / chan_take: a waiter's condition may now hold): wake the
+    -- workers when a task waits on the channel. A change that leaves the
+    -- queue non-empty and not full lets no waiting task proceed.
+    function chan_changed(ch: @Byte, code: Count) is
+        if code <> 2
+            return
+        end if
+        fence()
+        if atomic_load(ptr_add(ch, CH_WAITERS)) > 0
+            sched_lock()
+            sched_chan_wake(ch)
+            sched_unlock_quiet()
+        end if
+    end chan_changed
+
+public
+
+    -- chan_new(cap, w, desc): a channel of capacity cap (0 unbounded)
+    -- whose cells are w words wide (finding #855), its queue described by
+    -- desc (the List(T) of its element: its slots own what they buffer;
+    -- STORE_RAW_SEQ for cells that hold nothing counted); its cells are
+    -- words whatever the element (a cell is w words, finding #1540). It is returned
+    -- as its send end (the record's one reference, on the send side); the
+    -- receive end is the caller's dup (chan_retain).
+    function chan_new(cap: Count, w: Count, desc: Count) return @Byte is
+        q: @Byte = seq_new_tagged(desc, 0)
+        ch: @Byte = try_acquire_zeroed(STORE_CHANNEL, CH_BYTES)
+        if not ch?
+            seq_free(q)
+            panic_allocation_failure()
+            return NONE
+        end if
+        wrp(ch, CH_QUEUE, q)
+        wr(ch, CH_CAP, cap)
+        wr(ch, CH_WIDTH, w)
+        wr(ch, CH_SENDERS, 1)
+        return ch
+    end chan_new
+
+    function chan_release(ch: @Byte, side: Count) is
+        if not ch?
+            return
+        end if
+        -- Lock-free unless this drop takes its side to zero: then that side
+        -- closes, and the runtime lock (taken after the drop) orders the
+        -- close against a waiter that tested the count under it before
+        -- sleeping; unlocking wakes the idle workers (finding #727). The
+        -- last Receiver drains the channel (R-13-CLIFE-7).
+        if atomic_add(chan_side_word(ch, side), -1) <= 1
+            if side <> 0
+                chan_drain(ch)
+            end if
+            sched_lock()
+            sched_unlock()
+        end if
+        if drop(ch)
+            chan_free(ch)
+        end if
+    end chan_release
+
+    -- ── Channel operations ──────────────────────────────────────────────
+
+    function chan_send(ch: @Byte, v: Count) is
+        chan_note_sender(ch)
+        -- With no receive end left the send may panic: the locked path
+        -- decides.
+        if not sched_end_gone(ch, 1)
+            fast: Count = chan_put(ch, v)
+            if fast <> 0
+                chan_changed(ch, chan_accepted(ch, v, fast))
+                return
+            end if
+        end if
+        sched_lock()
+        while TRUE
+            chan_waiters_add(ch, 1)
+            if sched_send_closed(ch)
+                chan_waiters_add(ch, -1)
+                sched_unlock_quiet()
+                -- the message's reference in flight is given back: no one
+                -- holds it (the sender gave it up)
+                chan_drop_value(ch, v)
+                panic("ChannelClosed: send with no receive end left and no room to buffer (§13.8)", 0)
+                return
+            end if
+            put: Count = chan_put(ch, v)
+            if put <> 0
+                chan_waiters_add(ch, -1)
+                -- An append to an empty queue may let a receiver proceed:
+                -- wake the worker that will run it (finding #695).
+                if raw_bit_and(put, 3) == 2
+                    sched_chan_wake(ch)
+                end if
+                sched_unlock_quiet()
+                _ = chan_accepted(ch, v, put)
+                return
+            end if
+            cur: @Byte = sched_wait(WAIT_SEND, ch)
+            chan_waiters_add(ch, -1)
+            code: Count = sched_after_wait_code(cur, TRUE)
+            if code <> 0
+                -- the wait ends in a panic: the message is given back
+                chan_drop_value(ch, v)
+                sched_raise_wait(code)
+                return
+            end if
+        end while
+    end chan_send
+
+    function chan_receive(ch: @Byte) return Count is
+        fast: Count = 0
+        v: Count = 0
+        fast, v = chan_take(ch)
+        if fast <> 0
+            chan_changed(ch, fast)
+            return v
+        end if
+        sched_lock()
+        while TRUE
+            chan_waiters_add(ch, 1)
+            took: Count = 0
+            took, v = chan_take(ch)
+            if took <> 0
+                chan_waiters_add(ch, -1)
+                -- A take from a full queue may let a sender proceed
+                -- (finding #695).
+                if took == 2
+                    sched_chan_wake(ch)
+                end if
+                sched_unlock_quiet()
+                return v
+            end if
+            if sched_recv_closed(ch)
+                chan_waiters_add(ch, -1)
+                sched_unlock_quiet()
+                panic("ChannelClosed: receive on an empty channel with no send end left (§13.8)", 0)
+                return 0
+            end if
+            cur: @Byte = sched_wait(WAIT_RECEIVE, ch)
+            chan_waiters_add(ch, -1)
+            sched_after_wait(cur, TRUE)
+        end while
+        return 0
+    end chan_receive
+
+    -- try_send (R-13-CHAN-3): put v unless the channel is full.
+    function chan_try_send(ch: @Byte, v: Count) return Boolean is
+        chan_note_sender(ch)
+        put: Count = chan_put(ch, v)
+        if put == 0
+            return FALSE
+        end if
+        chan_changed(ch, chan_accepted(ch, v, put))
+        return TRUE
+    end chan_try_send
+
+    -- try_receive, and a select's take: the oldest value into out, or FALSE
+    -- when the channel is empty.
+    function chan_try_receive(ch: @Byte, out: @Byte) return Boolean is
+        took: Count = 0
+        v: Count = 0
+        took, v = chan_take(ch)
+        if took == 0
+            return FALSE
+        end if
+        store_i64(out, v)
+        chan_changed(ch, took)
+        return TRUE
+    end chan_try_receive
+
+    -- The w-word forms (finding #855): a BoundedList value is byte-copied
+    -- from the seq at v into its cell, and out of its cell into the seq at
+    -- slot / out. Waiting, closing and wake-ups follow the one-word forms.
+    function chan_send_seq(ch: @Byte, v: @Byte) is
+        chan_note_sender(ch)
+        if not sched_end_gone(ch, 1)
+            fast: Count = chan_put_seq(ch, v)
+            if fast <> 0
+                chan_changed(ch, fast)
+                return
+            end if
+        end if
+        sched_lock()
+        while TRUE
+            chan_waiters_add(ch, 1)
+            if sched_send_closed(ch)
+                chan_waiters_add(ch, -1)
+                sched_unlock_quiet()
+                panic("ChannelClosed: send with no receive end left and no room to buffer (§13.8)", 0)
+                return
+            end if
+            put: Count = chan_put_seq(ch, v)
+            if put <> 0
+                chan_waiters_add(ch, -1)
+                if put == 2
+                    sched_chan_wake(ch)
+                end if
+                sched_unlock_quiet()
+                return
+            end if
+            cur: @Byte = sched_wait(WAIT_SEND, ch)
+            chan_waiters_add(ch, -1)
+            sched_after_wait(cur, TRUE)
+        end while
+    end chan_send_seq
+
+    function chan_receive_seq(ch: @Byte, slot: @Byte) is
+        fast: Count = chan_take_seq(ch, slot)
+        if fast <> 0
+            chan_changed(ch, fast)
+            return
+        end if
+        sched_lock()
+        while TRUE
+            chan_waiters_add(ch, 1)
+            took: Count = chan_take_seq(ch, slot)
+            if took <> 0
+                chan_waiters_add(ch, -1)
+                if took == 2
+                    sched_chan_wake(ch)
+                end if
+                sched_unlock_quiet()
+                return
+            end if
+            if sched_recv_closed(ch)
+                chan_waiters_add(ch, -1)
+                sched_unlock_quiet()
+                panic("ChannelClosed: receive on an empty channel with no send end left (§13.8)", 0)
+                return
+            end if
+            cur: @Byte = sched_wait(WAIT_RECEIVE, ch)
+            chan_waiters_add(ch, -1)
+            sched_after_wait(cur, TRUE)
+        end while
+    end chan_receive_seq
+
+    function chan_try_send_seq(ch: @Byte, v: @Byte) return Boolean is
+        chan_note_sender(ch)
+        put: Count = chan_put_seq(ch, v)
+        if put == 0
+            return FALSE
+        end if
+        chan_changed(ch, put)
+        return TRUE
+    end chan_try_send_seq
+
+    function chan_try_receive_seq(ch: @Byte, out: @Byte) return Boolean is
+        took: Count = chan_take_seq(ch, out)
+        if took == 0
+            return FALSE
+        end if
+        chan_changed(ch, took)
+        return TRUE
+    end chan_try_receive_seq
+
+    -- The number of values a channel (or callback object) holds: a
+    -- select's ready test.
+    function chan_len(ch: @Byte) return Count is
+        sched_lock()
+        n: Count = sched_chan_len(ch)
+        sched_unlock_quiet()
+        return n
+    end chan_len
+
+end Runtime.RtChannels

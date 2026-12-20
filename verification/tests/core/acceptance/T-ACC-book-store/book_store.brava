@@ -1,0 +1,227 @@
+#@test_id:           T-ACC-book-store
+#@spec:              C-17-2
+#@kind:              claim
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@input_source:      example
+#@purpose:           acceptance
+#@scope:             programme
+#@prove:             off
+
+# book-store — Exercism acceptance port.
+#
+# A 5-book series sells at $8/book; a set of N DISTINCT titles bought
+# together is discounted (2 -> 5%, 3 -> 10%, 4 -> 20%, 5 -> 25%). Price a
+# basket for the largest possible total discount.
+#
+# Algorithm. Greedy grouping: in each round, form one group holding one copy
+# of every title still in stock. The group formed in round `j` therefore has
+# one book per title with at least `j` copies, so its size is exactly the
+# number of titles still stocked at that depth — and the rounds run from 1 to
+# the most-stocked title's count. Tallying those sizes gives the group mix.
+# One greedy-suboptimal shape remains: a full set plus a trio is dearer than
+# two quartets, so each such pair is rebalanced (see the constants below).
+#
+# This exercises C-17-2: `price` is a pure function (no gateway in its call
+# graph), so equal inputs yield equal outputs — the program asserts it
+# reproduces the Exercism canonical oracle deterministically.
+#
+# Every `expected` value below is copied VERBATIM from
+#   problem-specifications/exercises/book-store/canonical-data.json
+# (case uuid in the comment); inputs are copied likewise. Only the
+# implementation is authored here.
+#
+# Money is an exact-decimal `delta 0.01` (cents-precise, no IEEE rounding),
+# exercising fixed-point construction, `+=`, and `==`. Canonical `expected`
+# values are in CENTS; each is written here as the same amount in DOLLARS
+# (cents / 100) with the cent value in the comment — a representation
+# change, not a recomputation of the oracle.
+
+use Query
+use Collections
+
+NUM_BOOKS         = 5    # titles in the series; also the largest group size
+TRIO_SIZE         = 3    # the one greedy-suboptimal shape: a trio (size 3) ...
+QUARTET_SIZE      = 4    # ... plus a full set rebills cheaper as ...
+QUARTETS_PER_PAIR = 2    # ... this many quartets (a full set + trio = 8 books)
+
+# One named number drives both the title count and the largest group size
+# (docs/style.md §3; #254 made non-literal type bounds work).
+type Title       is 1 .. NUM_BOOKS               # which book
+type Tally       is 0 .. 30                      # copies of one title held
+type GroupSize  is 1 .. NUM_BOOKS               # distinct books in one group
+type GroupCount is 0 .. 40                      # number of groups of a size
+type Money       is delta 0.01 0.0 .. 10000.0    # exact dollars (cent precision)
+
+# Copies of `title` present in the basket.
+function copies_of(basket: List(Title), title: Title) return Tally
+    require none ensure none
+is
+    held: Tally = basket.where(it == title).count()
+    return held
+end copies_of
+
+# Distinct titles stocked at least `depth` deep in the basket — the size of the
+# greedy group formed in round `depth`.
+function titles_stocked(basket: List(Title), depth: Tally) return GroupSize
+    require none ensure none
+is
+    stocked: Tally = 0
+    for title in Title'range
+        if copies_of(basket, title) >= depth
+            stocked = stocked + 1
+        end if
+    end for
+    return GroupSize(stocked)
+end titles_stocked
+
+# Lowest price for `basket`, maximally discounted. Pure.
+function price(basket: List(Title)) return Money require none ensure none is
+    # Whole-group discounted price by group size; these are themselves
+    # canonical cases (basket [1], [1,2], ..., [1,2,3,4,5]). 1-based: index s
+    # is the price of a size-`s` group.
+    prices: List(Money) = List(
+        Money(8.00),     # [1]           -> 800  (17146bd5)
+        Money(15.20),    # [1,2]         -> 1520 (158bd19a)
+        Money(21.60),    # [1,2,3]       -> 2160 (f3833f6b)
+        Money(25.60),    # [1,2,3,4]     -> 2560 (1951a1db)
+        Money(30.00))    # [1,2,3,4,5]   -> 3000 (d70f6682)
+
+    # The greedy rounds run from depth 1 to the most-stocked title's count;
+    # each round's group has `titles_stocked(basket, depth)` books.
+    counts: List(Tally) = List()
+    for title in Title'range
+        counts = append(counts, copies_of(basket, title))
+    end for
+    # Deepest stock = max(counts). The query `.max()` is not yet implemented
+    # (runtime: "builtin 'max' not yet implemented"), so the fold is explicit;
+    # seeding at 0 also gives the empty basket its answer (every count 0).
+    deepest: Tally = 0
+    for c in counts
+        if c > deepest
+            deepest = c
+        end if
+    end for
+
+    groups: List(GroupCount) = List()
+    for _ in GroupSize'range
+        groups = append(groups, 0)
+    end for
+    for depth in 1 .. deepest
+        size: GroupSize = titles_stocked(basket, depth)
+        groups[size] = GroupCount(groups[size] + 1)
+    end for
+
+    # The lone rebalance: a full set (30.00) plus a trio (21.60) = 51.60 beats
+    # down to two quartets (2 * 25.60 = 51.20). [78cacb57, f808b5a4, bb376344, cf868453]
+    full_set: GroupSize = GroupSize'last
+    trio:     GroupSize = GroupSize(TRIO_SIZE)
+    quartet:  GroupSize = GroupSize(QUARTET_SIZE)
+    rebalanced: GroupCount = groups[full_set]
+    if groups[trio] < rebalanced
+        rebalanced = groups[trio]
+    end if
+    groups[full_set] = GroupCount(groups[full_set] - rebalanced)
+    groups[trio]     = GroupCount(groups[trio] - rebalanced)
+    groups[quartet]  = GroupCount(groups[quartet] + QUARTETS_PER_PAIR * rebalanced)
+
+    # Bill each group once at its whole-group price. The per-group loop stands
+    # in for `sum`: delta * Count is unshipped (M3), so the price cannot be
+    # multiplied by a group count and is added one group at a time.
+    total: Money = Money(0.0)
+    for size in GroupSize'range
+        for _ in 1 .. groups[size]
+            total = total + prices[size]
+        end for
+    end for
+    return total
+end price
+
+function main() require none ensure none is
+    # 17146bd5 — Only a single book | [1] -> 800 cents
+    if not (price(List(Title(1))) == Money(8.00))
+        panic "Only a single book"
+    end if
+    # cc2de9ac — Two of the same book | [2,2] -> 1600
+    if not (price(List(Title(2), Title(2))) == Money(16.00))
+        panic "Two of the same book"
+    end if
+    # 5a86eac0 — Empty basket | [] -> 0
+    if not (price(List()) == Money(0.00))
+        panic "Empty basket"
+    end if
+    # 158bd19a — Two different books | [1,2] -> 1520
+    if not (price(List(Title(1), Title(2))) == Money(15.20))
+        panic "Two different books"
+    end if
+    # f3833f6b — Three different books | [1,2,3] -> 2160
+    if not (price(List(Title(1), Title(2), Title(3))) == Money(21.60))
+        panic "Three different books"
+    end if
+    # 1951a1db — Four different books | [1,2,3,4] -> 2560
+    if not (price(List(Title(1), Title(2), Title(3), Title(4))) == Money(25.60))
+        panic "Four different books"
+    end if
+    # d70f6682 — Five different books | [1,2,3,4,5] -> 3000
+    if not (price(List(Title(1), Title(2), Title(3), Title(4), Title(5))) == Money(30.00))
+        panic "Five different books"
+    end if
+    # 78cacb57 — Two groups of four is cheaper than group of five plus group of three
+    #            | [1,1,2,2,3,3,4,5] -> 5120
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(5))) == Money(51.20))
+        panic "Two groups of four cheaper than five plus three"
+    end if
+    # f808b5a4 — Two groups of four is cheaper than groups of five and three
+    #            | [1,1,2,3,4,4,5,5] -> 5120
+    if not (price(List(Title(1), Title(1), Title(2), Title(3), Title(4), Title(4), Title(5), Title(5))) == Money(51.20))
+        panic "Two groups of four cheaper than groups of five and three"
+    end if
+    # fe96401c — Group of four plus group of two is cheaper than two groups of three
+    #            | [1,1,2,2,3,4] -> 4080
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(4))) == Money(40.80))
+        panic "Group of four plus two cheaper than two threes"
+    end if
+    # 68ea9b78 — Two each of first four books and one copy each of rest
+    #            | [1,1,2,2,3,3,4,4,5] -> 5560
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(4), Title(5))) == Money(55.60))
+        panic "Two each of first four and one of rest"
+    end if
+    # c0a779d5 — Two copies of each book | [1,1,2,2,3,3,4,4,5,5] -> 6000
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(4), Title(5), Title(5))) == Money(60.00))
+        panic "Two copies of each book"
+    end if
+    # 18fd86fe — Three copies of first book and two each of remaining
+    #            | [1,1,2,2,3,3,4,4,5,5,1] -> 6800
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(4), Title(5), Title(5), Title(1))) == Money(68.00))
+        panic "Three of first and two each of rest"
+    end if
+    # 0b19a24d — Three each of first two books and two each of remaining
+    #            | [1,1,2,2,3,3,4,4,5,5,1,2] -> 7520
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(4), Title(5), Title(5), Title(1), Title(2))) == Money(75.20))
+        panic "Three each of first two, two each rest"
+    end if
+    # bb376344 — Four groups of four are cheaper than two groups each of five and three
+    #            | [1,1,2,2,3,3,4,5,1,1,2,2,3,3,4,5] -> 10240
+    if not (price(List(Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(5), Title(1), Title(1), Title(2), Title(2), Title(3), Title(3), Title(4), Title(5))) == Money(102.40))
+        panic "Four groups of four cheaper than two each of five and three"
+    end if
+    # 5260ddde — Check that groups of four are created properly even when there are
+    #            more groups of three than groups of five
+    #            | [1x6,2x6,3x6,4x2,5x2] -> 14560
+    if not (price(List(Title(1), Title(1), Title(1), Title(1), Title(1), Title(1), Title(2), Title(2), Title(2), Title(2), Title(2), Title(2), Title(3), Title(3), Title(3), Title(3), Title(3), Title(3), Title(4), Title(4), Title(5), Title(5))) == Money(145.60))
+        panic "Groups of four created even with more threes than fives"
+    end if
+    # b0478278 — One group of one and four is cheaper than one group of two and three
+    #            | [1,1,2,3,4] -> 3360
+    if not (price(List(Title(1), Title(1), Title(2), Title(3), Title(4))) == Money(33.60))
+        panic "One group of one and four cheaper than two and three"
+    end if
+    # cf868453 — One group of one and two plus three groups of four is cheaper than
+    #            one group of each size | [1,2,2,3,3,3,4,4,4,4,5,5,5,5,5] -> 10000
+    if not (price(List(Title(1), Title(2), Title(2), Title(3), Title(3), Title(3), Title(4), Title(4), Title(4), Title(4), Title(5), Title(5), Title(5), Title(5), Title(5))) == Money(100.00))
+        panic "One-and-two plus three fours cheaper than one of each size"
+    end if
+
+end main

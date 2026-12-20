@@ -1,0 +1,158 @@
+# The transport-neutral framing used after a remote link acquires its wire.
+package LinkProtocol is
+    use Collections
+    use Concurrent
+    use Memory
+    use Protobuf
+    use Streams
+
+public
+    type LayoutFingerprint is BoundedList(Byte, 32)
+    type MessageSize is 0..2_147_483_646
+    type WireMessage is (ValueFrame(bytes: List(Byte)), EndFrame)
+
+    group LayoutPair is
+        outgoing: LayoutFingerprint
+        incoming: LayoutFingerprint
+    end LayoutPair
+
+    function fingerprint_of(value: type T) return LayoutFingerprint
+        require none ensure none is external
+
+    function maximum_size_of(value: type T) return MessageSize
+        require none ensure none is external
+
+    function write_hello(mutable sink: T: ByteWriter, layouts: LayoutPair)
+        return Result(ByteOffset, LinkError)
+        require none ensure none is
+        if count(layouts.outgoing) <> 32 or count(layouts.incoming) <> 32
+            return Result.Err(error = LinkError(kind = LinkErrorKind.TypeMismatch, message = "invalid local layout fingerprint"))
+        end if
+        version: Byte = 1
+        payload: List(Byte) = List(version)
+        for octet in layouts.outgoing
+            payload = append(payload, octet)
+        end for
+        for octet in layouts.incoming
+            payload = append(payload, octet)
+        end for
+        return write_packet(mutable sink, payload, 65)
+    end write_hello
+
+    function read_hello(mutable source: T: ByteReader, layouts: LayoutPair)
+        return Result(Boolean, LinkError)
+        require none ensure none is
+        packet: Result(List(Byte), LinkError) = read_packet(mutable source, 65)
+        case packet is
+            when Ok
+                payload: List(Byte) = packet.value
+                if count(payload) <> 65
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed, message = "wrong hello length"))
+                end if
+                version: Byte = payload[1]
+                if version <> 1
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.VersionMismatch))
+                end if
+                peer_out: List(Byte) = slice(payload, 2..33)
+                peer_in: List(Byte) = slice(payload, 34..65)
+                if peer_out <> to_list(layouts.incoming) or peer_in <> to_list(layouts.outgoing)
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.TypeMismatch))
+                end if
+                return Result.Ok(value = TRUE)
+            when Err
+                return Result.Err(error = packet.error)
+        end case
+    end read_hello
+
+    function write_value(mutable sink: T: ByteWriter, bytes: List(Byte), maximum: MessageSize)
+        return Result(ByteOffset, LinkError)
+        require none ensure none is
+        if count(bytes) > maximum
+            return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed, message = "value exceeds its layout bound"))
+        end if
+        marker: Byte = 1
+        payload: List(Byte) = List(marker) & bytes
+        return write_packet(mutable sink, payload, FrameSize(maximum + 1))
+    end write_value
+
+    function write_end(mutable sink: T: ByteWriter) return Result(ByteOffset, LinkError)
+        require none ensure none is
+        marker: Byte = 0
+        return write_packet(mutable sink, List(marker), 1)
+    end write_end
+
+    function read_wire_message(mutable source: T: ByteReader, maximum: MessageSize)
+        return Result(WireMessage, LinkError)
+        require none ensure none is
+        packet: Result(List(Byte), LinkError) = read_packet(mutable source, FrameSize(maximum + 1))
+        case packet is
+            when Ok
+                payload: List(Byte) = packet.value
+                length: ElementCount = count(payload)
+                if length == 0
+                    return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed, message = "missing frame marker"))
+                end if
+                marker: Byte = payload[1]
+                case marker is
+                    when 0
+                        if length == 1
+                            return Result.Ok(value = WireMessage.EndFrame)
+                        end if
+                    when 1
+                        if length == 1
+                            return Result.Ok(value = WireMessage.ValueFrame(bytes = List()))
+                        end if
+                        return Result.Ok(value = WireMessage.ValueFrame(bytes = slice(payload, 2..length)))
+                    when others
+                end case
+                return Result.Err(error = LinkError(kind = LinkErrorKind.DecodeFailed, message = "invalid frame marker"))
+            when Err
+                return Result.Err(error = packet.error)
+        end case
+    end read_wire_message
+
+private
+    function write_packet(mutable sink: T: ByteWriter, bytes: List(Byte), limit: FrameSize)
+        return Result(ByteOffset, LinkError)
+        require none ensure none is
+        written: Result(ByteOffset, FrameError) = write_delimited(mutable sink, bytes, limit)
+        case written is
+            when Ok
+                return Result.Ok(value = written.value)
+            when Err
+                return Result.Err(error = frame_failure(written.error))
+        end case
+    end write_packet
+
+    function read_packet(mutable source: T: ByteReader, limit: FrameSize)
+        return Result(List(Byte), LinkError)
+        require none ensure none is
+        read: Result(FrameStep, FrameError) = read_delimited(mutable source, limit)
+        case read is
+            when Ok
+                step: FrameStep = read.value
+                case step is
+                    when Message
+                        return Result.Ok(value = step.bytes)
+                    when EndOfFrames
+                        return Result.Err(error = LinkError(kind = LinkErrorKind.LinkLost))
+                end case
+            when Err
+                return Result.Err(error = frame_failure(read.error))
+        end case
+    end read_packet
+
+    function frame_failure(failure: FrameError) return LinkError
+        require none ensure none is
+        cause: @StreamError = failure.cause
+        if cause? and cause.kind == StreamTimedOut
+            return LinkError(kind = LinkErrorKind.TimedOut)
+        end if
+        case failure.kind is
+            when InvalidLength | TooLarge
+                return LinkError(kind = LinkErrorKind.DecodeFailed, message = "invalid frame length")
+            when TruncatedFrame | TransferFailed
+                return LinkError(kind = LinkErrorKind.LinkLost)
+        end case
+    end frame_failure
+end LinkProtocol

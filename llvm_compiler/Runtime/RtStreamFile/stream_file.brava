@@ -1,0 +1,176 @@
+-- Regular-file operations use one bounded native worker queue. A job owns
+-- the endpoint and byte storage until both the worker and caller retire it.
+package Runtime.RtStreamFile is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSched
+    use Runtime.RtSchedL4
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Runtime.RtStreamFileL0
+    use Runtime.RtStreamFilePlat
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+    function stream_file_worker(unused: @Byte) return Count is
+        queue: @Byte = ptr_add(static_block(), STATIC_FILE_QUEUE)
+        condition: @Byte = ptr_add(queue, FQ_CONDITION)
+        while TRUE
+            Kernel32.acquire_srw_lock_exclusive(queue)
+            job: @Byte = load_ptr(ptr_add(queue, FQ_HEAD))
+            while not job?
+                Kernel32.sleep_condition_variable_srw(condition, queue, 4294967295, 0)
+                job = load_ptr(ptr_add(queue, FQ_HEAD))
+            end while
+            next_job: @Byte = load_ptr(ptr_add(job, FJ_NEXT))
+            store_ptr(ptr_add(queue, FQ_HEAD), next_job)
+            if not next_job?
+                store_ptr(ptr_add(queue, FQ_TAIL), NONE)
+            end if
+            Kernel32.release_srw_lock_exclusive(queue)
+
+            kind: Count = load_i64(ptr_add(job, FJ_KIND))
+            request: Count = load_i64(ptr_add(job, FJ_ARGUMENT))
+            data: @Byte = load_ptr(ptr_add(job, FJ_DATA))
+            file: @Byte = load_ptr(ptr_add(job, FJ_FILE))
+            file_handle: @Byte = ptr_add(file, FILE_NATIVE)
+            eof: @Byte = ptr_add(file, FILE_EOF)
+            handle: Count = load_i64(file_handle)
+            result: Count = -1
+            if atomic_load(ptr_add(job, FJ_CANCELLED)) <> 0
+                result = -1
+            elsif kind == FJ_OPEN
+                result = stream_file_open_native(data, request)
+                store_i64(file_handle, result)
+            elsif kind == FJ_READ
+                if load_i64(eof) == 0
+                    result = stream_file_read_native(handle, load_ptr(ptr_add(data, 16)), request)
+                    if result == 0
+                        store_i64(eof, 1)
+                    end if
+                else
+                    result = 0
+                end if
+            elsif kind == FJ_WRITE
+                result = stream_file_write_native(handle, data, request)
+            else
+                result = stream_file_seek_native(handle, request, kind == FJ_POSITION)
+                if kind == FJ_SEEK and result >= 0
+                    store_i64(eof, 0)
+                end if
+            end if
+            store_i64(ptr_add(job, FJ_RESULT), result)
+
+            Kernel32.acquire_srw_lock_exclusive(queue)
+            activity: @Byte = ptr_add(queue, FQ_ACTIVITY)
+            store_i64(activity, raw_sub(load_i64(activity), 1))
+            Kernel32.release_srw_lock_exclusive(queue)
+            sched_external_signal(ptr_add(job, FJ_COMPLETE))
+            stream_file_job_release(job)
+        end while
+        return 0
+    end stream_file_worker
+
+    -- Cancellation abandons the caller reference. The worker retains
+    -- its reference and can safely finish before closing the endpoint.
+    function stream_file_wait(job: @Byte) return Count is
+        if not stream_file_submit(job)
+            return -1
+        end if
+        status: Count = sched_external_wait(ptr_add(job, FJ_COMPLETE), -1)
+        if status == 2
+            atomic_store(ptr_add(job, FJ_CANCELLED), 1)
+            stream_file_job_release(job)
+            sched_raise_wait(1)
+            return -1
+        end if
+        return load_i64(ptr_add(job, FJ_RESULT))
+    end stream_file_wait
+
+    function os_stream_file_open(path: @Byte, mode: Count) return Count is
+        native: @Byte = stream_file_native_name(path)
+        file: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, FILE_BYTES)
+        if not file?
+            free(native)
+            return -1
+        end if
+        store_i64(file, 1)
+        store_i64(ptr_add(file, FILE_NATIVE), -1)
+        job: @Byte = stream_file_job(file, FJ_OPEN, mode, native)
+        stream_file_release(file)
+        if not job?
+            free(native)
+            return -1
+        end if
+        opened: Count = stream_file_wait(job)
+        if opened <> -1
+            _ = atomic_add(file, 1)
+        end if
+        stream_file_job_release(job)
+        if opened == -1
+            return -1
+        end if
+        return ptr_to_int(file)
+    end os_stream_file_open
+
+    function os_stream_file_read(handle: Count, limit: Count) return @Byte is
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, limit, SEQ_TAG_BYTES)
+        job: @Byte = stream_file_job(int_to_ptr(handle), FJ_READ, limit, bytes)
+        if not job?
+            seq_release(bytes)
+            return NONE
+        end if
+        got: Count = stream_file_wait(job)
+        if got < 0 or got > limit
+            stream_file_job_release(job)
+            return NONE
+        end if
+        store_i64(bytes, got)
+        dup(bytes)
+        stream_file_job_release(job)
+        return bytes
+    end os_stream_file_read
+
+    function os_stream_file_write(handle: Count, bytes: @Byte) return Count is
+        size: Count = seq_length(bytes)
+        if size == 0
+            return 0
+        end if
+        raw: @Byte = heap_new(size)
+        at: Count = 0
+        while at < size
+            slot_store(raw, at, SEQ_TAG_BYTES, seq_slot(bytes, at))
+            at = raw_add(at, 1)
+        end while
+        job: @Byte = stream_file_job(int_to_ptr(handle), FJ_WRITE, size, raw)
+        if not job?
+            free(raw)
+            return -1
+        end if
+        written: Count = stream_file_wait(job)
+        stream_file_job_release(job)
+        return written
+    end os_stream_file_write
+
+    function os_stream_file_seek(handle: Count, offset: Count, relative: Boolean) return Count is
+        kind: Count = FJ_SEEK
+        if relative
+            kind = FJ_POSITION
+        end if
+        job: @Byte = stream_file_job(int_to_ptr(handle), kind, offset, NONE)
+        if not job?
+            return -1
+        end if
+        position: Count = stream_file_wait(job)
+        stream_file_job_release(job)
+        return position
+    end os_stream_file_seek
+
+end Runtime.RtStreamFile

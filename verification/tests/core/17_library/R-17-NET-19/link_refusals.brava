@@ -1,0 +1,173 @@
+#@test_id:           T-17-NET-19-link-refusals
+#@spec:              R-17-NET-19, R-17-NET-11, R-17-NET-12, R-17-NET-13, R-17-LINK-3
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     client from another CA: client: TLS failure
+#@expect-stdout:     client from another CA: server: certificate rejected
+#@expect-stdout:     server from another CA: client: certificate rejected
+#@expect-stdout:     server from another CA: server: TLS failure
+#@expect-stdout:     expired client certificate: client: TLS failure
+#@expect-stdout:     expired client certificate: server: certificate rejected
+#@expect-stdout:     name mismatch: client: certificate rejected
+#@expect-stdout:     name mismatch: server: TLS failure
+#@expect-stdout:     client leaf for servers only: client: TLS failure
+#@expect-stdout:     client leaf for servers only: server: certificate rejected
+#@expect-stdout:     client leaf without a name: client: TLS failure
+#@expect-stdout:     client leaf without a name: server: certificate rejected
+#@expect-stdout:     different message types: client: protocol violation, TypeMismatch
+#@expect-stdout:     different message types: server: protocol violation, TypeMismatch
+#@expect-stdout:     no trust anchors: connect: invalid argument
+#@expect-stdout:     no trust anchors: accept: invalid argument
+#@expect-stdout:     empty chain: connect: invalid argument
+#@expect-stdout:     key of another leaf: connect: certificate rejected
+#@expect-stdout:     key of another leaf: accept: certificate rejected
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-11, R-17-NET-19: what refuses a link, fail closed with no value
+# crossing. Step 1, TLS: a chain that does not lead to this side's anchors
+# (each direction), a client certificate past its validity, a server
+# certificate that does not name the peer_name asked for, a client leaf
+# whose extendedKeyUsage is serverAuth alone, and a client leaf with no
+# DNS name or common name (R-17-NET-12: a server decides on that name).
+# The side that rejects the peer's certificate reports "certificate
+# rejected"; the other side meets the rejecting side's alert, "TLS
+# failure" (a client cannot tell the server accepted its certificate
+# before the server's first record after the handshake). Step 2, the link
+# handshake of R-17-LINK-3 inside TLS: different message types are
+# "protocol violation" with TypeMismatch on both sides. An identity that
+# cannot be used is refused before any connection: no anchors or no
+# chain is "invalid argument", a key that is not the leaf's "certificate
+# rejected".
+use Collections
+use Concurrent
+use Io
+use LinkLab
+use LinkLabMaterial
+use Memory
+use Net
+use Task
+use Time
+
+type Note is BoundedString(64)
+type Tally is 0..100
+
+REFUSALS_PORT = 47_612
+
+function error_text(failure: NetError) return String require none ensure none is
+    detail: @LinkError = failure.link
+    if detail?
+        case detail.kind is
+            when TypeMismatch
+                return failure.reason & ", TypeMismatch"
+            when VersionMismatch
+                return failure.reason & ", VersionMismatch"
+            when DecodeFailed
+                return failure.reason & ", DecodeFailed"
+            when LinkLost
+                return failure.reason & ", LinkLost"
+            when TimedOut
+                return failure.reason & ", TimedOut"
+            when LinkErrorKind.Closed | EndUnavailable
+                return failure.reason & ", other"
+        end case
+    end if
+    return failure.reason
+end error_text
+
+function run_client(identity: LinkIdentity, name: String) return String require none ensure none is
+    with link: Link(Note, Note) = connect_link("127.0.0.1", Port(REFUSALS_PORT), identity, name, link_deadline())
+        return "client: linked to " & name
+    when Err(failure)
+        return "client: " & error_text(failure)
+    end with
+end run_client
+
+# A peer whose link sends Tally values: its layout differs from Note's.
+function run_tally_client(identity: LinkIdentity, name: String) return String require none ensure none is
+    with link: Link(Tally, Note) = connect_link("127.0.0.1", Port(REFUSALS_PORT), identity, name, link_deadline())
+        return "client: linked to " & name
+    when Err(failure)
+        return "client: " & error_text(failure)
+    end with
+end run_tally_client
+
+function serve(listener: TcpListener, identity: LinkIdentity) return String require none ensure none is
+    with link: Link(Note, Note) = accept_link(listener, identity, link_deadline())
+        return "server: linked"
+    when Err(failure)
+        return "server: " & error_text(failure)
+    end with
+end serve
+
+function run_case(title: String, accepting: LinkIdentity, connecting: LinkIdentity, name: String, tally: Boolean)
+    require none ensure none is
+    with listener: TcpListener = listen_loopback(Port(REFUSALS_PORT))
+        with root: TaskScope = Task.scope()
+            if tally
+                odd: Task(String) = Task.start(root, run_tally_client, connecting, name)
+                odd_served: String = serve(listener, accepting)
+                Io.print_line(title & ": " & Task.join(odd))
+                Io.print_line(title & ": " & odd_served)
+            else
+                client: Task(String) = Task.start(root, run_client, connecting, name)
+                served: String = serve(listener, accepting)
+                Io.print_line(title & ": " & Task.join(client))
+                Io.print_line(title & ": " & served)
+            end if
+        end with
+    when Err(failure)
+        Io.print_line(title & ": no listener: " & failure.reason)
+    end with
+end run_case
+
+function connect_only(title: String, identity: LinkIdentity) require none ensure none is
+    with link: Link(Note, Note) = connect_link("127.0.0.1", Port(REFUSALS_PORT), identity, "server.link.test",
+                                               link_deadline())
+        Io.print_line(title & ": connect: linked")
+    when Err(failure)
+        Io.print_line(title & ": connect: " & error_text(failure))
+    end with
+end connect_only
+
+function accept_only(title: String, identity: LinkIdentity) require none ensure none is
+    with listener: TcpListener = listen_loopback(Port(REFUSALS_PORT))
+        with link: Link(Note, Note) = accept_link(listener, identity, link_deadline())
+            Io.print_line(title & ": accept: linked")
+        when Err(failure)
+            Io.print_line(title & ": accept: " & error_text(failure))
+        end with
+    when Err(failure)
+        Io.print_line(title & ": no listener: " & failure.reason)
+    end with
+end accept_only
+
+function main() require none ensure none is
+    run_case("client from another CA", server_identity(), identity(STRANGER_LEAF_PEM, STRANGER_KEY_PEM, CA_A_PEM),
+             "server.link.test", FALSE)
+    run_case("server from another CA", server_identity(), identity(CLIENT_LEAF_PEM, CLIENT_KEY_PEM, CA_B_PEM),
+             "server.link.test", FALSE)
+    run_case("expired client certificate", server_identity(), identity(EXPIRED_LEAF_PEM, EXPIRED_KEY_PEM, CA_A_PEM),
+             "server.link.test", FALSE)
+    run_case("name mismatch", server_identity(), client_identity(), "elsewhere.link.test", FALSE)
+    run_case("client leaf for servers only", server_identity(),
+             identity(SERVER_ONLY_LEAF_PEM, SERVER_ONLY_KEY_PEM, CA_A_PEM), "server.link.test", FALSE)
+    run_case("client leaf without a name", server_identity(), identity(NAMELESS_LEAF_PEM, NAMELESS_KEY_PEM, CA_A_PEM),
+             "server.link.test", FALSE)
+    run_case("different message types", server_identity(), client_identity(), "server.link.test", TRUE)
+    no_anchors: List(List(Byte)) = List()
+    unanchored: LinkIdentity = LinkIdentity(from client_identity(), trust_anchors = no_anchors)
+    connect_only("no trust anchors", unanchored)
+    accept_only("no trust anchors", unanchored)
+    no_chain: List(List(Byte)) = List()
+    connect_only("empty chain", LinkIdentity(from client_identity(), certificate_chain = no_chain))
+    mismatched: LinkIdentity = LinkIdentity(from client_identity(), private_key = der(SERVER_KEY_PEM))
+    connect_only("key of another leaf", mismatched)
+    accept_only("key of another leaf", mismatched)
+end main

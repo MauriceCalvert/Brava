@@ -1,0 +1,516 @@
+# The DNS message format (RFC 1035). This package neither sends packets
+# nor chooses which server, timer or transaction identifier to use.
+package NetDns is
+    use Bits
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+    use NetAddress
+    use Utf8
+
+public
+    DNS_WORD_OCTETS = 2
+    type DnsWord is 0..65_535
+    type QuestionKind is (AddressV4, AddressV6)
+
+    group DnsQuestion is
+        name: String
+        kind: QuestionKind
+        id: DnsWord
+    end DnsQuestion
+
+    type DnsRecord is (AddressRecord(owner: String, address: SocketIp),
+                       AliasRecord(owner: String, target: String))
+    type DnsReply is (IgnoreReply, RetryOverTcp, NameError, ServerError,
+                      Answer(records: List(DnsRecord)))
+
+    MAX_CNAME_LINKS = 8
+    type DnsSelection is (Addresses(values: List(SocketIp)),
+                          QueryAlias(target: String, trail: List(String)),
+                          NoAddress, InvalidAlias)
+
+    # Upstream replies may include the chain and its addresses together,
+    # or only an alias that needs a separate query. The trail survives
+    # those queries, so both cases use the same loop and hop checks.
+    function word_bytes(value: DnsWord) return List(Byte) require none ensure none is
+        base: DnsWord = DnsWord(IP_OCTET_BASE)
+        return List(Byte(Math.quotient(value, base)), Byte(Math.remainder(value, base)))
+    end word_bytes
+
+    function read_word(packet: List(Byte), start: Integral) return @DnsWord require none ensure none is
+        first: @ElementCount = ElementCount'try(start)
+        if not first? or first == 0
+            return NONE
+        end if
+        next: @ElementCount = ElementCount'try(first + 1)
+        if not next?
+            return NONE
+        end if
+        high: @Byte = get(packet, first)
+        low: @Byte = get(packet, next)
+        if not high? or not low?
+            return NONE
+        end if
+        return DnsWord(high * IP_OCTET_BASE + low)
+    end read_word
+
+    function select_addresses(records: List(DnsRecord), kind: QuestionKind, visited: List(String))
+        return DnsSelection
+        require none ensure none is
+        if count(visited) < 1 or count(visited) > MAX_CNAME_LINKS + 1
+            return InvalidAlias
+        end if
+        first_name: String = visited[count(visited)]
+        name: String = first_name
+        trail: List(String) = visited
+        expected: SocketFamily = SocketIpv4
+        if kind == AddressV6
+            expected = SocketIpv6
+        end if
+        while TRUE
+            next: @String = NONE
+            values: List(SocketIp) = List()
+            seen: Set(String) = Set()
+            for record in records
+                case record is
+                    when AddressRecord
+                        if record.owner == name
+                            if address_family(record.address) == expected
+                                key: String = format_ip(record.address)
+                                if not contains(seen, key)
+                                    values = append(values, record.address)
+                                    seen = add(seen, key)
+                                end if
+                            end if
+                        end if
+                    when AliasRecord
+                        if record.owner == name
+                            target: @String = canonical_host(record.target)
+                            if (not target?) or (next? and target <> next)
+                                return InvalidAlias
+                            end if
+                            next = target
+                        end if
+                end case
+            end for
+            if next?
+                if count(values) > 0 or count(trail) > MAX_CNAME_LINKS or contains(trail, next)
+                    return InvalidAlias
+                end if
+                name = next
+                trail = append(trail, name)
+            else
+                if count(values) > 0
+                    return Addresses(values = values)
+                end if
+                if name <> first_name
+                    return QueryAlias(target = name, trail = trail)
+                end if
+                return NoAddress
+            end if
+        end while
+    end select_addresses
+
+    function canonical_host(text: String) return @String require none ensure none is
+        if count(text) > MAX_HOST_OCTETS + 1
+            return NONE
+        end if
+        name: String = text
+        if ends_with(name, ".")
+            name = left(name, count(name) - 1)
+        end if
+        if count(name) < 1 or count(name) > MAX_HOST_OCTETS
+            return NONE
+        end if
+        labels: List(String) = split(name, ".")
+        canonical: String = ""
+        for label in labels
+            if count(label) < 1 or count(label) > MAX_LABEL_OCTETS or
+               starts_with(label, "-") or ends_with(label, "-")
+                return NONE
+            end if
+            if count(canonical) > 0
+                canonical = canonical & "."
+            end if
+            for point in label
+                byte: @Byte = Byte'try(Discrete.code(point))
+                if not byte?
+                    return NONE
+                end if
+                octet: Byte = byte
+                if not host_octet(octet)
+                    return NONE
+                end if
+                canonical = canonical & dns_character(octet)
+            end for
+        end for
+        return canonical
+    end canonical_host
+
+    function encode_question(question: DnsQuestion) return @List(Byte) require none ensure none is
+        canonical: @String = canonical_host(question.name)
+        if not canonical?
+            return NONE
+        end if
+        name: String = canonical
+        query: List(Byte) = word_bytes(question.id) & word_bytes(RECURSION_DESIRED) & word_bytes(ONE_QUESTION)
+        query = query & word_bytes(EMPTY_COUNT) & word_bytes(EMPTY_COUNT) & word_bytes(EMPTY_COUNT)
+        for label in split(name, ".")
+            length: @Byte = Byte'try(count(label))
+            if not length?
+                return NONE
+            end if
+            query = append(query, length)
+            query = query & Utf8.encode(label)
+        end for
+        query = append(query, IP_ZERO_OCTET)
+        return query & word_bytes(question_type(question.kind)) & word_bytes(INTERNET_CLASS)
+    end encode_question
+
+    function decode_reply(packet: List(Byte), question: DnsQuestion) return DnsReply require none ensure none is
+        size: ElementCount = count(packet)
+        if count(packet) < HEADER_BYTES or size > DnsWord'last
+            return IgnoreReply
+        end if
+        reply_flags: @DnsWord = read_word(packet, FLAGS_OFFSET)
+        if not reply_flags?
+            return IgnoreReply
+        end if
+        flags: DnsWord = reply_flags
+        if (not word_is(packet, ID_OFFSET, question.id)) or Bits.bit_and(flags, RESPONSE_FLAG) == 0 or
+           Bits.bit_and(flags, RESERVED_RESPONSE_FLAGS) <> 0 or (not word_is(packet, QUESTION_COUNT_OFFSET, ONE_QUESTION))
+            return IgnoreReply
+        end if
+        expected: @String = canonical_host(question.name)
+        name: @WireName = decode_name(packet, QUESTION_OFFSET)
+        if (not expected?) or (not name?)
+            return IgnoreReply
+        end if
+        wire_name: WireName = name
+        if wire_name.name <> expected or wire_name.after + QUESTION_TRAILER_BYTES - 1 > size
+            return IgnoreReply
+        end if
+        if (not word_is(packet, wire_name.after, question_type(question.kind))) or
+           (not word_is(packet, wire_name.after + DNS_WORD_OCTETS, INTERNET_CLASS))
+            return IgnoreReply
+        end if
+        answer_count: @DnsWord = read_word(packet, ANSWER_COUNT_OFFSET)
+        authority_count: @DnsWord = read_word(packet, AUTHORITY_COUNT_OFFSET)
+        additional_count: @DnsWord = read_word(packet, ADDITIONAL_COUNT_OFFSET)
+        if not answer_count? or not authority_count? or not additional_count? or
+           answer_count > MAX_SECTION_RECORDS or authority_count > MAX_SECTION_RECORDS or
+           additional_count > MAX_SECTION_RECORDS
+            return IgnoreReply
+        end if
+        if Bits.bit_and(flags, TRUNCATED_FLAG) <> 0
+            return RetryOverTcp
+        end if
+        answers: @WireSection = decode_section(packet, wire_name.after + QUESTION_TRAILER_BYTES, answer_count, TRUE)
+        if not answers?
+            return IgnoreReply
+        end if
+        answer_section: WireSection = answers
+        authority: @WireSection = decode_section(packet, answer_section.after, authority_count, FALSE)
+        if not authority?
+            return IgnoreReply
+        end if
+        authority_section: WireSection = authority
+        extra: @WireSection = decode_section(packet, authority_section.after, additional_count, FALSE)
+        if not extra?
+            return IgnoreReply
+        end if
+        extra_section: WireSection = extra
+        if extra_section.after <> size + 1
+            return IgnoreReply
+        end if
+
+        response_code: DnsWord = Bits.bit_and(flags, RESPONSE_CODE_MASK)
+        if response_code == NO_ERROR
+            return Answer(records = answer_section.records)
+        end if
+        if response_code == NAME_ERROR
+            return NameError
+        end if
+        return ServerError
+    end decode_reply
+
+private
+    type Offset is 1..65_536
+    type ExpandedLength is 1..255
+    MAX_SECTION_RECORDS = 64
+    type PointerHops is 0..16
+    type FlagOctet is 0..255
+
+    MAX_LABEL_OCTETS = 63
+    MAX_HOST_OCTETS = 253
+    HEADER_BYTES = 12
+    QUESTION_OFFSET = HEADER_BYTES + 1
+    QUESTION_TRAILER_BYTES = DNS_WORD_OCTETS * 2
+    RR_TRAILER_BYTES = 10
+    RR_LENGTH_OFFSET = RR_TRAILER_BYTES - DNS_WORD_OCTETS
+    ID_OFFSET = 1
+    FLAGS_OFFSET = ID_OFFSET + DNS_WORD_OCTETS
+    QUESTION_COUNT_OFFSET = FLAGS_OFFSET + DNS_WORD_OCTETS
+    ANSWER_COUNT_OFFSET = QUESTION_COUNT_OFFSET + DNS_WORD_OCTETS
+    AUTHORITY_COUNT_OFFSET = ANSWER_COUNT_OFFSET + DNS_WORD_OCTETS
+    ADDITIONAL_COUNT_OFFSET = AUTHORITY_COUNT_OFFSET + DNS_WORD_OCTETS
+
+    ONE_QUESTION: DnsWord = 1
+    EMPTY_COUNT: DnsWord = 0
+    INTERNET_CLASS: DnsWord = 1
+    RECORD_A: DnsWord = 1
+    RECORD_AAAA: DnsWord = 28
+    RECORD_CNAME: DnsWord = 5
+
+    RECURSION_DESIRED: DnsWord = 0x0100
+    RESPONSE_FLAG: DnsWord = 0x8000
+    RESERVED_RESPONSE_FLAGS: DnsWord = 0x7840
+    TRUNCATED_FLAG: DnsWord = 0x0200
+    RESPONSE_CODE_MASK: DnsWord = 0x000F
+    NO_ERROR: DnsWord = 0
+    NAME_ERROR: DnsWord = 3
+    POINTER_OCTET_START: FlagOctet = 0xC0
+
+    ASCII_DIGIT_FIRST: Byte = 48
+    ASCII_DIGIT_LAST: Byte = 57
+    ASCII_UPPER_FIRST: Byte = 65
+    ASCII_UPPER_LAST: Byte = 90
+    ASCII_LOWER_FIRST: Byte = 97
+    ASCII_LOWER_LAST: Byte = 122
+    ASCII_HYPHEN: Byte = 45
+    ASCII_UNDERSCORE: Byte = 95
+    ASCII_CASE_GAP: Byte = ASCII_LOWER_FIRST - ASCII_UPPER_FIRST
+    TEN: Byte = 10
+    HUNDRED: Byte = 100
+
+    group WireName is
+        name: String
+        after: Offset
+    end WireName
+
+    group WireSection is
+        records: List(DnsRecord)
+        after: Offset
+    end WireSection
+
+    group WireRecord is
+        record: @DnsRecord
+        after: Offset
+    end WireRecord
+
+    function host_octet(byte: Byte) return Boolean require none ensure none is
+        return (byte >= ASCII_DIGIT_FIRST and byte <= ASCII_DIGIT_LAST) or
+               (byte >= ASCII_UPPER_FIRST and byte <= ASCII_UPPER_LAST) or
+               (byte >= ASCII_LOWER_FIRST and byte <= ASCII_LOWER_LAST) or byte == ASCII_HYPHEN
+    end host_octet
+
+    function dns_character(byte: Byte) return String require none ensure none is
+        code: Byte = byte
+        if code >= ASCII_UPPER_FIRST and code <= ASCII_UPPER_LAST
+            code = Byte(code + ASCII_CASE_GAP)
+        end if
+        if host_octet(code) or code == ASCII_UNDERSCORE
+            point: @CodePoint = CodePoint'code(code)
+            if point?
+                return "" & point
+            end if
+        end if
+        # Escape every other label octet as RFC 1035 section 5.1 \DDD, always
+        # three digits, so the text is injective: a dot or backslash cannot
+        # impersonate a label boundary, and octets 9 then "2" stay distinct
+        # from octet 92.
+        if code < TEN
+            return f"\00{code}"
+        end if
+        if code < HUNDRED
+            return f"\0{code}"
+        end if
+        return f"\{code}"
+    end dns_character
+
+    function question_type(kind: QuestionKind) return DnsWord require none ensure none is
+        if kind == AddressV4
+            return RECORD_A
+        end if
+        return RECORD_AAAA
+    end question_type
+
+
+    function word_is(packet: List(Byte), start: Integral, expected: DnsWord)
+        return Boolean require none ensure none is
+        word: @DnsWord = read_word(packet, start)
+        return word? and word == expected
+    end word_is
+
+    function decode_name(packet: List(Byte), start: Integral) return @WireName require none ensure none is
+        size: ElementCount = count(packet)
+        offset: @Offset = Offset'try(start)
+        bound: @Offset = Offset'try(size + 1)
+        if not offset? or not bound? or start > size
+            return NONE
+        end if
+
+        name: String = ""
+        at: Offset = offset
+        resume: @Offset = NONE
+        pointer_ceiling: Offset = bound
+        hops: PointerHops = 0
+        expanded: ExpandedLength = ExpandedLength'first
+
+        while at <= size
+            octet: @Byte = get(packet, at)
+            if not octet?
+                return NONE
+            end if
+            tag: Byte = octet
+            if tag == IP_ZERO_OCTET
+                if resume?
+                    return WireName(name = name, after = resume)
+                end if
+                after: @Offset = Offset'try(at + 1)
+                if not after?
+                    return NONE
+                end if
+                return WireName(name = name, after = after)
+            end if
+            if tag >= POINTER_OCTET_START
+                if at >= size or at >= pointer_ceiling or hops == PointerHops'last
+                    return NONE
+                end if
+                low: @Byte = get(packet, ElementCount(at + 1))
+                if not low?
+                    return NONE
+                end if
+                target: Offset = Offset((tag - POINTER_OCTET_START) * IP_OCTET_BASE + low + 1)
+                if target < QUESTION_OFFSET or target >= at
+                    return NONE
+                end if
+                if not resume?
+                    resume = Offset'try(at + DNS_WORD_OCTETS)
+                    if not resume?
+                        return NONE
+                    end if
+                end if
+                hops = hops + 1
+                pointer_ceiling = at
+                at = target
+            else
+                if tag > MAX_LABEL_OCTETS or at + tag > size or expanded + tag + 1 > ExpandedLength'last
+                    return NONE
+                end if
+                if count(name) > 0
+                    name = name & "."
+                end if
+                for relative in Byte(1)..tag
+                    position: @ElementCount = ElementCount'try(at + relative)
+                    if not position?
+                        return NONE
+                    end if
+                    member: @Byte = get(packet, position)
+                    if not member?
+                        return NONE
+                    end if
+                    name = name & dns_character(member)
+                end for
+                next_length: @ExpandedLength = ExpandedLength'try(expanded + tag + 1)
+                next_offset: @Offset = Offset'try(at + tag + 1)
+                if not next_length? or not next_offset?
+                    return NONE
+                end if
+                expanded = next_length
+                at = next_offset
+            end if
+        end while
+        return NONE
+    end decode_name
+
+    function decode_section(packet: List(Byte), start: Integral, amount: DnsWord,
+                            keep_addresses: Boolean) return @WireSection
+        require none ensure none is
+        offset: @Offset = Offset'try(start)
+        if not offset?
+            return NONE
+        end if
+        records: List(DnsRecord) = List()
+        at: Offset = offset
+        for index in 1..amount
+            decoded: @WireRecord = decode_record(packet, at, keep_addresses)
+            if not decoded?
+                return NONE
+            end if
+            wire: WireRecord = decoded
+            answer: @DnsRecord = wire.record
+            if answer?
+                records = append(records, answer)
+            end if
+            at = wire.after
+        end for
+        return WireSection(records = records, after = at)
+    end decode_section
+
+    function decode_record(packet: List(Byte), start: Offset, keep_address: Boolean) return @WireRecord
+        require none ensure none is
+        decoded: @WireName = decode_name(packet, start)
+        if not decoded?
+            return NONE
+        end if
+        owner: WireName = decoded
+        size: ElementCount = count(packet)
+        if owner.after + RR_TRAILER_BYTES - 1 > count(packet)
+            return NONE
+        end if
+        code: @DnsWord = read_word(packet, owner.after)
+        record_class: @DnsWord = read_word(packet, owner.after + DNS_WORD_OCTETS)
+        length: @DnsWord = read_word(packet, owner.after + RR_LENGTH_OFFSET)
+        if not code? or not record_class? or not length?
+            return NONE
+        end if
+        data: @Offset = Offset'try(owner.after + RR_TRAILER_BYTES)
+        if not data? or data + length - 1 > size
+            return NONE
+        end if
+        later: @Offset = Offset'try(data + length)
+        if not later?
+            return NONE
+        end if
+        if (not keep_address) or record_class <> INTERNET_CLASS
+            return WireRecord(record = NONE, after = later)
+        end if
+        if code == RECORD_CNAME
+            target: @WireName = decode_name(packet, data)
+            if not target?
+                return NONE
+            end if
+            alias: WireName = target
+            if alias.after <> later
+                return NONE
+            end if
+            return WireRecord(record = AliasRecord(owner = owner.name, target = alias.name), after = later)
+        end if
+        if code == RECORD_A or code == RECORD_AAAA
+            if (code == RECORD_A and length <> IPV4_OCTETS) or (code == RECORD_AAAA and length <> IPV6_OCTETS)
+                return NONE
+            end if
+            octets: List(Byte) = List()
+            octet_count: DnsWord = length
+            for relative in DnsWord(1)..octet_count
+                position: @ElementCount = ElementCount'try(data + relative - 1)
+                if not position?
+                    return NONE
+                end if
+                member: @Byte = get(packet, position)
+                if not member?
+                    return NONE
+                end if
+                octets = append(octets, member)
+            end for
+            address: @SocketIp = from_network_octets(octets)
+            if not address?
+                return NONE
+            end if
+            return WireRecord(record = AddressRecord(owner = owner.name, address = address), after = later)
+        end if
+        return WireRecord(record = NONE, after = later)
+    end decode_record
+end NetDns

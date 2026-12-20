@@ -1,0 +1,85 @@
+#@test_id:           T-13-SCHED-1-run_resume_other_worker
+#@spec:              R-13-SCHED-1, R-13-CLIFE-4, R-15-TRY-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     caught 300
+#@expect-stdout:     closed 40
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.10 R-13-SCHED-1 (finding #1259): a task may resume on any
+# worker after it yields, and a panic raised after it resumed reaches its
+# handler. `main` blocks on a receive fed one value at a time by a task,
+# so its fiber often resumes on another worker; the call after the
+# receive then panics there, and every round's handler must see it. Then
+# forty rounds each start a task and block on a channel `main` itself
+# feeds no more: the deadlock rule hands `main` ChannelClosed (R-13-CLIFE-4)
+# on whichever worker resumes it. Under propagation by return the panic
+# word is the running thread's, so the frame must find the word of the
+# thread it runs on after each call that may suspend it (the program hung
+# or missed the panics when it kept the address taken before the wait).
+use Io
+use Panic
+use Task
+use Concurrent
+
+type Round is 0..1000
+
+function feed(outp: SharedSender(Round), n: Round) require none ensure none is
+    value_i: Round = 0
+    while value_i < n
+        send(outp, value_i)
+        value_i = value_i + 1
+    end while
+end feed
+
+function idle(v: Round) require none ensure none is
+end idle
+
+function boom(v: Round) return Round require none ensure none is
+    if v >= 0
+        panic "boom"
+    end if
+    return v
+end boom
+
+function main() require none ensure none is
+    caught: Round = 0
+    closed: Round = 0
+    with root: TaskScope = Task.scope()
+        outp: SharedSender(Round), inp: SharedReceiver(Round) = channel(capacity = 1)
+        Task.detach(root, feed, outp, Round(300))
+        value_i: Round = 0
+        while value_i < 300
+            try
+                value_v: Round = receive(inp)
+                value_w: Round = boom(value_v)
+                Io.print_line(f"missed {value_w}")
+            when panic(e)
+                caught = caught + 1
+            end try
+            value_i = value_i + 1
+        end while
+    end with
+    value_j: Round = 0
+    while value_j < 40
+        with scope_j: TaskScope = Task.scope()
+            try
+                own_out: SharedSender(Round), own_in: SharedReceiver(Round) = channel()
+                Task.detach(scope_j, idle, value_j)
+                while TRUE
+                    value_k: Round = receive(own_in)
+                    send(own_out, value_k)
+                end while
+            when panic(e)
+                closed = closed + 1
+            end try
+        end with
+        value_j = value_j + 1
+    end while
+    Io.print_line(f"caught {caught}")
+    Io.print_line(f"closed {closed}")
+end main

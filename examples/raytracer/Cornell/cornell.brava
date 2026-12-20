@@ -1,0 +1,402 @@
+# Cornell: the Cornell Box, its camera, and where a ray meets it.
+#
+# The box is the room of the 1984 Cornell paper as later standardised:
+# a cube 555 units on a side, open towards the camera, with a red wall
+# on the left, a green wall on the right, white floor, ceiling and back
+# wall, a square light just under the ceiling, and two white blocks, a
+# short one at the front right and a tall one at the back left, each
+# turned about the vertical. x runs to the right, y up and z away from
+# the camera.
+
+package Cornell is
+    use Vectors
+    use Memory
+public
+
+    ROOM = 555.0
+
+    # What a surface is made of.
+    type Surface is (WhitePaint, RedPaint, GreenPaint, Lamp)
+
+    # Which axis a rectangle is perpendicular to.
+    type Plane is (AcrossPlane, LevelPlane, DepthPlane)
+
+    # A rectangle perpendicular to one axis, at `level` along it, spanning
+    # `low_first..high_first` and `low_second..high_second` along the two
+    # others (in the order x, y, z without the plane's own axis).
+    group Rectangle is
+        plane:       Plane
+        level:       Coordinate
+        low_first:   Coordinate
+        high_first:  Coordinate
+        low_second:  Coordinate
+        high_second: Coordinate
+        surface:     Surface
+    end Rectangle
+
+    # A box of half-sizes `half_*` centred on `centre`, turned about the
+    # vertical by the angle whose cosine and sine are `turn_cos` and
+    # `turn_sin`.
+    group Block is
+        centre:      Point
+        half_across: Coordinate
+        half_up:     Coordinate
+        half_deep:   Coordinate
+        turn_cos:    Axis
+        turn_sin:    Axis
+    end Block
+
+    # Where a ray meets the scene: how far along it, the point, the
+    # surface's normal facing back towards the ray, and the material.
+    group Hit is
+        distance: Distance
+        at:       Point
+        normal:   Direction
+        surface:  Surface
+    end Hit
+
+    # The light: a rectangle 130 by 105 at height 554, facing down.
+    LIGHT_LOW_X  = 213.0
+    LIGHT_HIGH_X = 343.0
+    LIGHT_LOW_Z  = 227.0
+    LIGHT_HIGH_Z = 332.0
+    LIGHT_Y      = 554.0
+    LIGHT_AREA   = 13_650.0
+    # Emitted radiance, per channel: white.
+    LIGHT: Colour = Colour(red = 15.0, green = 15.0, blue = 15.0)
+
+    # A hit closer than this to a ray's origin is the surface the ray
+    # leaves, met again through rounding.
+    NEAREST = 0.01
+    # A ray's direction component under this is parallel to a plane.
+    PARALLEL = 1.0e-9
+    # Rays travel no further than this.
+    FARTHEST = 1.0e5
+
+    WALLS: List(Rectangle) = List(
+        # floor, ceiling, back wall
+        Rectangle(plane = LevelPlane, level = 0.0, low_first = 0.0, high_first = ROOM,
+                  low_second = 0.0, high_second = ROOM, surface = WhitePaint),
+        Rectangle(plane = LevelPlane, level = ROOM, low_first = 0.0, high_first = ROOM,
+                  low_second = 0.0, high_second = ROOM, surface = WhitePaint),
+        Rectangle(plane = DepthPlane, level = ROOM, low_first = 0.0, high_first = ROOM,
+                  low_second = 0.0, high_second = ROOM, surface = WhitePaint),
+        # left wall red, right wall green
+        Rectangle(plane = AcrossPlane, level = 0.0, low_first = 0.0, high_first = ROOM,
+                  low_second = 0.0, high_second = ROOM, surface = RedPaint),
+        Rectangle(plane = AcrossPlane, level = ROOM, low_first = 0.0, high_first = ROOM,
+                  low_second = 0.0, high_second = ROOM, surface = GreenPaint),
+        # the light, just under the ceiling
+        Rectangle(plane = LevelPlane, level = LIGHT_Y, low_first = LIGHT_LOW_X, high_first = LIGHT_HIGH_X,
+                  low_second = LIGHT_LOW_Z, high_second = LIGHT_HIGH_Z, surface = Lamp))
+
+    # The short block, 165 on a side, turned 18 degrees; the tall one,
+    # 165 by 330 by 165, turned -16 degrees.
+    BLOCKS: List(Block) = List(
+        Block(centre = Point(px = 370.0, py = 82.5, pz = 169.0), half_across = 82.5, half_up = 82.5,
+              half_deep = 82.5, turn_cos = 0.951_056_516_295_154, turn_sin = 0.309_016_994_374_947),
+        Block(centre = Point(px = 186.0, py = 165.0, pz = 351.0), half_across = 82.5, half_up = 165.0,
+              half_deep = 82.5, turn_cos = 0.961_261_695_938_319, turn_sin = -0.275_637_355_816_999))
+
+    # ---- Materials ------------------------------------------------------
+
+    function albedo(surface: Surface) return Albedo
+        require none
+        ensure  none
+    is
+        case surface is
+            when WhitePaint
+                return Albedo(red = 0.73, green = 0.73, blue = 0.73)
+            when RedPaint
+                return Albedo(red = 0.65, green = 0.05, blue = 0.05)
+            when GreenPaint
+                return Albedo(red = 0.12, green = 0.45, blue = 0.15)
+            when Lamp
+                return Albedo(red = 0.78, green = 0.78, blue = 0.78)
+        end case
+    end albedo
+
+    # ---- The camera -----------------------------------------------------
+
+    # The camera stands at (278, 273, -800) looking along +z; the image
+    # plane one unit ahead spans -HALF_VIEW..HALF_VIEW each way, a little
+    # narrower than the original 35 mm lens on 25 mm film so that the room
+    # fills the frame from its open front.
+    EYE: Point = Point(px = 278.0, py = 273.0, pz = -800.0)
+    HALF_VIEW = 0.34
+
+    # The ray through the film position (`across`, `down`), both in 0..1
+    # from the top left corner of the image.
+    function camera_ray(across: Fraction, down: Fraction) return Ray
+        require none
+        ensure  none
+    is
+        sideways: Span = (2.0 * across - 1.0) * HALF_VIEW
+        upwards: Span = (1.0 - 2.0 * down) * HALF_VIEW
+        aim: @Direction = normalised(Displacement(sx = sideways, sy = upwards, sz = 1.0))
+        if aim?
+            return Ray(origin = EYE, heading = aim)
+        end if
+        return Ray(origin = EYE, heading = FORWARD)
+    end camera_ray
+
+    # ---- Intersections ----------------------------------------------------
+
+    # The component of `p` along the rectangle's own axis and its two others.
+    function along_axis(p: Point, plane: Plane) return Coordinate
+        require none
+        ensure  none
+    is
+        case plane is
+            when AcrossPlane
+                return p.px
+            when LevelPlane
+                return p.py
+            when DepthPlane
+                return p.pz
+        end case
+    end along_axis
+
+    function heading_axis(d: Direction, plane: Plane) return Axis
+        require none
+        ensure  none
+    is
+        case plane is
+            when AcrossPlane
+                return d.dx
+            when LevelPlane
+                return d.dy
+            when DepthPlane
+                return d.dz
+        end case
+    end heading_axis
+
+    function first_other(p: Point, plane: Plane) return Coordinate
+        require none
+        ensure  none
+    is
+        case plane is
+            when AcrossPlane
+                return p.py
+            when LevelPlane
+                return p.px
+            when DepthPlane
+                return p.px
+        end case
+    end first_other
+
+    function second_other(p: Point, plane: Plane) return Coordinate
+        require none
+        ensure  none
+    is
+        case plane is
+            when AcrossPlane
+                return p.pz
+            when LevelPlane
+                return p.pz
+            when DepthPlane
+                return p.py
+        end case
+    end second_other
+
+    # The unit normal of a plane, on the positive side.
+    function plane_normal(plane: Plane) return Direction
+        require none
+        ensure  none
+    is
+        case plane is
+            when AcrossPlane
+                return EAST
+            when LevelPlane
+                return UP
+            when DepthPlane
+                return FORWARD
+        end case
+    end plane_normal
+
+    # How far along a ray, starting at `start` and moving `step` per unit
+    # of distance along one axis, that axis reaches `target`; NONE when the
+    # ray runs parallel to it or the crossing is behind or beyond reach.
+    function crossing(start: Coordinate, step: Axis, target: Coordinate) return @Distance
+        require none
+        ensure  none
+    is
+        if step > -PARALLEL and step < PARALLEL
+            return NONE
+        end if
+        travel: Wide = (target - start) / step
+        if travel < NEAREST or travel > FARTHEST
+            return NONE
+        end if
+        return Distance(travel)
+    end crossing
+
+    # Where `ray` meets `wall`, if it does.
+    function meet_rectangle(ray: Ray, wall: Rectangle) return @Hit
+        require none
+        ensure  none
+    is
+        found: @Distance = crossing(along_axis(ray.origin, wall.plane), heading_axis(ray.heading, wall.plane),
+                                    wall.level)
+        if not found?
+            return NONE
+        end if
+        at: Point = along(ray, found)
+        first: Coordinate = first_other(at, wall.plane)
+        second: Coordinate = second_other(at, wall.plane)
+        if first < wall.low_first or first > wall.high_first or second < wall.low_second or
+           second > wall.high_second
+            return NONE
+        end if
+        # the normal that faces the ray: two-sided walls
+        normal: Direction = plane_normal(wall.plane)
+        if heading_axis(ray.heading, wall.plane) > 0.0
+            normal = reversed(normal)
+        end if
+        return Hit(distance = found, at = at, normal = normal, surface = wall.surface)
+    end meet_rectangle
+
+    # The world vector (`across`, `deep`) in the block's own frame, and back.
+    function to_block_x(block: Block, across: Span, deep: Span) return Local
+        require none
+        ensure  none
+    is
+        turned: Local = block.turn_cos * across - block.turn_sin * deep
+        return turned
+    end to_block_x
+
+    function to_block_z(block: Block, across: Span, deep: Span) return Local
+        require none
+        ensure  none
+    is
+        turned: Local = block.turn_sin * across + block.turn_cos * deep
+        return turned
+    end to_block_z
+
+    # One slab of the box test: the entry and exit distances of a ray at
+    # `start` moving `step` through the slab -half..half, narrowed to
+    # `near..far`. Returns the new near and far, and whether this slab set
+    # the near one (the face the ray enters by).
+    group Slab is
+        near:    Wide
+        far:     Wide
+        entered: Boolean
+        missed:  Boolean
+    end Slab
+
+    function slab(start: Local, step: Axis, half: Coordinate, near: Wide, far: Wide) return Slab
+        require none
+        ensure  none
+    is
+        if step > -PARALLEL and step < PARALLEL
+            # parallel: inside the slab or never in it
+            outside: Boolean = start < -half or start > half
+            return Slab(near = near, far = far, entered = FALSE, missed = outside)
+        end if
+        entry: Wide = (-half - start) / step
+        leave: Wide = (half - start) / step
+        if entry > leave
+            swapped: Wide = entry
+            entry = leave
+            leave = swapped
+        end if
+        new_near: Wide = near
+        entered: Boolean = FALSE
+        if entry > near
+            new_near = entry
+            entered = TRUE
+        end if
+        new_far: Wide = far
+        if leave < far
+            new_far = leave
+        end if
+        return Slab(near = new_near, far = new_far, entered = entered, missed = new_near > new_far)
+    end slab
+
+    # Where `ray` meets `block` from outside, if it does.
+    function meet_block(ray: Ray, block: Block) return @Hit
+        require none
+        ensure  none
+    is
+        rel_x: Span = ray.origin.px - block.centre.px
+        rel_y: Local = ray.origin.py - block.centre.py
+        rel_z: Span = ray.origin.pz - block.centre.pz
+        start_x: Local = to_block_x(block, rel_x, rel_z)
+        start_z: Local = to_block_z(block, rel_x, rel_z)
+        step_x: Axis = to_axis(Wide(to_block_x(block, Span(ray.heading.dx), Span(ray.heading.dz))))
+        step_z: Axis = to_axis(Wide(to_block_z(block, Span(ray.heading.dx), Span(ray.heading.dz))))
+        step_y: Axis = ray.heading.dy
+        first: Slab = slab(start_x, step_x, block.half_across, -FARTHEST, FARTHEST)
+        if first.missed
+            return NONE
+        end if
+        second: Slab = slab(rel_y, step_y, block.half_up, first.near, first.far)
+        if second.missed
+            return NONE
+        end if
+        third: Slab = slab(start_z, step_z, block.half_deep, second.near, second.far)
+        if third.missed
+            return NONE
+        end if
+        near: Wide = third.near
+        if near < NEAREST or near > FARTHEST
+            return NONE
+        end if
+        distance: Distance = Distance(near)
+        # the face entered by: the last slab that moved `near`
+        normal: Direction = UP
+        if third.entered
+            local_z: Axis = -1.0
+            if step_z < 0.0
+                local_z = 1.0
+            end if
+            normal = Direction(dx = to_axis(block.turn_sin * local_z), dy = 0.0, dz = to_axis(block.turn_cos * local_z))
+        elsif second.entered
+            if step_y < 0.0
+                normal = UP
+            else
+                normal = DOWN
+            end if
+        else
+            local_x: Axis = -1.0
+            if step_x < 0.0
+                local_x = 1.0
+            end if
+            normal = Direction(dx = to_axis(block.turn_cos * local_x), dy = 0.0, dz = to_axis(-block.turn_sin * local_x))
+        end if
+        return Hit(distance = distance, at = along(ray, distance), normal = normal, surface = WhitePaint)
+    end meet_block
+
+    # The nearest of two optional hits.
+    function nearer(best: @Hit, candidate: @Hit) return @Hit
+        require none
+        ensure  none
+    is
+        if not candidate?
+            return best
+        end if
+        if not best?
+            return candidate
+        end if
+        if candidate.distance < best.distance
+            return candidate
+        end if
+        return best
+    end nearer
+
+    # Where `ray` first meets the scene, if it does.
+    function nearest_hit(ray: Ray) return @Hit
+        require none
+        ensure  none
+    is
+        best: @Hit = NONE
+        for wall in WALLS
+            best = nearer(best, meet_rectangle(ray, wall))
+        end for
+        for block in BLOCKS
+            best = nearer(best, meet_block(ray, block))
+        end for
+        return best
+    end nearest_hit
+
+end Cornell

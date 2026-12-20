@@ -1,0 +1,557 @@
+-- runtime/dos_linux.brava -- Dos.run / Dos.run_shell over system calls
+-- (§17.22, finding #718): the command line is the arguments separated by
+-- U+0000 (no argument holds one, so there is nothing to quote or parse back);
+-- dos_exec forks, the child dup2s its three pipe ends over 0, 1 and 2 and
+-- execves (searching PATH for a bare name), and the parent feeds stdin and
+-- collects both outputs with one poll loop that also watches the child's
+-- exit (a pidfd), so nothing wakes on a timer. A failed exec reports its
+-- errno through a close-on-exec pipe: the pipe closes unread when the exec
+-- succeeds.
+
+package Runtime.RtDosPlat is
+    use Runtime.RtDos
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    SYS_CLOSE_FD:   Count = 3
+    SYS_POLL:       Count = 7
+    SYS_RT_SIGACTION: Count = 13
+    SYS_DUP2:       Count = 33
+    SYS_FORK:       Count = 57
+    SYS_EXECVE:     Count = 59
+    SYS_WAIT4:      Count = 61
+    SYS_KILL:       Count = 62
+    SYS_FCNTL:      Count = 72
+    SYS_CHDIR:      Count = 80
+    SYS_PIPE2:      Count = 293
+    SYS_PIDFD_OPEN: Count = 434
+    SYS_CLOSE_RANGE: Count = 436
+    CLOSE_RANGE_CLOEXEC: Count = 4
+
+    O_NONBLOCK_CLOEXEC: Count = 526336  -- O_CLOEXEC | O_NONBLOCK
+    O_CLOEXEC:      Count = 524288
+    F_SETFL:        Count = 4
+    O_NONBLOCK:     Count = 2048
+    POLLIN:         Count = 1
+    POLLOUT:        Count = 4
+    POLL_READY:     Count = 29     -- POLLIN | POLLOUT | POLLERR | POLLHUP (as bits 1, 4, 8, 16)
+    SIGPIPE:        Count = 13
+    SIGKILL:        Count = 9
+    WNOHANG:        Count = 1
+    EAGAIN_ERR:     Count = -11
+    EINTR_ERR:      Count = -4
+    ENOENT_ERR:     Count = 2
+    EACCES_ERR:     Count = 13
+
+    -- ── The command line ────────────────────────────────────────────────
+
+    -- The arguments of the List(String) args, each followed by U+0000.
+    function dos_command_line(args: @Byte) return @Byte is
+        line: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        k: Count = seq_length(args)
+        j: Count = 0
+        while j < k
+            seq_extend(line, int_to_ptr(seq_at(args, j)))
+            seq_append(line, 0)
+            j = j + 1
+        end while
+        return line
+    end dos_command_line
+
+    -- The command line that runs `command` through the platform shell:
+    -- sh -c <command>.
+    function dos_shell_command_line(command: @Byte) return @Byte is
+        line: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        seq_append(line, 115)   -- s
+        seq_append(line, 104)   -- h
+        seq_append(line, 0)
+        seq_append(line, 45)    -- -
+        seq_append(line, 99)    -- c
+        seq_append(line, 0)
+        seq_extend(line, command)
+        seq_append(line, 0)
+        return line
+    end dos_shell_command_line
+
+    -- ── Argument, path and environment arrays ───────────────────────────
+
+    -- The bytes of the NUL-terminated string at p, its length.
+    function dos_c_length(p: @Byte) return Count is
+        n: Count = 0
+        while Count(load_byte(ptr_add(p, n))) <> 0
+            n = raw_add(n, 1)
+        end while
+        return n
+    end dos_c_length
+
+    -- argv for the `bytes` of a command block: a pointer to each
+    -- NUL-terminated argument, then NULL.
+    function dos_argv(block: @Byte, bytes: Count) return @Byte is
+        n: Count = 0
+        i: Count = 0
+        while i < bytes
+            if Count(load_byte(ptr_add(block, i))) == 0
+                n = raw_add(n, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        argv: @Byte = dos_zeroed(raw_mul(raw_add(n, 1), 8))
+        at: Count = 0
+        start: Count = 0
+        i = 0
+        while i < bytes
+            if Count(load_byte(ptr_add(block, i))) == 0
+                store_ptr(ptr_add(argv, raw_mul(at, 8)), ptr_add(block, start))
+                at = raw_add(at, 1)
+                start = raw_add(i, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        return argv
+    end dos_argv
+
+    -- envp for the lines (a List(String) of "name=value"), NULL-ended; the
+    -- process's own environment when lines is NONE.
+    function dos_envp(lines: @Byte) return @Byte is
+        if not lines?
+            return int_to_ptr(load_i64(ptr_add(static_block(), STATIC_LX_ENVP)))
+        end if
+        k: Count = seq_length(lines)
+        envp: @Byte = dos_zeroed(raw_mul(raw_add(k, 1), 8))
+        j: Count = 0
+        while j < k
+            store_ptr(ptr_add(envp, raw_mul(j, 8)), text_utf8_block(int_to_ptr(seq_at(lines, j))))
+            j = j + 1
+        end while
+        return envp
+    end dos_envp
+
+    -- The value of PATH in the process's environment, or the default.
+    function dos_path() return @Byte is
+        envp: @Byte = int_to_ptr(load_i64(ptr_add(static_block(), STATIC_LX_ENVP)))
+        i: Count = 0
+        e: @Byte = load_ptr(envp)
+        while e?
+            if Count(load_byte(e)) == 80 and Count(load_byte(ptr_add(e, 1))) == 65
+                    and Count(load_byte(ptr_add(e, 2))) == 84 and Count(load_byte(ptr_add(e, 3))) == 72
+                    and Count(load_byte(ptr_add(e, 4))) == 61
+                return ptr_add(e, 5)
+            end if
+            i = raw_add(i, 1)
+            e = load_ptr(ptr_add(envp, raw_mul(i, 8)))
+        end while
+        return NONE
+    end dos_path
+
+    -- The files to try executing: the name itself when it holds a slash,
+    -- else dir/name for each directory of PATH. NULL-ended.
+    function dos_candidates(name: @Byte) return @Byte is
+        name_bytes: Count = dos_c_length(name)
+        slash: Boolean = FALSE
+        i: Count = 0
+        while i < name_bytes
+            if Count(load_byte(ptr_add(name, i))) == 47
+                slash = TRUE
+            end if
+            i = raw_add(i, 1)
+        end while
+        if slash
+            list: @Byte = dos_zeroed(16)
+            store_ptr(list, name)
+            return list
+        end if
+        path: @Byte = dos_path()
+        owned_path: Boolean = not path?
+        if owned_path
+            path = dos_default_path()
+        end if
+        dirs: Count = 1
+        total: Count = dos_c_length(path)
+        i = 0
+        while i < total
+            if Count(load_byte(ptr_add(path, i))) == 58
+                dirs = raw_add(dirs, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        list: @Byte = dos_zeroed(raw_mul(raw_add(dirs, 1), 8))
+        at: Count = 0
+        start: Count = 0
+        i = 0
+        while i <= total
+            if i == total or Count(load_byte(ptr_add(path, i))) == 58
+                length: Count = raw_sub(i, start)
+                full: @Byte = heap_new(raw_add(raw_add(length, name_bytes), 3))
+                if length == 0
+                    store_byte(full, 46)   -- an empty entry is "."
+                    length = 1
+                else
+                    Kernel32.rtl_move_memory(full, ptr_add(path, start), length)
+                end if
+                store_byte(ptr_add(full, length), 47)
+                Kernel32.rtl_move_memory(ptr_add(full, raw_add(length, 1)), name, name_bytes)
+                store_byte(ptr_add(full, raw_add(raw_add(length, 1), name_bytes)), 0)
+                store_ptr(ptr_add(list, raw_mul(at, 8)), full)
+                at = raw_add(at, 1)
+                start = raw_add(i, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        if owned_path
+            free(path)
+        end if
+        return list
+    end dos_candidates
+
+    -- PATH when the environment has none: the standard directories.
+    function dos_default_path() return @Byte is
+        return text_utf8_block("/usr/local/bin:/usr/bin:/bin")
+    end dos_default_path
+
+    -- ── The child ───────────────────────────────────────────────────────
+
+    -- In the forked child: wire the pipe ends to 0, 1 and 2, enter the
+    -- directory, execve each candidate. Returns only to report: the errno
+    -- goes down the status pipe and the child exits.
+    function dos_child(in_r: Count, out_w: Count, err_w: Count, status_w: Count,
+                       candidates: @Byte, argv: @Byte, envp: @Byte, cwd: @Byte) is
+        action: @Byte = dos_zeroed(32)
+        dos_child_prepared(in_r, out_w, err_w, status_w, candidates, argv, envp, cwd, action, FALSE)
+    end dos_child
+
+    function dos_child_prepared(in_r: Count, out_w: Count, err_w: Count, status_w: Count,
+                                candidates: @Byte, argv: @Byte, envp: @Byte, cwd: @Byte,
+                                action: @Byte, restrict_inheritance: Boolean) is
+        store_i64(action, 0)    -- SIG_DFL: SIGPIPE was ignored by the parent
+        _ = syscall3(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(action), 0)
+        failure: Count = 0
+        if in_r >= 0
+            failure = process_replace_descriptor(in_r, 0)
+        end if
+        if failure == 0 and out_w >= 0
+            failure = process_replace_descriptor(out_w, 1)
+        end if
+        if failure == 0 and err_w >= 0
+            failure = process_replace_descriptor(err_w, 2)
+        end if
+        if failure == 0 and cwd?
+            if syscall1(SYS_CHDIR, ptr_to_int(cwd)) < 0
+                failure = ENOENT_ERR
+            end if
+        end if
+        if failure == 0 and restrict_inheritance
+            -- Preserve the status pipe until exec reports success by closing it.
+            result: Count = syscall3(SYS_CLOSE_RANGE, 3, 4_294_967_295, CLOSE_RANGE_CLOEXEC)
+            if result < 0
+                failure = raw_sub(0, result)
+            end if
+        end if
+        if failure == 0
+            -- like execvp: a permission error outranks "not found", and
+            -- the search goes on past either
+            i: Count = 0
+            c: @Byte = load_ptr(candidates)
+            while c?
+                code: Count = raw_sub(0, syscall3(SYS_EXECVE, ptr_to_int(c), ptr_to_int(argv), ptr_to_int(envp)))
+                if code == EACCES_ERR
+                    failure = EACCES_ERR
+                elsif failure <> EACCES_ERR
+                    failure = code
+                end if
+                i = raw_add(i, 1)
+                c = load_ptr(ptr_add(candidates, raw_mul(i, 8)))
+            end while
+        end if
+        store_i64(action, failure)
+        _ = syscall3(SYS_WRITE, status_w, ptr_to_int(action), 8)
+        _ = syscall1(SYS_EXIT_GROUP, 127)
+    end dos_child_prepared
+
+    function process_replace_descriptor(descriptor: Count, target: Count) return Count is
+        outcome: Count = syscall2(SYS_DUP2, descriptor, target)
+        while outcome == EINTR_ERR
+            outcome = syscall2(SYS_DUP2, descriptor, target)
+        end while
+        if outcome < 0
+            return raw_sub(0, outcome)
+        end if
+        return 0
+    end process_replace_descriptor
+
+    -- ── The parent ──────────────────────────────────────────────────────
+
+    -- A pipe in `cell` (two ints): the read end, the write end.
+    function dos_pipe(cell: @Byte, flags: Count) return Boolean is
+        return syscall2(SYS_PIPE2, ptr_to_int(cell), flags) == 0
+    end dos_pipe
+
+    function dos_read_end(cell: @Byte) return Count is
+        return raw_bit_and(load_i64(cell), 4294967295)
+    end dos_read_end
+
+    function dos_write_end(cell: @Byte) return Count is
+        return raw_bit_and(raw_shift_right(load_i64(cell), 32), 4294967295)
+    end dos_write_end
+
+    -- Read what the pipe fd holds now into buf: 1 when it read bytes and
+    -- more may follow, 0 when none are waiting, 2 at end of input.
+    function dos_drain(fd: Count, buf: @Byte, chunk: @Byte) return Count is
+        got: Count = syscall3(SYS_READ, fd, ptr_to_int(chunk), DOS_READ_CHUNK)
+        if got > 0
+            i: Count = 0
+            while i < got
+                dos_buf_push(buf, Count(load_byte(ptr_add(chunk, i))))
+                i = i + 1
+            end while
+            return 1
+        end if
+        if got == 0
+            return 2
+        end if
+        if got == EAGAIN_ERR or got == EINTR_ERR
+            return 0
+        end if
+        return 2
+    end dos_drain
+
+    -- The Dos.DosStatus of a failed start's errno.
+    function dos_start_status(code: Count) return Count is
+        if code == ENOENT_ERR or code == 20
+            return DOS_NOT_FOUND
+        end if
+        if code == EACCES_ERR
+            return DOS_PERMISSION_DENIED
+        end if
+        return DOS_OTHER
+    end dos_start_status
+
+    -- The exit code of a wait4 status: the code of a process that ended,
+    -- 128 + the signal of one that was killed (the shell's convention).
+    function dos_exit_code(status: Count) return Count is
+        signal: Count = raw_bit_and(status, 127)
+        if signal == 0
+            return raw_bit_and(raw_shift_right(status, 8), 255)
+        end if
+        return raw_add(128, signal)
+    end dos_exit_code
+
+    function dos_close(fd: Count) is
+        _ = syscall1(SYS_CLOSE_FD, fd)
+    end dos_close
+
+    -- Run the command (see the file header). stdin_data, cwd and env_lines
+    -- may be NONE; timeout_ms applies when has_timeout.
+    function dos_exec(cmd: @Byte, stdin_data: @Byte, timeout_ms: Count,
+                      has_timeout: Boolean, cwd: @Byte, env_lines: @Byte) return @Byte is
+        out: @Byte = dos_buf_new()
+        err: @Byte = dos_buf_new()
+        cells: @Byte = dos_zeroed(32)
+        stdin_len: Count = 0
+        stdin_bytes: @Byte = NONE
+        if stdin_data?
+            stdin_len = utf8_byte_length(stdin_data)
+            stdin_bytes = text_utf8_block(stdin_data)
+        end if
+        if not dos_pipe(cells, O_CLOEXEC)
+            return dos_outcome(DOS_IO_ERROR, 24, 0, out, err)
+        end if
+        if not dos_pipe(ptr_add(cells, 8), O_CLOEXEC)
+            return dos_outcome(DOS_IO_ERROR, 24, 0, out, err)
+        end if
+        if not dos_pipe(ptr_add(cells, 16), O_CLOEXEC)
+            return dos_outcome(DOS_IO_ERROR, 24, 0, out, err)
+        end if
+        if not dos_pipe(ptr_add(cells, 24), O_CLOEXEC)
+            return dos_outcome(DOS_IO_ERROR, 24, 0, out, err)
+        end if
+        out_r: Count = dos_read_end(cells)
+        out_w: Count = dos_write_end(cells)
+        err_r: Count = dos_read_end(ptr_add(cells, 8))
+        err_w: Count = dos_write_end(ptr_add(cells, 8))
+        in_r: Count = dos_read_end(ptr_add(cells, 16))
+        in_w: Count = dos_write_end(ptr_add(cells, 16))
+        status_r: Count = dos_read_end(ptr_add(cells, 24))
+        status_w: Count = dos_write_end(ptr_add(cells, 24))
+        -- everything the child needs is built before the fork: the child
+        -- runs no allocation
+        bytes: Count = utf8_byte_length(cmd)
+        block: @Byte = text_utf8_block(cmd)
+        argv: @Byte = dos_argv(block, bytes)
+        candidates: @Byte = dos_candidates(load_ptr(argv))
+        envp: @Byte = dos_envp(env_lines)
+        wd: @Byte = NONE
+        if cwd?
+            wd = text_utf8_block(cwd)
+        end if
+        action: @Byte = dos_zeroed(32)
+        store_i64(action, 1)    -- SIG_IGN: a write to a closed stdin is an error, not a signal
+        _ = syscall3(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(action), 0)
+        pid: Count = syscall0(SYS_FORK)
+        if pid == 0
+            dos_child(in_r, out_w, err_w, status_w, candidates, argv, envp, wd)
+        end if
+        dos_close(in_r)
+        dos_close(out_w)
+        dos_close(err_w)
+        dos_close(status_w)
+        if pid < 0
+            dos_close(status_r)
+            dos_close(out_r)
+            dos_close(err_r)
+            dos_close(in_w)
+            return dos_outcome(DOS_OTHER, raw_sub(0, pid), 0, out, err)
+        end if
+        -- an exec that failed writes its errno; one that worked closes the pipe
+        word: @Byte = dos_zeroed(8)
+        got: Count = syscall3(SYS_READ, status_r, ptr_to_int(word), 8)
+        dos_close(status_r)
+        if got == 8
+            _ = syscall4(SYS_WAIT4, pid, ptr_to_int(dos_zeroed(8)), 0, 0)
+            dos_close(out_r)
+            dos_close(err_r)
+            dos_close(in_w)
+            code: Count = load_i64(word)
+            return dos_outcome(dos_start_status(code), code, 0, out, err)
+        end if
+        _ = syscall3(SYS_FCNTL, out_r, F_SETFL, O_NONBLOCK)
+        _ = syscall3(SYS_FCNTL, err_r, F_SETFL, O_NONBLOCK)
+        _ = syscall3(SYS_FCNTL, in_w, F_SETFL, O_NONBLOCK)
+        pidfd: Count = syscall2(SYS_PIDFD_OPEN, pid, 0)
+        chunk: @Byte = heap_new(DOS_READ_CHUNK)
+        fds: @Byte = dos_zeroed(32)
+        status: @Byte = dos_zeroed(8)
+        start: Count = monotonic_ms()
+        written: Count = 0
+        out_open: Boolean = TRUE
+        err_open: Boolean = TRUE
+        in_open: Boolean = TRUE
+        exited: Boolean = FALSE
+        timed_out: Boolean = FALSE
+        if stdin_len == 0
+            dos_close(in_w)
+            in_open = FALSE
+        end if
+        running: Boolean = TRUE
+        while running
+            -- the four poll slots: stdout, stderr, stdin, the child; a
+            -- negative fd is skipped
+            dos_poll_slot(fds, 0, out_r, out_open, POLLIN)
+            dos_poll_slot(fds, 1, err_r, err_open, POLLIN)
+            dos_poll_slot(fds, 2, in_w, in_open, POLLOUT)
+            dos_poll_slot(fds, 3, pidfd, pidfd >= 0 and not exited, POLLIN)
+            wait: Count = INFINITE_MS
+            if pidfd < 0 and not exited
+                wait = 10   -- no pidfd: look for the exit every 10 ms
+            end if
+            if has_timeout and not exited
+                spent: Count = raw_sub(monotonic_ms(), start)
+                if spent >= timeout_ms
+                    wait = 0
+                elsif raw_sub(timeout_ms, spent) < wait
+                    wait = raw_sub(timeout_ms, spent)
+                end if
+            end if
+            if wait == INFINITE_MS
+                wait = -1
+            end if
+            _ = syscall3(SYS_POLL, ptr_to_int(fds), 4, wait)
+            if out_open
+                if dos_drain_all(out_r, out, chunk) == 2
+                    out_open = FALSE
+                end if
+            end if
+            if err_open
+                if dos_drain_all(err_r, err, chunk) == 2
+                    err_open = FALSE
+                end if
+            end if
+            if in_open
+                while in_open and written < stdin_len
+                    n: Count = syscall3(SYS_WRITE, in_w, ptr_to_int(ptr_add(stdin_bytes, written)),
+                        raw_sub(stdin_len, written))
+                    if n > 0
+                        written = raw_add(written, n)
+                    elsif n == EAGAIN_ERR
+                        exit when TRUE
+                    else
+                        in_open = FALSE
+                        dos_close(in_w)
+                    end if
+                end while
+                if in_open and written >= stdin_len
+                    in_open = FALSE
+                    dos_close(in_w)
+                end if
+            end if
+            if not exited
+                if syscall4(SYS_WAIT4, pid, ptr_to_int(status), WNOHANG, 0) == pid
+                    exited = TRUE
+                elsif has_timeout and raw_sub(monotonic_ms(), start) >= timeout_ms
+                    _ = syscall2(SYS_KILL, pid, SIGKILL)
+                    _ = syscall4(SYS_WAIT4, pid, ptr_to_int(status), 0, 0)
+                    timed_out = TRUE
+                    exited = TRUE
+                end if
+                if exited
+                    -- the exit was seen: read what is left in the pipes, once
+                    if out_open
+                        _ = dos_drain_all(out_r, out, chunk)
+                    end if
+                    if err_open
+                        _ = dos_drain_all(err_r, err, chunk)
+                    end if
+                    running = FALSE
+                end if
+            end if
+        end while
+        if in_open
+            dos_close(in_w)
+        end if
+        if pidfd >= 0
+            dos_close(pidfd)
+        end if
+        dos_close(out_r)
+        dos_close(err_r)
+        if stdin_bytes?
+            free(stdin_bytes)
+        end if
+        free(chunk)
+        if timed_out
+            return dos_outcome(DOS_TIMED_OUT, 0, 0, out, err)
+        end if
+        return dos_outcome(DOS_RAN, 0, dos_exit_code(load_i64(status)), out, err)
+    end dos_exec
+
+    -- Poll slot i of fds: the descriptor and the event it waits for, or -1
+    -- (skipped) when `active` is not set.
+    function dos_poll_slot(fds: @Byte, i: Count, fd: Count, active: Boolean, events: Count) is
+        slot: @Byte = ptr_add(fds, raw_mul(i, 8))
+        if active
+            store_i64(slot, raw_add(raw_bit_and(fd, 4294967295), raw_shift_left(events, 32)))
+        else
+            store_i64(slot, 4294967295)   -- fd -1, no events
+        end if
+    end dos_poll_slot
+
+    -- Read everything the non-blocking pipe fd holds now: 2 at end of
+    -- input, 0 otherwise.
+    function dos_drain_all(fd: Count, buf: @Byte, chunk: @Byte) return Count is
+        r: Count = 1
+        while r == 1
+            r = dos_drain(fd, buf, chunk)
+        end while
+        return r
+    end dos_drain_all
+
+end Runtime.RtDosPlat

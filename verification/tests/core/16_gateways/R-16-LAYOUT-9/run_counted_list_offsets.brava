@@ -1,0 +1,67 @@
+#@test_id:           T-16-LAYOUT-9-run_counted_list_offsets
+#@spec:              R-16-LAYOUT-6, R-16-LAYOUT-9, R-16-LAYOUT-11
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     counted readings and suffix errors
+#@requires-backend:  llvm
+
+use Io
+use Layout
+
+type Reading is 0..1000
+type State is (On, Off)
+
+group Packet is
+    readings: List(Reading)
+    tail: State
+end Packet
+
+layout Packet is big_endian
+    8 bits = 0xA5
+    count(readings): 8 bits
+    readings: 16 bits each
+    tail: 2 bits (On = 3, Off = 1)
+end Packet
+
+function values(bytes: List(Byte), count_wanted: Integral, tail: State) return Boolean require none ensure none is
+    answer: Result(Packet, LayoutDecodeError) = Layout.decode(Packet, bytes)
+    case answer is
+        when Ok
+            readings: List(Reading) = answer.value.readings
+            if count_wanted == 0
+                return count(readings) == 0 and answer.value.tail == tail
+            end if
+            return count(readings) == 2 and readings[1] == 2 and readings[2] == 1000 and answer.value.tail == tail
+        when Err
+            return FALSE
+    end case
+end values
+
+function failure(bytes: List(Byte), reason: LayoutFailure, at: Integral, path: String) return Boolean require none ensure none is
+    answer: Result(Packet, LayoutDecodeError) = Layout.decode(Packet, bytes)
+    case answer is
+        when Ok
+            return FALSE
+        when Err
+            return answer.error.reason == reason and answer.error.bit_offset == at and answer.error.field_path == path
+    end case
+end failure
+
+function main() require none ensure none is
+    good: Boolean = values(List(0xA5, 2, 0, 2, 3, 232, 0xC0), 2, On)
+    empty: Boolean = values(List(0xA5, 0, 0x40), 0, Off)
+    no_count: Boolean = failure(List(0xA5), Truncated, 8, "Packet.readings")
+    # The list preflight reports its length before checking any element.
+    short_list: Boolean = failure(List(0xA5, 2, 0xFF, 0xFF), Truncated, 16, "Packet.readings")
+    bad_item: Boolean = failure(List(0xA5, 2, 0xFF, 0xFF, 0, 1, 0xC0), OutOfRange, 16, "Packet.readings")
+    short_tail: Boolean = failure(List(0xA5, 1, 0, 2), Truncated, 32, "Packet.tail")
+    bad_tail: Boolean = failure(List(0xA5, 1, 0, 2, 0), UnknownCode, 32, "Packet.tail")
+    padding: Boolean = failure(List(0xA5, 1, 0, 2, 0xC1), ReservedNotZero, 34, "Packet")
+    extra: Boolean = failure(List(0xA5, 1, 0, 2, 0xC0, 0), SizeMismatch, 40, "Packet")
+    if good and empty and no_count and short_list and bad_item and short_tail and bad_tail and padding and extra
+        Io.print_line("counted readings and suffix errors")
+    end if
+end main

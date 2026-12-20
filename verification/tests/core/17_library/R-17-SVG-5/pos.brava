@@ -1,0 +1,162 @@
+#@test_id:           T-17-SVG-5-pos
+#@spec:              R-17-SVG-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ExternalReference|ExternalReference|ExternalReference|ok
+#@expect-stdout:     Unsupported|Unsupported|Unsupported|ok|XmlError|NotSvg|NotSvg
+#@expect-stdout:     ok|TooLarge|TooLarge
+#@expect-stdout:     ok|TooLarge
+#@expect-stdout:     EmbeddedImage|EmbeddedImage|EmbeddedImage
+#@expect-stdout:     ok|TooLarge
+#@expect-stdout:     Malformed|ExternalReference|Malformed|Unsupported
+#@requires-backend:  llvm
+
+# §17.47 R-17-SVG-5: security and bounds. Remote and non-image hrefs are
+# ExternalReference; a DTD, an entity declaration and a processing
+# instruction are Unsupported even inside a comment; text that is not
+# well-formed XML is XmlError; a root other than svg in the SVG
+# namespace is NotSvg; limits.elements counts every element, ignored
+# ones too; embedded pixels beyond limits.pixels are TooLarge; bad
+# Base64, a type mismatch or a broken PNG are EmbeddedImage; 65 nested g
+# exceed Drawing.MAX_DEPTH (TooLarge); href and xlink:href together and
+# a paint naming a missing id are Malformed, a paint naming another
+# document is ExternalReference, an xlink:href on a rect is Unsupported.
+use Svg
+use Drawing
+use Image
+use Io
+use Collections
+use Memory
+
+function document(inner: String) return String require none ensure none is
+    return "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'>" &
+        inner & "</svg>"
+end document
+
+function outcome(text: String) return String require none ensure none is
+    got: Result(Picture, SvgError) = read(text, Extent(width = 20, height = 20), ReadLimits())
+    case got is
+        when Err
+            return f"{got.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end outcome
+
+function rewritten(text: String) return String require none ensure none is
+    got: Result(Picture, SvgError) = read(text, Extent(width = 20, height = 20), ReadLimits())
+    case got is
+        when Err
+            return f"{got.error.kind} {got.error.element}"
+        when Ok
+            again: Result(String, SvgError) = write(got.value, WriteOptions())
+            case again is
+                when Err
+                    return f"{again.error.kind}"
+                when Ok
+                    return again.value
+            end case
+    end case
+end rewritten
+
+function written(p: Result(Picture, DrawingError), options: WriteOptions) return String require none ensure none is
+    case p is
+        when Err
+            return f"picture {p.error.kind}"
+        when Ok
+            out: Result(String, SvgError) = write(p.value, options)
+            case out is
+                when Err
+                    return f"{out.error.kind} {out.error.element}"
+                when Ok
+                    return out.value
+            end case
+    end case
+end written
+
+function square(left: Coordinate, top: Coordinate, side: Length) return Path require none ensure none is
+    made: Result(Path, DrawingError) = rectangle(Point(across = left, down = top), side, side)
+    case made is
+        when Err
+            panic "bad square"
+        when Ok
+            return made.value
+    end case
+end square
+
+function solid(red: Byte, green: Byte, blue: Byte, alpha: Byte) return Paint require none ensure none is
+    return Paint.Solid(colour = Pixel(red = red, green = green, blue = blue, alpha = alpha))
+end solid
+
+function same_raster(first: Picture, second: Picture) return Boolean require none ensure none is
+    return to_rgba(rasterize(first)) == to_rgba(rasterize(second))
+end same_raster
+
+function round_trip(p: Result(Picture, DrawingError), options: WriteOptions) return String require none ensure none is
+    case p is
+        when Err
+            return f"picture {p.error.kind}"
+        when Ok
+            out: Result(String, SvgError) = write(p.value, options)
+            case out is
+                when Err
+                    return f"write {out.error.kind}"
+                when Ok
+                    back: Result(Picture, SvgError) = read(out.value, picture_size(p.value), ReadLimits())
+                    case back is
+                        when Err
+                            return f"read {back.error.kind} {back.error.element} {back.error.detail}"
+                        when Ok
+                            if same_raster(p.value, back.value)
+                                return "same"
+                            end if
+                            return "different"
+                    end case
+            end case
+    end case
+end round_trip
+
+function limited(text: String, limits: ReadLimits) return String require none ensure none is
+    got: Result(Picture, SvgError) = read(text, Extent(width = 20, height = 20), limits)
+    case got is
+        when Err
+            return f"{got.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end limited
+
+function main() require none ensure none is
+    png: String = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+    Io.print_line(outcome(document("<image width='1' height='1' xlink:href='http://example.com/a.png'/>")) & "|" &
+                  outcome(document("<image width='1' height='1' href='a.png'/>")) & "|" &
+                  outcome(document("<image width='1' height='1' href='data:image/gif;base64,R0lGODlh'/>")) & "|" &
+                  outcome(document("<image width='1' height='1' href='" & png & "'/>")))
+    Io.print_line(outcome("<!DOCTYPE svg>" & document("")) & "|" &
+                  outcome(document("<!-- <!ENTITY x 'y'> -->")) & "|" &
+                  outcome("<?xml version='1.0'?><?xml-stylesheet href='a.css'?>" & document("")) & "|" &
+                  outcome("<?xml version='1.0'?>" & document("")) & "|" &
+                  outcome(document("<g>")) & "|" &
+                  outcome("<html xmlns='http://www.w3.org/1999/xhtml'/>") & "|" &
+                  outcome("<svg width='2' height='2'/>"))
+    three: ReadLimits = ReadLimits(elements = 3)
+    Io.print_line(limited(document("<g/><g/>"), three) & "|" &
+                  limited(document("<g/><g/><g/>"), three) & "|" &
+                  limited(document("<title><b xmlns='urn:x'/></title><g/>"), three))
+    one_pixel: ReadLimits = ReadLimits(elements = 100, pixels = 1)
+    image_once: String = "<image width='1' height='1' href='" & png & "'/>"
+    Io.print_line(limited(document(image_once), one_pixel) & "|" &
+                  limited(document(image_once & image_once), one_pixel))
+    Io.print_line(outcome(document("<image width='1' height='1' href='data:image/png;base64,***'/>")) & "|" &
+                  outcome(document("<image width='1' height='1' href='data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='/>")) & "|" &
+                  outcome(document("<image width='1' height='1' href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'/>")))
+    Io.print_line(outcome(document(repeat("<g>", 64) & "<rect width='1' height='1'/>" & repeat("</g>", 64))) & "|" &
+                  outcome(document(repeat("<g>", 65) & "<rect width='1' height='1'/>" & repeat("</g>", 65))))
+    Io.print_line(outcome(document("<image width='1' height='1' href='" & png & "' xlink:href='" & png & "'/>")) & "|" &
+                  outcome(document("<rect width='1' height='1' fill='url(other.svg#a)'/>")) & "|" &
+                  outcome(document("<rect width='1' height='1' fill='url(#missing)'/>")) & "|" &
+                  outcome(document("<rect width='1' height='1' xlink:href='#a'/>")))
+end main

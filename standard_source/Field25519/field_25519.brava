@@ -1,0 +1,208 @@
+# Arithmetic modulo 2^255 - 19, represented by sixteen radix-2^16 limbs.
+package Field25519 is
+    use Bits
+    use Collections
+    use Memory
+
+public
+    FIELD_BYTES = 32
+
+    class FieldValue is
+    public
+        function field_constant(value: FieldLimb) return FieldValue require none ensure none is
+            return FieldValue(List(Word64(value), ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD,
+                                   ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD,
+                                   ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD, ZERO_WORD))
+        end field_constant
+
+        function decode_field(bytes: List(Byte)) return @FieldValue require none ensure none is
+            if count(bytes) <> FIELD_BYTES
+                return NONE
+            end if
+            return decode_fixed_field(bytes)
+        end decode_field
+
+        function decode_fixed_field(bytes: List(Byte)) return FieldValue
+            require count(bytes) == FIELD_BYTES ensure none is
+            mutable limbs: List(Word64) = List()
+            for i in 0..LIMBS - 1
+                location: ElementCount = ElementCount(i * LIMB_BYTES + 1)
+                value: FieldLimb = FieldLimb(bytes[location] + bytes[location + 1] * OCTET_RADIX)
+                if i == LIMBS - 1
+                    value = bit_and(value, TOP_MASK)
+                end if
+                limbs = append(limbs, Word64(value))
+            end for
+            frozen: List(Word64) = limbs
+            return FieldValue(frozen)
+        end decode_fixed_field
+
+        function encode_field(value: FieldValue) return List(Byte) require none ensure none is
+            folded: FieldValue = fold_top(fold_top(value))
+            reduced: FieldValue = field_add(folded, field_constant(PRIME_DIFFERENCE))
+            above_prime: CarryBit = CarryBit(shift_right(limb_at(reduced, LIMBS), TOP_BITS))
+            chosen: FieldValue, unused: FieldValue = swap_fields(folded, reduced, above_prime)
+            mutable bytes: List(Byte) = List()
+            for i in 1..LIMBS
+                limb: FieldLimb = limb_at(chosen, i)
+                if i == LIMBS
+                    limb = bit_and(limb, TOP_MASK)
+                end if
+                bytes = append(bytes, Byte(bit_and(limb, OCTET_MASK)))
+                bytes = append(bytes, Byte(shift_right(limb, OCTET_BITS)))
+            end for
+            frozen: List(Byte) = bytes
+            return frozen
+        end encode_field
+
+        function field_add(left: FieldValue, right: FieldValue) return FieldValue require none ensure none is
+            mutable sum: List(Word64) = List()
+            while count(sum) < LIMBS invariant count(sum) <= LIMBS
+                index: ElementCount = ElementCount(count(sum) + 1)
+                sum = append(sum, Word64(limb_at(left, index)) + Word64(limb_at(right, index)))
+            end while
+            return carry_limbs(sum)
+        end field_add
+
+        function field_subtract(left: FieldValue, right: FieldValue) return FieldValue require none ensure none is
+            mutable difference: List(Word64) = List()
+            low: Word64 = 2 * (LIMB_RADIX - TWO_PRIME_DIFFERENCE)
+            difference = append(difference, Word64(limb_at(left, 1)) + low - Word64(limb_at(right, 1)))
+            while count(difference) < LIMBS invariant count(difference) <= LIMBS
+                index: ElementCount = ElementCount(count(difference) + 1)
+                difference = append(difference, Word64(limb_at(left, index)) + 2 * LIMB_MASK -
+                                                Word64(limb_at(right, index)))
+            end while
+            return carry_limbs(difference)
+        end field_subtract
+
+        function field_multiply(left: FieldValue, right: FieldValue) return FieldValue require none ensure none is
+            mutable product: List(Word64) = List(Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0), Word64(0))
+            for i in 1..LIMBS invariant count(product) == LIMBS
+                first: FieldLimb = limb_at(left, i)
+                for j in 1..LIMBS invariant count(product) == LIMBS
+                    second: FieldLimb = limb_at(right, j)
+                    index: ElementCount = ElementCount(i + j - 1)
+                    term: Word64 = Word64(first * second)
+                    if index > LIMBS
+                        index = ElementCount(index - LIMBS)
+                        term = Word64(term * TWO_PRIME_DIFFERENCE)
+                    end if
+                    product[index] = bit_and(product[index], ACCUMULATOR_MASK) + term
+                end for
+            end for
+            return carry_limbs(product)
+        end field_multiply
+
+        function field_square(value: FieldValue) return FieldValue require none ensure none is
+            return field_multiply(value, value)
+        end field_square
+
+        function field_inverse(value: FieldValue) return FieldValue require none ensure none is
+            # Fixed exponent p-2 = 2^255-21, with low byte 0xEB.
+            LOW_EXPONENT: Byte = 0xEB
+            result: FieldValue = field_constant(1)
+            for step in 0..FIELD_BITS - 1
+                bit: ElementCount = ElementCount(FIELD_BITS - 1 - step)
+                result = field_square(result)
+                if bit >= OCTET_BITS or bit_and(shift_right(LOW_EXPONENT, bit), Byte(1)) == 1
+                    result = field_multiply(result, value)
+                end if
+            end for
+            return result
+        end field_inverse
+
+        function swap_fields(left: FieldValue, right: FieldValue, flag: CarryBit) return FieldValue, FieldValue
+            require none ensure none is
+            mutable first: List(Word64) = List()
+            mutable second: List(Word64) = List()
+            mask: FieldLimb = FieldLimb(bit_and(Word64(LIMB_MASK * flag), LIMB_MASK))
+            for i in 1..LIMBS
+                difference: FieldLimb = bit_and(bit_xor(limb_at(left, i), limb_at(right, i)), mask)
+                first = append(first, Word64(bit_xor(limb_at(left, i), difference)))
+                second = append(second, Word64(bit_xor(limb_at(right, i), difference)))
+            end for
+            left_value: List(Word64) = first
+            right_value: List(Word64) = second
+            return FieldValue(left_value), FieldValue(right_value)
+        end swap_fields
+
+    private
+        constructor FieldValue(words: List(Word64)) require none is
+            limbs = words
+        end FieldValue
+
+        limbs: List(Word64)
+
+        # Use full-width list elements so loading a secret limb needs no range check.
+        function limb_at(value: FieldValue, index: ElementCount) return FieldLimb require none ensure none is
+            item: @Word64 = get(value.limbs, index)
+            if item?
+                word: Word64 = item
+                return FieldLimb(bit_and(word, LIMB_MASK))
+            end if
+            return ZERO_LIMB
+        end limb_at
+
+        function fold_top(value: FieldValue) return FieldValue require none ensure none is
+            mutable folded: List(Word64) = List()
+            while count(folded) < LIMBS invariant count(folded) <= LIMBS
+                index: ElementCount = ElementCount(count(folded) + 1)
+                word: FieldLimb = limb_at(value, index)
+                case index is
+                    when 1
+                        folded = append(folded, Word64(word + PRIME_DIFFERENCE * shift_right(limb_at(value, LIMBS), TOP_BITS)))
+                    when LIMBS
+                        folded = append(folded, Word64(bit_and(word, TOP_MASK)))
+                    when others
+                        folded = append(folded, Word64(word))
+                end case
+            end while
+            return carry_limbs(folded)
+        end fold_top
+
+        function carry_limbs(words: List(Word64)) return FieldValue require count(words) == LIMBS ensure none is
+            CARRY_PASSES: Byte = 3
+            mutable digits: List(Word64) = words
+            # Fold each carry out of bit 256 using 2^256 == 38 modulo p.
+            for _ in 1..CARRY_PASSES invariant count(digits) == LIMBS
+                for i in 1..LIMBS - 1 invariant count(digits) == LIMBS
+                    carry: Word64 = shift_right(bit_and(digits[i], ACCUMULATOR_MASK), LIMB_BITS)
+                    digits[i] = bit_and(digits[i], LIMB_MASK)
+                    digits[i + 1] = bit_and(digits[i + 1], ACCUMULATOR_MASK) + carry
+                end for
+                carry: Word64 = shift_right(bit_and(digits[LIMBS], ACCUMULATOR_MASK), LIMB_BITS)
+                digits[LIMBS] = bit_and(digits[LIMBS], LIMB_MASK)
+                digits[1] = bit_and(digits[1], ACCUMULATOR_MASK) + carry * TWO_PRIME_DIFFERENCE
+            end for
+            mutable result: List(Word64) = List()
+            for word in digits
+                result = append(result, bit_and(word, LIMB_MASK))
+            end for
+            frozen: List(Word64) = result
+            return FieldValue(frozen)
+        end carry_limbs
+    end FieldValue
+
+    type FieldLimb is 0..65_535
+
+private
+    FIELD_BITS = 255
+    LIMBS = 16
+    LIMB_BYTES = 2
+    OCTET_BITS = 8
+    LIMB_BITS = LIMB_BYTES * OCTET_BITS
+    TOP_BITS = LIMB_BITS - 1
+    TOP_MASK: FieldLimb = 2 ** TOP_BITS - 1
+    LIMB_RADIX = 2 ** LIMB_BITS
+    LIMB_MASK: Word64 = LIMB_RADIX - 1
+    # The Field25519Carry model bounds each coefficient and carry-pass digit
+    # below this width, so the masks are identities on reachable words.
+    ACCUMULATOR_MASK: Word64 = 2 ** 48 - 1
+    OCTET_RADIX = 256
+    OCTET_MASK: FieldLimb = OCTET_RADIX - 1
+    ZERO_LIMB: FieldLimb = 0
+    ZERO_WORD: Word64 = 0
+    PRIME_DIFFERENCE = 19
+    TWO_PRIME_DIFFERENCE = PRIME_DIFFERENCE * 2
+end Field25519

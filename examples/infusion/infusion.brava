@@ -1,0 +1,172 @@
+# infusion.brava
+#
+# Medical devices — a worked example.
+#
+# This example demonstrates a safety-critical system in healthcare:
+# an infusion pump rate controller with an alarm state machine.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - Range types as physical safety limits. Drug dose rates,
+#     volumes, and pressures are range types whose bounds encode
+#     the safe operating envelope. A rate of 2000 mL/h is a type
+#     error, not a clinical incident.
+#
+#   - Union types for alarm variants. Each alarm kind carries its
+#     own payload: an occlusion alarm carries pressure, an air-in-
+#     line alarm carries the detected volume, a dose limit alarm
+#     carries the exceeded limit. The case statement forces
+#     exhaustive handling.
+#
+#   - Require preconditions on dose rate bounds. The rate
+#     controller refuses to accept a rate outside the drug's
+#     configured limits. The precondition is declarative and
+#     auditable — not buried in an if-statement.
+#
+#   - Pure control logic. The alarm state machine and rate
+#     calculator are pure functions. Fully testable without
+#     hardware: hand them sensor readings, check the decisions.
+#     This is the same purity boundary as flight.brava, applied
+#     to healthcare.
+#
+#   - Exhaustive case on alarm states. Adding a new alarm type
+#     without handling it everywhere is a compile error.
+#
+# This is a teaching example. A real infusion pump must comply with
+# IEC 60601-2-24, undergo V&V, and pass regulatory review. The
+# point is to show that brava's type system supports the rigour
+# these systems demand.
+
+
+# ===============================================================
+# 1-6. PACKAGES — one directory each (a package is a directory,
+# §12.6)
+# ===============================================================
+#
+#   1. DrugLibrary/     drug parameters and physical-limit types
+#   2. AlarmTypes/      union type for alarm variants, severity
+#   3. PumpTypes/       state machine vocabulary
+#   4. RateController/  dose rate validation with require
+#   5. AlarmMonitor/    pure alarm detection from sensor data
+#   6. PumpMachine/     state machine: advance() and next_state_for()
+
+
+# ===============================================================
+# 7. MAIN — demonstration
+# ===============================================================
+
+use Collections
+use Discrete
+use Memory
+use DrugLibrary
+use AlarmTypes
+use PumpTypes
+use PumpMachine
+use RateController
+use AlarmMonitor
+use Io
+
+# Simulation step counter.
+type Step is 0..100
+
+# Sample index in the generated timeline.
+type Sample is 1..5
+
+function main() is
+
+    Io.print_line("=== Infusion pump controller ===")
+    Io.print_line("")
+
+    # Configure an infusion: Morphine at 3.0 mL/h, 100 mL VTBI.
+    rate: DoseRate = validate_rate(MORPHINE, DoseRate(3.0))
+
+    settings: InfusionSettings = InfusionSettings(
+        drug = MORPHINE,
+        rate = rate,
+        vtbi = Volume(100))
+
+    Io.print_line("Programmed infusion:")
+    Io.print_line(f"  drug   : {settings.drug.name}")
+    Io.print_line(f"  rate   : {settings.rate} mL/h")
+    Io.print_line(f"  VTBI   : {settings.vtbi} mL")
+    Io.print_line(f"  occlusion threshold: {settings.drug.occlusion_threshold} mmHg")
+
+    # Check for soft limit warning.
+    soft_warn: @Alarm = check_soft_limit(MORPHINE, rate)
+    if soft_warn?
+        Io.print_line(f"  warning: {describe(soft_warn)}")
+    else
+        Io.print_line("  soft-limit check: OK (rate within clinical envelope)")
+    end if
+    Io.print_line("")
+
+    status: PumpStatus = initial_status(settings)
+    Io.print_line(f"Initial state: {Discrete.image(status.state)}")
+    Io.print_line("")
+
+    # Simulate: start priming.
+    # (Copy-with `PumpStatus(from status, state = Priming)` is the
+    # natural spelling; bravac currently rejects `from` on a group
+    # imported from another package, so every member is named.)
+    status = PumpStatus(state = Priming,
+        settings = status.settings,
+        sensors = status.sensors,
+        active_alarms = status.active_alarms,
+        elapsed_seconds = status.elapsed_seconds)
+    Io.print_line("Operator action: prime line  -> state = priming")
+    Io.print_line("")
+
+    # Build a list of sensor readings simulating a clinical timeline:
+    # five normal samples, then an occlusion event, then recovery.
+    sensors: List(SensorData) = List()
+    for i in Sample'first..Sample'last
+        sensors = append(sensors, SensorData(
+            line_pressure = Pressure(50 + i * 10),
+            air_detected = AirVolume(0),
+            volume_delivered = Volume(i),
+            battery_percent = Percent(100 - i),
+            door_closed = TRUE))
+    end for
+    # Occlusion event: pressure spikes well above threshold.
+    sensors = append(sensors, SensorData(
+        line_pressure = Pressure(450),
+        air_detected = AirVolume(0),
+        volume_delivered = Volume(5),
+        battery_percent = Percent(94),
+        door_closed = TRUE))
+    # Recovery: pressure drops back to normal.
+    sensors = append(sensors, SensorData(
+        line_pressure = Pressure(80),
+        air_detected = AirVolume(0),
+        volume_delivered = Volume(6),
+        battery_percent = Percent(93),
+        door_closed = TRUE))
+
+    Io.print_line("Sensor timeline (60-second intervals):")
+    Io.print_line("  step | pressure | volume | battery | state         | event")
+    Io.print_line("  -----+----------+--------+---------+---------------+-----------------------------")
+
+    step: Step = 0
+    for reading in sensors
+        if step < Step'last           # seven readings: never reached
+            step = step + 1
+        end if
+        old_state: PumpState = status.state
+        status = advance(status, reading, StepSeconds(60))
+
+        evt: String = ""
+        if status.state <> old_state
+            evt = Discrete.image(old_state) & " -> " & Discrete.image(status.state)
+        end if
+        for a in status.active_alarms
+            if evt <> ""
+                evt = evt & "; "
+            end if
+            evt = evt & f"ALARM [{Discrete.image(severity(a))}] {describe(a)}"
+        end for
+        Io.print_line(f"  {step}    | {reading.line_pressure} mmHg | {reading.volume_delivered} mL   | {reading.battery_percent}%     | {Discrete.image(status.state)}      | {evt}")
+    end for
+    Io.print_line("")
+    Io.print_line(f"Final state: {Discrete.image(status.state)}")
+
+end main

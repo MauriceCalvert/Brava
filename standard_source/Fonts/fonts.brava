@@ -1,0 +1,1369 @@
+# fonts.brava
+#
+# §17.46 Fonts: TrueType outline fonts for Drawing's text
+# (docs/graphics/04_drawing.md §5, R-17-FONT-1..3).
+#
+# `load` reads a TrueType file as hostile input (R-00-INPUT-1..7): any
+# byte sequence gives a Font or an Err, never a panic. The size limit is
+# checked before any table is read, every table offset, length and index
+# is checked against the file, and every glyph is decoded and validated
+# once, so the work of `load` is proportional to the file and a loaded
+# Font answers every later query without failing.
+#
+# The glyph-level queries (glyph_of, advance_of, kerning_of,
+# ascender_of, descender_of, glyph_outline) are public because Drawing,
+# another package, lays text out with them (R-17-FONT-2, R-17-FONT-3).
+
+package Fonts is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+public
+
+    MAX_FONT_BYTES   = 33_554_432
+    MAX_GLYPHS       = 65_535
+    MAX_GLYPH_POINTS = 65_535    # points of one glyph, composites expanded
+    # The deepest composite nesting (a composite of simple glyphs has depth 1).
+    MAX_COMPOSITE_DEPTH = 8
+
+    type UnitsPerEm   is 16..16_384
+    type GlyphId      is 0..MAX_GLYPHS - 1
+    type GlyphTotal   is 1..MAX_GLYPHS
+    type FontUnit     is -32_768..32_767
+    type Advance      is 0..65_535
+    type PointCount   is 0..MAX_GLYPH_POINTS
+    # A coordinate of an expanded glyph in font units: composite scales
+    # (at most 2 in magnitude per level, MAX_COMPOSITE_DEPTH levels) keep
+    # every value far inside this range.
+    type FontCoordinate is digits 15 -1.0e12..1.0e12
+
+    type FontErrorKind is (Unrecognised, Truncated, Malformed, Unsupported, TooLarge)
+
+    group FontError is Equatable, Formattable
+        kind:   FontErrorKind
+        detail: String
+    end FontError
+
+    # One point of a glyph outline, in font units, y up.
+    group GlyphPoint is Formattable
+        across:   FontCoordinate
+        up:       FontCoordinate
+        on_curve: Boolean
+    end GlyphPoint
+
+    # A glyph's contours, composites expanded: `contour_ends[k]` is the
+    # 1-based index in `points` of the last point of contour k.
+    group GlyphOutline is Formattable
+        points:       List(GlyphPoint)
+        contour_ends: List(PointCount)
+    end GlyphOutline
+
+    class Font is Formattable
+    public
+
+        function load(bytes: List(Byte)) return Result(Font, FontError)
+            require none
+            ensure  none
+        is
+            built: Result(FontData, FontError) = read_font(bytes)
+            case built is
+                when Err
+                    return Result.Err(error = built.error)
+                when Ok
+                    return Result.Ok(value = Font(built.value))
+            end case
+        end load
+
+        # The family name (name ID 1, R-17-FONT-1); "" when the font has none.
+        function family_name(f: Font) return String
+            require none
+            ensure  none
+        is
+            return f.data.family
+        end family_name
+
+        function units_per_em(f: Font) return UnitsPerEm
+            require none
+            ensure  none
+        is
+            return f.data.em
+        end units_per_em
+
+        function glyph_count(f: Font) return GlyphTotal
+            require none
+            ensure  none
+        is
+            return f.data.glyph_total
+        end glyph_count
+
+        # hhea ascender and descender (descender usually negative).
+        function ascender_of(f: Font) return FontUnit
+            require none
+            ensure  none
+        is
+            return f.data.rise
+        end ascender_of
+
+        function descender_of(f: Font) return FontUnit
+            require none
+            ensure  none
+        is
+            return f.data.fall
+        end descender_of
+
+        # The glyph `cmap` maps a code point to; 0 when unmapped (R-17-FONT-2).
+        function glyph_of(f: Font, code: CodePoint) return GlyphId
+            require none
+            ensure  none
+        is
+            return lookup_glyph(f.data, Discrete.code(code))
+        end glyph_of
+
+        # The hmtx advance of a glyph; a glyph id at or above glyph_count
+        # answers as glyph 0.
+        function advance_of(f: Font, glyph: GlyphId) return Advance
+            require none
+            ensure  none
+        is
+            at: Wide = Wide(glyph)
+            if at >= count(f.data.widths)
+                at = 0
+            end if
+            if at + 1 <= count(f.data.widths)
+                return f.data.widths[at + 1]
+            end if
+            return 0
+        end advance_of
+
+        # The kern format-0 value for the pair, 0 when there is none.
+        function kerning_of(f: Font, left: GlyphId, right: GlyphId) return FontUnit
+            require none
+            ensure  none
+        is
+            return lookup_kerning(f.data, Wide(left) * 65_536 + Wide(right))
+        end kerning_of
+
+        # The outline of a glyph, composites expanded (R-17-FONT-3); a
+        # glyph id at or above glyph_count answers as glyph 0.
+        function glyph_outline(f: Font, glyph: GlyphId) return GlyphOutline
+            require none
+            ensure  none
+        is
+            mutable points: List(GlyphPoint) = List()
+            mutable ends: List(PointCount) = List()
+            at: Wide = Wide(glyph)
+            if at >= f.data.glyph_total
+                at = 0
+            end if
+            expand_glyph(f.data, at, identity_placement(), 0, mutable points, mutable ends)
+            done_points: List(GlyphPoint) = points
+            done_ends: List(PointCount) = ends
+            return GlyphOutline(points = done_points, contour_ends = done_ends)
+        end glyph_outline
+
+        # (Formattable) never prints the tables.
+        function to_string(f: Font) return String
+            require none
+            ensure  none
+        is
+            return f"Font(family = {f.data.family}, units_per_em = {f.data.em}, glyphs = {f.data.glyph_total})"
+        end to_string
+
+    private
+        constructor Font(source: FontData)
+            require none
+        is
+            data = source
+        end Font
+
+        data: FontData
+    end Font
+
+internal
+
+    type Wide      is -2 ** 62..2 ** 62
+    type CodeValue is 0..0x10_FFFF
+    type Scale     is digits 15 -2.0..2.0
+    type FontReal  is digits 15 -1.0e12..1.0e12
+
+    # One glyph: a run of points and contour ends (simple) or of
+    # components (composite), in the font's flat lists.
+    group GlyphEntry is
+        composite:       Boolean
+        first_point:     Wide       # 1-based index into point_x
+        point_total:     Wide
+        first_end:       Wide       # 1-based index into ends
+        contour_total:   Wide
+        first_component: Wide       # 1-based index into components
+        component_total: Wide
+    end GlyphEntry
+
+    # x' = xx·x + yx·y + dx ; y' = xy·x + yy·y + dy (TrueType's a, b, c, d).
+    group Placement is
+        xx: FontReal
+        xy: FontReal
+        yx: FontReal
+        yy: FontReal
+        dx: FontReal
+        dy: FontReal
+    end Placement
+
+    group Component is
+        glyph: GlyphId
+        place: Placement
+    end Component
+
+    group FontData is
+        family:      String
+        em:          UnitsPerEm
+        rise:        FontUnit
+        fall:        FontUnit
+        glyph_total: GlyphTotal
+        widths:      List(Advance)
+        range_first: List(CodeValue)
+        range_last:  List(CodeValue)
+        range_glyph: List(GlyphId)
+        kern_keys:   List(Wide)
+        kern_values: List(FontUnit)
+        entries:     List(GlyphEntry)
+        point_x:     List(FontUnit)
+        point_y:     List(FontUnit)
+        point_on:    List(Boolean)
+        ends:        List(Wide)        # 0-based point index within the glyph
+        components:  List(Component)
+    end FontData
+
+    # The location of one table in the file.
+    group TableSpan is
+        found:  Boolean
+        offset: Wide
+        length: Wide
+    end TableSpan
+
+    function font_error(kind: FontErrorKind, detail: String) return FontError
+        require none
+        ensure  none
+    is
+        return FontError(kind = kind, detail = detail)
+    end font_error
+
+    function identity_placement() return Placement
+        require none
+        ensure  none
+    is
+        return Placement(xx = 1.0, xy = 0.0, yx = 0.0, yy = 1.0, dx = 0.0, dy = 0.0)
+    end identity_placement
+
+    # ---- Byte readers (0-based offsets; 0 outside the input) -----------
+
+    function u8(bytes: List(Byte), at: Wide) return Wide
+        require none
+        ensure  none
+    is
+        if at < 0 or at >= count(bytes)
+            return 0
+        end if
+        return Wide(bytes[at + 1])
+    end u8
+
+    function u16(bytes: List(Byte), at: Wide) return Wide
+        require none
+        ensure  none
+    is
+        return u8(bytes, at) * 256 + u8(bytes, at + 1)
+    end u16
+
+    function s16(bytes: List(Byte), at: Wide) return Wide
+        require none
+        ensure  none
+    is
+        value: Wide = u16(bytes, at)
+        if value >= 32_768
+            return value - 65_536
+        end if
+        return value
+    end s16
+
+    function u32(bytes: List(Byte), at: Wide) return Wide
+        require none
+        ensure  none
+    is
+        return u16(bytes, at) * 65_536 + u16(bytes, at + 2)
+    end u32
+
+    function s8(bytes: List(Byte), at: Wide) return Wide
+        require none
+        ensure  none
+    is
+        value: Wide = u8(bytes, at)
+        if value >= 128
+            return value - 256
+        end if
+        return value
+    end s8
+
+    # A 2.14 fixed-point number.
+    function f2dot14(bytes: List(Byte), at: Wide) return Scale
+        require none
+        ensure  none
+    is
+        raw: FontUnit = FontUnit(s16(bytes, at))
+        value: FontReal = FontReal(raw) / 16_384.0
+        if value < -2.0
+            return -2.0
+        end if
+        if value > 2.0
+            return 2.0
+        end if
+        return Scale(value)
+    end f2dot14
+
+    function tag_is(bytes: List(Byte), at: Wide, tag: Wide) return Boolean
+        require none
+        ensure  none
+    is
+        return u32(bytes, at) == tag
+    end tag_is
+
+    TAG_TRUE = 0x7472_7565      # 'true'
+    TAG_OTTO = 0x4F54_544F      # 'OTTO'
+    TAG_TTCF = 0x7474_6366      # 'ttcf'
+    TAG_WOFF = 0x774F_4646      # 'wOFF'
+    TAG_WOF2 = 0x774F_4632      # 'wOF2'
+    TAG_CMAP = 0x636D_6170
+    TAG_GLYF = 0x676C_7966
+    TAG_HEAD = 0x6865_6164
+    TAG_HHEA = 0x6868_6561
+    TAG_HMTX = 0x686D_7478
+    TAG_KERN = 0x6B65_726E
+    TAG_LOCA = 0x6C6F_6361
+    TAG_MAXP = 0x6D61_7870
+    TAG_NAME = 0x6E61_6D65
+    TAG_CFF  = 0x4346_4620      # 'CFF '
+    TAG_CFF2 = 0x4346_4632
+
+    # ---- The file -----------------------------------------------------
+
+    function read_font(bytes: List(Byte)) return Result(FontData, FontError)
+        require none
+        ensure  none
+    is
+        size: Wide = count(bytes)
+        if size > MAX_FONT_BYTES
+            return Result.Err(error = font_error(FontErrorKind.TooLarge, "a font file has at most MAX_FONT_BYTES bytes"))
+        end if
+        if size < 4
+            return Result.Err(error = font_error(FontErrorKind.Truncated, "the file ends inside the sfnt header"))
+        end if
+        version: Wide = u32(bytes, 0)
+        if version == TAG_OTTO
+            return Result.Err(error = font_error(FontErrorKind.Unsupported, "OpenType fonts with CFF outlines are not supported"))
+        end if
+        if version == TAG_TTCF
+            return Result.Err(error = font_error(FontErrorKind.Unsupported, "font collections are not supported"))
+        end if
+        if version == TAG_WOFF or version == TAG_WOF2
+            return Result.Err(error = font_error(FontErrorKind.Unsupported, "WOFF and WOFF2 fonts are not supported"))
+        end if
+        if version <> 0x0001_0000 and version <> TAG_TRUE
+            return Result.Err(error = font_error(FontErrorKind.Unrecognised, "not a TrueType font"))
+        end if
+        if size < 12
+            return Result.Err(error = font_error(FontErrorKind.Truncated, "the file ends inside the sfnt header"))
+        end if
+        table_total: Wide = u16(bytes, 4)
+        if 12 + 16 * table_total > size
+            return Result.Err(error = font_error(FontErrorKind.Truncated, "the file ends inside the table directory"))
+        end if
+        mutable cmap: TableSpan = TableSpan(found = FALSE, offset = 0, length = 0)
+        mutable glyf: TableSpan = cmap
+        mutable head: TableSpan = cmap
+        mutable hhea: TableSpan = cmap
+        mutable hmtx: TableSpan = cmap
+        mutable kern: TableSpan = cmap
+        mutable loca: TableSpan = cmap
+        mutable maxp: TableSpan = cmap
+        mutable name: TableSpan = cmap
+        mutable cff_outlines: Boolean = FALSE
+        mutable seen: List(Wide) = List()
+        for k in 1..table_total
+            record: Wide = 12 + 16 * (k - 1)
+            tag: Wide = u32(bytes, record)
+            offset: Wide = u32(bytes, record + 8)
+            length: Wide = u32(bytes, record + 12)
+            if offset + length > size
+                return Result.Err(error = font_error(FontErrorKind.Truncated, "a table extends past the end of the file"))
+            end if
+            for earlier in seen
+                if earlier == tag
+                    return Result.Err(error = font_error(FontErrorKind.Malformed, "a table tag appears twice in the directory"))
+                end if
+            end for
+            seen = append(seen, tag)
+            span: TableSpan = TableSpan(found = TRUE, offset = offset, length = length)
+            case tag is
+                when TAG_CMAP
+                    cmap = span
+                when TAG_GLYF
+                    glyf = span
+                when TAG_HEAD
+                    head = span
+                when TAG_HHEA
+                    hhea = span
+                when TAG_HMTX
+                    hmtx = span
+                when TAG_KERN
+                    kern = span
+                when TAG_LOCA
+                    loca = span
+                when TAG_MAXP
+                    maxp = span
+                when TAG_NAME
+                    name = span
+                when TAG_CFF | TAG_CFF2
+                    cff_outlines = TRUE
+                when others
+                    cff_outlines = cff_outlines
+            end case
+        end for
+        if (not glyf.found) and cff_outlines
+            return Result.Err(error = font_error(FontErrorKind.Unsupported, "OpenType fonts with CFF outlines are not supported"))
+        end if
+        if not (cmap.found and glyf.found and head.found and hhea.found and hmtx.found and loca.found and maxp.found)
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "a required table (head, hhea, maxp, hmtx, cmap, loca, glyf) is missing"))
+        end if
+
+        # head
+        if head.length < 54
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the head table is shorter than 54 bytes"))
+        end if
+        if u32(bytes, head.offset + 12) <> 0x5F0F_3CF5
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the head table's magic number is wrong"))
+        end if
+        em_value: Wide = u16(bytes, head.offset + 18)
+        if em_value < 16 or em_value > 16_384
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "unitsPerEm is outside 16..16384"))
+        end if
+        loca_format: Wide = s16(bytes, head.offset + 50)
+        if loca_format <> 0 and loca_format <> 1
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "indexToLocFormat is neither 0 nor 1"))
+        end if
+
+        # maxp
+        if maxp.length < 6
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the maxp table is shorter than 6 bytes"))
+        end if
+        glyph_total_value: Wide = u16(bytes, maxp.offset + 4)
+        if glyph_total_value < 1
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the font has no glyph"))
+        end if
+
+        # hhea and hmtx
+        if hhea.length < 36
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the hhea table is shorter than 36 bytes"))
+        end if
+        rise_value: Wide = s16(bytes, hhea.offset + 4)
+        fall_value: Wide = s16(bytes, hhea.offset + 6)
+        metric_total: Wide = u16(bytes, hhea.offset + 34)
+        if metric_total < 1 or metric_total > glyph_total_value
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "numberOfHMetrics is outside 1..numGlyphs"))
+        end if
+        if hmtx.length < 4 * metric_total + 2 * (glyph_total_value - metric_total)
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the hmtx table is shorter than its metrics"))
+        end if
+        mutable widths: List(Advance) = List()
+        last_width: Wide = 0
+        for glyph in 1..glyph_total_value
+            if glyph <= metric_total
+                last_width = u16(bytes, hmtx.offset + 4 * (glyph - 1))
+            end if
+            widths = append(widths, Advance(last_width))
+        end for
+
+        # loca
+        entry_size: Wide = 2
+        if loca_format == 1
+            entry_size = 4
+        end if
+        if loca.length < (glyph_total_value + 1) * entry_size
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the loca table is shorter than numGlyphs + 1 entries"))
+        end if
+        mutable starts: List(Wide) = List()
+        previous: Wide = 0
+        for k in 1..glyph_total_value + 1
+            value: Wide = 0
+            if loca_format == 1
+                value = u32(bytes, loca.offset + 4 * (k - 1))
+            else
+                value = 2 * u16(bytes, loca.offset + 2 * (k - 1))
+            end if
+            if value < previous or value > glyf.length
+                return Result.Err(error = font_error(FontErrorKind.Malformed, "loca offsets decrease or pass the end of glyf"))
+            end if
+            previous = value
+            starts = append(starts, value)
+        end for
+
+        # glyf
+        mutable entries: List(GlyphEntry) = List()
+        mutable point_x: List(FontUnit) = List()
+        mutable point_y: List(FontUnit) = List()
+        mutable point_on: List(Boolean) = List()
+        mutable ends: List(Wide) = List()
+        mutable components: List(Component) = List()
+        for glyph in 1..glyph_total_value
+            if glyph + 1 <= count(starts)
+                first: Wide = glyf.offset + starts[glyph]
+                last: Wide = glyf.offset + starts[glyph + 1]
+                problem: @FontError = read_glyph(bytes, first, last, glyph_total_value, mutable entries,
+                                                 mutable point_x, mutable point_y, mutable point_on,
+                                                 mutable ends, mutable components)
+                if problem?
+                    return Result.Err(error = problem)
+                end if
+            end if
+        end for
+        composite_problem: @FontError = check_composites(entries, components)
+        if composite_problem?
+            return Result.Err(error = composite_problem)
+        end if
+
+        # cmap
+        mutable range_first: List(CodeValue) = List()
+        mutable range_last: List(CodeValue) = List()
+        mutable range_glyph: List(GlyphId) = List()
+        cmap_problem: @FontError = read_cmap(bytes, cmap, glyph_total_value, mutable range_first,
+                                             mutable range_last, mutable range_glyph)
+        if cmap_problem?
+            return Result.Err(error = cmap_problem)
+        end if
+
+        # kern
+        mutable kern_keys: List(Wide) = List()
+        mutable kern_values: List(FontUnit) = List()
+        if kern.found
+            kern_problem: @FontError = read_kern(bytes, kern, glyph_total_value, mutable kern_keys, mutable kern_values)
+            if kern_problem?
+                return Result.Err(error = kern_problem)
+            end if
+        end if
+
+        # name
+        family_value: String = ""
+        if name.found
+            named: Result(String, FontError) = read_family(bytes, name)
+            case named is
+                when Err
+                    return Result.Err(error = named.error)
+                when Ok
+                    family_value = named.value
+            end case
+        end if
+
+        return Result.Ok(value = FontData(
+            family = family_value, em = UnitsPerEm(em_value),
+            rise = FontUnit(rise_value), fall = FontUnit(fall_value),
+            glyph_total = GlyphTotal(glyph_total_value), widths = widths,
+            range_first = range_first, range_last = range_last, range_glyph = range_glyph,
+            kern_keys = kern_keys, kern_values = kern_values,
+            entries = entries, point_x = point_x, point_y = point_y, point_on = point_on,
+            ends = ends, components = components))
+    end read_font
+
+    # ---- Glyphs ------------------------------------------------------------
+
+    # Decodes the glyph stored in bytes [first, last) and appends it.
+    function read_glyph(bytes: List(Byte), first: Wide, last: Wide, glyph_total: Wide,
+                        mutable entries: List(GlyphEntry),
+                        mutable point_x: List(FontUnit), mutable point_y: List(FontUnit),
+                        mutable point_on: List(Boolean), mutable ends: List(Wide),
+                        mutable components: List(Component)) return @FontError
+        require none
+        ensure  none
+    is
+        point_start: Wide = count(point_x) + 1
+        end_start: Wide = count(ends) + 1
+        component_start: Wide = count(components) + 1
+        if last == first
+            entries = append(entries, GlyphEntry(composite = FALSE, first_point = point_start, point_total = 0,
+                                                 first_end = end_start, contour_total = 0,
+                                                 first_component = component_start, component_total = 0))
+            return NONE
+        end if
+        if last - first < 10
+            return font_error(FontErrorKind.Malformed, "a glyph is shorter than its 10-byte header")
+        end if
+        contour_total: Wide = s16(bytes, first)
+        if contour_total < 0
+            if contour_total <> -1
+                return font_error(FontErrorKind.Malformed, "a glyph's numberOfContours is negative but not -1")
+            end if
+            return read_composite(bytes, first + 10, last, glyph_total, mutable entries, mutable components,
+                                  point_start, end_start, component_start)
+        end if
+        at: Wide = first + 10
+        if at + 2 * contour_total + 2 > last
+            return font_error(FontErrorKind.Malformed, "a glyph's contour ends pass the end of the glyph")
+        end if
+        point_total: Wide = 0
+        previous_end: Wide = -1
+        for k in 1..contour_total
+            contour_end: Wide = u16(bytes, at)
+            if contour_end <= previous_end
+                return font_error(FontErrorKind.Malformed, "a glyph's contour ends do not increase")
+            end if
+            previous_end = contour_end
+            ends = append(ends, contour_end)
+            at = at + 2
+        end for
+        point_total = previous_end + 1
+        if point_total > MAX_GLYPH_POINTS
+            return font_error(FontErrorKind.Malformed, "a glyph has more than MAX_GLYPH_POINTS points")
+        end if
+        instruction_length: Wide = u16(bytes, at)
+        at = at + 2 + instruction_length
+        if at > last
+            return font_error(FontErrorKind.Malformed, "a glyph's instructions pass the end of the glyph")
+        end if
+        # Flags, with repeats.
+        mutable flags: List(Wide) = List()
+        filled: Wide = 0
+        while filled < point_total
+            if at >= last
+                return font_error(FontErrorKind.Malformed, "a glyph's flags pass the end of the glyph")
+            end if
+            flag: Wide = u8(bytes, at)
+            at = at + 1
+            repeats: Wide = 0
+            if Math.remainder(Math.quotient(flag, 8), 2) == 1
+                if at >= last
+                    return font_error(FontErrorKind.Malformed, "a glyph's flags pass the end of the glyph")
+                end if
+                repeats = u8(bytes, at)
+                at = at + 1
+            end if
+            if filled + repeats + 1 > point_total
+                return font_error(FontErrorKind.Malformed, "a glyph's flag repeats pass its point count")
+            end if
+            for r in 0..repeats
+                flags = append(flags, flag)
+            end for
+            filled = filled + repeats + 1
+        end while
+        # x coordinates, then y.
+        mutable xs: List(Wide) = List()
+        value: Wide = 0
+        for k in 1..count(flags)
+            flag: Wide = flags[k]
+            short: Boolean = Math.remainder(Math.quotient(flag, 2), 2) == 1
+            same: Boolean = Math.remainder(Math.quotient(flag, 16), 2) == 1
+            if short
+                if at + 1 > last
+                    return font_error(FontErrorKind.Malformed, "a glyph's x coordinates pass the end of the glyph")
+                end if
+                if same
+                    value = value + u8(bytes, at)
+                else
+                    value = value - u8(bytes, at)
+                end if
+                at = at + 1
+            elsif not same
+                if at + 2 > last
+                    return font_error(FontErrorKind.Malformed, "a glyph's x coordinates pass the end of the glyph")
+                end if
+                value = value + s16(bytes, at)
+                at = at + 2
+            else
+                value = value
+            end if
+            if value < -32_768 or value > 32_767
+                return font_error(FontErrorKind.Malformed, "a glyph coordinate leaves -32768..32767")
+            end if
+            xs = append(xs, value)
+        end for
+        value = 0
+        for k in 1..count(flags)
+            flag: Wide = flags[k]
+            short: Boolean = Math.remainder(Math.quotient(flag, 4), 2) == 1
+            same: Boolean = Math.remainder(Math.quotient(flag, 32), 2) == 1
+            if short
+                if at + 1 > last
+                    return font_error(FontErrorKind.Malformed, "a glyph's y coordinates pass the end of the glyph")
+                end if
+                if same
+                    value = value + u8(bytes, at)
+                else
+                    value = value - u8(bytes, at)
+                end if
+                at = at + 1
+            elsif not same
+                if at + 2 > last
+                    return font_error(FontErrorKind.Malformed, "a glyph's y coordinates pass the end of the glyph")
+                end if
+                value = value + s16(bytes, at)
+                at = at + 2
+            else
+                value = value
+            end if
+            if value < -32_768 or value > 32_767
+                return font_error(FontErrorKind.Malformed, "a glyph coordinate leaves -32768..32767")
+            end if
+            if k <= count(xs)
+                point_x = append(point_x, FontUnit(xs[k]))
+                point_y = append(point_y, FontUnit(value))
+                point_on = append(point_on, Math.remainder(flag, 2) == 1)
+            end if
+        end for
+        entries = append(entries, GlyphEntry(composite = FALSE, first_point = point_start, point_total = point_total,
+                                             first_end = end_start, contour_total = contour_total,
+                                             first_component = component_start, component_total = 0))
+        return NONE
+    end read_glyph
+
+    # Composite flags.
+    ARGS_ARE_WORDS     = 0x0001
+    ARGS_ARE_XY_VALUES = 0x0002
+    HAVE_SCALE         = 0x0008
+    MORE_COMPONENTS    = 0x0020
+    HAVE_XY_SCALE      = 0x0040
+    HAVE_TWO_BY_TWO    = 0x0080
+    SCALED_OFFSET      = 0x0800
+    UNSCALED_OFFSET    = 0x1000
+
+    function flag_set(flags: Wide, bit: Wide) return Boolean
+        require none
+        ensure  none
+    is
+        return Math.remainder(Math.quotient(flags, bit), 2) == 1
+    end flag_set
+
+    function read_composite(bytes: List(Byte), first: Wide, last: Wide, glyph_total: Wide,
+                            mutable entries: List(GlyphEntry), mutable components: List(Component),
+                            point_start: Wide, end_start: Wide, component_start: Wide) return @FontError
+        require none
+        ensure  none
+    is
+        at: Wide = first
+        more: Boolean = TRUE
+        component_total: Wide = 0
+        while more
+            if at + 4 > last
+                return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+            end if
+            flags: Wide = u16(bytes, at)
+            glyph: Wide = u16(bytes, at + 2)
+            at = at + 4
+            if glyph >= glyph_total
+                return font_error(FontErrorKind.Malformed, "a composite refers to a glyph id at or above numGlyphs")
+            end if
+            if not flag_set(flags, ARGS_ARE_XY_VALUES)
+                return font_error(FontErrorKind.Unsupported, "composite glyphs positioned by point matching are not supported")
+            end if
+            offset_x: Wide = 0
+            offset_y: Wide = 0
+            if flag_set(flags, ARGS_ARE_WORDS)
+                if at + 4 > last
+                    return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+                end if
+                offset_x = s16(bytes, at)
+                offset_y = s16(bytes, at + 2)
+                at = at + 4
+            else
+                if at + 2 > last
+                    return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+                end if
+                offset_x = s8(bytes, at)
+                offset_y = s8(bytes, at + 1)
+                at = at + 2
+            end if
+            xx: FontReal = 1.0
+            xy: FontReal = 0.0
+            yx: FontReal = 0.0
+            yy: FontReal = 1.0
+            if flag_set(flags, HAVE_SCALE)
+                if at + 2 > last
+                    return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+                end if
+                xx = FontReal(f2dot14(bytes, at))
+                yy = xx
+                at = at + 2
+            elsif flag_set(flags, HAVE_XY_SCALE)
+                if at + 4 > last
+                    return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+                end if
+                xx = FontReal(f2dot14(bytes, at))
+                yy = FontReal(f2dot14(bytes, at + 2))
+                at = at + 4
+            elsif flag_set(flags, HAVE_TWO_BY_TWO)
+                if at + 8 > last
+                    return font_error(FontErrorKind.Malformed, "a composite component passes the end of the glyph")
+                end if
+                xx = FontReal(f2dot14(bytes, at))
+                xy = FontReal(f2dot14(bytes, at + 2))
+                yx = FontReal(f2dot14(bytes, at + 4))
+                yy = FontReal(f2dot14(bytes, at + 6))
+                at = at + 8
+            else
+                xx = 1.0
+            end if
+            unit_x: FontUnit = FontUnit(offset_x)
+            unit_y: FontUnit = FontUnit(offset_y)
+            dx: FontReal = FontReal(unit_x)
+            dy: FontReal = FontReal(unit_y)
+            if flag_set(flags, SCALED_OFFSET) and (not flag_set(flags, UNSCALED_OFFSET))
+                dx = xx * FontReal(unit_x) + yx * FontReal(unit_y)
+                dy = xy * FontReal(unit_x) + yy * FontReal(unit_y)
+            end if
+            components = append(components, Component(glyph = GlyphId(glyph),
+                place = Placement(xx = xx, xy = xy, yx = yx, yy = yy, dx = dx, dy = dy)))
+            component_total = component_total + 1
+            more = flag_set(flags, MORE_COMPONENTS)
+        end while
+        entries = append(entries, GlyphEntry(composite = TRUE, first_point = point_start, point_total = 0,
+                                             first_end = end_start, contour_total = 0,
+                                             first_component = component_start,
+                                             component_total = component_total))
+        return NONE
+    end read_composite
+
+    # R-17-FONT-1: no composite nests deeper than MAX_COMPOSITE_DEPTH or
+    # refers to itself, and no glyph expands to more than
+    # MAX_GLYPH_POINTS points. Each glyph's depth and point total are
+    # computed once.
+    function check_composites(entries: List(GlyphEntry), components: List(Component)) return @FontError
+        require none
+        ensure  none
+    is
+        glyph_total: Wide = count(entries)
+        mutable state: List(Wide) = repeat(List(Wide(0)), glyph_total)    # 0 new, 1 open, 2 done
+        mutable depth: List(Wide) = repeat(List(Wide(0)), glyph_total)
+        mutable points: List(Wide) = repeat(List(Wide(0)), glyph_total)
+        for glyph in 1..glyph_total
+            problem: @FontError = visit_glyph(entries, components, glyph, 1, mutable state, mutable depth, mutable points)
+            if problem?
+                return problem
+            end if
+        end for
+        return NONE
+    end check_composites
+
+    function visit_glyph(entries: List(GlyphEntry), components: List(Component), glyph: Wide, level: Wide,
+                         mutable state: List(Wide), mutable depth: List(Wide), mutable points: List(Wide))
+        return @FontError
+        require none
+        ensure  none
+    is
+        if glyph < 1 or glyph > count(entries) or glyph > count(state) or glyph > count(depth) or glyph > count(points)
+            return font_error(FontErrorKind.Malformed, "a composite refers to a missing glyph")
+        end if
+        if state[glyph] == 2
+            return NONE
+        end if
+        if state[glyph] == 1
+            return font_error(FontErrorKind.Malformed, "a composite glyph refers to itself")
+        end if
+        if level > MAX_COMPOSITE_DEPTH + 1
+            return font_error(FontErrorKind.Malformed, "composite glyphs nest deeper than 8")
+        end if
+        entry: GlyphEntry = entries[glyph]
+        if not entry.composite
+            state[glyph] = 2
+            points[glyph] = entry.point_total
+            return NONE
+        end if
+        state[glyph] = 1
+        deepest: Wide = 0
+        total: Wide = 0
+        for k in 1..entry.component_total
+            index: Wide = entry.first_component + k - 1
+            if index >= 1 and index <= count(components)
+                child: Wide = Wide(components[index].glyph) + 1
+                problem: @FontError = visit_glyph(entries, components, child, level + 1,
+                                                  mutable state, mutable depth, mutable points)
+                if problem?
+                    return problem
+                end if
+                if child <= count(depth) and child <= count(points)
+                    if depth[child] > deepest
+                        deepest = depth[child]
+                    end if
+                    total = total + points[child]
+                    if total > MAX_GLYPH_POINTS
+                        return font_error(FontErrorKind.Malformed, "a composite glyph expands to more than MAX_GLYPH_POINTS points")
+                    end if
+                end if
+            end if
+        end for
+        if deepest + 1 > MAX_COMPOSITE_DEPTH
+            return font_error(FontErrorKind.Malformed, "composite glyphs nest deeper than 8")
+        end if
+        depth[glyph] = deepest + 1
+        points[glyph] = total
+        state[glyph] = 2
+        return NONE
+    end visit_glyph
+
+    # Appends the glyph's points and contour ends, placed by `place`.
+    # `level` bounds the recursion even though load has validated the nesting.
+    function expand_glyph(data: FontData, glyph: Wide, place: Placement, level: Wide,
+                          mutable points: List(GlyphPoint), mutable ends: List(PointCount))
+        require none
+        ensure  none
+    is
+        if level > MAX_COMPOSITE_DEPTH or glyph < 0 or glyph + 1 > count(data.entries)
+            return
+        end if
+        entry: GlyphEntry = data.entries[glyph + 1]
+        if entry.composite
+            for k in 1..entry.component_total
+                index: Wide = entry.first_component + k - 1
+                if index >= 1 and index <= count(data.components)
+                    part: Component = data.components[index]
+                    expand_glyph(data, Wide(part.glyph), combined(part.place, place), level + 1,
+                                 mutable points, mutable ends)
+                end if
+            end for
+            return
+        end if
+        base: Wide = count(points)
+        if base + entry.point_total > MAX_GLYPH_POINTS
+            return
+        end if
+        last_point: Wide = entry.first_point + entry.point_total - 1
+        if entry.first_point < 1 or last_point > count(data.point_x) or last_point > count(data.point_y) or
+           last_point > count(data.point_on)
+            return
+        end if
+        for at in entry.first_point..last_point
+            px: FontReal = FontReal(data.point_x[at])
+            py: FontReal = FontReal(data.point_y[at])
+            points = append(points, GlyphPoint(
+                across = FontCoordinate(place.xx * px + place.yx * py + place.dx),
+                up = FontCoordinate(place.xy * px + place.yy * py + place.dy),
+                on_curve = data.point_on[at]))
+        end for
+        last_end: Wide = entry.first_end + entry.contour_total - 1
+        if entry.first_end >= 1 and last_end <= count(data.ends)
+            for at in entry.first_end..last_end
+                closing: Wide = base + data.ends[at] + 1
+                if closing >= 0 and closing <= MAX_GLYPH_POINTS
+                    ends = append(ends, PointCount(closing))
+                end if
+            end for
+        end if
+    end expand_glyph
+
+    # inner applied first, then outer.
+    function combined(inner: Placement, outer: Placement) return Placement
+        require none
+        ensure  none
+    is
+        return Placement(
+            xx = outer.xx * inner.xx + outer.yx * inner.xy,
+            xy = outer.xy * inner.xx + outer.yy * inner.xy,
+            yx = outer.xx * inner.yx + outer.yx * inner.yy,
+            yy = outer.xy * inner.yx + outer.yy * inner.yy,
+            dx = outer.xx * inner.dx + outer.yx * inner.dy + outer.dx,
+            dy = outer.xy * inner.dx + outer.yy * inner.dy + outer.dy)
+    end combined
+
+    # ---- cmap (R-17-FONT-2) --------------------------------------------
+
+    # The subtable used: the first of format 4 or 12 among the Unicode
+    # platform's records (any encoding but 5 and 14-format variation
+    # tables), then the first among Windows (3, 1) and (3, 10).
+    function read_cmap(bytes: List(Byte), cmap: TableSpan, glyph_total: Wide,
+                       mutable range_first: List(CodeValue), mutable range_last: List(CodeValue),
+                       mutable range_glyph: List(GlyphId)) return @FontError
+        require none
+        ensure  none
+    is
+        if cmap.length < 4
+            return font_error(FontErrorKind.Malformed, "the cmap table is shorter than its header")
+        end if
+        record_total: Wide = u16(bytes, cmap.offset + 2)
+        if 4 + 8 * record_total > cmap.length
+            return font_error(FontErrorKind.Malformed, "the cmap records pass the end of the table")
+        end if
+        chosen: Wide = -1
+        for pass in 1..2
+            for k in 1..record_total
+                if chosen < 0
+                    record: Wide = cmap.offset + 4 + 8 * (k - 1)
+                    platform: Wide = u16(bytes, record)
+                    encoding: Wide = u16(bytes, record + 2)
+                    offset: Wide = u32(bytes, record + 4)
+                    wanted: Boolean = FALSE
+                    if pass == 1
+                        wanted = platform == 0 and encoding <> 5
+                    else
+                        wanted = platform == 3 and (encoding == 1 or encoding == 10)
+                    end if
+                    if wanted
+                        if offset + 2 > cmap.length
+                            return font_error(FontErrorKind.Malformed, "a cmap subtable passes the end of the table")
+                        end if
+                        format: Wide = u16(bytes, cmap.offset + offset)
+                        if format == 4 or format == 12
+                            chosen = offset
+                        end if
+                    end if
+                end if
+            end for
+        end for
+        if chosen < 0
+            return font_error(FontErrorKind.Unsupported, "the font has no Unicode cmap subtable of format 4 or 12")
+        end if
+        start: Wide = cmap.offset + chosen
+        room: Wide = cmap.length - chosen
+        if u16(bytes, start) == 4
+            return read_format4(bytes, start, room, glyph_total, mutable range_first, mutable range_last, mutable range_glyph)
+        end if
+        return read_format12(bytes, start, room, glyph_total, mutable range_first, mutable range_last, mutable range_glyph)
+    end read_cmap
+
+    # Adds code -> glyph, extending the last range when consecutive.
+    function add_mapping(mutable range_first: List(CodeValue), mutable range_last: List(CodeValue),
+                         mutable range_glyph: List(GlyphId), code: Wide, glyph: Wide)
+        require none
+        ensure  none
+    is
+        if code < 0 or code > 0x10_FFFF or glyph < 1 or glyph > MAX_GLYPHS - 1
+            return
+        end if
+        last_range: Wide = count(range_last)
+        if last_range >= 1 and last_range <= count(range_first) and last_range <= count(range_glyph)
+            if Wide(range_last[last_range]) + 1 == code and
+               Wide(range_glyph[last_range]) + (code - Wide(range_first[last_range])) == glyph
+                range_last[last_range] = CodeValue(code)
+                return
+            end if
+        end if
+        range_first = append(range_first, CodeValue(code))
+        range_last = append(range_last, CodeValue(code))
+        range_glyph = append(range_glyph, GlyphId(glyph))
+    end add_mapping
+
+    function read_format4(bytes: List(Byte), start: Wide, room: Wide, glyph_total: Wide,
+                          mutable range_first: List(CodeValue), mutable range_last: List(CodeValue),
+                          mutable range_glyph: List(GlyphId)) return @FontError
+        require none
+        ensure  none
+    is
+        if room < 14
+            return font_error(FontErrorKind.Malformed, "a cmap format 4 subtable is shorter than its header")
+        end if
+        length: Wide = u16(bytes, start + 2)
+        if length > room or length < 14
+            return font_error(FontErrorKind.Malformed, "a cmap format 4 subtable's length is wrong")
+        end if
+        segment_doubled: Wide = u16(bytes, start + 6)
+        if segment_doubled < 2 or Math.remainder(segment_doubled, 2) <> 0
+            return font_error(FontErrorKind.Malformed, "a cmap format 4 segCountX2 is not a positive even number")
+        end if
+        segments: Wide = Math.quotient(segment_doubled, 2)
+        ends_at: Wide = start + 14
+        starts_at: Wide = ends_at + segment_doubled + 2
+        deltas_at: Wide = starts_at + segment_doubled
+        offsets_at: Wide = deltas_at + segment_doubled
+        if offsets_at + segment_doubled > start + length
+            return font_error(FontErrorKind.Malformed, "a cmap format 4 segment array passes the subtable")
+        end if
+        previous_end: Wide = -1
+        for k in 1..segments
+            code_end: Wide = u16(bytes, ends_at + 2 * (k - 1))
+            code_start: Wide = u16(bytes, starts_at + 2 * (k - 1))
+            shift: Wide = u16(bytes, deltas_at + 2 * (k - 1))
+            range_offset_at: Wide = offsets_at + 2 * (k - 1)
+            range_offset: Wide = u16(bytes, range_offset_at)
+            if code_start > code_end or code_start <= previous_end
+                return font_error(FontErrorKind.Malformed, "cmap format 4 segments are unsorted or overlap")
+            end if
+            previous_end = code_end
+            for code in code_start..code_end
+                glyph: Wide = 0
+                if range_offset == 0
+                    glyph = Math.remainder(code + shift, 65_536)
+                else
+                    address: Wide = range_offset_at + range_offset + 2 * (code - code_start)
+                    if address + 2 > start + length
+                        return font_error(FontErrorKind.Malformed, "a cmap format 4 glyph index passes the subtable")
+                    end if
+                    stored: Wide = u16(bytes, address)
+                    if stored <> 0
+                        glyph = Math.remainder(stored + shift, 65_536)
+                    end if
+                end if
+                if glyph >= glyph_total
+                    return font_error(FontErrorKind.Malformed, "cmap maps a code point to a glyph id at or above numGlyphs")
+                end if
+                if glyph > 0 and (code < 0xD800 or code > 0xDFFF)
+                    add_mapping(mutable range_first, mutable range_last, mutable range_glyph, code, glyph)
+                end if
+            end for
+        end for
+        return NONE
+    end read_format4
+
+    function read_format12(bytes: List(Byte), start: Wide, room: Wide, glyph_total: Wide,
+                           mutable range_first: List(CodeValue), mutable range_last: List(CodeValue),
+                           mutable range_glyph: List(GlyphId)) return @FontError
+        require none
+        ensure  none
+    is
+        if room < 16
+            return font_error(FontErrorKind.Malformed, "a cmap format 12 subtable is shorter than its header")
+        end if
+        length: Wide = u32(bytes, start + 4)
+        group_total: Wide = u32(bytes, start + 12)
+        if length > room or 16 + 12 * group_total > length
+            return font_error(FontErrorKind.Malformed, "a cmap format 12 subtable's length is wrong")
+        end if
+        previous_end: Wide = -1
+        for k in 1..group_total
+            at: Wide = start + 16 + 12 * (k - 1)
+            code_start: Wide = u32(bytes, at)
+            code_end: Wide = u32(bytes, at + 4)
+            glyph_start: Wide = u32(bytes, at + 8)
+            if code_start > code_end or code_start <= previous_end or code_end > 0x10_FFFF
+                return font_error(FontErrorKind.Malformed, "cmap format 12 groups are unsorted, overlap or pass U+10FFFF")
+            end if
+            previous_end = code_end
+            if glyph_start + (code_end - code_start) >= glyph_total
+                return font_error(FontErrorKind.Malformed, "cmap maps a code point to a glyph id at or above numGlyphs")
+            end if
+            # Glyph 0 starts no range: an unmapped code point gives 0 anyway.
+            first_code: Wide = code_start
+            first_glyph: Wide = glyph_start
+            if first_glyph == 0
+                first_code = first_code + 1
+                first_glyph = 1
+            end if
+            if first_code <= code_end
+                last_range: Wide = count(range_last)
+                extended: Boolean = FALSE
+                if last_range >= 1 and last_range <= count(range_first) and last_range <= count(range_glyph)
+                    if Wide(range_last[last_range]) + 1 == first_code and
+                       Wide(range_glyph[last_range]) + (first_code - Wide(range_first[last_range])) == first_glyph
+                        range_last[last_range] = CodeValue(code_end)
+                        extended = TRUE
+                    end if
+                end if
+                if not extended
+                    range_first = append(range_first, CodeValue(first_code))
+                    range_last = append(range_last, CodeValue(code_end))
+                    range_glyph = append(range_glyph, GlyphId(first_glyph))
+                end if
+            end if
+        end for
+        return NONE
+    end read_format12
+
+    # Binary search of the code ranges (sorted, disjoint).
+    function lookup_glyph(data: FontData, code: Wide) return GlyphId
+        require none
+        ensure  none
+    is
+        low: Wide = 1
+        high: Wide = count(data.range_first)
+        if high > count(data.range_last) or high > count(data.range_glyph)
+            return 0
+        end if
+        while low <= high
+            middle: Wide = Math.quotient(low + high, 2)
+            if code < data.range_first[middle]
+                high = middle - 1
+            elsif code > data.range_last[middle]
+                low = middle + 1
+            else
+                glyph: Wide = Wide(data.range_glyph[middle]) + (code - Wide(data.range_first[middle]))
+                if glyph < 0 or glyph >= data.glyph_total
+                    return 0
+                end if
+                return GlyphId(glyph)
+            end if
+        end while
+        return 0
+    end lookup_glyph
+
+    # ---- kern (R-17-FONT-2) ----------------------------------------------
+
+    # Version 0 only; the first horizontal, non-minimum, non-cross-stream
+    # format 0 subtable is used, others are skipped.
+    function read_kern(bytes: List(Byte), kern: TableSpan, glyph_total: Wide,
+                       mutable kern_keys: List(Wide), mutable kern_values: List(FontUnit)) return @FontError
+        require none
+        ensure  none
+    is
+        if kern.length < 4
+            return font_error(FontErrorKind.Malformed, "the kern table is shorter than its header")
+        end if
+        if u16(bytes, kern.offset) <> 0
+            return font_error(FontErrorKind.Unsupported, "only version 0 kern tables are supported")
+        end if
+        subtable_total: Wide = u16(bytes, kern.offset + 2)
+        at: Wide = kern.offset + 4
+        table_end: Wide = kern.offset + kern.length
+        for k in 1..subtable_total
+            if at + 6 > table_end
+                return font_error(FontErrorKind.Malformed, "a kern subtable passes the end of the table")
+            end if
+            length: Wide = u16(bytes, at + 2)
+            coverage: Wide = u16(bytes, at + 4)
+            format: Wide = Math.quotient(coverage, 256)
+            if format == 0 and Math.remainder(coverage, 8) == 1
+                if at + 14 > table_end
+                    return font_error(FontErrorKind.Malformed, "a kern subtable passes the end of the table")
+                end if
+                pair_total: Wide = u16(bytes, at + 6)
+                if at + 14 + 6 * pair_total > table_end
+                    return font_error(FontErrorKind.Malformed, "the kern pairs pass the end of the table")
+                end if
+                previous: Wide = -1
+                for pair in 1..pair_total
+                    entry: Wide = at + 14 + 6 * (pair - 1)
+                    left: Wide = u16(bytes, entry)
+                    right: Wide = u16(bytes, entry + 2)
+                    if left >= glyph_total or right >= glyph_total
+                        return font_error(FontErrorKind.Malformed, "a kern pair names a glyph id at or above numGlyphs")
+                    end if
+                    key: Wide = left * 65_536 + right
+                    if key <= previous
+                        return font_error(FontErrorKind.Malformed, "kern pairs are not in ascending order")
+                    end if
+                    previous = key
+                    kern_keys = append(kern_keys, key)
+                    kern_values = append(kern_values, FontUnit(s16(bytes, entry + 4)))
+                end for
+                return NONE
+            end if
+            if length < 6
+                return font_error(FontErrorKind.Malformed, "a kern subtable is shorter than its header")
+            end if
+            at = at + length
+        end for
+        return NONE
+    end read_kern
+
+    function lookup_kerning(data: FontData, key: Wide) return FontUnit
+        require none
+        ensure  none
+    is
+        low: Wide = 1
+        high: Wide = count(data.kern_keys)
+        if high > count(data.kern_values)
+            return 0
+        end if
+        while low <= high
+            middle: Wide = Math.quotient(low + high, 2)
+            if key < data.kern_keys[middle]
+                high = middle - 1
+            elsif key > data.kern_keys[middle]
+                low = middle + 1
+            else
+                return data.kern_values[middle]
+            end if
+        end while
+        return 0
+    end lookup_kerning
+
+    # ---- name (R-17-FONT-1) ---------------------------------------------
+
+    # Name ID 1: the first Windows Unicode BMP (3, 1) record in English
+    # (language 0x0409), else the first (3, 1) record, else the first
+    # Unicode platform (0) record, else the first Macintosh Roman (1, 0)
+    # record. UTF-16BE is decoded with unpaired surrogates as U+FFFD;
+    # Mac Roman bytes above 127 become U+FFFD.
+    function read_family(bytes: List(Byte), name: TableSpan) return Result(String, FontError)
+        require none
+        ensure  none
+    is
+        if name.length < 6
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the name table is shorter than its header"))
+        end if
+        record_total: Wide = u16(bytes, name.offset + 2)
+        storage: Wide = u16(bytes, name.offset + 4)
+        if 6 + 12 * record_total > name.length
+            return Result.Err(error = font_error(FontErrorKind.Malformed, "the name records pass the end of the table"))
+        end if
+        best_rank: Wide = 5
+        best_offset: Wide = 0
+        best_length: Wide = 0
+        for k in 1..record_total
+            record: Wide = name.offset + 6 + 12 * (k - 1)
+            platform: Wide = u16(bytes, record)
+            encoding: Wide = u16(bytes, record + 2)
+            language: Wide = u16(bytes, record + 4)
+            name_id: Wide = u16(bytes, record + 6)
+            length: Wide = u16(bytes, record + 8)
+            offset: Wide = u16(bytes, record + 10)
+            if storage + offset + length > name.length
+                return Result.Err(error = font_error(FontErrorKind.Malformed, "a name string passes the end of the table"))
+            end if
+            if name_id == 1
+                rank: Wide = 5
+                if platform == 3 and encoding == 1 and language == 0x0409
+                    rank = 1
+                elsif platform == 3 and encoding == 1
+                    rank = 2
+                elsif platform == 0
+                    rank = 3
+                elsif platform == 1 and encoding == 0
+                    rank = 4
+                else
+                    rank = 5
+                end if
+                if rank < best_rank
+                    best_rank = rank
+                    best_offset = name.offset + storage + offset
+                    best_length = length
+                end if
+            end if
+        end for
+        if best_rank == 5
+            return Result.Ok(value = "")
+        end if
+        mutable text: String = ""
+        if best_rank == 4
+            for at in best_offset..best_offset + best_length - 1
+                value: Wide = u8(bytes, at)
+                glyph: @CodePoint = NONE
+                if value < 128
+                    glyph = CodePoint'code(value)
+                end if
+                if glyph?
+                    text = text & glyph
+                else
+                    text = text & CodePoint.Replacement
+                end if
+            end for
+        else
+            if Math.remainder(best_length, 2) <> 0
+                return Result.Err(error = font_error(FontErrorKind.Malformed, "a UTF-16 name string has an odd length"))
+            end if
+            at: Wide = best_offset
+            finish: Wide = best_offset + best_length
+            while at < finish
+                unit: Wide = u16(bytes, at)
+                at = at + 2
+                value: Wide = unit
+                if unit >= 0xD800 and unit <= 0xDBFF and at < finish
+                    low: Wide = u16(bytes, at)
+                    if low >= 0xDC00 and low <= 0xDFFF
+                        value = 0x1_0000 + (unit - 0xD800) * 1024 + (low - 0xDC00)
+                        at = at + 2
+                    end if
+                end if
+                glyph: @CodePoint = CodePoint'code(value)
+                if glyph?
+                    text = text & glyph
+                else
+                    text = text & CodePoint.Replacement
+                end if
+            end while
+        end if
+        family: String = text
+        return Result.Ok(value = family)
+    end read_family
+end Fonts

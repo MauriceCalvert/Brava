@@ -1,0 +1,57 @@
+#@test_id:           T-13-SELECT-1-run_select_closed
+#@spec:              R-13-SELECT-1, R-13-CLIFE-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     total 3, then ChannelClosed
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.3 / 13.8.2 (finding #587): select over two receive ends. Each
+# maker task buffers one value and returns its receive end; once both
+# makers have ended neither channel has a send end. The select delivers
+# both values, then, with every branch closed and empty, it can never
+# complete and panics ChannelClosed.
+use Io
+use Panic
+use Task
+use Concurrent
+
+type Item is 0..9
+
+# Each maker buffers one value and hands back the receive end; when it
+# ends, that channel has no send end left.
+function maker(v: Item) return SharedReceiver(Item) require none ensure none is
+    out: SharedSender(Item), items: SharedReceiver(Item) = channel()
+    send(out, v)
+    return items
+end maker
+
+function main() require none ensure none is
+    with root: TaskScope = Task.scope()
+        ha: Task(SharedReceiver(Item)) = Task.start(root, maker, Item(1))
+        hb: Task(SharedReceiver(Item)) = Task.start(root, maker, Item(2))
+        value_a: SharedReceiver(Item) = Task.join(ha)
+        value_b: SharedReceiver(Item) = Task.join(hb)
+        total: Item = 0
+        try
+            while TRUE
+                select
+                    when x: Item = receive(value_a)
+                        total = total + x
+                    when y: Item = receive(value_b)
+                        total = total + y
+                end select
+            end while
+        when panic(e)
+            case e is
+                when ChannelClosed
+                    Io.print_line(f"total {total}, then ChannelClosed")
+                when others
+                    Io.print_line("other panic")
+            end case
+        end try
+    end with
+end main

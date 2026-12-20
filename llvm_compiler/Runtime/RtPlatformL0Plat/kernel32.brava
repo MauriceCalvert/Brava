@@ -1,0 +1,801 @@
+-- runtime/kernel32.brava — Win32 gateway + standard handle constants.
+--
+-- Handles and raw pointers are all ptr-sized on Win64, so they map to
+-- @Byte (which the compiler lowers to LLVM ptr). Sizes and flags map
+-- to Count. NONE (@Byte) is passed for optional pointer parameters the
+-- runtime ignores.
+
+package Runtime.RtPlatformL0Plat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtSchedL0
+    use Memory
+
+public
+
+    gateway Kernel32 is
+        use Hardware
+
+        -- Win32 BOOL occupies a signed 32-bit slot and uses nonzero for true.
+        -- Keep those widths on external declarations and convert inside the gateway.
+
+        -- Slim reader/writer locks (the scheduler's, and the debug heap's
+        -- quarantine).
+        function acquire_srw_lock_exclusive(lock: @Byte)
+            is external "kernel32.dll" "AcquireSRWLockExclusive"
+
+        function release_srw_lock_exclusive(lock: @Byte)
+            is external "kernel32.dll" "ReleaseSRWLockExclusive"
+
+        -- Bulk byte copy, in Brava (#2700): the regions may overlap, as a
+        -- memmove's may. The operating system's RtlMoveMemory is the C
+        -- library's routine under another name, and no image imports one.
+        -- Whole words while a word remains, then single bytes; a copy to
+        -- a higher address that overlaps its source runs from the top.
+        function rtl_move_memory(dest: @Byte, src: @Byte, count: Count) is
+            i: Count = 0
+            d: Count = ptr_to_int(dest)
+            s: Count = ptr_to_int(src)
+            if raw_ult(s, d) and raw_ult(d, raw_add(s, count))
+                i = count
+                while raw_bit_and(i, 7) <> 0
+                    i = raw_sub(i, 1)
+                    store_byte(ptr_add(dest, i), load_byte(ptr_add(src, i)))
+                end while
+                while i > 0
+                    i = raw_sub(i, 8)
+                    store_i64(ptr_add(dest, i), load_i64(ptr_add(src, i)))
+                end while
+                return
+            end if
+            words: Count = raw_sub(count, raw_bit_and(count, 7))
+            while i < words
+                store_i64(ptr_add(dest, i), load_i64(ptr_add(src, i)))
+                i = raw_add(i, 8)
+            end while
+            while i < count
+                store_byte(ptr_add(dest, i), load_byte(ptr_add(src, i)))
+                i = raw_add(i, 1)
+            end while
+        end rtl_move_memory
+
+        -- The call chain of a panic (R-15-INFO-1): the return addresses of the
+        -- frames above the caller (panic_info.brava panic_info_new), and the unwind entry of a
+        -- program counter, which gives the exact start of its function
+        -- (brava_rt_panic_symbolize).
+        function rtl_capture_stack_back_trace(skip: Count, count: Count,
+                                              frames: @Byte, hash: @Byte) return Count
+            is external "kernel32.dll" "RtlCaptureStackBackTrace"
+
+        function rtl_lookup_function_entry(pc: Count, image_base: @Byte,
+                                           history: @Byte) return @Byte
+            is external "kernel32.dll" "RtlLookupFunctionEntry"
+
+        -- The wall clock at a raise: 100 ns units since 1601-01-01 UTC, which
+        -- brava_rt_panic_info_new turns into PanicInfo.utc_microseconds.
+        function get_system_time_precise(out: @Byte)
+            is external "kernel32.dll" "GetSystemTimePreciseAsFileTime"
+
+        -- Console handles
+        function get_std_handle(n: Count) return @Byte
+            is external "kernel32.dll" "GetStdHandle"
+        function win32_set_std_handle(n: Count, handle: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "SetStdHandle"
+
+        function set_std_handle(n: Count, handle: @Byte) return Boolean is
+            return win32_set_std_handle(n, handle) <> 0
+        end set_std_handle
+
+        -- File I/O (synchronous; overlapped = NONE)
+        function win32_write_file(handle: @Byte,
+                            buf:    @Byte,
+                            count:  Count,
+                            written: @Byte,
+                            overlapped: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "WriteFile"
+
+        function write_file(handle: @Byte,
+                            buf:    @Byte,
+                            count:  Count,
+                            written: @Byte,
+                            overlapped: @Byte) return Boolean is
+            return win32_write_file(handle, buf, count, written, overlapped) <> 0
+        end write_file
+
+        function win32_read_file(handle:     @Byte,
+                           buf:        @Byte,
+                           count:      Count,
+                           read_count: @Byte,
+                           overlapped: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "ReadFile"
+
+        function read_file(handle:     @Byte,
+                           buf:        @Byte,
+                           count:      Count,
+                           read_count: @Byte,
+                           overlapped: @Byte) return Boolean is
+            return win32_read_file(handle, buf, count, read_count, overlapped) <> 0
+        end read_file
+
+        function create_named_pipe_w(name: @Byte, access: Count, mode: Count,
+                                     instances: Count, output_size: Count, input_size: Count,
+                                     timeout: Count, security: @Byte) return @Byte
+            is external "kernel32.dll" "CreateNamedPipeW"
+
+        function win32_get_named_pipe_client_process_id(pipe: @Byte, process_id: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetNamedPipeClientProcessId"
+
+        function get_named_pipe_client_process_id(pipe: @Byte, process_id: @Byte) return Boolean is
+            return win32_get_named_pipe_client_process_id(pipe, process_id) <> 0
+        end get_named_pipe_client_process_id
+
+        function get_current_process_id() return Count
+            is external "kernel32.dll" "GetCurrentProcessId"
+
+        function win32_duplicate_handle(source_process: @Byte, source: @Byte,
+                                  target_process: @Byte, target: @Byte, access: Count,
+                                  inherit: Hardware.Int32, options: Count) return Hardware.Int32
+            is external "kernel32.dll" "DuplicateHandle"
+
+        function duplicate_handle(source_process: @Byte, source: @Byte,
+                                  target_process: @Byte, target: @Byte, access: Count,
+                                  inherit: Boolean, options: Count) return Boolean is
+            native_flag: Hardware.Int32 = 0
+            if inherit
+                native_flag = 1
+            end if
+            return win32_duplicate_handle(source_process, source, target_process, target, access,
+                                          native_flag, options) <> 0
+        end duplicate_handle
+
+        function win32_get_overlapped_result(handle: @Byte, overlapped: @Byte,
+                                        bytes: @Byte, wait: Hardware.Int32) return Hardware.Int32
+            is external "kernel32.dll" "GetOverlappedResult"
+
+        function get_overlapped_result(handle: @Byte, overlapped: @Byte,
+                                        bytes: @Byte, wait: Boolean) return Boolean is
+            native_flag: Hardware.Int32 = 0
+            if wait
+                native_flag = 1
+            end if
+            return win32_get_overlapped_result(handle, overlapped, bytes, native_flag) <> 0
+        end get_overlapped_result
+
+        function win32_cancel_io_ex(handle: @Byte, overlapped: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "CancelIoEx"
+
+        function cancel_io_ex(handle: @Byte, overlapped: @Byte) return Boolean is
+            return win32_cancel_io_ex(handle, overlapped) <> 0
+        end cancel_io_ex
+
+        -- Thread-pool waits: a pending transfer's event wakes its task
+        -- through sched_external_callback (process_stream_windows).
+        function create_threadpool_wait(code: @Byte, cell: @Byte, pool: @Byte) return @Byte
+            is external "kernel32.dll" "CreateThreadpoolWait"
+        function set_threadpool_wait(registration: @Byte, event: @Byte, deadline: @Byte)
+            is external "kernel32.dll" "SetThreadpoolWait"
+        function win32_wait_for_threadpool_wait_callbacks(registration: @Byte, cancel_pending: Hardware.Int32)
+            is external "kernel32.dll" "WaitForThreadpoolWaitCallbacks"
+
+        function wait_for_threadpool_wait_callbacks(registration: @Byte, cancel_pending: Boolean) is
+            native_flag: Hardware.Int32 = 0
+            if cancel_pending
+                native_flag = 1
+            end if
+            win32_wait_for_threadpool_wait_callbacks(registration, native_flag)
+        end wait_for_threadpool_wait_callbacks
+        function close_threadpool_wait(registration: @Byte)
+            is external "kernel32.dll" "CloseThreadpoolWait"
+
+        -- Process termination
+        function exit_process(code: Count)
+            is external "kernel32.dll" "ExitProcess"
+
+        -- Command line (raw UTF-16 process command line, NUL-terminated).
+        function get_command_line_w() return @Byte
+            is external "kernel32.dll" "GetCommandLineW"
+
+        -- UTF-16 → UTF-8 (and other code pages) conversion. With a zero
+        -- output length WideCharToMultiByte returns the byte count the
+        -- conversion needs; with a real buffer it writes the encoding and
+        -- returns the bytes written.
+        function wide_char_to_multi_byte(code_page:    Count,
+                                         flags:        Count,
+                                         wide:         @Byte,
+                                         wide_count:   Count,
+                                         out:          @Byte,
+                                         out_bytes:    Count,
+                                         default_char: @Byte,
+                                         used_default: @Byte) return Count
+            is external "kernel32.dll" "WideCharToMultiByte"
+
+        -- UTF-8 → UTF-16. With a zero output length it returns the code
+        -- units the conversion needs.
+        function multi_byte_to_wide_char(code_page:  Count,
+                                         flags:      Count,
+                                         bytes:      @Byte,
+                                         byte_count: Count,
+                                         wide:       @Byte,
+                                         wide_count: Count) return Count
+            is external "kernel32.dll" "MultiByteToWideChar"
+
+        function get_last_error() return Count
+            is external "kernel32.dll" "GetLastError"
+
+        function set_last_error(status: Count)
+            is external "kernel32.dll" "SetLastError"
+
+        function get_user_locale_name(out: @Byte, units: Count) return Count
+            is external "kernel32.dll" "GetUserDefaultLocaleName"
+
+        -- Environment (finding #707).
+        function get_environment_variable_w(name: @Byte,
+                                            buf:  @Byte,
+                                            size: Count) return Count
+            is external "kernel32.dll" "GetEnvironmentVariableW"
+
+        function get_environment_strings_w() return @Byte
+            is external "kernel32.dll" "GetEnvironmentStringsW"
+
+        function win32_free_environment_strings_w(block: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "FreeEnvironmentStringsW"
+
+        function free_environment_strings_w(block: @Byte) return Boolean is
+            return win32_free_environment_strings_w(block) <> 0
+        end free_environment_strings_w
+
+        -- Files (finding #707).
+        function create_file_w(path:        @Byte,
+                               access:      Count,
+                               share:       Count,
+                               security:    @Byte,
+                               disposition: Count,
+                               flags:       Count,
+                               template:    @Byte) return @Byte
+            is external "kernel32.dll" "CreateFileW"
+
+        function win32_get_file_size_ex(handle: @Byte, size: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetFileSizeEx"
+
+        function get_file_size_ex(handle: @Byte, size: @Byte) return Boolean is
+            return win32_get_file_size_ex(handle, size) <> 0
+        end get_file_size_ex
+
+        function win32_close_handle(handle: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "CloseHandle"
+
+        function close_handle(handle: @Byte) return Boolean is
+            return win32_close_handle(handle) <> 0
+        end close_handle
+
+        -- The File family (finding #1833).
+        function win32_delete_file_w(path: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "DeleteFileW"
+
+        function delete_file_w(path: @Byte) return Boolean is
+            return win32_delete_file_w(path) <> 0
+        end delete_file_w
+
+        function win32_get_file_information_by_handle_ex(file: @Byte, info_class: Count, data: @Byte, size: Count) return Hardware.Int32
+            is external "kernel32.dll" "GetFileInformationByHandleEx"
+
+        function get_file_information_by_handle_ex(file: @Byte, info_class: Count, data: @Byte, size: Count) return Boolean is
+            return win32_get_file_information_by_handle_ex(file, info_class, data, size) <> 0
+        end get_file_information_by_handle_ex
+
+        function win32_set_file_information_by_handle(file: @Byte, info_class: Count, data: @Byte, size: Count) return Hardware.Int32
+            is external "kernel32.dll" "SetFileInformationByHandle"
+
+        function set_file_information_by_handle(file: @Byte, info_class: Count, data: @Byte, size: Count) return Boolean is
+            return win32_set_file_information_by_handle(file, info_class, data, size) <> 0
+        end set_file_information_by_handle
+
+        function nt_open_file(output: @Byte, access: Count, attributes: @Byte,
+            status: @Byte, share: Count, options: Count) return Count
+            is external "ntdll.dll" "NtOpenFile"
+
+        function nt_status_error(status: Count) return Count
+            is external "ntdll.dll" "RtlNtStatusToDosError"
+
+        function nt_query_process_information(process: @Byte, kind: Count, output: @Byte,
+                                              capacity: Count, returned: @Byte) return Count
+            is external "ntdll.dll" "NtQueryInformationProcess"
+
+        function nt_query_file_information(file: @Byte, status: @Byte, output: @Byte,
+                                           capacity: Count, kind: Count) return Count
+            is external "ntdll.dll" "NtQueryInformationFile"
+
+        function get_final_path_name_by_handle_w(file: @Byte, output: @Byte, capacity: Count, flags: Count) return Count
+            is external "kernel32.dll" "GetFinalPathNameByHandleW"
+
+        function compare_string_ordinal(left: @Byte, left_count: Count, right: @Byte, right_count: Count, ignore_case: Count) return Count
+            is external "kernel32.dll" "CompareStringOrdinal"
+
+        function get_full_path_name_w(path: @Byte, capacity: Count, output: @Byte, file_part: @Byte) return Count
+            is external "kernel32.dll" "GetFullPathNameW"
+        function get_module_file_name_w(module: @Byte, path: @Byte, capacity: Count) return Count
+            is external "kernel32.dll" "GetModuleFileNameW"
+        function win32_get_binary_type_w(path: @Byte, kind: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetBinaryTypeW"
+
+        function get_binary_type_w(path: @Byte, kind: @Byte) return Boolean is
+            return win32_get_binary_type_w(path, kind) <> 0
+        end get_binary_type_w
+        function get_system_directory_w(path: @Byte, capacity: Count) return Count
+            is external "kernel32.dll" "GetSystemDirectoryW"
+
+        function win32_move_file_ex_w(from: @Byte, upto: @Byte, flags: Count) return Hardware.Int32
+            is external "kernel32.dll" "MoveFileExW"
+
+        function move_file_ex_w(from: @Byte, upto: @Byte, flags: Count) return Boolean is
+            return win32_move_file_ex_w(from, upto, flags) <> 0
+        end move_file_ex_w
+
+        function win32_copy_file_w(from: @Byte, upto: @Byte, fail_if_exists: Count) return Hardware.Int32
+            is external "kernel32.dll" "CopyFileW"
+
+        function copy_file_w(from: @Byte, upto: @Byte, fail_if_exists: Count) return Boolean is
+            return win32_copy_file_w(from, upto, fail_if_exists) <> 0
+        end copy_file_w
+
+        function win32_create_directory_w(path: @Byte, security: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "CreateDirectoryW"
+
+        function create_directory_w(path: @Byte, security: @Byte) return Boolean is
+            return win32_create_directory_w(path, security) <> 0
+        end create_directory_w
+
+        function find_first_file_w(pattern: @Byte, data: @Byte) return @Byte
+            is external "kernel32.dll" "FindFirstFileW"
+
+        function win32_find_next_file_w(handle: @Byte, data: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "FindNextFileW"
+
+        function find_next_file_w(handle: @Byte, data: @Byte) return Boolean is
+            return win32_find_next_file_w(handle, data) <> 0
+        end find_next_file_w
+
+        function win32_find_close(handle: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "FindClose"
+
+        function find_close(handle: @Byte) return Boolean is
+            return win32_find_close(handle) <> 0
+        end find_close
+
+        function win32_get_file_attributes_ex_w(path: @Byte, level: Count, data: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetFileAttributesExW"
+
+        function get_file_attributes_ex_w(path: @Byte, level: Count, data: @Byte) return Boolean is
+            return win32_get_file_attributes_ex_w(path, level, data) <> 0
+        end get_file_attributes_ex_w
+
+        -- Processes (Dos, finding #718). WaitForSingleObjectEx and
+        -- GetTickCount: the scheduler's runtime_sched.ll declares
+        -- WaitForSingleObject / GetTickCount64 with its own types.
+        function win32_create_pipe(read_end:   @Byte,
+                             write_end:  @Byte,
+                             attributes: @Byte,
+                             size:       Count) return Hardware.Int32
+            is external "kernel32.dll" "CreatePipe"
+
+        function create_pipe(read_end:   @Byte,
+                             write_end:  @Byte,
+                             attributes: @Byte,
+                             size:       Count) return Boolean is
+            return win32_create_pipe(read_end, write_end, attributes, size) <> 0
+        end create_pipe
+
+        function win32_set_handle_information(handle: @Byte,
+                                        mask:   Count,
+                                        flags:  Count) return Hardware.Int32
+            is external "kernel32.dll" "SetHandleInformation"
+
+        function set_handle_information(handle: @Byte,
+                                        mask:   Count,
+                                        flags:  Count) return Boolean is
+            return win32_set_handle_information(handle, mask, flags) <> 0
+        end set_handle_information
+
+        function win32_create_process_w(application: @Byte,
+                                  command_line: @Byte,
+                                  process_attributes: @Byte,
+                                  thread_attributes:  @Byte,
+                                  inherit_handles:    Hardware.Int32,
+                                  creation_flags:     Count,
+                                  environment:        @Byte,
+                                  current_directory:  @Byte,
+                                  startup_info:       @Byte,
+                                  process_information: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "CreateProcessW"
+
+        function create_process_w(application: @Byte,
+                                  command_line: @Byte,
+                                  process_attributes: @Byte,
+                                  thread_attributes:  @Byte,
+                                  inherit_handles:    Boolean,
+                                  creation_flags:     Count,
+                                  environment:        @Byte,
+                                  current_directory:  @Byte,
+                                  startup_info:       @Byte,
+                                  process_information: @Byte) return Boolean is
+            native_flag: Hardware.Int32 = 0
+            if inherit_handles
+                native_flag = 1
+            end if
+            return win32_create_process_w(application, command_line, process_attributes, thread_attributes,
+                                          native_flag, creation_flags, environment,
+                                          current_directory, startup_info, process_information) <> 0
+        end create_process_w
+
+        function win32_wait_for_single_object_ex(handle:    @Byte,
+                                           ms:        Count,
+                                           alertable: Hardware.Int32) return Count
+            is external "kernel32.dll" "WaitForSingleObjectEx"
+
+        function wait_for_single_object_ex(handle:    @Byte,
+                                           ms:        Count,
+                                           alertable: Boolean) return Count is
+            native_flag: Hardware.Int32 = 0
+            if alertable
+                native_flag = 1
+            end if
+            return win32_wait_for_single_object_ex(handle, ms, native_flag)
+        end wait_for_single_object_ex
+
+        function win32_terminate_process(handle: @Byte, code: Count) return Hardware.Int32
+            is external "kernel32.dll" "TerminateProcess"
+
+        function terminate_process(handle: @Byte, code: Count) return Boolean is
+            return win32_terminate_process(handle, code) <> 0
+        end terminate_process
+
+        function win32_get_exit_code_process(handle: @Byte, code: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetExitCodeProcess"
+
+        function get_exit_code_process(handle: @Byte, code: @Byte) return Boolean is
+            return win32_get_exit_code_process(handle, code) <> 0
+        end get_exit_code_process
+
+        function win32_peek_named_pipe(handle:    @Byte,
+                                 buf:       @Byte,
+                                 size:      Count,
+                                 read:      @Byte,
+                                 available: @Byte,
+                                 left:      @Byte) return Hardware.Int32
+            is external "kernel32.dll" "PeekNamedPipe"
+
+        function peek_named_pipe(handle:    @Byte,
+                                 buf:       @Byte,
+                                 size:      Count,
+                                 read:      @Byte,
+                                 available: @Byte,
+                                 left:      @Byte) return Boolean is
+            return win32_peek_named_pipe(handle, buf, size, read, available, left) <> 0
+        end peek_named_pipe
+
+        function get_tick_count() return Count
+            is external "kernel32.dll" "GetTickCount"
+
+        -- The fatal end (fatal.brava): the unhandled-exception filter, the
+        -- stack a stack-overflow filter runs on, the thread that ends the
+        -- process, and the kill watchdog's one-shot timers.
+        function set_unhandled_exception_filter(filter: @Byte) return @Byte
+            is external "kernel32.dll" "SetUnhandledExceptionFilter"
+
+        function win32_set_thread_stack_guarantee(size: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "SetThreadStackGuarantee"
+
+        function set_thread_stack_guarantee(size: @Byte) return Boolean is
+            return win32_set_thread_stack_guarantee(size) <> 0
+        end set_thread_stack_guarantee
+
+        function get_current_thread_id() return Count
+            is external "kernel32.dll" "GetCurrentThreadId"
+
+        function sleep(milliseconds: Count)
+            is external "kernel32.dll" "Sleep"
+
+        -- The scheduler (sched.brava, tasks.brava): fibers, the pool's
+        -- threads and their TLS slot, condition variables, the callback
+        -- event, the millisecond clock. A DWORD result is read through its
+        -- low 32 bits.
+        --
+        -- A fiber is Brava's own (R-13-FIBER-1): the scheduler gives a Store
+        -- block, and the stack switch below runs the task on it; the system
+        -- creates, switches and deletes no fiber.
+
+        -- fiber_make(block, bytes, start, param): the fiber of a task on the
+        -- Store block `block` of `bytes` bytes. Its record sits at the
+        -- block's high end, and its stack grows down from under the
+        -- record; the first switch to it enters start(param). The record's
+        -- address, the fiber's handle in the scheduler's words.
+        function fiber_make(block: @Byte, bytes: Count, start: @Byte,
+                            param: @Byte) return @Byte is
+            return fiber_prepare(block, bytes, start, param)
+        end fiber_make
+
+        -- fiber_adopt(record): `record` (FIBER_RECORD_BYTES zero bytes of the
+        -- Store) stands for the running thread's own stack, so that a switch
+        -- can leave it and come back. The stack's bounds stay in the thread
+        -- environment block until the first switch away pushes them.
+        function fiber_adopt(record: @Byte) return @Byte is
+            store_ptr(ptr_add(record, FB_STACK), NONE)
+            return record
+        end fiber_adopt
+
+        -- switch_to_fiber(from, to): the running fiber `from` stops here
+        -- and `to` runs, on this thread; `from` runs on when some thread
+        -- switches to it.
+        function switch_to_fiber(from: @Byte, to: @Byte) is
+            stack_switch(from, load_ptr(to), to)
+        end switch_to_fiber
+
+        function create_thread(attributes: @Byte, stack: Count, start: @Byte,
+                               param: @Byte, flags: Count, id: @Byte) return @Byte
+            is external "kernel32.dll" "CreateThread"
+
+        function get_active_processor_count(group: Count) return Count
+            is external "kernel32.dll" "GetActiveProcessorCount"
+
+        function tls_alloc() return Count
+            is external "kernel32.dll" "TlsAlloc"
+
+        function tls_get_value(index: Count) return @Byte
+            is external "kernel32.dll" "TlsGetValue"
+
+        function tls_set_value(index: Count, value: @Byte) return Count
+            is external "kernel32.dll" "TlsSetValue"
+
+        function sleep_condition_variable_srw(cv: @Byte, lock: @Byte,
+                                              milliseconds: Count, flags: Count) return Count
+            is external "kernel32.dll" "SleepConditionVariableSRW"
+
+        function wake_condition_variable(cv: @Byte)
+            is external "kernel32.dll" "WakeConditionVariable"
+
+        function wake_all_condition_variable(cv: @Byte)
+            is external "kernel32.dll" "WakeAllConditionVariable"
+
+        function create_event_w(attributes: @Byte, manual: Count, initial: Count,
+                                name: @Byte) return @Byte
+            is external "kernel32.dll" "CreateEventW"
+
+        function set_event(event: @Byte) return Count
+            is external "kernel32.dll" "SetEvent"
+
+        function wait_for_single_object(handle: @Byte, milliseconds: Count) return Count
+            is external "kernel32.dll" "WaitForSingleObject"
+
+        function get_tick_count_64() return Count
+            is external "kernel32.dll" "GetTickCount64"
+
+        function win32_query_performance_counter(out: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "QueryPerformanceCounter"
+
+        function query_performance_counter(out: @Byte) return Boolean is
+            return win32_query_performance_counter(out) <> 0
+        end query_performance_counter
+
+        function win32_query_performance_frequency(out: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "QueryPerformanceFrequency"
+
+        function query_performance_frequency(out: @Byte) return Boolean is
+            return win32_query_performance_frequency(out) <> 0
+        end query_performance_frequency
+
+        function win32_create_timer_queue_timer(timer: @Byte, queue: @Byte, routine: @Byte,
+                                          parameter: @Byte, due: Count, period: Count,
+                                          flags: Count) return Hardware.Int32
+            is external "kernel32.dll" "CreateTimerQueueTimer"
+
+        function create_timer_queue_timer(timer: @Byte, queue: @Byte, routine: @Byte,
+                                          parameter: @Byte, due: Count, period: Count,
+                                          flags: Count) return Boolean is
+            return win32_create_timer_queue_timer(timer, queue, routine, parameter, due, period, flags) <> 0
+        end create_timer_queue_timer
+
+        function win32_delete_timer_queue_timer(queue: @Byte, timer: @Byte,
+                                          completion: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "DeleteTimerQueueTimer"
+
+        function delete_timer_queue_timer(queue: @Byte, timer: @Byte,
+                                          completion: @Byte) return Boolean is
+            return win32_delete_timer_queue_timer(queue, timer, completion) <> 0
+        end delete_timer_queue_timer
+
+        -- The handles a child inherits (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+        function win32_initialize_proc_thread_attribute_list(list:  @Byte,
+                                                       count: Count,
+                                                       flags: Count,
+                                                       size:  @Byte) return Hardware.Int32
+            is external "kernel32.dll" "InitializeProcThreadAttributeList"
+
+        function initialize_proc_thread_attribute_list(list:  @Byte,
+                                                       count: Count,
+                                                       flags: Count,
+                                                       size:  @Byte) return Boolean is
+            return win32_initialize_proc_thread_attribute_list(list, count, flags, size) <> 0
+        end initialize_proc_thread_attribute_list
+
+        function win32_update_proc_thread_attribute(list:      @Byte,
+                                              flags:     Count,
+                                              attribute: Count,
+                                              value:     @Byte,
+                                              size:      Count,
+                                              previous:  @Byte,
+                                              ret_size:  @Byte) return Hardware.Int32
+            is external "kernel32.dll" "UpdateProcThreadAttribute"
+
+        function update_proc_thread_attribute(list:      @Byte,
+                                              flags:     Count,
+                                              attribute: Count,
+                                              value:     @Byte,
+                                              size:      Count,
+                                              previous:  @Byte,
+                                              ret_size:  @Byte) return Boolean is
+            return win32_update_proc_thread_attribute(list, flags, attribute, value, size, previous,
+                                                      ret_size) <> 0
+        end update_proc_thread_attribute
+
+        function delete_proc_thread_attribute_list(list: @Byte)
+            is external "kernel32.dll" "DeleteProcThreadAttributeList"
+
+        function resume_thread(thread: @Byte) return Count
+            is external "kernel32.dll" "ResumeThread"
+
+        function create_job_object_w(attributes: @Byte, name: @Byte) return @Byte
+            is external "kernel32.dll" "CreateJobObjectW"
+
+        function win32_assign_process_to_job_object(job: @Byte, process: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "AssignProcessToJobObject"
+
+        function assign_process_to_job_object(job: @Byte, process: @Byte) return Boolean is
+            return win32_assign_process_to_job_object(job, process) <> 0
+        end assign_process_to_job_object
+
+        function win32_terminate_job_object(job: @Byte, exit_code: Count) return Hardware.Int32
+            is external "kernel32.dll" "TerminateJobObject"
+
+        function terminate_job_object(job: @Byte, exit_code: Count) return Boolean is
+            return win32_terminate_job_object(job, exit_code) <> 0
+        end terminate_job_object
+
+        function win32_query_job_information(job: @Byte, kind: Count, data: @Byte, size: Count, received: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "QueryInformationJobObject"
+
+        function query_job_information(job: @Byte, kind: Count, data: @Byte, size: Count, received: @Byte) return Boolean is
+            return win32_query_job_information(job, kind, data, size, received) <> 0
+        end query_job_information
+
+        function win32_set_job_information(job: @Byte, kind: Count, data: @Byte, size: Count) return Hardware.Int32
+            is external "kernel32.dll" "SetInformationJobObject"
+
+        function set_job_information(job: @Byte, kind: Count, data: @Byte, size: Count) return Boolean is
+            return win32_set_job_information(job, kind, data, size) <> 0
+        end set_job_information
+
+        -- Standard input without blocking (Io.has_input, R-17-IO-5)
+        function get_file_type(handle: @Byte) return Count
+            is external "kernel32.dll" "GetFileType"
+
+        function win32_set_file_pointer_ex(handle:       @Byte,
+                                     distance:     Count,
+                                     new_position: @Byte,
+                                     method:       Count) return Hardware.Int32
+            is external "kernel32.dll" "SetFilePointerEx"
+
+        function set_file_pointer_ex(handle:       @Byte,
+                                     distance:     Count,
+                                     new_position: @Byte,
+                                     method:       Count) return Boolean is
+            return win32_set_file_pointer_ex(handle, distance, new_position, method) <> 0
+        end set_file_pointer_ex
+
+        function win32_get_console_mode(handle: @Byte, mode: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetConsoleMode"
+
+        function get_console_mode(handle: @Byte, mode: @Byte) return Boolean is
+            return win32_get_console_mode(handle, mode) <> 0
+        end get_console_mode
+
+        function win32_get_number_of_console_input_events(handle: @Byte,
+                                                     events: @Byte) return Hardware.Int32
+            is external "kernel32.dll" "GetNumberOfConsoleInputEvents"
+
+        function get_number_of_console_input_events(handle: @Byte,
+                                                     events: @Byte) return Boolean is
+            return win32_get_number_of_console_input_events(handle, events) <> 0
+        end get_number_of_console_input_events
+
+        function win32_peek_console_input_w(handle:  @Byte,
+                                      records: @Byte,
+                                      length:  Count,
+                                      read:    @Byte) return Hardware.Int32
+            is external "kernel32.dll" "PeekConsoleInputW"
+
+        function peek_console_input_w(handle:  @Byte,
+                                      records: @Byte,
+                                      length:  Count,
+                                      read:    @Byte) return Boolean is
+            return win32_peek_console_input_w(handle, records, length, read) <> 0
+        end peek_console_input_w
+
+    end Kernel32
+
+    -- The stack switch (brava.stack_switch): the compiler's naked helper
+    -- pushes the callee-saved registers (rbx, rbp, rdi, rsi, r12 to r15,
+    -- xmm6 to xmm15) and the three words of the thread environment block
+    -- that bound the running stack (StackBase gs:8, StackLimit gs:16,
+    -- DeallocationStack gs:0x1478), stores the stack pointer at `save`,
+    -- continues on the stack pointer `to`, restores what that stack holds
+    -- and returns, `arg` in the first argument register. The system's
+    -- exception dispatch, RtlCaptureStackBackTrace and the stack probe read
+    -- the three words, so they see the stack that runs.
+    function stack_switch(save: @Byte, to: @Byte, arg: @Byte)
+        is intrinsic "brava.stack_switch"
+
+    -- The first code of a task's fiber: the compiler's entry, which runs
+    -- the fiber's start routine (the record's FB_ENTRY, with FB_PARAM) inside
+    -- the scope of an exception filter, the runtime's fault filter. The
+    -- system's fibers and threads start under such a scope; a stack of
+    -- Brava's own needs the same, or a foreign fault on it would end the
+    -- process without the filter (R-15-CAT-7).
+    function fiber_entry_address() return @Byte
+        is intrinsic "brava.fiber_entry"
+
+    -- The bytes a prepared stack holds, from its resume point up: the
+    -- helper's save area (xmm6 to xmm15, the three block words, eight
+    -- registers), the code address the first switch enters, the word that
+    -- stands for its caller's return address (0: a stack walk ends there),
+    -- and the 32 bytes of shadow space the Windows x64 convention gives a
+    -- callee above its return address.
+    FIBER_FRAME_BYTES: Count = 296
+
+    -- The first code of a task is entered by the switch's `ret`, with the
+    -- stack as after a call: the resume point is eight bytes above a
+    -- 16-byte boundary, plus the frame, so the word of the caller's return
+    -- address sits there and the shadow space above it. The switch passes
+    -- the record in the first argument register, which the entry reads.
+    function fiber_prepare(block: @Byte, bytes: Count, start: @Byte, param: @Byte) return @Byte is
+        high: Count = raw_add(ptr_to_int(block), bytes)
+        high = raw_sub(high, raw_bit_and(high, 15))
+        record: @Byte = int_to_ptr(raw_sub(high, FIBER_RECORD_BYTES))
+        low: Count = ptr_to_int(block)
+        sp: Count = raw_sub(ptr_to_int(record), FIBER_FRAME_BYTES)
+        i: Count = 0
+        while i < FIBER_FRAME_BYTES
+            store_i64(int_to_ptr(raw_add(sp, i)), 0)
+            i = raw_add(i, 8)
+        end while
+        -- the block words the helper pops into the thread environment
+        -- block: the stack's high end, its lowest address, and the base
+        -- the lowerer's stack check measures from (the slack stays under it)
+        store_i64(int_to_ptr(raw_add(sp, 160)), ptr_to_int(record))
+        store_i64(int_to_ptr(raw_add(sp, 168)), low)
+        store_i64(int_to_ptr(raw_add(sp, 176)), raw_add(low, FIBER_SLACK))
+        store_ptr(int_to_ptr(raw_add(sp, 248)), fiber_entry_address())
+        store_i64(record, sp)
+        store_ptr(ptr_add(record, FB_STACK), block)
+        store_i64(ptr_add(record, FB_BYTES), bytes)
+        store_ptr(ptr_add(record, FB_ENTRY), start)
+        store_ptr(ptr_add(record, FB_PARAM), param)
+        return record
+    end fiber_prepare
+
+    -- Win32 standard handle selector constants.
+    STD_INPUT_HANDLE:  Count = -10
+    STD_OUTPUT_HANDLE: Count = -11
+    STD_ERROR_HANDLE:  Count = -12
+
+    -- GetFileType results (the remote flag 0x8000 masked off), the
+    -- SetFilePointerEx origin, the console line-input mode bit, and the
+    -- console input record (has_input).
+    FILE_TYPE_MASK:    Count = 32767
+    FILE_TYPE_DISK:    Count = 1
+    FILE_TYPE_CHAR:    Count = 2
+    FILE_TYPE_PIPE:    Count = 3
+    FILE_CURRENT:      Count = 1
+    ENABLE_LINE_INPUT: Count = 2
+    KEY_EVENT:         Count = 1
+    INPUT_RECORD_SIZE: Count = 20
+
+end Runtime.RtPlatformL0Plat

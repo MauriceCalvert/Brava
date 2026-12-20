@@ -1,0 +1,231 @@
+#@test_id:           T-00-MUTABLE-18-run_template_rebind_matrix
+#@spec:              R-00-MUTABLE-18, R-07-TEMPLATE-1
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     0
+#@expect-stdout:     loop 100000 0 0
+#@expect-stdout:     base 6 1 5
+#@expect-stdout:     taken 9 2 6
+#@expect-stdout:     second 7 0 0
+#@expect-stdout:     first 70 0 0
+#@expect-stdout:     first2 72 1 70
+#@expect-stdout:     grown 15 5 5
+#@expect-stdout:     grown2 25 10 23
+#@expect-stdout:     argument panic
+#@expect-stdout:     kept 4 1 3
+#@expect-stdout:     kept999 999 1 3
+#@expect-stdout:     body panic
+#@expect-stdout:     kept2 999 1 3
+#@expect-stdout:     lent 23 11 22
+#@expect-stdout:     lent_base 1 0 0
+#@expect-stdout:     armed 15 5 4
+#@expect-stdout:     cs1 9 0 0
+#@expect-stdout:     picked 13 1 9
+#@expect-stdout:     captured 11 12
+#@prove:             off
+
+# R-00-MUTABLE-18: a rebinding `x = C(from x, …)` by a template constructor
+# updates x's object in place when x holds its only reference (finding
+# #2256): the call goes to the constructor's in-place variant, whose closing
+# construction writes the changed fields into the object. Every shape the
+# in-place path meets must give what a copy gives, under the guarded debug
+# heap (no read after free, no double release, nothing live at exit):
+#   1 a loop of rebindings of a `mutable` local;
+#   2 a `mutable` binding that took a copy of a plain one: the plain one
+#     keeps its value;
+#   3 a plain binding with a second holder, then alone;
+#   4 a collection field moved in from a local, and fields derived from the
+#     old ones;
+#   5 a panic while an argument is evaluated, and one inside the
+#     constructor's body: the object is unchanged;
+#   6 a `mutable` parameter rebound inside a recursion of loans (Permute's
+#     shape: `c = C(from c, c.total + 1, c.items)`), the lender's source
+#     untouched;
+#   7 rebindings in both arms of an `if`;
+#   8 a binding that took an element of a List: the List keeps its element;
+#   9 a plain binding a nested function captures.
+use Io
+use Collections
+
+type Small is 0..10
+type Acc is 0..100000000
+
+function checked(x: Acc) return Acc require none ensure none is
+    if x > 1000
+        panic "too big"
+    end if
+    return x
+end checked
+
+class Counter is
+public
+    constructor Counter(start: Acc)
+        require none
+    is
+        total = start
+        items = List()
+    end Counter
+
+    # keeps items: retains `old` (plain bindings only)
+    constructor Counter(from old: Counter, next_total: Acc)
+        require none
+    is
+        total = next_total
+    end Counter
+
+    constructor Counter(from old: Counter, next_total: Acc, next_items: List(Acc))
+        require none
+    is
+        total = next_total
+        items = next_items
+    end Counter
+
+    # both fields derived from the old ones
+    constructor Counter(from old: Counter, inc: Small, note: Boolean)
+        require old.total < 1000
+    is
+        total = checked(old.total + inc)
+        items = grown_items(old)
+    end Counter
+
+    function total_of(c: Counter) return Acc require none ensure none is
+        return c.total
+    end total_of
+
+    function size_of(c: Counter) return Count require none ensure none is
+        return count(c.items)
+    end size_of
+
+    function last_of(c: Counter) return Acc require none ensure none is
+        if count(c.items) == 0
+            return 0
+        end if
+        return c.items[count(c.items)]
+    end last_of
+
+    function items_copy(c: Counter) return List(Acc) require none ensure none is
+        result: List(Acc) = List()
+        for x in c.items
+            result = append(result, x)
+        end for
+        return result
+    end items_copy
+
+    function grown_items(c: Counter) return List(Acc) require none ensure none is
+        result: List(Acc) = List()
+        for x in c.items
+            result = append(result, x)
+        end for
+        result = append(result, c.total)
+        return result
+    end grown_items
+
+    function bump(mutable c: Counter, n: Acc) require none ensure none is
+        c = Counter(from c, c.total + 1, c.items)
+        c = Counter(from c, Small(1), TRUE)
+        if n > 0
+            bump(mutable c, n - 1)
+        end if
+    end bump
+private
+    total: Acc
+    items: List(Acc)
+end Counter
+
+function show(tag: String, c: Counter) require none ensure none is
+    Io.print_line(f"{tag} {total_of(c)} {size_of(c)} {last_of(c)}")
+end show
+
+function main() require none ensure none is
+    # 1. a loop of rebindings of a mutable local
+    mutable looped: Counter = Counter(0)
+    for i in 1..100000
+        looped = Counter(from looped, total_of(looped) + 1, List())
+    end for
+    show("loop", looped)
+
+    # 2. shared old: a mutable binding takes a copy of a plain one
+    base: Counter = Counter(5)
+    base = Counter(from base, Small(1), TRUE)
+    mutable taken: Counter = base
+    taken = Counter(from taken, Small(3), TRUE)
+    show("base", base)
+    show("taken", taken)
+
+    # 3. a plain binding with a second holder, and alone
+    first: Counter = Counter(7)
+    second: Counter = first
+    first = Counter(from first, 70)
+    show("second", second)
+    show("first", first)
+    first = Counter(from first, Small(2), TRUE)
+    show("first2", first)
+
+    # 4. a collection field moved in from a local; fields derived from the old ones
+    mutable grown: Counter = Counter(0)
+    for i in 1..5
+        xs: List(Acc) = items_copy(grown)
+        xs = append(xs, i)
+        grown = Counter(from grown, total_of(grown) + i, xs)
+    end for
+    show("grown", grown)
+    for i in 1..5
+        grown = Counter(from grown, Small(2), TRUE)
+    end for
+    show("grown2", grown)
+
+    # 5. a panic in an argument and in the require: unchanged
+    mutable kept: Counter = Counter(3)
+    kept = Counter(from kept, Small(1), TRUE)
+    try
+        kept = Counter(from kept, checked(total_of(kept) + 5000), List())
+    when panic(x)
+        Io.print_line("argument panic")
+    end try
+    show("kept", kept)
+    try
+        kept = Counter(from kept, 999, items_copy(kept))
+        show("kept999", kept)
+        kept = Counter(from kept, Small(5), TRUE)
+    when panic(x)
+        Io.print_line("body panic")
+    end try
+    show("kept2", kept)
+
+    # 6. a loan and recursion
+    lent_base: Counter = Counter(1)
+    mutable lent: Counter = lent_base
+    bump(mutable lent, 10)
+    show("lent", lent)
+    show("lent_base", lent_base)
+
+    # 7. both arms of an if
+    mutable armed: Counter = Counter(0)
+    for i in 1..10
+        if i > 5
+            armed = Counter(from armed, total_of(armed) + 2, items_copy(armed))
+        else
+            armed = Counter(from armed, Small(1), TRUE)
+        end if
+    end for
+    show("armed", armed)
+
+    # 8. an element of a List: the List keeps its element
+    cs: List(Counter) = List(Counter(9))
+    mutable picked: Counter = cs[1]
+    picked = Counter(from picked, Small(4), TRUE)
+    show("cs1", cs[1])
+    show("picked", picked)
+
+    # 9. a plain binding a nested function captures
+    noted: Counter = Counter(11)
+    function peek() return Acc require none ensure none is
+        return total_of(noted)
+    end peek
+    before: Acc = peek()
+    noted = Counter(from noted, Small(1), TRUE)
+    Io.print_line(f"captured {before} {peek()}")
+end main

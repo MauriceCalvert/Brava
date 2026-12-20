@@ -1,0 +1,358 @@
+package Net is
+    use Channel
+    use Clock
+    use Collections
+    use Information
+    use Concurrent
+    use IoChannels
+    use Memory
+    use NetSystem
+    use NetPkcs8
+    use NetTlsServer
+    use Panic
+    use Streams
+    use Task
+    use Time
+
+internal
+    class TcpChannels is Releasable
+    public
+        function build_tcp_channels(lease: SocketLease) return Result(TcpChannels, NetError)
+            require none ensure none is
+            terminal: ConnectionEvent = ConnectionEvent.Finished
+            with workers: TaskScope = Task.scope()
+                with outgoing: Sender(ByteChunk), input: Receiver(ByteChunk) = Channel.channel()
+                    with output: Sender(ConnectionEvent), events: Receiver(ConnectionEvent) = Channel.channel(EVENT_CAPACITY)
+                        with activate: Sender(Boolean), activation: Receiver(Boolean) = Channel.channel(1)
+                            with ends: TcpEnds = make_tcp_ends(outgoing, events, activate)
+                                with watcher: SocketWatcher = watch_socket(lease)
+                                    with channels: TcpChannels = TcpChannels(workers, ends, terminal)
+                                        with started: Sender(Boolean), ready: Receiver(Boolean) = Channel.channel(1)
+                                            Task.detach(channels.workers, service_tcp, watcher, input, output,
+                                                        activation, tcp_end_handle(channels.ends), terminal, started)
+                                            _ = Channel.receive(ready)
+                                            return Result.Ok(value = channels)
+                                        end with
+                                    end with
+                                when Err(failure)
+                                    return Result.Err(error = NetError(reason = "resource exhausted"))
+                                end with
+                            when Err(failure)
+                                return Result.Err(error = NetError(reason = "resource exhausted"))
+                            end with
+                        end with
+                    end with
+                end with
+            end with
+        end build_tcp_channels
+
+        # As build_tcp_channels, with the TLS service task over the record
+        # state of a completed server handshake (R-17-NET-16).
+        function build_tls_channels(lease: SocketLease, decided: ServerHandshake) return Result(TcpChannels, NetError)
+            require none ensure none is
+            terminal: ConnectionEvent = ConnectionEvent.Finished
+            with workers: TaskScope = Task.scope()
+                with outgoing: Sender(ByteChunk), input: Receiver(ByteChunk) = Channel.channel()
+                    with output: Sender(ConnectionEvent), events: Receiver(ConnectionEvent) = Channel.channel(EVENT_CAPACITY)
+                        with activate: Sender(Boolean), activation: Receiver(Boolean) = Channel.channel(1)
+                            with ends: TcpEnds = make_tcp_ends(outgoing, events, activate)
+                                with watcher: SocketWatcher = watch_socket(lease)
+                                    with channels: TcpChannels = TcpChannels(workers, ends, terminal)
+                                        with started: Sender(Boolean), ready: Receiver(Boolean) = Channel.channel(1)
+                                            Task.detach(channels.workers, service_tls, watcher, input, output,
+                                                        activation, tcp_end_handle(channels.ends), terminal, started,
+                                                        decided)
+                                            _ = Channel.receive(ready)
+                                            return Result.Ok(value = channels)
+                                        end with
+                                    end with
+                                when Err(failure)
+                                    return Result.Err(error = NetError(reason = "resource exhausted"))
+                                end with
+                            when Err(failure)
+                                return Result.Err(error = NetError(reason = "resource exhausted"))
+                            end with
+                        end with
+                    end with
+                end with
+            end with
+        end build_tls_channels
+
+        function claim_tcp_output(channels: TcpChannels) return Result(Sender(ByteChunk), NetError)
+            require none ensure none is
+            claimed: NativeErrorCode = take_tcp_output(tcp_end_handle(channels.ends))
+            if claimed == 0
+                return Result.Err(error = NetError(reason = "invalid argument"))
+            end if
+            with outgoing: Sender(ByteChunk) = adopt_tcp_output(claimed)
+                return Result.Ok(value = outgoing)
+            end with
+        end claim_tcp_output
+
+        function claim_tcp_events(channels: TcpChannels) return Result(Receiver(ConnectionEvent), NetError)
+            require none ensure none is
+            claimed: NativeErrorCode = take_tcp_events(tcp_end_handle(channels.ends))
+            if claimed == 0
+                return Result.Err(error = NetError(reason = "invalid argument"))
+            end if
+            with events: Receiver(ConnectionEvent) = adopt_tcp_events(claimed)
+                return Result.Ok(value = events)
+            end with
+        end claim_tcp_events
+
+        function tcp_uses_channels(channels: TcpChannels) return Boolean
+            require none ensure none is
+            return io_channels_active(tcp_end_handle(channels.ends))
+        end tcp_uses_channels
+
+        function stop_tcp_output(channels: TcpChannels) return Boolean
+            require none ensure none is
+            return stop_tcp_queue(tcp_end_handle(channels.ends))
+        end stop_tcp_output
+
+        function release(channels: TcpChannels)
+            require none ensure none is
+            Task.release(channels.workers)
+            finish_tcp_stream(tcp_end_handle(channels.ends), channels.terminal)
+            release(channels.ends)
+        end release
+    private
+        constructor TcpChannels(scope: TaskScope, store: TcpEnds, final_event: ConnectionEvent)
+            require none is
+            workers = scope
+            ends = store
+            terminal = final_event
+        end TcpChannels
+        workers: TaskScope
+        ends: TcpEnds
+        terminal: ConnectionEvent
+    end TcpChannels
+
+internal
+    function io_channels_active(handle: NativeErrorCode) return Boolean
+        require none ensure none is external "" "brava_rt_io_end_active"
+
+    function io_transfer_failure(status: TransferStatus) return NetTransferError
+        require none ensure none is
+        case status is
+            when TransferClosed
+                return NetTransferError(reason = "closed by peer")
+            when TransferTimedOut
+                return NetTransferError(reason = "timed out")
+            when TransferExhausted
+                return NetTransferError(reason = "resource exhausted")
+            when TransferTruncated
+                return NetTransferError(reason = "limit exceeded")
+            when TransferProgress | TransferPending | TransferFailed
+                return NetTransferError(reason = "protocol violation")
+        end case
+    end io_transfer_failure
+
+private
+    class TcpEnds is Releasable
+    public
+        function make_tcp_ends(outgoing: Sender(ByteChunk), events: Receiver(ConnectionEvent),
+                               activate: Sender(Boolean)) return Result(TcpEnds, NetError)
+            require none ensure none is
+            handle: NativeErrorCode = store_tcp_ends(outgoing, events, TRUE, activate)
+            if handle <= 0
+                return Result.Err(error = NetError(reason = "resource exhausted"))
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with ends: TcpEnds = TcpEnds(handle)
+                    unclaimed = FALSE
+                    return Result.Ok(value = ends)
+                end with
+            when panic(failure)
+                if unclaimed
+                    close_tcp_ends(handle)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected socket event acquisition panic"
+                end case
+            end try
+        end make_tcp_ends
+
+        function tcp_end_handle(ends: TcpEnds) return NativeErrorCode
+            require none ensure none is
+            return ends.handle
+        end tcp_end_handle
+
+        function release(ends: TcpEnds)
+            require none ensure none is
+            close_tcp_ends(ends.handle)
+        end release
+    private
+        constructor TcpEnds(native: NativeErrorCode)
+            require none is
+            handle = native
+        end TcpEnds
+        handle: NativeErrorCode
+    end TcpEnds
+
+    function service_tcp(socket: SocketWatcher, input: Receiver(ByteChunk), output: Sender(ConnectionEvent),
+                         activation: Receiver(Boolean), handle: NativeErrorCode, terminal: ConnectionEvent,
+                         started: Sender(Boolean))
+        require none ensure none is
+        try
+            Channel.send(started, TRUE)
+            exchange_tcp_io(socket, input, output, activation, handle, terminal)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected TCP service panic"
+            end case
+        end try
+    end service_tcp
+
+    function exchange_tcp_io(socket: SocketWatcher, input: Receiver(ByteChunk), output: Sender(ConnectionEvent),
+                             activation: Receiver(Boolean), handle: NativeErrorCode, terminal: ConnectionEvent)
+        require none ensure none is
+        _ = receive(activation)
+        mutable queued: List(Byte) = List()
+        mutable accepted: ByteCount = 0
+        mutable progress_pending: Boolean = FALSE
+        mutable write_closed: Boolean = FALSE
+        mutable read_closed: Boolean = FALSE
+        mutable lost: @NetTransferError = NONE
+        while TRUE
+            moved: Boolean = FALSE
+            if (not write_closed) and (not lost?)
+                if count(queued) == 0
+                    chunk: @ByteChunk = Concurrent.try_receive(input)
+                    if chunk?
+                        queued = to_list(chunk)
+                        if count(queued) == 0
+                            tcp_output_sent(input)
+                        end if
+                        moved = TRUE
+                    else
+                        if not tcp_has_sender(input)
+                            if not shutdown_output(socket)
+                                lost = NetTransferError(reason = "closed by peer")
+                            end if
+                            write_closed = TRUE
+                            moved = TRUE
+                        end if
+                    end if
+                end if
+                if count(queued) > 0
+                    sent: Result(SocketTransferCount, TransferStatus) = try_stream_write(socket, queued)
+                    case sent is
+                        when Ok
+                            if sent.value > 0 and sent.value <= count(queued)
+                                sum: @ByteCount = ByteCount'try(accepted + sent.value * Octet)
+                                if sum?
+                                    accepted = sum
+                                else
+                                    accepted = ByteCount'last
+                                end if
+                                queued = unsent_bytes(queued, sent.value)
+                                if count(queued) == 0
+                                    tcp_output_sent(input)
+                                end if
+                                progress_pending = TRUE
+                                moved = TRUE
+                            else
+                                lost = NetTransferError(reason = "protocol violation")
+                            end if
+                        when Err
+                            if sent.error <> TransferPending
+                                lost = io_transfer_failure(sent.error)
+                            end if
+                    end case
+                end if
+            end if
+            if progress_pending and publish_tcp_progress(output, Accepted(total = accepted))
+                progress_pending = FALSE
+                moved = TRUE
+            end if
+            if (not read_closed) and (not lost?) and tcp_event_room(output)
+                pulled: Result(List(Byte), TransferStatus) = try_stream_read(socket, CHUNK_BYTES)
+                case pulled is
+                    when Ok
+                        if count(pulled.value) == 0
+                            _ = publish_tcp_event(output, PeerFinished)
+                            read_closed = TRUE
+                        else
+                            chunk: @ByteChunk = bounded_chunk(pulled.value)
+                            if chunk?
+                                _ = publish_tcp_event(output, Received(bytes = chunk))
+                            else
+                                lost = NetTransferError(reason = "protocol violation")
+                            end if
+                        end if
+                        moved = TRUE
+                    when Err
+                        if pulled.error <> TransferPending
+                            lost = io_transfer_failure(pulled.error)
+                        end if
+                end case
+            end if
+            failure: @NetTransferError = lost
+            if failure?
+                close_watched_stream(socket)
+                if (not progress_pending) and tcp_event_room(output)
+                    _ = publish_tcp_event(output, Lost(error = failure))
+                    finish_tcp_stream(handle, terminal)
+                    return
+                end if
+            else
+                if read_closed and write_closed and (not progress_pending)
+                    close_watched_stream(socket)
+                    finish_tcp_stream(handle, terminal)
+                    return
+                end if
+            end if
+            if not moved
+                sleep(milliseconds(2))
+            end if
+        end while
+    end exchange_tcp_io
+
+    function unsent_bytes(bytes: List(Byte), written: SocketTransferCount) return List(Byte)
+        require none ensure none is
+        return right(bytes, count(bytes) - written)
+    end unsent_bytes
+
+internal
+    function store_tcp_ends(outgoing: Sender(ByteChunk), events: Receiver(ConnectionEvent),
+                            enabled: Boolean, activate: Sender(Boolean)) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_store_tcp"
+    function stop_tcp_queue(handle: NativeErrorCode) return Boolean
+        require none ensure none is external "" "brava_rt_io_end_stop_output"
+    function tcp_output_sent(input: Receiver(ByteChunk))
+        require none ensure none is external "" "brava_rt_io_end_output_sent"
+    function close_tcp_ends(handle: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_io_end_release"
+    function take_tcp_output(handle: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_outgoing_word"
+    function take_tcp_events(handle: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_events_word"
+    function adopt_tcp_output(handle: NativeErrorCode) return Sender(ByteChunk)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function adopt_tcp_events(handle: NativeErrorCode) return Receiver(ConnectionEvent)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function finish_tcp_stream(handle: NativeErrorCode, event: ConnectionEvent)
+        require none ensure none is external "" "brava_rt_io_end_finish"
+    function tcp_has_sender(input: Receiver(ByteChunk)) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_has_sender"
+    function tcp_event_room(output: Sender(ConnectionEvent)) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_has_room"
+    function publish_tcp_event(output: Sender(ConnectionEvent), event: ConnectionEvent) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_publish"
+    function publish_tcp_progress(output: Sender(ConnectionEvent), event: ConnectionEvent) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_progress"
+end Net

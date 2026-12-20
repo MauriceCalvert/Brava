@@ -1,0 +1,175 @@
+# SHA-256 HKDF and the TLS 1.3 key schedule for the Net profile.
+package NetTlsKeys is
+    use Collections
+    use Hash
+    use Math
+    use Memory
+    use Utf8
+
+public
+    SHA256_BYTES = 32
+    MAX_HKDF_BLOCKS = 255
+    type KeyOutputLength is 0..SHA256_BYTES * MAX_HKDF_BLOCKS
+    type RecordCipher is (Aes128Gcm, Chacha20Poly1305)
+
+    group TrafficSecrets is
+        client: Digest
+        server: Digest
+    end TrafficSecrets
+
+    group HandshakeSecrets is
+        handshake: Digest
+        traffic: TrafficSecrets
+    end HandshakeSecrets
+
+    group RecordMaterial is
+        key: List(Byte)
+        iv: List(Byte)
+    end RecordMaterial
+
+    function extract(salt: List(Byte), input_key: List(Byte)) return Digest require none ensure none is
+        # HMAC zero-pads both the empty key and a Hash.length zero salt
+        # to the same SHA-256 input block.
+        return hmac_256(salt, input_key)
+    end extract
+
+    function expand(secret: Digest, info: List(Byte), length: KeyOutputLength)
+        return @List(Byte) require none ensure none is
+        if count(secret.bytes) <> SHA256_BYTES
+            return NONE
+        end if
+        blocks: @Byte = Byte'try(Math.quotient(length + SHA256_BYTES - 1, SHA256_BYTES))
+        if not blocks?
+            return NONE
+        end if
+        last_block: Byte = blocks
+        mutable bytes: List(Byte) = List()
+        previous: List(Byte) = List()
+        counter: Byte = 1
+        while counter <= last_block
+            suffix: List(Byte) = List(counter)
+            block: Digest = hmac_256(secret.bytes, previous & info & suffix)
+            previous = block.bytes
+            bytes = bytes & previous
+            exit when counter == last_block
+            next: @Byte = Byte'try(counter + 1)
+            if not next?
+                return NONE
+            end if
+            counter = next
+        end while
+        return left(bytes, length)
+    end expand
+
+    function expand_label(secret: Digest, label: String, context: List(Byte), length: KeyOutputLength)
+        return @List(Byte) require none ensure none is
+        encoded: List(Byte) = Utf8.encode(TLS_LABEL_PREFIX & label)
+        if count(label) == 0 or count(encoded) > Byte'last or count(context) > Byte'last
+            return NONE
+        end if
+        info: List(Byte) = length_bytes(length) & List(Byte(count(encoded))) & encoded &
+                           List(Byte(count(context))) & context
+        return expand(secret, info, length)
+    end expand_label
+
+    function handshake_secrets(shared_key: List(Byte), hello_hash: Digest)
+        return @HandshakeSecrets require none ensure none is
+        if count(shared_key) == 0
+            return NONE
+        end if
+        early: Digest = extract(zero_secret(), zero_secret())
+        initial: @Digest = derive_secret(early, DERIVED_LABEL, sha_256(""))
+        if not initial?
+            return NONE
+        end if
+        handshake: Digest = extract(initial.bytes, shared_key)
+        traffic: @TrafficSecrets = derive_traffic(handshake, CLIENT_HANDSHAKE_LABEL, SERVER_HANDSHAKE_LABEL, hello_hash)
+        if traffic?
+            return HandshakeSecrets(handshake = handshake, traffic = traffic)
+        end if
+        return NONE
+    end handshake_secrets
+
+    function application_secrets(handshake: Digest, server_finished_hash: Digest)
+        return @TrafficSecrets require none ensure none is
+        derived: @Digest = derive_secret(handshake, DERIVED_LABEL, sha_256(""))
+        if not derived?
+            return NONE
+        end if
+        master: Digest = extract(derived.bytes, zero_secret())
+        return derive_traffic(master, CLIENT_APPLICATION_LABEL, SERVER_APPLICATION_LABEL, server_finished_hash)
+    end application_secrets
+
+    function record_material(secret: Digest, cipher: RecordCipher)
+        return @RecordMaterial require none ensure none is
+        empty: List(Byte) = List()
+        key_bytes: KeyOutputLength = AES128_KEY_BYTES
+        if cipher == Chacha20Poly1305
+            key_bytes = CHACHA20_KEY_BYTES
+        end if
+        key: @List(Byte) = expand_label(secret, KEY_LABEL, empty, key_bytes)
+        iv: @List(Byte) = expand_label(secret, IV_LABEL, empty, TLS_RECORD_IV_BYTES)
+        if key? and iv?
+            return RecordMaterial(key = key, iv = iv)
+        end if
+        return NONE
+    end record_material
+
+    function finished_mac(base_secret: Digest, transcript_hash: Digest) return @Digest
+        require none ensure none is
+        if count(transcript_hash.bytes) <> SHA256_BYTES
+            return NONE
+        end if
+        empty: List(Byte) = List()
+        key: @List(Byte) = expand_label(base_secret, FINISHED_LABEL, empty, SHA256_BYTES)
+        if key?
+            return hmac_256(key, transcript_hash.bytes)
+        end if
+        return NONE
+    end finished_mac
+
+private
+    TLS_LABEL_PREFIX: String = "tls13 "
+    DERIVED_LABEL: String = "derived"
+    CLIENT_HANDSHAKE_LABEL: String = "c hs traffic"
+    SERVER_HANDSHAKE_LABEL: String = "s hs traffic"
+    CLIENT_APPLICATION_LABEL: String = "c ap traffic"
+    SERVER_APPLICATION_LABEL: String = "s ap traffic"
+    KEY_LABEL: String = "key"
+    IV_LABEL: String = "iv"
+    FINISHED_LABEL: String = "finished"
+    AES128_KEY_BYTES: KeyOutputLength = 16
+    CHACHA20_KEY_BYTES: KeyOutputLength = 32
+    TLS_RECORD_IV_BYTES: KeyOutputLength = 12
+    ZERO_OCTET: Byte = 0
+    OCTET_RADIX: KeyOutputLength = 256
+
+    function zero_secret() return List(Byte) require none ensure none is
+        return repeat(List(ZERO_OCTET), SHA256_BYTES)
+    end zero_secret
+
+    function length_bytes(length: KeyOutputLength) return List(Byte) require none ensure none is
+        return List(Byte(Math.quotient(length, OCTET_RADIX)), Byte(Math.remainder(length, OCTET_RADIX)))
+    end length_bytes
+
+    function derive_secret(secret: Digest, label: String, hash: Digest) return @Digest require none ensure none is
+        if count(hash.bytes) <> SHA256_BYTES
+            return NONE
+        end if
+        output: @List(Byte) = expand_label(secret, label, hash.bytes, SHA256_BYTES)
+        if output?
+            return Digest(bytes = output)
+        end if
+        return NONE
+    end derive_secret
+
+    function derive_traffic(secret: Digest, client_label: String, server_label: String, hash: Digest)
+        return @TrafficSecrets require none ensure none is
+        client: @Digest = derive_secret(secret, client_label, hash)
+        server: @Digest = derive_secret(secret, server_label, hash)
+        if client? and server?
+            return TrafficSecrets(client = client, server = server)
+        end if
+        return NONE
+    end derive_traffic
+end NetTlsKeys

@@ -1,0 +1,399 @@
+package Sql is
+    use Clock
+    use Collections
+    use Discrete
+    use Json
+    use Memory
+    use Parse
+    use Service
+    use Time
+    use Utf8
+
+public
+    MAXIMUM_SQL_FRAME = 1_048_576
+    MAXIMUM_SQL_STATEMENTS = 32
+    MAXIMUM_SQL_PARAMETERS = 128
+    MAXIMUM_SQL_COLUMNS = 128
+    MAXIMUM_SQL_ROWS = 256
+
+    type SqlInteger is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+    type AffectedRows is 0..9_223_372_036_854_775_807
+    type SqlValue is (SqlNull, SqlInt(number: SqlInteger), SqlText(text: String),
+        SqlBlob(bytes: List(Byte)), SqlReal(decimal_text: String), SqlDecimal(exact_text: String))
+    type SqlRow is List(SqlValue)
+
+    group SqlProvider is
+        worker: WorkerProgram
+    end SqlProvider
+
+    group Statement is
+        text: String
+        parameters: List(SqlValue)
+        returns_rows: Boolean = FALSE
+    end Statement
+
+    group StatementResult is
+        columns: List(String)
+        rows: List(SqlRow)
+        affected: AffectedRows
+    end StatementResult
+
+    type SqlErrorKind is (InvalidRequest, ServiceUnavailable, Rejected, OutcomeUnknown)
+
+    group SqlError is
+        kind: SqlErrorKind
+        reason: String = ""
+    end SqlError
+
+    function execute(provider: SqlProvider, sql_text: String, parameters: List(SqlValue), deadline: Instant)
+        return Result(StatementResult, SqlError)
+        require none ensure none
+    is
+        return single_statement(provider, Statement(text = sql_text, parameters = parameters), deadline)
+    end execute
+
+    function query(provider: SqlProvider, sql_text: String, parameters: List(SqlValue), deadline: Instant)
+        return Result(StatementResult, SqlError)
+        require none ensure none
+    is
+        return single_statement(provider, Statement(text = sql_text, parameters = parameters, returns_rows = TRUE), deadline)
+    end query
+
+    function transaction(provider: SqlProvider, statements: List(Statement), deadline: Instant)
+        return Result(List(StatementResult), SqlError)
+        require none ensure none
+    is
+        if count(statements) == 0 or count(statements) > MAXIMUM_SQL_STATEMENTS
+            return Err(error = SqlError(kind = InvalidRequest))
+        end if
+        encoded: List(JsonValue) = List()
+        input_size: SqlInputSize = 0
+        for statement in statements
+            if count(statement.text) == 0 or count(statement.parameters) > MAXIMUM_SQL_PARAMETERS
+                return Err(error = SqlError(kind = InvalidRequest))
+            end if
+            if input_size + count(statement.text) > MAXIMUM_SQL_FRAME
+                return Err(error = SqlError(kind = InvalidRequest, reason = "request exceeds the input limit"))
+            end if
+            input_size = SqlInputSize(input_size + count(statement.text))
+            parameters: List(JsonValue) = List()
+            for value in statement.parameters
+                size: ElementCount = value_size(value)
+                if input_size + size > MAXIMUM_SQL_FRAME
+                    return Err(error = SqlError(kind = InvalidRequest, reason = "request exceeds the input limit"))
+                end if
+                if not valid_parameter(value)
+                    return Err(error = SqlError(kind = InvalidRequest, reason = "invalid decimal spelling"))
+                end if
+                input_size = SqlInputSize(input_size + size)
+                parameters = append(parameters, encode_value(value))
+            end for
+            encoded = append(encoded, JsonObject(members = Map(
+                "sql" = JsonString(value = statement.text),
+                "params" = JsonArray(elements = parameters),
+                "rows" = JsonBool(value = statement.returns_rows))))
+        end for
+        request: List(Byte) = Utf8.encode(to_json(JsonArray(elements = encoded)))
+        if count(request) > MAXIMUM_SQL_FRAME
+            return Err(error = SqlError(kind = InvalidRequest, reason = "request exceeds the frame limit"))
+        end if
+        exchange: Result(List(Byte), ExchangeFailure) = exchange_framed_worker(provider.worker,
+            Utf8.encode("brava-sql/1"), request, MAXIMUM_SQL_FRAME, deadline)
+        case exchange is
+            when Ok
+                return decode_reply(exchange.value, statements)
+            when Err
+                failure: ExchangeFailure = exchange.error
+                if failure == ReplyUncertain
+                    return Err(error = SqlError(kind = OutcomeUnknown))
+                end if
+                return Err(error = SqlError(kind = ServiceUnavailable, reason = Discrete.image(failure)))
+        end case
+    end transaction
+
+private
+    type StatementPosition is 1..MAXIMUM_SQL_STATEMENTS
+    type SqlInputSize is 0..MAXIMUM_SQL_FRAME
+
+    function single_statement(provider: SqlProvider, statement: Statement, deadline: Instant)
+        return Result(StatementResult, SqlError)
+        require none ensure none
+    is
+        result: Result(List(StatementResult), SqlError) = transaction(provider, List(statement), deadline)
+        case result is
+            when Err
+                return Err(error = result.error)
+            when Ok
+                items: List(StatementResult) = result.value
+                if count(items) == 1
+                    return Ok(value = items[1])
+                end if
+                return Err(error = SqlError(kind = OutcomeUnknown))
+        end case
+    end single_statement
+
+    function value_size(value: SqlValue) return ElementCount require none ensure none is
+        case value is
+            when SqlNull | SqlInt
+                return 0
+            when SqlText
+                return count(value.text)
+            when SqlBlob
+                return count(value.bytes)
+            when SqlReal
+                return count(value.decimal_text)
+            when SqlDecimal
+                return count(value.exact_text)
+        end case
+    end value_size
+
+    function valid_parameter(value: SqlValue) return Boolean require none ensure none is
+        case value is
+            when SqlReal
+                return valid_decimal(value.decimal_text)
+            when SqlDecimal
+                return valid_decimal(value.exact_text)
+            when SqlNull | SqlInt | SqlText | SqlBlob
+                return TRUE
+        end case
+    end valid_parameter
+
+    function encode_value(value: SqlValue) return JsonValue require none ensure none is
+        case value is
+            when SqlNull
+                return JsonNull
+            when SqlInt
+                return integer_json(Discrete.image(value.number))
+            when SqlText
+                return JsonString(value = value.text)
+            when SqlBlob
+                elements: List(JsonValue) = List()
+                for octet in value.bytes
+                    elements = append(elements, integer_json(Discrete.image(octet)))
+                end for
+                return JsonObject(members = Map("blob" = JsonArray(elements = elements)))
+            when SqlReal
+                return JsonObject(members = Map("real" = JsonString(value = value.decimal_text)))
+            when SqlDecimal
+                return JsonObject(members = Map("decimal" = JsonString(value = value.exact_text)))
+        end case
+    end encode_value
+
+    function integer_json(text: String) return JsonValue require none ensure none is
+        encoded: Result(JsonValue, ParseError) = Json.number(text)
+        case encoded is
+            when Ok
+                return encoded.value
+            when Err
+                panic "Discrete.image did not produce a JSON integer"
+        end case
+    end integer_json
+
+    function decode_reply(bytes: List(Byte), statements: List(Statement))
+        return Result(List(StatementResult), SqlError)
+        require none ensure none
+    is
+        decoded: Result(String, DecodeError) = Utf8.decode(bytes)
+        case decoded is
+            when Ok
+                reply: ParseResult = Json.parse(decoded.value)
+                if count(reply.errors) == 0 and object_size(reply.value) == 2
+                    status: @String = get_string(reply.value, "status")
+                    if status?
+                        if status == "rejected"
+                            message: @String = get_string(reply.value, "reason")
+                            if message?
+                                return Err(error = SqlError(kind = Rejected, reason = message))
+                            end if
+                        end if
+                        if status == "complete"
+                            items: @List(JsonValue) = array_member(reply.value, "results")
+                            if items? and count(items) == count(statements)
+                                return decode_results(items, statements)
+                            end if
+                        end if
+                    end if
+                end if
+            when Err
+                _ = decoded.error
+        end case
+        return Err(error = SqlError(kind = OutcomeUnknown, reason = "invalid SQL response"))
+    end decode_reply
+
+    function decode_results(items: List(JsonValue), statements: List(Statement))
+        return Result(List(StatementResult), SqlError)
+        require none ensure none
+    is
+        results: List(StatementResult) = List()
+        for item in items
+            if count(results) >= count(statements) or count(results) >= MAXIMUM_SQL_STATEMENTS
+                return Err(error = SqlError(kind = OutcomeUnknown))
+            end if
+            index: StatementPosition = StatementPosition(count(results) + 1)
+            result: @StatementResult = decode_result(item, statements[index].returns_rows)
+            if not result?
+                return Err(error = SqlError(kind = OutcomeUnknown, reason = "invalid statement result"))
+            end if
+            results = append(results, result)
+        end for
+        return Ok(value = results)
+    end decode_results
+
+    function array_member(item: JsonValue, name: String) return @List(JsonValue) require none ensure none is
+        value: @JsonValue = get_member(item, name)
+        if value?
+            found: JsonValue = value
+            case found is
+                when JsonArray
+                    return found.elements
+                when JsonObject | JsonString | JsonNumber | JsonBool | JsonNull
+                    return NONE
+            end case
+        end if
+        return NONE
+    end array_member
+
+    function object_size(item: JsonValue) return ElementCount require none ensure none is
+        case item is
+            when JsonObject
+                return count(item.members)
+            when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                return 0
+        end case
+    end object_size
+
+    function decode_result(item: JsonValue, query_mode: Boolean) return @StatementResult require none ensure none is
+        if object_size(item) <> 3
+            return NONE
+        end if
+        names: @List(JsonValue) = array_member(item, "columns")
+        values: @List(JsonValue) = array_member(item, "rows")
+        affected: @String = get_number(item, "affected")
+        if not names? or not values? or not affected?
+            return NONE
+        end if
+        if count(names) > MAXIMUM_SQL_COLUMNS or count(values) > MAXIMUM_SQL_ROWS
+            return NONE
+        end if
+        if (query_mode and count(names) == 0) or ((not query_mode) and (count(names) <> 0 or count(values) <> 0))
+            return NONE
+        end if
+        affected_count: Result(AffectedRows, String) = Discrete.try_parse(AffectedRows, affected)
+        case affected_count is
+            when Err
+                return NONE
+            when Ok
+                columns: List(String) = List()
+                for name in names
+                    title: @String = string_text(name)
+                    if not title?
+                        return NONE
+                    end if
+                    columns = append(columns, title)
+                end for
+                rows: List(SqlRow) = List()
+                for value in values
+                    row: @SqlRow = decode_row(value, columns)
+                    if not row?
+                        return NONE
+                    end if
+                    rows = append(rows, row)
+                end for
+                return StatementResult(columns = columns, rows = rows, affected = affected_count.value)
+        end case
+    end decode_result
+
+    function decode_row(item: JsonValue, columns: List(String)) return @SqlRow require none ensure none is
+        case item is
+            when JsonArray
+                if count(item.elements) <> count(columns)
+                    return NONE
+                end if
+                row: SqlRow = List()
+                for element in item.elements
+                    cell: @SqlValue = decode_value(element)
+                    if not cell?
+                        return NONE
+                    end if
+                    row = append(row, cell)
+                end for
+                return row
+            when JsonObject | JsonString | JsonNumber | JsonBool | JsonNull
+                return NONE
+        end case
+    end decode_row
+
+    function decode_value(item: JsonValue) return @SqlValue require none ensure none is
+        case item is
+            when JsonNull
+                return SqlNull
+            when JsonString
+                return SqlText(text = item.value)
+            when JsonNumber
+                integer: Result(SqlInteger, String) = Discrete.try_parse(SqlInteger, item.value)
+                case integer is
+                    when Ok
+                        return SqlInt(number = integer.value)
+                    when Err
+                        return NONE
+                end case
+            when JsonObject
+                if count(item.members) == 1
+                    return decode_tagged(item)
+                end if
+                return NONE
+            when JsonArray | JsonBool
+                return NONE
+        end case
+    end decode_value
+
+    function decode_tagged(item: JsonValue) return @SqlValue require none ensure none is
+        real_text: @String = get_string(item, "real")
+        if real_text?
+            if valid_decimal(real_text)
+                return SqlReal(decimal_text = real_text)
+            end if
+            return NONE
+        end if
+        exact: @String = get_string(item, "decimal")
+        if exact?
+            if valid_decimal(exact)
+                return SqlDecimal(exact_text = exact)
+            end if
+            return NONE
+        end if
+        blob: @List(JsonValue) = array_member(item, "blob")
+        if blob?
+            octets: List(Byte) = List()
+            for item_value in blob
+                text: @String = number_text(item_value)
+                if not text?
+                    return NONE
+                end if
+                octet: Result(SqlInteger, String) = Discrete.try_parse(SqlInteger, text)
+                case octet is
+                    when Ok
+                        narrowed: @Byte = Byte'try(octet.value)
+                        if not narrowed?
+                            return NONE
+                        end if
+                        octets = append(octets, narrowed)
+                    when Err
+                        return NONE
+                end case
+            end for
+            return SqlBlob(bytes = octets)
+        end if
+        return NONE
+    end decode_tagged
+
+    function valid_decimal(text: String) return Boolean require none ensure none is
+        checked: Result(JsonValue, ParseError) = Json.number(text)
+        case checked is
+            when Ok
+                return TRUE
+            when Err
+                return FALSE
+        end case
+    end valid_decimal
+end Sql

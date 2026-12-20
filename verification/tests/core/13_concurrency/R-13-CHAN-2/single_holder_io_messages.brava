@@ -1,0 +1,72 @@
+#@test_id:           T-13-CHAN-2-single_holder_io_messages
+#@spec:              R-13-CHAN-2, R-17-PROC-10, R-17-NET-3, R-17-NET-6
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@requires-backend:  llvm
+
+use Channel
+use Collections
+use Concurrent
+use Memory
+use Net
+use Process
+
+function check_process_events() require none ensure none is
+    chunk: Process.ByteChunk = List(0, 255)
+    with outgoing: Sender(Process.ChildEvent), incoming: Receiver(Process.ChildEvent) = Channel.channel(1)
+        event: Process.ChildEvent = OutputChunk(stream = StandardOutput, bytes = chunk)
+        if not Concurrent.try_send(outgoing, event)
+            panic "bounded process event queue rejected its first event"
+        end if
+        if Concurrent.try_send(outgoing, Process.ChildEvent.Finished)
+            panic "bounded process event queue accepted an extra event"
+        end if
+        confirmed: Process.ChildEvent = Channel.receive(incoming)
+        case confirmed is
+            when OutputChunk
+                if confirmed.bytes <> chunk
+                    panic "process event byte chunk changed"
+                end if
+            when OutputEnded | InputTaken | InputClosed | Ended | Failed | Process.ChildEvent.Finished
+                panic "wrong process event variant"
+        end case
+        if Concurrent.try_receive(incoming)?
+            panic "process event queue should be empty"
+        end if
+    end with
+end check_process_events
+
+function main() require none ensure none is
+    check_process_events()
+    with outgoing: Sender(Net.ConnectionEvent), incoming: Receiver(Net.ConnectionEvent) = Channel.channel(1)
+        chunk: Net.ByteChunk = List(0, 255)
+        Channel.send(outgoing, Received(bytes = chunk))
+        received: Net.ConnectionEvent = Channel.receive(incoming)
+        case received is
+            when Received
+                if received.bytes <> chunk
+                    panic "network event byte chunk changed"
+                end if
+            when Accepted | PeerFinished | Lost | Net.ConnectionEvent.Finished
+                panic "wrong connection event variant"
+        end case
+    end with
+
+    with outgoing: Sender(Net.DatagramEvent), incoming: Receiver(Net.DatagramEvent) = Channel.channel()
+        chunk: Net.ByteChunk = List(7)
+        packet: Net.Datagram = Datagram(data = chunk, host = "::1", port = 1024)
+        Channel.send(outgoing, Arrived(datagram = packet))
+        event: Net.DatagramEvent = Channel.receive(incoming)
+        case event is
+            when Arrived
+                if event.datagram.host <> "::1" or event.datagram.data <> chunk
+                    panic "datagram changed on channel"
+                end if
+            when Oversized | SendFailed
+                panic "wrong datagram event variant"
+        end case
+    end with
+end main

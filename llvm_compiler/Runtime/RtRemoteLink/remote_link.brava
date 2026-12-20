@@ -1,0 +1,80 @@
+package Runtime.RtRemoteLink is
+    use Runtime.RtIntrinsics
+    use Runtime.RtRemoteLinkL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL2
+    use Runtime.RtSchedL4
+    use Runtime.RtStoreCount
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+    function link_readable_changed(link: @Byte) is
+        if atomic_load(ptr_add(link, RL_WAITERS)) > 0
+            sched_lock()
+            sched_notify()
+            sched_unlock_quiet()
+        end if
+    end link_readable_changed
+
+public
+    -- Each direction has room for one complete encoded value. A try
+    -- either keeps its own reference to the entire value or changes no
+    -- queue state. The wire writer retains its current frame separately.
+    function remote_link_offer(token: Count, outgoing: Boolean, bytes: @Byte) return Count is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        status: Count = RL_WAITING
+        if load_i64(ptr_add(link, RL_LOST)) <> 0
+            status = RL_LINK_LOST
+        else
+            flags: Count = load_i64(ptr_add(link, RL_RELEASED))
+            offset: Count = RL_IN
+            if outgoing
+                offset = RL_OUT
+            end if
+            slot: @Byte = ptr_add(link, offset)
+            if (not outgoing) and raw_bit_and(flags, RL_RECEIVER) <> 0
+                status = RL_ACCEPTED
+            elsif not load_ptr(slot)?
+                dup(bytes)
+                store_ptr(slot, bytes)
+                status = RL_ACCEPTED
+            end if
+        end if
+        link_unlock(link)
+        if (not outgoing) and status == RL_ACCEPTED
+            link_readable_changed(link)
+        end if
+        return status
+    end remote_link_offer
+
+    function remote_link_peer_ended(token: Count) is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        store_i64(ptr_add(link, RL_PEER_ENDED), 1)
+        link_unlock(link)
+        link_readable_changed(link)
+    end remote_link_peer_ended
+
+    function remote_link_abort(token: Count, notify_decode: Boolean) is
+        link: @Byte = int_to_ptr(token)
+        link_lock(link)
+        incoming: @Byte = NONE
+        outgoing: @Byte = NONE
+        if load_i64(ptr_add(link, RL_LOST)) == 0
+            if notify_decode
+                store_i64(ptr_add(link, RL_BAD_FRAME), 1)
+            end if
+            incoming = load_ptr(ptr_add(link, RL_IN))
+            outgoing = load_ptr(ptr_add(link, RL_OUT))
+            store_ptr(ptr_add(link, RL_IN), NONE)
+            store_ptr(ptr_add(link, RL_OUT), NONE)
+            atomic_store(ptr_add(link, RL_LOST), 1)
+        end if
+        link_unlock(link)
+        seq_release(incoming)
+        seq_release(outgoing)
+        link_readable_changed(link)
+    end remote_link_abort
+end Runtime.RtRemoteLink

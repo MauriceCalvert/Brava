@@ -1,0 +1,73 @@
+#@test_id:           T-16-LAYOUT-9-run_fixed_union_offsets
+#@spec:              R-16-LAYOUT-3, R-16-LAYOUT-9, R-16-LAYOUT-11
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     wrapped tag, variant, and exact failure offsets
+#@requires-backend:  llvm
+
+use Io
+use Layout
+
+type Speed is 0..9
+type Cmd is (Stop, Go(speed: Speed))
+
+layout Cmd is big_endian
+    8 bits = 0x7E
+    tag(Cmd): 2 bits (Stop = 2, Go = 1)
+    variant
+    reserved 2 bits
+end Cmd
+
+group Wrapped is
+    cmd: Cmd
+end Wrapped
+
+layout Wrapped is big_endian
+    peek 8 bits = 0x7E
+    cmd
+end Wrapped
+
+function decoded(bytes: List(Byte), go_expected: Boolean) return Boolean require none ensure none is
+    answer: Result(Wrapped, LayoutDecodeError) = Layout.decode(Wrapped, bytes)
+    case answer is
+        when Ok
+            cmd: Cmd = answer.value.cmd
+            case cmd is
+                when Stop
+                    return not go_expected
+                when Go
+                    return go_expected and cmd.speed == 9
+            end case
+        when Err
+            return FALSE
+    end case
+end decoded
+
+function failed(bytes: List(Byte), reason: LayoutFailure, at: Integral, path: String) return Boolean require none ensure none is
+    answer: Result(Wrapped, LayoutDecodeError) = Layout.decode(Wrapped, bytes)
+    case answer is
+        when Ok
+            return FALSE
+        when Err
+            return answer.error.reason == reason and answer.error.bit_offset == at and answer.error.field_path == path
+    end case
+end failed
+
+function main() require none ensure none is
+    go_bytes: List(Byte) = Layout.encode(Wrapped(cmd = Go(speed = 9)))
+    stop_bytes: List(Byte) = Layout.encode(Wrapped(cmd = Stop))
+    go_ok: Boolean = go_bytes == List(0x7E, 0x64) and decoded(go_bytes, TRUE)
+    stop_ok: Boolean = stop_bytes == List(0x7E, 0x80) and decoded(stop_bytes, FALSE)
+    magic: Boolean = failed(List(0x7F, 0x64), ConstantMismatch, 0, "Wrapped")
+    tag: Boolean = failed(List(0x7E, 0), UnknownTag, 8, "Cmd")
+    no_tag: Boolean = failed(List(0x7E), Truncated, 8, "Cmd")
+    payload: Boolean = failed(List(0x7E, 0x7C), OutOfRange, 10, "Cmd.Go.speed")
+    reserved: Boolean = failed(List(0x7E, 0x65), ReservedNotZero, 14, "Cmd")
+    padding: Boolean = failed(List(0x7E, 0x81), ReservedNotZero, 12, "Wrapped")
+    if go_ok and stop_ok and magic and tag and no_tag and payload and reserved and padding
+        Io.print_line("wrapped tag, variant, and exact failure offsets")
+    end if
+end main

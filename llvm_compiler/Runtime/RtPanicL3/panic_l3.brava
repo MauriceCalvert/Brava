@@ -1,0 +1,173 @@
+-- runtime/panic_l3.brava -- a layer of panic.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicL3 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Memory
+
+public
+
+public
+
+    -- Named-panic helpers. Each writes the named panic kind to stderr
+    -- and exits with code 1. These are the codegen targets for spec-
+    -- mandated runtime checks (range overflow on arithmetic / index out
+    -- of range on List or Map access / etc.). Centralising the message
+    -- makes verifier substring-matching reliable.
+    function panic_range_overflow() is
+        panic("RangeOverflow", 0)
+    end panic_range_overflow
+
+public
+
+    function panic_index_out_of_range() is
+        panic("IndexOutOfRange", 0)
+    end panic_index_out_of_range
+
+public
+
+    function panic_conversion_overflow() is
+        panic("RangeOverflow", 0)
+    end panic_conversion_overflow
+
+public
+
+    function panic_division_by_zero() is
+        panic("DivisionByZero", 0)
+    end panic_division_by_zero
+
+public
+
+    -- Stage 4 (06a) — three more catalogue panic types. These remain
+    -- string-form panics for now; the typed-group construction path
+    -- (panic_value with a real Panic.EmptyCollection / StepZero /
+    -- AllocationFailure value) is parked behind first-class Panic-
+    -- package access in user code. The stderr message keeps the
+    -- existing verifier `expect-panic` substring matching working.
+    function panic_empty_collection() is
+        panic("EmptyCollection", 0)
+    end panic_empty_collection
+
+public
+
+    function panic_step_zero() is
+        panic("StepZero", 0)
+    end panic_step_zero
+
+public
+
+    function panic_allocation_failure() is
+        panic("AllocationFailure", 0)
+    end panic_allocation_failure
+
+public
+
+    -- panic_release_handle: the handle's sink removed (the slots above
+    -- move down one; the top slot is cleared but keeps its generation) and
+    -- the handle freed. A stale handle (its slot gone, or another
+    -- registration's generation) panics.
+    function panic_release_handle(handle: @Byte) is
+        slot: Count = load_i64(handle)
+        count0: Count = load_i64(wp(PS_SINK_COUNT))
+        stale: Boolean = TRUE
+        if slot < count0
+            stale = load_i64(ptr_add(sink_slot(slot), 32)) <> load_i64(ptr_add(handle, 8))
+        end if
+        if stale
+            panic("Sink_release_failed: gen", 0)
+            return
+        end if
+        gone: @Byte = NONE
+        if load_i64(ptr_add(sink_slot(slot), SINK_OWNED)) <> 0
+            gone = load_ptr(sink_slot(slot))
+        end if
+        i: Count = slot
+        while raw_add(i, 1) <> count0
+            Kernel32.rtl_move_memory(sink_slot(i), sink_slot(raw_add(i, 1)), SINK_SLOT_BYTES)
+            i = raw_add(i, 1)
+        end while
+        top_idx: Count = raw_sub(count0, 1)
+        top: @Byte = sink_slot(top_idx)
+        store_ptr(top, NONE)
+        store_ptr(ptr_add(top, 8), NONE)
+        store_i64(ptr_add(top, 16), 0)
+        store_i64(ptr_add(top, 24), 0)
+        store_i64(ptr_add(top, SINK_OWNED), 0)
+        store_i64(wp(PS_SINK_COUNT), top_idx)
+        free(handle)
+        -- the registry's reference to the sink is given back (a task's copy
+        -- of the stack and a raise's snapshot hold their own)
+        store_release(gone)
+    end panic_release_handle
+
+public
+
+    -- panic_walk — the unrecovered panic's delivery (panic_unwound):
+    -- the sink stack from the top slot down (the snapshot of the raise),
+    -- then the floor sink, then the process's end with the exit code.
+    --
+    -- The Count-typed counter `i` is guarded by an outer `if n > 0`
+    -- so the `n - 1` initialiser never produces a negative value
+    -- (Count slots reject negative assignments at runtime). The
+    -- loop body invokes the slot first and then exits-before-
+    -- decrement at slot 0 to keep the decrement safe.
+    --
+    -- The floor sink is the build's (Program.floor_deliver); the payload
+    -- and its kind are its arguments (finding #124).
+    function panic_walk(value: @Byte, kind: Count) is
+        panic_deliver_prepare(value, kind)
+        n: Count = panic_sink_count()
+        if n > 0
+            i: Count = raw_sub(n, 1)
+            while TRUE
+                outcome: Count = panic_sink_invoke_protected_slot(i)
+                -- 1 = Stop, 2 = StopSuppressPropagation (per
+                -- bravac's SinkOutcome lowering). Both halt the
+                -- walk; suppress_propagation is a no-op in Phase 2
+                -- (no parent task; the floor sink still runs).
+                exit when outcome == 1
+                exit when outcome == 2
+                exit when i == 0
+                i = raw_sub(i, 1)
+            end while
+        end if
+        floor_serialised(value, kind)
+        Kernel32.exit_process(panic_get_exit_code())
+    end panic_walk
+
+public
+
+    -- §15.8.7 R-15-TERM-1 / §13.2.4 (finding #586): the walk at a spawned
+    -- task's panic boundary. Same sink order as panic_walk; the floor sink
+    -- runs when no sink stopped the walk; the task then terminates (the
+    -- process does not exit). Returns the outcome that ended the walk:
+    -- 2 (StopSuppressPropagation) tells the scheduler to send nothing on
+    -- the task's panic_to channel.
+    function panic_walk_task(value: @Byte, kind: Count) return Count is
+        panic_deliver_prepare(value, kind)
+        n: Count = panic_sink_count()
+        outcome: Count = 0
+        if n > 0
+            i: Count = raw_sub(n, 1)
+            while TRUE
+                outcome = panic_sink_invoke_protected_slot(i)
+                exit when outcome == 1
+                exit when outcome == 2
+                exit when i == 0
+                i = raw_sub(i, 1)
+            end while
+        end if
+        if outcome == 0
+            floor_serialised(value, kind)
+        end if
+        return outcome
+    end panic_walk_task
+
+end Runtime.RtPanicL3

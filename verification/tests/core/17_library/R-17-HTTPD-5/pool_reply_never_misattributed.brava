@@ -1,0 +1,113 @@
+#@test_id:           T-17-HTTPD-5-pool_reply_never_misattributed
+#@spec:              R-17-HTTPD-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     first: send ticket 1 to worker 1 life 1 until 5000
+#@expect-stdout:     second: send ticket 2 to worker 2 life 2 until 5010
+#@expect-stdout:     third queued
+#@expect-stdout:     worker 2 claims ticket 1: discarded
+#@expect-stdout:     worker 1 claims ticket 2: discarded
+#@expect-stdout:     worker 2 answers ticket 2: send ticket 3 to worker 2 life 2 until 5040
+#@expect-stdout:     worker 2 answers ticket 2 again: discarded
+#@expect-stdout:     worker 1 answers ticket 1: nothing
+#@expect-stdout:     worker 2 answers ticket 3: nothing
+# R-17-HTTPD-5: one request at a time per link, so a reply belongs to the
+# request its worker holds. Two workers reply in the opposite order of
+# their requests (worker 2 is faster): each reply is matched to its own
+# request, a reply naming another worker's request is discarded, and a
+# reply is accepted once.
+use Collections
+use HttpServerPool
+use Io
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+function verdict(step: PoolStep) return String
+    require none
+    ensure  none
+is
+    if not step.accepted
+        return "discarded"
+    end if
+    found: @PoolEvent = get(step.events, 1)
+    if not found?
+        return "nothing"
+    end if
+    return shown(found)
+end verdict
+
+function main() require none ensure none is
+    pool: Pool = ready_pool(2, 4, 1_000, 5_000)
+    first_arrival: Arrival = arrive(pool, 0)
+    report("first", first_arrival.events)
+    second: Arrival = arrive(first_arrival.pool, 10)
+    report("second", second.events)
+    third: Arrival = arrive(second.pool, 20)
+    if queued(third.pool, third.ticket)
+        print_line("third queued")
+    end if
+    crossed: PoolStep = worker_replied(third.pool, 2, 2, first_arrival.ticket, 30, NONE)
+    print_line("worker 2 claims ticket 1: " & verdict(crossed))
+    crossed_back: PoolStep = worker_replied(crossed.pool, 1, 1, second.ticket, 30, NONE)
+    print_line("worker 1 claims ticket 2: " & verdict(crossed_back))
+    fast: PoolStep = worker_replied(crossed_back.pool, 2, 2, second.ticket, 40, NONE)
+    print_line("worker 2 answers ticket 2: " & verdict(fast))
+    again: PoolStep = worker_replied(fast.pool, 2, 2, second.ticket, 45, NONE)
+    print_line("worker 2 answers ticket 2 again: " & verdict(again))
+    slow: PoolStep = worker_replied(again.pool, 1, 1, first_arrival.ticket, 900, NONE)
+    print_line("worker 1 answers ticket 1: " & verdict(slow))
+    last_reply: PoolStep = worker_replied(slow.pool, 2, 2, third.ticket, 950, NONE)
+    print_line("worker 2 answers ticket 3: " & verdict(last_reply))
+end main

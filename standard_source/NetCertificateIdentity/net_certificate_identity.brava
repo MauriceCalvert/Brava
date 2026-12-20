@@ -1,0 +1,521 @@
+# TLS service identity matching against subjectAltName (RFC 9525).
+package NetCertificateIdentity is
+    use Bits
+    use Collections
+    use Memory
+    use NetAddress
+    use NetDer
+    use NetDistinguishedName
+    use NetDns
+    use NetX509
+    use Utf8
+
+public
+    function matches_identity(certificate: Certificate, reference: String) return Boolean
+        require none ensure none is
+        names: @CertificateExtension = find_extension(certificate.extensions, OID_SUBJECT_ALT_NAME)
+        if not names?
+            return FALSE
+        end if
+        entries: @List(DerItem) = read_general_names(names.value)
+        if not entries?
+            return FALSE
+        end if
+        ip: @IpLiteral = parse_ip(reference)
+        hostname: @String = NONE
+        if not ip?
+            hostname = hostname_id(reference)
+            if not hostname?
+                return FALSE
+            end if
+        end if
+        matched: Boolean = FALSE
+        for entry in entries
+            if entry.kind <> ContextTag
+                return FALSE
+            end if
+            case entry.tag is
+                when GENERAL_DNS_NAME
+                    if entry.constructed
+                        return FALSE
+                    end if
+                    label: @String = dns_name(names.value, entry)
+                    if not label?
+                        return FALSE
+                    end if
+                    if hostname? and dns_matches(hostname, label)
+                        matched = TRUE
+                    end if
+                when GENERAL_IP_ADDRESS
+                    if entry.constructed
+                        return FALSE
+                    end if
+                    octets: @List(Byte) = value_bytes(names.value, entry)
+                    if not octets?
+                        return FALSE
+                    end if
+                    address: @SocketIp = from_network_octets(octets)
+                    if not address?
+                        return FALSE
+                    end if
+                    if ip? and format_ip(ip.address) == format_ip(address)
+                        matched = TRUE
+                    end if
+                when GENERAL_OTHER_NAME | GENERAL_RFC822 | GENERAL_X400 | GENERAL_DIRECTORY |
+                     GENERAL_EDI_PARTY | GENERAL_URI | GENERAL_REGISTERED
+                when others
+                    return FALSE
+            end case
+        end for
+        return matched
+    end matches_identity
+
+    type NameSubtree is (DnsSubtree(domain: String),
+                         IpSubtree(network: List(Byte), mask: List(Byte)),
+                         DirectorySubtree(base: List(List(String))), OtherNameSubtree)
+
+    # A CA's nameConstraints extension, decoded once so that path
+    # validation does not decode it again for every subordinate it checks.
+    # `valid` is FALSE when the extension is malformed or uses a form this
+    # profile does not support: such a CA permits no subordinate.
+    group NameConstraints is
+        valid: Boolean
+        permitted: List(NameSubtree)
+        excluded: List(NameSubtree)
+    end NameConstraints
+
+    # NONE when the certificate has no nameConstraints extension.
+    function read_name_constraints(issuer: Certificate) return @NameConstraints require none ensure none is
+        extension: @CertificateExtension = find_extension(issuer.extensions, OID_NAME_CONSTRAINTS)
+        if not extension?
+            return NONE
+        end if
+        empty: List(NameSubtree) = List()
+        refused: NameConstraints = NameConstraints(valid = FALSE, permitted = empty, excluded = empty)
+        root: @DerItem = read_der(extension.value)
+        if not root? or not universal(root, TAG_SEQUENCE, TRUE)
+            return refused
+        end if
+        fields: @List(DerItem) = bounded_children(extension.value, root, MAX_CONSTRAINT_FIELDS)
+        if not fields? or count(fields) == 0
+            return refused
+        end if
+        permitted: List(NameSubtree) = List()
+        excluded: List(NameSubtree) = List()
+        saw_permitted: Boolean = FALSE
+        saw_excluded: Boolean = FALSE
+        for field in fields
+            if field.kind <> ContextTag or not field.constructed
+                return refused
+            end if
+            decoded: @List(NameSubtree) = read_subtrees(extension.value, field)
+            if not decoded?
+                return refused
+            end if
+            case field.tag is
+                when PERMITTED_SUBTREES
+                    if saw_permitted or saw_excluded
+                        return refused
+                    end if
+                    saw_permitted = TRUE
+                    permitted = decoded
+                when EXCLUDED_SUBTREES
+                    if saw_excluded
+                        return refused
+                    end if
+                    saw_excluded = TRUE
+                    excluded = decoded
+                when others
+                    return refused
+            end case
+        end for
+        return NameConstraints(valid = TRUE, permitted = permitted, excluded = excluded)
+    end read_name_constraints
+
+    # Check supported RFC 5280 subtrees before accepting an issuer.
+    # An OtherName constraint passes only when the subject has no OtherName.
+    function permits_names(issuer: Certificate, subject: Certificate) return Boolean require none ensure none is
+        constraints: @NameConstraints = read_name_constraints(issuer)
+        if not constraints?
+            return TRUE
+        end if
+        return permits_constrained_names(constraints, subject)
+    end permits_names
+
+    function permits_constrained_names(constraints: NameConstraints, subject: Certificate) return Boolean
+        require none ensure none is
+        if not constraints.valid
+            return FALSE
+        end if
+        permitted: List(NameSubtree) = constraints.permitted
+        excluded: List(NameSubtree) = constraints.excluded
+        if has_directory_constraint(permitted) or has_directory_constraint(excluded)
+            name: @List(List(String)) = prepared_name(subject.subject)
+            if not name?
+                return FALSE
+            end if
+            if count(name) <> 0 and not permitted_directory(name, permitted, excluded)
+                return FALSE
+            end if
+        end if
+        return permitted_alt_names(subject, permitted, excluded)
+    end permits_constrained_names
+
+private
+    GENERAL_OTHER_NAME: DerTagNumber = 0
+    GENERAL_RFC822: DerTagNumber = 1
+    GENERAL_DNS_NAME: DerTagNumber = 2
+    GENERAL_X400: DerTagNumber = 3
+    GENERAL_DIRECTORY: DerTagNumber = 4
+    GENERAL_EDI_PARTY: DerTagNumber = 5
+    GENERAL_URI: DerTagNumber = 6
+    GENERAL_IP_ADDRESS: DerTagNumber = 7
+    GENERAL_REGISTERED: DerTagNumber = 8
+    WILDCARD_PREFIX: String = "*."
+
+    OID_NAME_CONSTRAINTS: List(Byte) = List(0x55, 0x1D, 0x1E)
+    PERMITTED_SUBTREES: DerTagNumber = 0
+    EXCLUDED_SUBTREES: DerTagNumber = 1
+    MAX_CONSTRAINT_FIELDS = 2
+    SUPPORTED_SUBTREE_FIELDS = 1
+    OTHER_NAME_FIELDS = 2
+
+    function find_extension(extensions: List(CertificateExtension), oid: List(Byte)) return @CertificateExtension
+        require none ensure none is
+        for extension in extensions
+            if extension.oid == oid
+                return extension
+            end if
+        end for
+        return NONE
+    end find_extension
+
+    function read_subtrees(bytes: List(Byte), parent: DerItem) return @List(NameSubtree)
+        require none ensure none is
+        children_list: @List(DerItem) = children(bytes, parent)
+        if not children_list? or count(children_list) == 0
+            return NONE
+        end if
+        trees: List(NameSubtree) = List()
+        for subtree in children_list
+            if not universal(subtree, TAG_SEQUENCE, TRUE)
+                return NONE
+            end if
+            fields: @List(DerItem) = bounded_children(bytes, subtree, SUPPORTED_SUBTREE_FIELDS)
+            if not fields?
+                return NONE
+            end if
+            members: List(DerItem) = fields
+            if count(members) <> SUPPORTED_SUBTREE_FIELDS
+                return NONE
+            end if
+            base: DerItem = members[1]
+            if base.kind <> ContextTag
+                return NONE
+            end if
+            case base.tag is
+                when GENERAL_OTHER_NAME
+                    if not valid_other_name(bytes, base)
+                        return NONE
+                    end if
+                    trees = append(trees, OtherNameSubtree)
+                when GENERAL_DIRECTORY
+                    decoded: @List(List(String)) = directory_name(bytes, base)
+                    if not decoded?
+                        return NONE
+                    end if
+                    name: List(List(String)) = decoded
+                    trees = append(trees, DirectorySubtree(base = name))
+                when GENERAL_DNS_NAME
+                    value: @List(Byte) = value_bytes(bytes, base)
+                    if base.constructed or not value?
+                        return NONE
+                    end if
+                    encoded: String = Utf8.decode_replacing(value)
+                    if starts_with(encoded, ".")
+                        return NONE
+                    end if
+                    host: @String = hostname_id(encoded)
+                    if not host?
+                        return NONE
+                    end if
+                    trees = append(trees, DnsSubtree(domain = host))
+                when GENERAL_IP_ADDRESS
+                    value: @List(Byte) = value_bytes(bytes, base)
+                    if base.constructed or not value?
+                        return NONE
+                    end if
+                    half: ElementCount = IPV4_OCTETS
+                    if count(value) == IPV6_OCTETS * 2
+                        half = IPV6_OCTETS
+                    end if
+                    if count(value) <> half * 2
+                        return NONE
+                    end if
+                    trees = append(trees, IpSubtree(network = left(value, half), mask = right(value, half)))
+                when others
+                    return NONE
+            end case
+        end for
+        return trees
+    end read_subtrees
+
+    function valid_other_name(source: List(Byte), base: DerItem) return Boolean require none ensure none is
+        if not base.constructed
+            return FALSE
+        end if
+        fields: @List(DerItem) = bounded_children(source, base, OTHER_NAME_FIELDS)
+        if not fields?
+            return FALSE
+        end if
+        members: List(DerItem) = fields
+        if count(members) <> OTHER_NAME_FIELDS
+            return FALSE
+        end if
+        identifier: @List(Byte) = object_identifier(source, members[1])
+        wrapper: DerItem = members[2]
+        if not identifier? or wrapper.kind <> ContextTag or wrapper.tag <> GENERAL_OTHER_NAME or not wrapper.constructed
+            return FALSE
+        end if
+        value: @List(DerItem) = bounded_children(source, wrapper, EXPLICIT_CHILD_COUNT)
+        return value? and count(value) == EXPLICIT_CHILD_COUNT
+    end valid_other_name
+
+    function has_other_name_constraint(subtrees: List(NameSubtree)) return Boolean require none ensure none is
+        for tree in subtrees
+            case tree is
+                when OtherNameSubtree
+                    return TRUE
+                when DnsSubtree | IpSubtree | DirectorySubtree
+            end case
+        end for
+        return FALSE
+    end has_other_name_constraint
+
+    function permitted_alt_names(subject: Certificate, permitted: List(NameSubtree),
+                                 excluded: List(NameSubtree)) return Boolean require none ensure none is
+        extension: @CertificateExtension = find_extension(subject.extensions, OID_SUBJECT_ALT_NAME)
+        if not extension?
+            return TRUE
+        end if
+        entries: @List(DerItem) = read_general_names(extension.value)
+        if not entries?
+            return FALSE
+        end if
+        for name in entries
+            if name.kind <> ContextTag
+                return FALSE
+            end if
+            case name.tag is
+                when GENERAL_DNS_NAME
+                    dns: @String = dns_name(extension.value, name)
+                    if name.constructed or not dns? or not permitted_dns(dns, permitted, excluded)
+                        return FALSE
+                    end if
+                when GENERAL_IP_ADDRESS
+                    address: @List(Byte) = value_bytes(extension.value, name)
+                    if name.constructed or not address? or not permitted_ip(address, permitted, excluded)
+                        return FALSE
+                    end if
+                when GENERAL_DIRECTORY
+                    directory: @List(List(String)) = directory_name(extension.value, name)
+                    if not directory? or count(directory) == 0 or not permitted_directory(directory, permitted, excluded)
+                        return FALSE
+                    end if
+                when GENERAL_OTHER_NAME
+                    if has_other_name_constraint(permitted) or has_other_name_constraint(excluded)
+                        return FALSE
+                    end if
+                when GENERAL_RFC822 | GENERAL_X400 | GENERAL_EDI_PARTY | GENERAL_URI | GENERAL_REGISTERED
+                when others
+                    return FALSE
+            end case
+        end for
+        return TRUE
+    end permitted_alt_names
+
+    function directory_name(source: List(Byte), wrapper: DerItem) return @List(List(String))
+        require none ensure none is
+        if not wrapper.constructed
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, wrapper, EXPLICIT_CHILD_COUNT)
+        if not decoded?
+            return NONE
+        end if
+        names: List(DerItem) = decoded
+        if count(names) <> EXPLICIT_CHILD_COUNT
+            return NONE
+        end if
+        return prepare_name_item(source, names[1])
+    end directory_name
+
+    function has_directory_constraint(subtrees: List(NameSubtree)) return Boolean require none ensure none is
+        for tree in subtrees
+            case tree is
+                when DirectorySubtree
+                    return TRUE
+                when DnsSubtree | IpSubtree | OtherNameSubtree
+            end case
+        end for
+        return FALSE
+    end has_directory_constraint
+
+    function permitted_directory(name: List(List(String)), permitted: List(NameSubtree), excluded: List(NameSubtree))
+        return Boolean require none ensure none is
+        for tree in excluded
+            case tree is
+                when DirectorySubtree
+                    if within_name_subtree(name, tree.base)
+                        return FALSE
+                    end if
+                when DnsSubtree | IpSubtree | OtherNameSubtree
+            end case
+        end for
+        required: Boolean = FALSE
+        for tree in permitted
+            case tree is
+                when DirectorySubtree
+                    required = TRUE
+                    if within_name_subtree(name, tree.base)
+                        return TRUE
+                    end if
+                when DnsSubtree | IpSubtree | OtherNameSubtree
+            end case
+        end for
+        return not required
+    end permitted_directory
+
+    function permitted_dns(name: String, permitted: List(NameSubtree), excluded: List(NameSubtree))
+        return Boolean require none ensure none is
+        for tree in excluded
+            case tree is
+                when DnsSubtree
+                    if dns_in_tree(name, tree.domain)
+                        return FALSE
+                    end if
+                    # An excluded exact label inside a wildcard intersects
+                    # the offered certificate identities.
+                    if dns_matches(tree.domain, name)
+                        return FALSE
+                    end if
+                when IpSubtree | DirectorySubtree | OtherNameSubtree
+            end case
+        end for
+        required: Boolean = FALSE
+        for tree in permitted
+            case tree is
+                when DnsSubtree
+                    required = TRUE
+                    if dns_in_tree(name, tree.domain)
+                        return TRUE
+                    end if
+                when IpSubtree | DirectorySubtree | OtherNameSubtree
+            end case
+        end for
+        return not required
+    end permitted_dns
+
+    function dns_in_tree(name: String, domain: String) return Boolean require none ensure none is
+        return name == domain or ends_with(name, "." & domain)
+    end dns_in_tree
+
+    function permitted_ip(address: List(Byte), permitted: List(NameSubtree), excluded: List(NameSubtree))
+        return Boolean require none ensure none is
+        if count(address) <> IPV4_OCTETS and count(address) <> IPV6_OCTETS
+            return FALSE
+        end if
+        for tree in excluded
+            case tree is
+                when IpSubtree
+                    if ip_in_tree(address, tree.network, tree.mask)
+                        return FALSE
+                    end if
+                when DnsSubtree | DirectorySubtree | OtherNameSubtree
+            end case
+        end for
+        required: Boolean = FALSE
+        for tree in permitted
+            case tree is
+                when IpSubtree
+                    required = TRUE
+                    if ip_in_tree(address, tree.network, tree.mask)
+                        return TRUE
+                    end if
+                when DnsSubtree | DirectorySubtree | OtherNameSubtree
+            end case
+        end for
+        return not required
+    end permitted_ip
+
+    function ip_in_tree(address: List(Byte), network: List(Byte), mask: List(Byte))
+        return Boolean require none ensure none is
+        if count(address) <> count(network) or count(mask) <> count(network)
+            return FALSE
+        end if
+        for index in address'range
+            network_byte: @Byte = get(network, index)
+            mask_byte: @Byte = get(mask, index)
+            if not network_byte? or not mask_byte?
+                return FALSE
+            end if
+            changed_bits: Byte = bit_xor(address[index], network_byte)
+            if bit_and(changed_bits, mask_byte) <> 0
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end ip_in_tree
+
+    function dns_name(source: List(Byte), item: DerItem) return @String require none ensure none is
+        bytes: @List(Byte) = value_bytes(source, item)
+        if not bytes?
+            return NONE
+        end if
+        label: String = Utf8.decode_replacing(bytes)
+        if starts_with(label, WILDCARD_PREFIX)
+            suffix: @String = hostname_id(right(label, count(label) - count(WILDCARD_PREFIX)))
+            if suffix?
+                return WILDCARD_PREFIX & suffix
+            end if
+            return NONE
+        end if
+        return hostname_id(label)
+    end dns_name
+
+    function hostname_id(name: String) return @String require none ensure none is
+        canonical: @String = canonical_host(name)
+        if not canonical? or includes(canonical, "_")
+            return NONE
+        end if
+        return canonical
+    end hostname_id
+
+    # RFC 9525 section 6.3: a wildcard is the whole left-most label and
+    # matches exactly one label. It also needs at least two labels after
+    # it: without a public-suffix list the client cannot tell a registrable
+    # domain from a public suffix, and `*.com` or `*.local` would claim
+    # every name under one, so such a wildcard matches nothing.
+    function dns_matches(reference: String, certificate_name: String) return Boolean require none ensure none is
+        if not starts_with(certificate_name, WILDCARD_PREFIX)
+            return reference == certificate_name
+        end if
+        base: String = right(certificate_name, count(certificate_name) - count(WILDCARD_PREFIX))
+        if not includes(base, ".")
+            return FALSE
+        end if
+        after_first: Boolean = FALSE
+        mutable suffix: String = ""
+        for glyph in reference
+            char: String = "" & glyph
+            if after_first
+                suffix = suffix & char
+            else
+                if char == "."
+                    after_first = TRUE
+                end if
+            end if
+        end for
+        return after_first and suffix == base
+    end dns_matches
+end NetCertificateIdentity

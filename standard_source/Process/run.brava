@@ -1,0 +1,189 @@
+package Process is
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use Memory
+    use Time
+
+public
+    function run(command: Command, deadline: @Instant) return Result(Completed, ProcessError)
+        require none ensure none is
+        input: Input = command.stdin
+        output: Output = command.stdout
+        errors: Output = command.stderr
+        case input is
+            when LinkInput
+                return Result.Err(error = ProcessError(kind = InvalidCommand))
+            when NoInput | InheritInput | FromChannel | Feed
+        end case
+        wired: Command = Command(program = command.program, arguments = command.arguments,
+            directory = command.directory, environment = command.environment, stdin = for_run_input(input),
+            stdout = for_run_output(output), stderr = for_run_output(errors), containment = command.containment,
+            grace = command.grace, events = command.events)
+        with child: Child = Process.start(wired, deadline)
+            case input is
+                when Feed
+                    with input_end: Sender(ByteChunk) = take_input(child)
+                        send_feed(input_end, input.bytes)
+                    when Err(failure)
+                        return Result.Err(error = failure)
+                    end with
+                when FromChannel
+                    with input_end: Sender(ByteChunk) = take_input(child)
+                        # run has no external input producer.
+                    when Err(failure)
+                        return Result.Err(error = failure)
+                    end with
+                when NoInput | InheritInput | LinkInput
+            end case
+            with events: Receiver(ChildEvent) = take_events(child)
+                return collect_run(child, events, capture_limit(output), capture_limit(errors), deadline)
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end run
+
+private
+    group CapturedChunk is
+        bytes: List(Byte)
+        over_limit: Boolean
+    end CapturedChunk
+
+    function for_run_input(wire: Input) return Input
+        require none ensure none is
+        case wire is
+            when Feed
+                return Input.FromChannel
+            when NoInput | InheritInput | FromChannel | LinkInput
+                return wire
+        end case
+    end for_run_input
+
+    function for_run_output(wire: Output) return Output
+        require none ensure none is
+        case wire is
+            when Capture
+                return Output.ToChannel
+            when Discard | InheritOutput | ToChannel | ToStandardOutput | LinkOutput
+                return wire
+        end case
+    end for_run_output
+
+    function capture_limit(wire: Output) return @CaptureLimit
+        require none ensure none is
+        case wire is
+            when Capture
+                return wire.limit
+            when Discard | InheritOutput | ToChannel | ToStandardOutput | LinkOutput
+                return NONE
+        end case
+    end capture_limit
+
+    function send_feed(outgoing: Sender(ByteChunk), feed: List(Byte))
+        require none ensure none is
+        mutable chunk: ByteChunk = List()
+        for octet in feed
+            if count(chunk) < 65_536
+                chunk = append(chunk, octet)
+            else
+                ready: ByteChunk = chunk
+                Channel.send(outgoing, ready)
+                chunk = List(octet)
+            end if
+        end for
+        if count(chunk) > 0
+            ready: ByteChunk = chunk
+            Channel.send(outgoing, ready)
+        end if
+    end send_feed
+
+    function capture_into(previous: List(Byte), chunk: ByteChunk, limit: CaptureLimit)
+        return CapturedChunk require none ensure none is
+        mutable bytes: List(Byte) = previous
+        for octet in chunk
+            if count(bytes) >= limit
+                return CapturedChunk(bytes = bytes, over_limit = TRUE)
+            end if
+            bytes = append(bytes, octet)
+        end for
+        return CapturedChunk(bytes = bytes, over_limit = FALSE)
+    end capture_into
+
+    function next_event(events: Receiver(ChildEvent), deadline: @Instant) return @ChildEvent
+        require none ensure none is
+        if not deadline?
+            return Channel.receive(events)
+        end if
+        budget: Duration = remaining(deadline)
+        if budget == ZERO_DURATION
+            return NONE
+        end if
+        select
+            when event: ChildEvent = receive(events)
+                return event
+            when timeout(budget)
+                return NONE
+        end select
+        return NONE
+    end next_event
+
+    function collect_run(child: Child, events: Receiver(ChildEvent), out_limit: @CaptureLimit,
+                         err_limit: @CaptureLimit, deadline: @Instant)
+        return Result(Completed, ProcessError)
+        require none ensure none is
+        mutable captured_output: List(Byte) = List()
+        mutable captured_error: List(Byte) = List()
+        while TRUE
+            message: @ChildEvent = next_event(events, deadline)
+            if not message?
+                return incomplete(child, ProcessErrorKind.TimedOut, NONE, captured_output, captured_error)
+            end if
+            event: ChildEvent = message
+            case event is
+                when OutputChunk
+                    if event.stream == StandardOutput and out_limit?
+                        captured: CapturedChunk = capture_into(captured_output, event.bytes, out_limit)
+                        captured_output = captured.bytes
+                        if captured.over_limit
+                            return incomplete(child, OutputLimit, StandardOutput, captured_output, captured_error)
+                        end if
+                    elsif event.stream == StandardError and err_limit?
+                        captured: CapturedChunk = capture_into(captured_error, event.bytes, err_limit)
+                        captured_error = captured.bytes
+                        if captured.over_limit
+                            return incomplete(child, OutputLimit, StandardError, captured_output, captured_error)
+                        end if
+                    else
+                    end if
+                when Failed
+                    return Result.Err(error = ProcessError(kind = event.error.kind,
+                        message = to_string(event.error.message), native_code = event.error.native_code))
+                when Finished
+                    outcome: @ExitStatus = status(child)
+                    if outcome?
+                        return Result.Ok(value = Completed(status = outcome, stdout = captured_output, stderr = captured_error))
+                    end if
+                    return Result.Err(error = ProcessError(kind = HostFailure))
+                when OutputEnded | InputTaken | InputClosed | Ended
+            end case
+        end while
+    end collect_run
+
+    function incomplete(child: Child, kind: ProcessErrorKind, stream: @StreamName,
+                        captured_output: List(Byte), captured_error: List(Byte))
+        return Result(Completed, ProcessError)
+        require none ensure none is
+        outcome: Result(ExitStatus, ProcessError) = terminate(child)
+        case outcome is
+            when Ok
+                partial: Completed = Completed(status = outcome.value, stdout = captured_output, stderr = captured_error)
+                return Result.Err(error = ProcessError(kind = kind, stream = stream, partial = partial))
+            when Err
+                return Result.Err(error = outcome.error)
+        end case
+    end incomplete
+end Process

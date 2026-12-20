@@ -1,0 +1,110 @@
+-- runtime/memory.brava — the Store's run-time half (docs/spec/design/rc_reliability.md
+-- section 2.1, phase P1 of docs/implement/rc_migration_plan.md).
+--
+-- The Store is the one module that takes blocks from the program's memory
+-- (Runtime.RtRegion, R-16-REGION-1: an elastic arena allocator for an
+-- Unrestricted program, one fixed region for a Static one) and the one that
+-- touches a value's header. Its functions are a closed list
+-- (lower/storecheck.go, storeFunctions): W1 rejects a platform allocator
+-- call in any other runtime function, W2 a header access.
+--
+-- Every heap value carries the uniform 16-byte header (D-RC-1): a
+-- descriptor word at -16 (a kind code of store_kinds.brava) and a count
+-- word at -8, 1 when `acquire` returns. The value's address is the first
+-- byte after the header; the region allocator's 16-byte alignment is kept.
+--
+-- Small blocks come from the Store's own pool: a block of `size` bytes
+-- needs `size + 16` with its header; up to 512 bytes that total is rounded
+-- to one of eight size classes (32, 48, 64, 96, 128, 192, 256, 512), each with a
+-- free list and slabs of 64 KB taken from the region allocator. `free`
+-- puts a pooled block back on its class's free list (slabs are never given
+-- back); a larger request goes to the region allocator as one block. The two
+-- cold paths, a slab refill and a large block, are where the memory freeze
+-- looks (Runtime.RtFreeze, R-14-NOALLOC-10): a thread running steady-state
+-- code in a Static program ends the program there. The class (1..8, 0 for a platform block) is kept in the top byte
+-- of the descriptor word (bits 56-63), which only the Store reads; the kind
+-- or descriptor is the low 56 bits. Each class's cells (free head, bump
+-- pointer, slab end, lock) are in the runtime's static block
+-- (static_block.brava, store_cells), under a spin lock (store_lock, on
+-- the atomic intrinsics): tasks run on several worker threads and a
+-- callback's foreign thread acquires too. A value that needs more than
+-- 16 bytes of alignment (up to the line, 64: value-representation design
+-- 3.2) is acquired by acquire_aligned: its block is `align - 16` bytes
+-- longer, the value and its header sit at the first boundary in it, and
+-- the pad (16, 32 or 48) is kept in bits 4-5 of the tag byte, where free
+-- finds the block's start (memory_l0.brava acquire_aligned_or_none). The
+-- class tag is bits 0-3 of that byte, the secret mark bit 7. The count primitives the
+-- runtime's own code uses (dup, drop, unique) are store_count.brava's.
+--
+-- acquire raises AllocationFailure at the call (R-00-VERIFY-2). The
+-- recursion guard for "panic delivery itself OOMs" lives in
+-- runtime_panic.ll's brava_rt_panic: if it observes an in-flight OOM panic
+-- it falls back to a fixed-string stderr write and exit_process(134).
+
+package Runtime.RtMemory is
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL3
+    use Runtime.RtRelease
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- Allocate `size` bytes on the process heap. Returns the address.
+    -- Storage P2 and P3 describe; the runtime's untyped door.
+    function heap_new(size: Count) return @Byte is
+        return acquire(STORE_UNDESCRIBED, size)
+    end heap_new
+
+public
+
+    -- acquire(kind, size): fresh storage with kind `kind` and count 1, or
+    -- AllocationFailure raised at this call. It first does its share of
+    -- the release queue's work (release.brava, R-00-PERF-4); the
+    -- non-draining doors (try_acquire_zeroed, acquire_or_none) are for
+    -- runtime code that holds a lock.
+    function acquire(kind: Count, size: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_or_none(kind, size, FALSE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire
+
+    -- acquire_zeroed(kind, size): as acquire, every byte zero.
+    function acquire_zeroed(kind: Count, size: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_or_none(kind, size, TRUE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire_zeroed
+
+    -- acquire_aligned(kind, size, align): as acquire, the value on an
+    -- `align`-byte boundary, align a power of two at most L
+    -- (acquire_aligned_or_none; value-representation design 3.2). The
+    -- lowerer calls it for a cell whose layout's alignment is above 16,
+    -- acquire for every other.
+    function acquire_aligned(kind: Count, size: Count, align: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_aligned_or_none(kind, size, align, FALSE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire_aligned
+
+    -- heap_new_aligned(size, align): heap_new on an `align`-byte boundary:
+    -- the data area of a seq whose slots need more than 16
+    -- (sequences.brava seq_data_alloc).
+    function heap_new_aligned(size: Count, align: Count) return @Byte is
+        return acquire_aligned(STORE_UNDESCRIBED, size, align)
+    end heap_new_aligned
+
+    function alloc(bytes: Count) return @Byte is
+        return heap_new(bytes)
+    end alloc
+
+end Runtime.RtMemory

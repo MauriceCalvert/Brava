@@ -1,0 +1,246 @@
+# Db package — typed database access (see ../database.brava, section 2).
+#
+# Provides typed query and execute functions. The programmer passes
+# a group type and a SQL string; the package maps result rows to
+# group instances.
+#
+# The compiler validates the SQL against the DDL schema and the group
+# type at compile time. At runtime, the package binds the parameters
+# and maps each result row to the target group.
+
+package Db is
+
+    use SqlServer
+    use Collections
+    use Discrete     # parse()
+    use Memory       # @R, NONE
+
+public
+
+    # Identity values and rows-affected counts.
+    type RowId is 0..999_999
+
+    # A column's position in a row (1-based).
+    type ColumnIndex is 1..MAX_LENGTH
+    type Affected is 0..999_999
+
+    # One result row: the text of each column, in SELECT order.
+    group Row is Equatable
+        columns: List(String)
+    end Row
+
+    # Convenience: empty parameter map.
+    NO_PARAMS: Map(String, String) = Map()
+
+    # A managed database connection.
+    class Connection is Releasable
+    public
+        function connection(conn_string: String) return Connection
+            require none ensure none
+        is
+            return Connection(connect(conn_string))
+        end connection
+
+        function handle_of(c: Connection) return ConnectionHandle
+            require none ensure none
+        is
+            return c.handle
+        end handle_of
+
+        function release(c: Connection) require none ensure none is
+            disconnect(c.handle)
+        end release
+    private
+        constructor Connection(handle_value: ConnectionHandle)
+            require none
+        is
+            handle = handle_value
+        end Connection
+
+        handle: ConnectionHandle
+    end Connection
+
+    # A managed transaction.
+    class Transaction is Releasable
+    public
+        function transaction(c: Connection) return Transaction
+            require none ensure none
+        is
+            return Transaction(begin_transaction(handle_of(c)))
+        end transaction
+
+        # Execute a non-query (INSERT, UPDATE, DELETE) within
+        # this transaction. Returns rows affected.
+        function execute(t: Transaction,
+                         sql: String,
+                         params: Map(String, String)) return Affected
+            require none ensure none
+        is
+            names: List(String), values: List(String) = split_params(params)
+            return Affected(execute_in_transaction(t.txn, sql, names, values))
+        end execute
+
+        function commit(t: Transaction) require none ensure none is
+            commit_transaction(t.txn)
+        end commit
+
+        # Safety: an uncommitted transaction is rolled back. On a
+        # committed transaction the rollback is a no-op.
+        function release(t: Transaction) require none ensure none is
+            rollback_transaction(t.txn)
+        end release
+    private
+        constructor Transaction(txn_value: TransactionHandle)
+            require none
+        is
+            txn = txn_value
+        end Transaction
+
+        txn: TransactionHandle
+    end Transaction
+
+    # Query: execute SQL, map results to a list of groups.
+    # `of` is the target group type (type-as-argument pattern).
+    # The compiler validates sql against the DDL schema and
+    # checks that the group's fields match the SELECT columns.
+    # from_row maps one result row to the group.
+    function query(c: Connection,
+                   of: type R,
+                   sql: String,
+                   params: Map(String, String),
+                   from_row: function(Row) return R panics any) return List(R)
+        require none ensure none
+    is
+        rows: List(Row) = fetch_rows(c, sql, params)
+        mapped: List(R) = List()
+        for r in rows
+            mapped = append(mapped, from_row(r))
+        end for
+        return mapped
+    end query
+
+    # Query returning a single row, or panic if not found.
+    function query_one(c: Connection,
+                       of: type R,
+                       sql: String,
+                       params: Map(String, String),
+                       from_row: function(Row) return R panics any) return R
+        require none ensure none
+    is
+        rows: List(Row) = fetch_rows(c, sql, params)
+        if count(rows) == 0
+            panic "query_one: no row"
+        end if
+        return from_row(rows[1])
+    end query_one
+
+    # Query returning a single row, or NONE if not found.
+    function query_optional(c: Connection,
+                            of: type R,
+                            sql: String,
+                            params: Map(String, String),
+                            from_row: function(Row) return R panics any) return @R
+        require none ensure none
+    is
+        rows: List(Row) = fetch_rows(c, sql, params)
+        if count(rows) == 0
+            return NONE
+        end if
+        return from_row(rows[1])
+    end query_optional
+
+    # Execute a non-query outside a transaction.
+    # Returns rows affected.
+    function execute(c: Connection,
+                     sql: String,
+                     params: Map(String, String)) return Affected
+        require none ensure none
+    is
+        names: List(String), values: List(String) = split_params(params)
+        return Affected(execute_non_query(handle_of(c), sql, names, values))
+    end execute
+
+    # Execute a non-query and return the generated identity.
+    function execute_returning_id(c: Connection,
+                                  sql: String,
+                                  params: Map(String, String)) return RowId
+        require none ensure none
+    is
+        IDENTITY_SQL: String = sql & ";" & " SELECT SCOPE_IDENTITY() AS id"
+        # The identity arrives as text: data, read by try_parse.
+        text: String = query_scalar(c, IDENTITY_SQL, params)
+        value_r: Result(RowId, String) = try_parse(RowId, text)
+        case value_r is
+            when Ok
+                return value_r.value
+            when Err
+                panic f"execute_returning_id: identity '{text}' is not a row id"
+        end case
+    end execute_returning_id
+
+    # Scalar query: returns a single value (first column, first row).
+    function query_scalar(c: Connection,
+                          sql: String,
+                          params: Map(String, String)) return String
+        require none ensure none
+    is
+        rows: List(Row) = fetch_rows(c, sql, params)
+        if count(rows) < 1
+            panic "query_scalar: no row"
+        end if
+        first_row: Row = rows[1]
+        if count(first_row.columns) >= 1
+            return first_row.columns[1]
+        end if
+        panic "query_scalar: no column"
+    end query_scalar
+
+    # The text of column n (1-based) of a row.
+    function column(r: Row, n: ColumnIndex) return String
+        require n >= 1 and n <= count(r.columns)
+        ensure none
+    is
+        return r.columns[n]
+    end column
+
+private
+
+    # Split a parameter map into the parallel name/value sequences
+    # the driver binds.
+    function split_params(params: Map(String, String))
+        return List(String), List(String)
+        require none ensure none
+    is
+        names: List(String) = List()
+        values: List(String) = List()
+        for k, v in params
+            names = append(names, k)
+            values = append(values, v)
+        end for
+        return names, values
+    end split_params
+
+    # Run a query and read every row of the result as column text.
+    function fetch_rows(c: Connection,
+                        sql: String,
+                        params: Map(String, String)) return List(Row)
+        require none ensure none
+    is
+        names: List(String), values: List(String) = split_params(params)
+        result: ResultHandle = execute_query(handle_of(c), sql, names, values)
+        row_total: RowTotal = result_row_count(result)
+        column_total: ColumnTotal = result_column_count(result)
+        rows: List(Row) = List()
+        for r in 1..row_total
+            columns: List(String) = List()
+            for col in 1..column_total
+                columns = append(columns,
+                    result_value(result, RowNumber(r), ColumnNumber(col)))
+            end for
+            rows = append(rows, Row(columns = columns))
+        end for
+        release_result(result)
+        return rows
+    end fetch_rows
+
+end Db

@@ -1,0 +1,100 @@
+#@test_id:           T-17-DISPLAY-1-walk
+#@spec:              R-17-DISPLAY-1, R-17-DISPLAY-2, R-17-DISPLAY-5, R-17-DISPLAY-6, R-17-DISPLAY-8, R-17-DISPLAY-10, R-17-DISPLAY-14, R-17-DISPLAY-TEST-1
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Capabilities(gpu_kernels = FALSE, input = TRUE, native_vector = FALSE, largest = Extent(width = 64, height = 64))
+#@expect-stdout:     Opened(size = Extent(width = 6, height = 5), scale = 100)
+#@expect-stdout:     KeyPressed(key = KeyA, modifiers = Modifiers(shift = TRUE, control = FALSE, alt = FALSE, super = FALSE), repeated = FALSE)
+#@expect-stdout:     TextEntered(text = "A")
+#@expect-stdout:     TextEntered(text = "say ""hi""")
+#@expect-stdout:     FrameShown(number = 1)
+#@expect-stdout:     PointerMoved(at = PointerPosition(column = 3, row = 2), modifiers = Modifiers(shift = FALSE, control = FALSE, alt = FALSE, super = FALSE))
+#@expect-stdout:     CloseRequested
+#@expect-stdout:     recorded equal: TRUE
+#@requires-backend:  llvm
+
+# Sec. 17.49 R-17-DISPLAY-2: Opened comes first, then the script's events in
+# order; events after `wait 1` wait until frame 1 is shown (FrameShown(1),
+# R-17-DISPLAY-5). The recorded frame is the raster blended SourceOver onto
+# the backdrop (R-17-DISPLAY-6).
+use Channel
+use Collections
+use Display
+use File
+use Image
+use ImageCodec
+use Io
+
+# The script: capabilities first, events released before the first
+# frame, `wait 1` holding the rest until frame 1 is shown.
+SCRIPT: String = """
+    Capabilities(gpu_kernels = FALSE, input = TRUE, native_vector = FALSE, largest = Extent(width = 64, height = 64))
+    # typed before the first frame
+    KeyPressed(key = KeyA, modifiers = Modifiers(shift = TRUE), repeated = FALSE)
+    TextEntered(text = "A")
+    TextEntered(text = "say """"hi""""")
+    wait 1
+    PointerMoved(at = PointerPosition(column = 3, row = 2), modifiers = Modifiers())
+    CloseRequested
+    """
+
+function show(frames: Sender(FramePart), events: Receiver(DisplayEvent), picture: Raster)
+    require none ensure none
+is
+    send_frame(frames, Frame.RasterFrame(image = picture))
+    running: Boolean = TRUE
+    while running
+        event: DisplayEvent = receive(events)
+        Io.print_line(describe(event))
+        case event is
+            when CloseRequested | Lost
+                running = FALSE
+            when Opened | Resized | FrameShown | FocusChanged | KeyPressed | KeyReleased | TextEntered |
+                 PointerMoved | PointerPressed | PointerReleased | Wheel | EventsDropped
+        end case
+    end while
+end show
+
+function main() require none ensure none is
+    directory: String = "display_walk_record"
+    cleared: Result(Boolean, FileError) = delete_tree(directory)
+    made: Result(Boolean, FileError) = create_directory(directory)
+    written: Result(ByteCount, FileError) = write_text("display_walk_script.txt", SCRIPT)
+    picture: Raster = blank(Extent(width = 4, height = 3), Pixel(red = 200, green = 10, blue = 10, alpha = 128))
+    settings: DisplaySettings = DisplaySettings(script_file = "display_walk_script.txt", record_directory = directory)
+    with window: Window = Display.open(WindowSpec(size = Extent(width = 6, height = 5), settings = settings))
+        Io.print_line(f"{capabilities(window)}")
+        with frames: Sender(FramePart) = take_frames(window)
+            with events: Receiver(DisplayEvent) = take_events(window)
+                show(frames, events, picture)
+            when Err(error)
+                Io.print_line("no events")
+            end with
+        when Err(error)
+            Io.print_line("no frames")
+        end with
+    when Err(error)
+        Io.print_line(f"no display: {error}")
+    end with
+    # The recorded frame is the raster blended onto the backdrop.
+    expected: Raster = composite(blank(Extent(width = 6, height = 5), Image.BLACK), picture,
+                                 Placement(column = 1, row = 1), SourceOver)
+    stored: Result(List(Byte), FileError) = File.read_bytes(directory & "/frame-1.png")
+    case stored is
+        when Ok
+            shown: Result(Raster, CodecError) = decode_image(stored.value, DecodeOptions())
+            case shown is
+                when Ok
+                    Io.print_line(f"recorded equal: {to_rgba(shown.value) == to_rgba(expected)}")
+                when Err
+                    Io.print_line("recorded frame does not decode")
+            end case
+        when Err
+            Io.print_line("no recorded frame")
+    end case
+    removed: Result(Boolean, FileError) = delete_tree(directory)
+    script_removed: Result(Boolean, FileError) = delete_file("display_walk_script.txt")
+end main

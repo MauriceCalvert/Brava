@@ -1,0 +1,136 @@
+#@test_id:           T-17-DRAW-8-text
+#@spec:              R-17-DRAW-8
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ok|OutOfRange|OutOfRange|BadPaint
+#@expect-stdout:     measure OutOfRange|outline OutOfRange|onto OutOfRange
+#@expect-stdout:     long TooLarge
+#@requires-backend:  llvm
+
+# §17.46 R-17-DRAW-8: validity of text items. A TextItem is checked as
+# FillItem(outline(run), paint, NonZero): a run whose outline leaves
+# Coordinate (baseline at 999 999, a glyph 6 pixels wide) makes picture
+# return outline's Err(OutOfRange); a run inside Coordinate but pushed
+# past DEVICE_LIMIT by a group's scaling is OutOfRange; a gradient with no
+# stops is BadPaint. measure is OutOfRange when the advance leaves
+# Coordinate (200 glyphs of 700 units at size 10 000), and
+# rasterize_onto applies the same checks. An outline of more than
+# MAX_SEGMENTS segments (262 145 glyphs of 4 segments) is TooLarge.
+#
+# The test font is built by verification/tools/fonts/make_test_font.py.
+use Fonts
+use Drawing
+use Image
+use Base64
+use Io
+use Collections
+use Memory
+
+GOOD: String = "AAEAAAAJAIAAAwAQY21hcAAAAAAAAACcAAAAPmdseWYAAAAAAAAA3AAAALxoZWFkAAAAAAAAAZgAAAA2aGhlYQAAAAAAAAHQ" &
+    "AAAAJGhtdHgAAAAAAAAB9AAAABJrZXJuAAAAAAAAAggAAAAYbG9jYQAAAAAAAAIgAAAAHG1heHAAAAAAAAACPAAAACBuYW1l" &
+    "AAAAAAAAAlwAAAA3AAAAAQADAAEAAAAMAAQAMgAAAAgABAABAAIAQwBEAEX//wAAAEEARABF////wAAA/8AAAQAAAAYAAAAA" &
+    "AAQAAAABAGQAAAH0ArwAAwAAAQEBAQBkAAABkAAAAAACvAAA/UQAAAABAAAAAAJYAlgAAwAAAQAAAQAAAAACWAAAAAACWAAA" &
+    "/agAAAABAAAAAADIAMgAAwAAAAEAAQAAAMgAAP84AAAAAADIAAAAAP//AAAAAAAAAAAAKgABZAAgAAADAAIAAAPoAAD//wAA" &
+    "AAAAAAAAAAIAAwAAAAEAAAAAAGQAZAADAAAAAAAAAAAAZAAA/5wAAAAAAGQAAAAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAA" &
+    "AAAAAAAAAAAAAAAAAAD/OAPoA+gAAAAIAAIAAQAAAAAAAQAAAyD/OAAAArwAAAAAAlgAAQAAAAAAAAAAAAAAAAAAAAMB9ABk" &
+    "ArwAAAEsAAAAAAAAAAAAAAAAAAEAAAAUAAEAAQAGAAAAAAABAAL/nAAAAAAAAAAkAAAASAAAAGwAAACIAAAAmAAAALwAAQAA" &
+    "AAYAQAAEAEAABAADAAAAAAAAAAAAAAAAAAAAAwAAAAIAHgABAAAAAAABAAcAAAADAAEECQABABIAB01hY05hbWUAVABpAG4A" &
+    "eQAgAFQAZQBzAHQA"
+
+function bytes_of(text: String) return List(Byte) require none ensure none is
+    decoded: Result(List(Byte), Base64.DecodeError) = Base64.decode(text)
+    case decoded is
+        when Ok
+            return decoded.value
+        when Err
+            panic "bad Base64"
+    end case
+end bytes_of
+
+function font_of(text: String) return Font require none ensure none is
+    loaded: Result(Font, FontError) = load(bytes_of(text))
+    case loaded is
+        when Err
+            panic "a test font failed to load"
+        when Ok
+            return loaded.value
+    end case
+end font_of
+
+
+function verdict(built: Result(Picture, DrawingError)) return String require none ensure none is
+    case built is
+        when Err
+            return f"{built.error.kind}"
+        when Ok
+            return "ok"
+    end case
+end verdict
+
+function text_at(font: Font, across: Coordinate, size: FontSize, content: String, paint: Paint) return Item
+    require none ensure none
+is
+    run: TextRun = TextRun(font = font, size = size, baseline = Point(across = across, down = 50.0 * Pel), content = content)
+    return Item.TextItem(run = run, paint = paint)
+end text_at
+
+function main() require none ensure none is
+    font: Font = font_of(GOOD)
+    ink: Paint = Paint.Solid(colour = Image.BLACK)
+    size: Extent = Extent(width = 16, height = 16)
+    plain: String = verdict(picture(size, Image.WHITE, List(text_at(font, 1.0 * Pel, 10.0 * Pel, "AB", ink))))
+    edge: String = verdict(picture(size, Image.WHITE, List(text_at(font, 999_999.0 * Pel, 10.0 * Pel, "A", ink))))
+    pushed: Item = Item.GroupItem(items = List(text_at(font, 999_000.0 * Pel, 10.0 * Pel, "A", ink)),
+                                  placement = scaling(5.0, 1.0), opacity = 255, clip = NONE,
+                                  clip_rule = FillRule.NonZero, blend = BlendMode.SourceOver)
+    scaled: String = verdict(picture(size, Image.WHITE, List(pushed)))
+    empty: Paint = Paint.LinearGradient(start = Point(across = 0.0, down = 0.0), finish = Point(across = 1.0 * Pel, down = 0.0),
+                                        stops = List(), spread = Spread.Pad)
+    unpainted: String = verdict(picture(size, Image.WHITE, List(text_at(font, 1.0 * Pel, 10.0 * Pel, "A", empty))))
+    Io.print_line(f"{plain}|{edge}|{scaled}|{unpainted}")
+    mutable many: String = ""
+    for k in 1..200
+        many = many & "A"
+    end for
+    wide: String = many
+    long_run: TextRun = TextRun(font = font, size = 10_000.0 * Pel, baseline = Point(across = 0.0, down = 0.0), content = wide)
+    measured: Result(TextMetrics, DrawingError) = measure(long_run)
+    measure_kind: String = "ok"
+    case measured is
+        when Err
+            measure_kind = f"{measured.error.kind}"
+        when Ok
+    end case
+    outlined: Result(Path, DrawingError) = outline(long_run)
+    outline_kind: String = "ok"
+    case outlined is
+        when Err
+            outline_kind = f"{outlined.error.kind}"
+        when Ok
+    end case
+    base: Raster = Image.blank(size, Image.WHITE)
+    onto: Result(Raster, DrawingError) = rasterize_onto(base, List(text_at(font, 999_999.0 * Pel, 10.0 * Pel, "A", ink)))
+    onto_kind: String = "ok"
+    case onto is
+        when Err
+            onto_kind = f"{onto.error.kind}"
+        when Ok
+    end case
+    Io.print_line(f"measure {measure_kind}|outline {outline_kind}|onto {onto_kind}")
+    mutable letters: String = ""
+    for k in 1..262_145
+        letters = letters & "A"
+    end for
+    endless: String = letters
+    huge_run: TextRun = TextRun(font = font, size = 1.0 * Pel, baseline = Point(across = 0.0, down = 0.0), content = endless)
+    huge: Result(Path, DrawingError) = outline(huge_run)
+    case huge is
+        when Err
+            Io.print_line(f"long {huge.error.kind}")
+        when Ok
+            Io.print_line("long ok")
+    end case
+end main

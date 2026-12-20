@@ -1,0 +1,380 @@
+# audio.brava
+#
+# Real-time audio processing — a worked example.
+#
+# Audio libraries (PortAudio, JACK, CoreAudio) call a function
+# pointer at 44100 Hz or higher to fill or consume audio buffers.
+# The callback must return within a few milliseconds or the
+# listener hears glitches. Brava's `callback` declaration in a
+# gateway bridges such a library: the compiler generates the
+# C-callable trampoline, and on the Brava side the callback is a
+# typed channel (§16.4).
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - The device boundary as a provider-bound package (§12.14):
+#     AudioDevice/ is the slot set, the manifest binds the
+#     simulated AudioDeviceMocked/, and a hardware build binds a
+#     PortAudio provider gateway whose callbacks feed the same
+#     channel ends.
+#
+#   - Pure audio synthesis: generating waveforms is arithmetic
+#     on sequences of samples. No I/O. Fully testable.
+#
+#   - Pure audio effects: gain, mixing, filtering are pure
+#     functions on immutable buffers.
+#
+#   - Rebinding locals in the interleave/deinterleave routines:
+#     building byte sequences sample by sample.
+#
+#   - The purity boundary: only the device operations and the
+#     channels are impure. Everything else — oscillators,
+#     envelopes, mixers, effects — is pure.
+#
+# LAYOUT
+#
+# The packages are directories (§12.6):
+#   AudioTypes/audio_types.brava   Sample, AudioBuffer, Frame, configs
+#   Synth/synth.brava              sine, square, sawtooth oscillators
+#   Effects/effects.brava          gain, mix, clip, low-pass, fades
+#   Pcm/pcm.brava                  interleave / deinterleave to bytes
+#   AudioDevice/audio_device.brava the device slots (is separate)
+#   AudioDeviceMocked/             their simulated provider
+# The typed stream wrapper and main are in this program file.
+
+use AudioDevice
+use AudioTypes
+use Collections
+use Concurrent
+use Effects
+use Io
+use Math
+use Memory
+use Pcm
+use Synth
+use Task
+
+
+# ===============================================================
+# 1. AUDIO TYPES — pure vocabulary (AudioTypes/)
+# ===============================================================
+
+
+# ===============================================================
+# 2. AUDIO DEVICE — the hardware boundary (AudioDevice/)
+# ===============================================================
+#
+# AudioDevice/ declares the device operations as `is separate`
+# slots; the build manifest binds their provider (§12.14). This
+# example binds AudioDeviceMocked/, a simulated device, so the
+# program runs without sound hardware.
+#
+# A stream is two byte channels. The device reads interleaved
+# 16-bit PCM from the playback channel and writes captured PCM to
+# the capture channel. On hardware, the provider is a gateway over
+# PortAudio: it declares the callbacks
+#
+#     callback on_output() return List(Byte)       # pull
+#     callback on_input(data: List(Byte))          # push
+#
+# passes them to PortAudio (the compiler generates the C-callable
+# trampolines, the lock-free buffers and the marshalling), and
+# forwards between them and the two channel ends. A callback is
+# declared only in a gateway and only its C side fires a pull
+# callback (R-16-CB-1, R-16-CB-17), so the callbacks live in the
+# hardware provider; the application code is the same in both
+# builds.
+
+
+# ===============================================================
+# 3. AUDIO STREAM — typed wrapper
+# ===============================================================
+#
+# Wraps the device in a clean API. The application interacts with
+# typed channel ends of Frames — it never sees byte sequences or
+# interleaving. Two bridge tasks convert between Frames and the
+# device's PCM byte channels.
+
+class Stream is Releasable
+public
+    constructor Stream(handle_value: AudioDevice.StreamHandle,
+                       config_value: StreamConfig,
+                       output_ch_value: SharedSender(FrameMessage),
+                       input_ch_value: SharedReceiver(FrameMessage),
+                       token_value: CancelToken)
+        require none
+    is
+        handle = handle_value
+        config = config_value
+        output_ch = output_ch_value
+        input_ch = input_ch_value
+        token = token_value
+    end Stream
+
+    function stream_config(s: Stream) return StreamConfig is
+        return s.config
+    end stream_config
+
+    # Send Frames here to play audio.
+    function output_channel(s: Stream) return SharedSender(FrameMessage) is
+        return s.output_ch
+    end output_channel
+
+    # Receive Frames here from the microphone.
+    function input_channel(s: Stream) return SharedReceiver(FrameMessage) is
+        return s.input_ch
+    end input_channel
+
+    # Stop the bridge tasks, then stop and close the stream.
+    function release(s: Stream) is
+        cancel(s.token)
+        _ = AudioDevice.stop_stream(s.handle)
+        _ = AudioDevice.close_stream(s.handle)
+    end release
+private
+    handle: AudioDevice.StreamHandle
+    config: StreamConfig
+    output_ch: SharedSender(FrameMessage)
+    input_ch: SharedReceiver(FrameMessage)
+    token: CancelToken
+end Stream
+
+# Discover available audio devices.
+function discover_devices() return List(DeviceInfo) is
+    value_n: DeviceCount = AudioDevice.device_count()
+    result: List(DeviceInfo) = List()
+    for i in 0..value_n - 1
+        id: DeviceId = DeviceId(i)
+        result = append(result, DeviceInfo(
+            id = id,
+            name = AudioDevice.device_name(id),
+            max_input_channels = AudioDevice.device_max_input(id),
+            max_output_channels = AudioDevice.device_max_output(id),
+            default_sample_rate = AudioDevice.device_default_rate(id)))
+    end for
+    return result
+end discover_devices
+
+# OUTPUT BRIDGE: reads Frames from the application channel
+# (silence when none is ready), interleaves them to bytes and sends
+# them to the device's playback channel.
+function output_bridge(token: CancelToken,
+                       output_ch: SharedReceiver(FrameMessage),
+                       playback: SharedSender(PcmBytes),
+                       output_channels: ChannelCount,
+                       buffer_size: BufferSize)
+    require none ensure none
+is
+    length: SampleCount = SampleCount(buffer_size)
+    while TRUE
+        exit when is_cancelled(token)
+        pending: @FrameMessage = try_receive(output_ch)
+        frame: Frame = silence_frame(output_channels, length)
+        if pending?
+            frame = frame_of(pending)
+        end if
+        send(playback, pcm_bytes(interleave(frame, length)))
+    end while
+end output_bridge
+
+# INPUT BRIDGE: reads bytes from the device's capture channel,
+# deinterleaves them into Frames and offers them to the application
+# channel (dropped when the application is not reading).
+function input_bridge(token: CancelToken,
+                      capture: SharedReceiver(PcmBytes),
+                      input_ch: SharedSender(FrameMessage),
+                      input_channels: ChannelCount,
+                      buffer_size: BufferSize)
+    require none ensure none
+is
+    length: SampleCount = SampleCount(buffer_size)
+    while TRUE
+        exit when is_cancelled(token)
+        data: PcmBytes = receive(capture)
+        frame: Frame = deinterleave(to_list(data), input_channels, length)
+        _ = try_send(input_ch, frame_message(frame))
+    end while
+end input_bridge
+
+# Open and start an audio stream.
+# Returns a Stream with two channel ends:
+#   output_channel: send Frames here to play audio.
+#   input_channel:  receive Frames here from the mic.
+#
+# The bridge tasks and the device's tasks run for the lifetime of
+# the stream. They are attached to the caller-supplied scope so they
+# outlive the open() call and end when the scope releases.
+# Panics if the device cannot open or start the stream.
+function open(parent: TaskScope, config: StreamConfig) return Stream
+    require none ensure none
+is
+
+    # The device's PCM channels. Capacity 2: enough to absorb
+    # scheduling jitter without adding perceptible latency
+    # (~11.6 ms at 256 samples / 44100 Hz).
+    playback_in: SharedSender(PcmBytes), playback: SharedReceiver(PcmBytes) = channel(capacity = 2)
+    capture: SharedSender(PcmBytes), capture_out: SharedReceiver(PcmBytes) = channel(capacity = 2)
+
+    # Application-level channels for typed Frames: the application
+    # sends on output_ch and receives on input_ch; the bridges hold the
+    # other ends.
+    output_ch: SharedSender(FrameMessage), output_frames: SharedReceiver(FrameMessage) = channel(capacity = 2)
+    input_frames: SharedSender(FrameMessage), input_ch: SharedReceiver(FrameMessage) = channel(capacity = 2)
+
+    token: CancelToken = cancel_token()
+
+    handle: @AudioDevice.StreamHandle =
+        AudioDevice.open_stream(parent, config, playback, capture)
+    if not handle?
+        panic "cannot open the audio stream"
+    end if
+    if not AudioDevice.start_stream(handle)
+        _ = AudioDevice.close_stream(handle)
+        panic "cannot start the audio stream"
+    end if
+
+    Task.detach(parent, output_bridge, token, output_frames,
+        playback_in, config.output_channels, config.buffer_size)
+    Task.detach(parent, input_bridge, token, capture_out,
+        input_frames, config.input_channels, config.buffer_size)
+
+    return Stream(handle, config, output_ch, input_ch, token)
+end open
+
+
+# ===============================================================
+# 4. SYNTH — pure audio synthesis (Synth/)
+# 5. EFFECTS — pure audio processing (Effects/)
+# ===============================================================
+
+
+# ===============================================================
+# 6. MAIN — a simple synthesiser
+# ===============================================================
+#
+# Plays a two-oscillator drone: a sine wave at 220 Hz (A3)
+# and a detuned sawtooth at 221 Hz for a beating effect,
+# through a low-pass filter, to the default output device.
+#
+# Architecture:
+#
+#   [Sine osc] ---\
+#                   mix → low_pass → clip → output channel
+#   [Saw osc]  ---/                              |
+#                                          bridge task
+#                                                |
+#                                       callback channel
+#                                                |
+#                                     compiler-generated bridge
+#                                                |
+#                                          audio hardware
+#
+# All audio generation and effects are pure. The only impure
+# operations are opening the stream and sending frames.
+
+# Playing time and the number of buffers it takes.
+type Seconds is 1..3_600
+type BufferTotal is 0..999_999
+# The samples played, the T of the quotient that counts the buffers (§17.4).
+type SampleTotal is 0..1_920_000
+
+# Play the drone on one output device.
+function play_drone(config: StreamConfig) is
+    RATE: SampleRate = config.sample_rate
+    BUFFER: BufferSize = config.buffer_size
+    LENGTH: SampleCount = SampleCount(BUFFER)
+    A3: Frequency = Frequency(220.0)
+    A3_DETUNE: Frequency = Frequency(221.0)
+    FILTER_ALPHA: Sample = Sample(0.15)
+    DURATION_SECONDS: Seconds = 10
+    BUFFERS: BufferTotal = BufferTotal(Math.quotient(SampleTotal(RATE * DURATION_SECONDS), SampleTotal(BUFFER)))
+
+    with root: TaskScope = Task.scope()
+        with stream: Stream = open(root, config)
+
+            output: SharedSender(Frame) = output_channel(stream)
+
+            osc_sine: Oscillator = Oscillator(
+                phase = Phase(0.0),
+                frequency = A3,
+                amplitude = Amplitude(0.5))
+
+            osc_saw: Oscillator = Oscillator(
+                phase = Phase(0.0),
+                frequency = A3_DETUNE,
+                amplitude = Amplitude(0.3))
+
+            filter_state: Sample = Sample(0.0)
+
+            Io.print_line(f"Playing {DURATION_SECONDS}s of drone...")
+
+            for _ in 1..BUFFERS
+
+                sine_buf: AudioBuffer, next_sine: Oscillator =
+                    sine(osc_sine, RATE, LENGTH)
+                osc_sine = next_sine
+
+                saw_buf: AudioBuffer, next_saw: Oscillator =
+                    sawtooth(osc_saw, RATE, LENGTH)
+                osc_saw = next_saw
+
+                mixed: AudioBuffer = mix(sine_buf, saw_buf)
+
+                filtered: AudioBuffer, next_filter: Sample =
+                    low_pass(mixed, FILTER_ALPHA, filter_state)
+                filter_state = next_filter
+
+                output_buf: AudioBuffer = clip(filtered)
+
+                frame: Frame = Frame(channels = List(output_buf))
+                send(output, frame_message(frame))
+            end for
+
+            Io.print_line("Done")
+        end with
+    end with
+end play_drone
+
+function main() is
+
+    if not AudioDevice.initialise()
+        Io.print_line("The audio device failed to initialise")
+    else
+        devices: List(DeviceInfo) = discover_devices()
+        default_id: @DeviceId = AudioDevice.default_output_device()
+        if count(devices) == 0
+            Io.print_line("No audio devices found")
+        else
+            if default_id?
+                if default_id + 1 <= count(devices)
+                    Io.print_line(f"Using: {devices[default_id + 1].name}")
+                end if
+                play_drone(StreamConfig(
+                    device_id = default_id,
+                    sample_rate = RATE_44100,
+                    buffer_size = BUFFER_256,
+                    input_channels = MONO,
+                    output_channels = MONO))
+            else
+                Io.print_line("No default output device")
+            end if
+        end if
+        _ = AudioDevice.terminate()
+    end if
+
+end main
+
+
+# ===============================================================
+# APPENDIX: SCHEDULING NOTE
+# ===============================================================
+#
+# Task priority was initially identified as a concern for
+# real-time audio. It is not. A standard preemptive work-stealing
+# scheduler (the kind Go, Erlang, and Kotlin use) runs any
+# ready task within one scheduling quantum (1-10 ms). An audio
+# application has a handful of tasks on a machine with 8-24
+# cores. There is no contention. The bridge task runs promptly
+# because there is always a free core. Task priority would only
+# matter if hundreds of compute-bound tasks saturated all cores,
+# which is a batch processing problem, not an audio problem.

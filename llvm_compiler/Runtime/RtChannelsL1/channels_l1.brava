@@ -1,0 +1,472 @@
+-- runtime/channels_l1.brava -- a layer of channels.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtChannelsL1 is
+    use Runtime.RtCallbacksL0
+    use Runtime.RtChannelsL0
+    use Runtime.RtCollectionsL0
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- chan_q_append(q, v): v appended to the queue (a seq), growing it
+    -- without raising; FALSE when no memory is left (the caller holds a
+    -- lock and ends the process).
+    function chan_q_append(q: @Byte, v: Count) return Boolean is
+        len: Count = load_i64(q)
+        cap: Count = load_i64(ptr_add(q, 8))
+        cells: @Byte = load_ptr(ptr_add(q, 16))
+        if len >= cap
+            grown: Count = raw_shift_left(cap, 1)
+            if grown < 4
+                grown = 4
+            end if
+            bigger: @Byte = acquire_or_none(STORE_UNDESCRIBED, raw_shift_left(grown, 3), FALSE)
+            if not bigger?
+                return FALSE
+            end if
+            if cells?
+                Kernel32.rtl_move_memory(bigger, cells, raw_shift_left(len, 3))
+                free(cells)
+            end if
+            cells = bigger
+            store_i64(ptr_add(q, 8), grown)
+            store_ptr(ptr_add(q, 16), cells)
+        end if
+        store_i64(ptr_add(cells, raw_shift_left(len, 3)), v)
+        store_i64(q, raw_add(len, 1))
+        return TRUE
+    end chan_q_append
+
+    -- The task record a send is tagged with: the running task when it
+    -- belongs to the scope the channel is registered with, else 0.
+    function chan_sender_tag(ch: @Byte) return Count is
+        if not rdp(ch, CH_QUEUE)?
+            return 0
+        end if
+        cur: @Byte = sched_cur()
+        if not cur?
+            return 0
+        end if
+        sc: @Byte = rdp(cur, T_SCOPE)
+        if not sc?
+            return 0
+        end if
+        if not same(sc, rdp(ch, CH_SCOPE))
+            return 0
+        end if
+        return ptr_to_int(cur)
+    end chan_sender_tag
+
+    -- The tag of the cell about to be appended (the channel lock is held;
+    -- n cells were buffered before it). The tags seq is made at the first
+    -- tagged cell, its earlier cells untagged.
+    function chan_tag_push(ch: @Byte, tag: Count, n: Count) is
+        tags: @Byte = rdp(ch, CH_TAGS)
+        if not tags?
+            if tag == 0
+                return
+            end if
+            tags = acquire_or_none(STORE_RAW_SEQ, SEQ_HEADER, TRUE)
+            if not tags?
+                fatal(0, "AllocationFailure inside the runtime's scheduler")
+            end if
+            wrp(ch, CH_TAGS, tags)
+            i: Count = 0
+            while i < n
+                chan_tag_append(tags, 0)
+                i = raw_add(i, 1)
+            end while
+        end if
+        chan_tag_append(tags, tag)
+    end chan_tag_push
+
+    function chan_tag_append(tags: @Byte, v: Count) is
+        if not chan_q_append(tags, v)
+            fatal(0, "AllocationFailure inside the runtime's scheduler")
+        end if
+    end chan_tag_append
+
+    -- The oldest cell was taken (the channel lock is held).
+    function chan_tag_pop(ch: @Byte) is
+        tags: @Byte = rdp(ch, CH_TAGS)
+        if tags?
+            _ = chan_q_take_first(tags)
+        end if
+    end chan_tag_pop
+
+    -- chan_scope_sweep(ch, s): the scope s was released and every task of
+    -- it has ended: the cells its unjoined tasks sent are discarded (their
+    -- values given back), the remaining cells untagged, and ch leaves the
+    -- chain (its reference is given back). The runtime lock is not held:
+    -- giving a value back may drop ends of other channels.
+    function chan_scope_sweep(ch: @Byte, s: @Byte) is
+        tags: @Byte = rdp(ch, CH_TAGS)
+        q: @Byte = rdp(ch, CH_QUEUE)
+        if tags?
+            chan_lock(ch)
+            w: Count = rd(ch, CH_WIDTH)
+            n: Count = chan_cells(ch, q)
+            held: @Byte = NONE
+            nd: Count = 0
+            if w == 1 and n > 0
+                held = acquire_or_none(STORE_UNDESCRIBED, raw_shift_left(n, 3), FALSE)
+                if not held?
+                    chan_unlock(ch)
+                    fatal(0, "AllocationFailure inside the runtime's scheduler")
+                end if
+            end if
+            cells: @Byte = rdp(q, 16)
+            tg: @Byte = rdp(tags, 16)
+            out: Count = 0
+            i: Count = 0
+            while i < n
+                tag: Count = load_i64(ptr_add(tg, raw_shift_left(i, 3)))
+                gone: Boolean = FALSE
+                if tag <> 0
+                    t: @Byte = int_to_ptr(tag)
+                    gone = same(rdp(t, T_SCOPE), s) and raw_bit_and(rd(t, T_STARTED), T_JOINED_BIT) == 0
+                end if
+                if gone
+                    if held?
+                        store_i64(ptr_add(held, raw_shift_left(nd, 3)), load_i64(ptr_add(cells, raw_shift_left(i, 3))))
+                        nd = raw_add(nd, 1)
+                    end if
+                else
+                    if out <> i
+                        j: Count = 0
+                        while j < w
+                            store_i64(ptr_add(cells, raw_shift_left(raw_add(raw_mul(out, w), j), 3)), load_i64(ptr_add(cells, raw_shift_left(raw_add(raw_mul(i, w), j), 3))))
+                            j = raw_add(j, 1)
+                        end while
+                    end if
+                    store_i64(ptr_add(tg, raw_shift_left(out, 3)), 0)
+                    out = raw_add(out, 1)
+                end if
+                i = raw_add(i, 1)
+            end while
+            store_i64(q, raw_mul(out, w))
+            store_i64(tags, out)
+            chan_unlock(ch)
+            if held?
+                k: Count = 0
+                while k < nd
+                    chan_drop_value(ch, load_i64(ptr_add(held, raw_shift_left(k, 3))))
+                    k = raw_add(k, 1)
+                end while
+                free(held)
+            end if
+        end if
+        wrp(ch, CH_SCOPE, NONE)
+        wrp(ch, CH_SCOPE_NEXT, NONE)
+        if drop(ch)
+            chan_free(ch)
+        end if
+    end chan_scope_sweep
+
+    -- chan_drop_value(ch, v): a buffered value no one will receive gives
+    -- its reference back, through the queue's descriptor (no lock held:
+    -- the release may drop ends of other channels).
+    function chan_drop_value(ch: @Byte, v: Count) is
+        if v <> 0
+            seq_drop_slot(rdp(ch, CH_QUEUE), 0, v)
+        end if
+    end chan_drop_value
+
+    -- chan_drain(ch): the last Receiver of ch went (R-13-CLIFE-7): the
+    -- buffered values are dropped and every value accepted from now on too.
+    -- A cell keeps its place (its slot becomes 0), so the capacity a send
+    -- sees is unchanged. The values are given back after the channel's lock
+    -- (a channel lock is the innermost).
+    function chan_drain(ch: @Byte) is
+        q: @Byte = rdp(ch, CH_QUEUE)
+        if not q?
+            return
+        end if
+        chan_lock(ch)
+        wr(ch, CH_DRAINED, 1)
+        terminal: Count = rd(ch, CH_IO_FINAL)
+        wr(ch, CH_IO_FINAL, 0)
+        n: Count = seq_length(q)
+        held: @Byte = NONE
+        width: Count = rd(ch, CH_WIDTH)
+        if rd(ch, CH_IO_SINK) <> 0
+            -- This queue will never need its old capacity or cells: the
+            -- closed I/O producer hands the buffer back without copying it.
+            held = load_ptr(ptr_add(q, 16))
+            store_ptr(ptr_add(q, 16), NONE)
+            store_i64(ptr_add(q, 8), 0)
+            store_i64(q, 0)
+        elsif width == 1 and n > 0
+            held = acquire_or_none(STORE_UNDESCRIBED, raw_shift_left(n, 3), FALSE)
+            if not held?
+                chan_unlock(ch)
+                fatal(0, "AllocationFailure inside the runtime's scheduler")
+            end if
+            cells: @Byte = load_ptr(ptr_add(q, 16))
+            Kernel32.rtl_move_memory(held, cells, raw_shift_left(n, 3))
+            i: Count = 0
+            while i < n
+                store_i64(ptr_add(cells, raw_shift_left(i, 3)), 0)
+                i = raw_add(i, 1)
+            end while
+        end if
+        chan_unlock(ch)
+        chan_drop_value(ch, terminal)
+        if held?
+            if width == 1
+                j: Count = 0
+                while j < n
+                    chan_drop_value(ch, load_i64(ptr_add(held, raw_shift_left(j, 3))))
+                    j = raw_add(j, 1)
+                end while
+            end if
+            free(held)
+        end if
+    end chan_drain
+
+    -- chan_free(ch): the record's last reference went: its queue gives back
+    -- what it still buffers (its descriptor's walk) and both are freed.
+    function chan_free(ch: @Byte) is
+        chan_drop_value(ch, rd(ch, CH_IO_FINAL))
+        seq_free(rdp(ch, CH_QUEUE))
+        seq_free(rdp(ch, CH_TAGS))
+        free(ch)
+    end chan_free
+
+    function io_channel_has_room(ch: @Byte) return Boolean is
+        return sched_end_gone(ch, 1) or (not sched_chan_full(ch))
+    end io_channel_has_room
+
+    -- A send on ch would panic ChannelClosed: no receive end is left and
+    -- the value cannot be buffered (the channel is full, or unbounded).
+    function sched_send_closed(ch: @Byte) return Boolean is
+        if not sched_end_gone(ch, 1)
+            return FALSE
+        end if
+        if rdp(ch, CH_QUEUE)? and atomic_load(ptr_add(ch, CH_IO_SINK)) <> 0
+            return FALSE
+        end if
+        return sched_chan_full(ch) or rd(ch, CH_CAP) == 0
+    end sched_send_closed
+
+    -- A receive on ch would panic ChannelClosed: empty, no send end left.
+    function sched_recv_closed(ch: @Byte) return Boolean is
+        if sched_chan_len(ch) <> 0
+            return FALSE
+        end if
+        return sched_end_gone(ch, 0)
+    end sched_recv_closed
+
+    -- A callback object starts like a channel with a NONE queue; its
+    -- length is its ring's count.
+    function sched_chan_len(ch: @Byte) return Count is
+        q: @Byte = rdp(ch, CH_QUEUE)
+        if not q?
+            return cb_count(ch)
+        end if
+        chan_lock(ch)
+        n: Count = chan_cells(ch, q)
+        if rd(ch, CH_IO_FINAL) <> 0
+            n = raw_add(n, 1)
+        end if
+        chan_unlock(ch)
+        return n
+    end sched_chan_len
+
+    function sched_chan_full(ch: @Byte) return Boolean is
+        q: @Byte = rdp(ch, CH_QUEUE)
+        if not q?
+            return cb_full(ch)
+        end if
+        chan_lock(ch)
+        n: Count = chan_cells(ch, q)
+        chan_unlock(ch)
+        return chan_at_cap(ch, n)
+    end sched_chan_full
+
+    -- Append v unless the channel is full: 0 full, 1 appended, 2 appended
+    -- to an empty queue (a receiver may now proceed); CHAN_PUT_DROP added
+    -- when the channel is drained: the cell holds 0 and v is the caller's
+    -- to drop (chan_accepted).
+    function chan_put(ch: @Byte, v: Count) return Count is
+        return chan_put_tagged(ch, v, chan_sender_tag(ch))
+    end chan_put
+
+    -- chan_put with the sender's tag given (0: no scoped sender; a task's
+    -- panic record, sent by the runtime, passes 0).
+    function chan_put_tagged(ch: @Byte, v: Count, tag: Count) return Count is
+        chan_lock(ch)
+        if rd(ch, CH_IO_SINK) <> 0 and (rd(ch, CH_DRAINED) <> 0 or rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_STOPPED)
+            chan_unlock(ch)
+            return raw_add(1, CHAN_PUT_DROP)
+        end if
+        q: @Byte = rdp(ch, CH_QUEUE)
+        n: Count = seq_length(q)
+        if chan_at_cap(ch, n)
+            chan_unlock(ch)
+            return 0
+        end if
+        code: Count = 1
+        if n == 0
+            code = 2
+        end if
+        if rd(ch, CH_DRAINED) <> 0
+            chan_append(ch, q, 0)
+            chan_tag_push(ch, tag, n)
+            chan_unlock(ch)
+            return raw_add(code, CHAN_PUT_DROP)
+        end if
+        chan_append(ch, q, v)
+        chan_tag_push(ch, tag, n)
+        chan_unlock(ch)
+        return code
+    end chan_put_tagged
+
+    -- chan_accepted(ch, v, code): after chan_put accepted v, drop it when
+    -- the channel is drained; the code without the flag.
+    function chan_accepted(ch: @Byte, v: Count, code: Count) return Count is
+        if code >= CHAN_PUT_DROP
+            chan_drop_value(ch, v)
+            return raw_sub(code, CHAN_PUT_DROP)
+        end if
+        return code
+    end chan_accepted
+
+    -- One word appended to the queue, the channel lock held; an allocation
+    -- failure here ends the process (the lock is held).
+    function chan_append(ch: @Byte, q: @Byte, v: Count) is
+        if not chan_q_append(q, v)
+            fatal(0, "AllocationFailure inside the runtime's scheduler")
+        end if
+    end chan_append
+
+    -- Take the oldest value unless the channel is empty: the code (0
+    -- empty, 1 taken, 2 taken from a full queue: a sender may now proceed)
+    -- and the value.
+    function chan_take(ch: @Byte) return Count, Count is
+        chan_lock(ch)
+        if rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_STOPPED
+            chan_unlock(ch)
+            return 0, 0
+        end if
+        q: @Byte = rdp(ch, CH_QUEUE)
+        n: Count = seq_length(q)
+        if n == 0
+            terminal: Count = rd(ch, CH_IO_FINAL)
+            wr(ch, CH_IO_FINAL, 0)
+            chan_unlock(ch)
+            if terminal <> 0
+                return 1, terminal
+            end if
+            return 0, 0
+        end if
+        v: Count = chan_q_take_first(q)
+        chan_tag_pop(ch)
+        if rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_IDLE
+            wr(ch, CH_IO_TRANSFER, IO_TRANSFER_BUSY)
+        end if
+        chan_unlock(ch)
+        if chan_at_cap(ch, n)
+            return 2, v
+        end if
+        return 1, v
+    end chan_take
+
+    -- chan_put for a w-word channel (finding #855): byte-copy the seq value
+    -- at src (an inline block or a heap seq) into one cell: its length, its
+    -- elements, zero padding to w words. The codes are chan_put's.
+    function chan_put_seq(ch: @Byte, src: @Byte) return Count is
+        tag: Count = chan_sender_tag(ch)
+        chan_lock(ch)
+        if rd(ch, CH_IO_SINK) <> 0 and (rd(ch, CH_DRAINED) <> 0 or rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_STOPPED)
+            chan_unlock(ch)
+            return 1
+        end if
+        q: @Byte = rdp(ch, CH_QUEUE)
+        n: Count = chan_cells(ch, q)
+        if chan_at_cap(ch, n)
+            chan_unlock(ch)
+            return 0
+        end if
+        w: Count = rd(ch, CH_WIDTH)
+        len: Count = load_i64(src)
+        sd: @Byte = rdp(src, 16)
+        chan_append(ch, q, len)
+        i: Count = 1
+        while i < w
+            j: Count = raw_sub(i, 1)
+            v: Count = 0
+            if j < len
+                v = load_i64(ptr_add(sd, raw_shift_left(j, 3)))
+            end if
+            chan_append(ch, q, v)
+            i = raw_add(i, 1)
+        end while
+        chan_tag_push(ch, tag, n)
+        chan_unlock(ch)
+        if n == 0
+            return 2
+        end if
+        return 1
+    end chan_put_seq
+
+    -- chan_take for a w-word channel (finding #855): copy the oldest cell
+    -- into the seq at dst (whose storage holds the channel element's
+    -- capacity) and drop the cell. The codes are chan_take's.
+    function chan_take_seq(ch: @Byte, dst: @Byte) return Count is
+        chan_lock(ch)
+        if rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_STOPPED
+            chan_unlock(ch)
+            return 0
+        end if
+        q: @Byte = rdp(ch, CH_QUEUE)
+        n: Count = chan_cells(ch, q)
+        if n == 0
+            chan_unlock(ch)
+            return 0
+        end if
+        w: Count = rd(ch, CH_WIDTH)
+        qd: @Byte = rdp(q, 16)
+        len: Count = load_i64(qd)
+        dd: @Byte = rdp(dst, 16)
+        i: Count = 0
+        while i < len
+            store_i64(ptr_add(dd, raw_shift_left(i, 3)), load_i64(ptr_add(qd, raw_shift_left(raw_add(i, 1), 3))))
+            i = raw_add(i, 1)
+        end while
+        store_i64(dst, len)
+        -- shift the remaining cells down by w words
+        rest: Count = raw_sub(seq_length(q), w)
+        k: Count = 0
+        while k < rest
+            store_i64(ptr_add(qd, raw_shift_left(k, 3)), load_i64(ptr_add(qd, raw_shift_left(raw_add(k, w), 3))))
+            k = raw_add(k, 1)
+        end while
+        store_i64(q, rest)
+        chan_tag_pop(ch)
+        if rd(ch, CH_IO_TRANSFER) == IO_TRANSFER_IDLE
+            wr(ch, CH_IO_TRANSFER, IO_TRANSFER_BUSY)
+        end if
+        chan_unlock(ch)
+        if chan_at_cap(ch, n)
+            return 2
+        end if
+        return 1
+    end chan_take_seq
+
+    -- A send's slow path (the runtime lock): wait for room, or panic
+    -- ChannelClosed when no receive end is left. `put` puts the value (the
+    -- one-word or the w-word form) and returns chan_put's code.
+    -- (The two forms share everything but the put: send_slow and
+    -- send_seq_slow below.)
+
+end Runtime.RtChannelsL1

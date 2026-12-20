@@ -1,0 +1,1066 @@
+# The front end's logic for one connection (§17.50.3 to §17.50.6), shared by
+# the front end over sockets and the scripted front end (R-17-HTTPD-18).
+#
+# `step` looks at the bytes a connection has delivered and not yet used,
+# and says what the front end does next: wait for more bytes, answer and
+# use some of them, or hand a routed request on. `late` says what a
+# deadline gives when the bytes stop. Both are pure: the caller owns the
+# transport and the clock, and passes the date a response carries.
+#
+# The checks run in the order of R-17-HTTPD-8. Net server plan status:
+#   S7 (this step): the request line and header limits (R-17-HTTPD-7),
+#       Host and routing (404, 421), the method (405, and OPTIONS answered
+#       with Allow), content limits and media type (413, 415), the
+#       content's framing (400, 413), the deadlines of a waiting head
+#       (408) and of an idle connection.
+#   S10: authentication (401) and the rate limit (429) come between the
+#       method and the content limits; CORS, static content, records.
+#       Until then a request to a service that declares authentication
+#       or a rate stops at `Unfinished` there, so no request goes past a
+#       check that is not written.
+#   S9: the content's syntax (400) for JSON and form content, then the
+#       queue and the workers: the pool's failures (500, 502, 503, 504)
+#       and event streams (R-17-HTTPD-5, R-17-HTTPD-6, R-17-HTTPD-9).
+package HttpServerFront is
+    use Collections
+    use Discrete
+    use HttpServerConfiguration
+    use HttpServerPool
+    use HttpServerWire
+    use Json
+    use Math
+    use Memory
+    use NetAddress
+    use NetDns
+    use Si
+    use Utf8
+public
+
+    # Deadlines of R-17-HTTPD-13, in seconds.
+    HEAD_DEADLINE_SECONDS = 10
+    REQUEST_DEADLINE_SECONDS = 60
+    IDLE_SECONDS = 30
+    MAX_REQUESTS_PER_CONNECTION = 1_000
+
+    group ConnectionSetting is
+        configuration: Configuration
+        listener: Listener              # the listener that accepted the connection
+        tls_names: @List(String)        # canonical names of the identity the handshake used; NONE: plain
+        client: String                  # the client's IP literal
+    end ConnectionSetting
+
+    group RouteParameter is
+        name: String
+        value: String
+    end RouteParameter
+
+    # A request that passed every check up to its content.
+    group RoutedRequest is
+        head: RequestHead
+        service: Service
+        route: Route
+        parameters: List(RouteParameter)
+        content: List(Byte)
+    end RoutedRequest
+
+    # Where a connection stands when its bytes run out.
+    type Waiting is (BetweenRequests, InRequestHead, InRequestContent)
+
+    type FrontStep is
+        (NeedBytes(waiting: Waiting),
+         Respond(response: List(Byte), record: String, used: ElementCount, close: Boolean),
+         Routed(request: RoutedRequest, used: ElementCount),
+         # The request passed every check written so far; the next one is
+         # named (net server plan S9, S10).
+         Unfinished(stage: String, used: ElementCount))
+
+    # The next thing the front end does with bytes, the connection's input
+    # not yet used.
+    # draining: the front end drains (R-17-HTTPD-3), so a request that
+    # reaches the queue gets 503.
+    function step(setting: ConnectionSetting, bytes: List(Byte), date: UnixSeconds, draining: Boolean)
+        return FrontStep require none ensure none is
+        if count(bytes) == 0
+            return NeedBytes(waiting = BetweenRequests)
+        end if
+        outcome: HeadOutcome = read_head(bytes)
+        case outcome is
+            when HeadIncomplete
+                return NeedBytes(waiting = InRequestHead)
+            when HeadRefused
+                return refuse(setting, outcome.status, NONE, NONE, FALSE, count(bytes), date)
+            when HeadParsed
+                return route(setting, outcome.head, right(bytes, count(bytes) - outcome.size), outcome.size, date,
+                             draining)
+        end case
+    end step
+
+    # What the front end does when bytes stop arriving while it waits, once
+    # the deadline for that wait has passed (R-17-HTTPD-13): a late head
+    # gets 408; a late content and an idle connection close.
+    function late(setting: ConnectionSetting, waiting: Waiting, used: ElementCount, date: UnixSeconds)
+        return @LateAnswer require none ensure none is
+        case waiting is
+            when InRequestHead
+                response: List(Byte) = front_end_response(REQUEST_TIMEOUT, List(), FALSE, date)
+                return LateAnswer(response = response,
+                                  record = record(setting, NONE, NONE, REQUEST_TIMEOUT, used, count(response)))
+            when InRequestContent | BetweenRequests
+                return NONE
+        end case
+    end late
+
+    # A record of R-17-HTTPD-15: never content, header values or the query.
+    function record(setting: ConnectionSetting, method: @RequestMethod, routed: @RoutedSummary,
+                    status: WireStatus, received: ElementCount, sent: ElementCount)
+        return String require none ensure none is
+        method_text: String = "-"
+        if method?
+            method_text = method_name(method)
+        end if
+        service_text: String = "-"
+        route_text: String = "-"
+        if routed?
+            service_text = routed.service
+            route_text = routed.route
+        end if
+        return "client=" & setting.client & " method=" & method_text & " service=" & service_text &
+               " route=" & route_text & f" status={status} received={received} sent={sent}" &
+               f" version={setting.configuration.version}"
+    end record
+
+    group LateAnswer is
+        response: List(Byte)
+        record: String
+    end LateAnswer
+
+    group RoutedSummary is
+        service: String
+        route: String
+    end RoutedSummary
+
+    # -------------------------------------------------------------------
+    # The front end's versions and drain (R-17-HTTPD-3)
+    # -------------------------------------------------------------------
+
+    # What a front end holds across connections: the running configuration
+    # version, which each new connection takes, and whether it drains.
+    group FrontEndState is
+        running: Configuration
+        draining: Boolean
+        drain_deadline: UnixSeconds         # when draining: the time the front end ends
+    end FrontEndState
+
+    function start_front_end(configuration: Configuration) return FrontEndState require none ensure none is
+        return FrontEndState(running = configuration, draining = FALSE, drain_deadline = 0)
+    end start_front_end
+
+    # A new version from the supervisor: it becomes the running version for
+    # connections accepted afterwards; connections in flight keep the
+    # setting they were accepted with. A version that check_reload refuses,
+    # or one that arrives while the front end drains, leaves the running
+    # version, and the result is the reason.
+    function apply_version(state: FrontEndState, candidate: Configuration) return Result(FrontEndState, String)
+        require none ensure none is
+        if state.draining
+            return Result.Err(error = f"version {candidate.version}: the front end is draining")
+        end if
+        refusal: String = check_reload(state.running, candidate)
+        if count(refusal) > 0
+            return Result.Err(error = refusal)
+        end if
+        return Result.Ok(value = FrontEndState(running = candidate, draining = FALSE, drain_deadline = 0))
+    end apply_version
+
+    # The setting of a connection accepted now on the listener at index
+    # (1-based); NONE when the running version has no such listener. A
+    # draining front end has closed its listeners and accepts nothing, so
+    # its loop does not call this.
+    function accept_connection(state: FrontEndState, index: ListenerIndex, tls_names: @List(String),
+                               client: String) return @ConnectionSetting require none ensure none is
+        listener: @Listener = get(state.running.listeners, index)
+        if not listener?
+            return NONE
+        end if
+        return ConnectionSetting(configuration = state.running, listener = listener, tls_names = tls_names,
+                                 client = client)
+    end accept_connection
+
+    # A drain that begins at now: the front end stops accepting, answers
+    # each new request with 503, finishes those in flight, and ends at the
+    # deadline, drain_seconds later. A second drain keeps the first
+    # deadline.
+    function begin_drain(state: FrontEndState, now: UnixSeconds) return FrontEndState require none ensure none is
+        if state.draining
+            return state
+        end if
+        deadline: @UnixSeconds = UnixSeconds'try(now + state.running.drain_seconds / Second)
+        ends: UnixSeconds = MAX_UNIX_SECONDS
+        if deadline?
+            ends = deadline
+        end if
+        return FrontEndState(running = state.running, draining = TRUE, drain_deadline = ends)
+    end begin_drain
+
+    function drain_over(state: FrontEndState, now: UnixSeconds) return Boolean require none ensure none is
+        return state.draining and now >= state.drain_deadline
+    end drain_over
+
+    # -------------------------------------------------------------------
+    # The reply check (R-17-HTTPD-9, R-17-HTTPD-17)
+    # -------------------------------------------------------------------
+
+    # NONE when a worker's reply to request may be sent; otherwise the
+    # reason it fails. The reason names no field value and nothing of the
+    # content, so it can be logged (R-17-HTTPD-15).
+    function reply_failure(request: RoutedRequest, status: WireStatus, fields: List(HeaderField),
+                           content_size: ElementCount) return @String require none ensure none is
+        if not service_status(status)
+            return f"status {status} is not one a service may send"
+        end if
+        for field in fields
+            if not valid_field_name(field.name)
+                return "a field name is not a token"
+            end if
+            lowered: String = lower_ascii(field.name)
+            if not valid_field_value(field.value)
+                return "field " & lowered & ": the value is not a valid field value"
+            end if
+            if has_text(FRONT_END_FIELDS, lowered) or starts_with(lowered, "access-control-")
+                return "field " & lowered & " is written by the front end only"
+            end if
+        end for
+        for name in SINGLE_FIELDS
+            if count(values_of(fields, name)) > 1
+                return "field " & name & " appears more than once"
+            end if
+        end for
+        if (status == NO_CONTENT or status == RESET_CONTENT or status == NOT_MODIFIED) and content_size > 0
+            return f"status {status} carries content"
+        end if
+        locations: List(String) = values_of(fields, "location")
+        if count(locations) == 0 and (status == CREATED or redirect_status(status))
+            return f"status {status} needs a Location field"
+        end if
+        for location in locations
+            if not allowed_location(location, request.head.host, request.service.redirect_hosts)
+                return "the Location is neither an absolute path nor an https URL naming the request's host " &
+                       "or one of the service's redirect_hosts"
+            end if
+        end for
+        if status == UNAUTHORIZED
+            challenges: List(String) = values_of(fields, "www-authenticate")
+            if count(challenges) == 0
+                return "status 401 needs a WWW-Authenticate field"
+            end if
+            for challenge in challenges
+                if not auth_challenge(challenge)
+                    return "a WWW-Authenticate value does not start with an authentication scheme"
+                end if
+            end for
+        end if
+        retries: List(String) = values_of(fields, "retry-after")
+        if count(retries) == 0 and (status == TOO_MANY_REQUESTS or status == SERVICE_UNAVAILABLE)
+            return f"status {status} needs a Retry-After field"
+        end if
+        for retry in retries
+            if not retry_after(retry)
+                return "the Retry-After value is neither delay-seconds nor an HTTP-date"
+            end if
+        end for
+        return NONE
+    end reply_failure
+
+    # The response to a worker's reply that request reached a worker with:
+    # the reply as given when it passes the check, else the front end's 500,
+    # whose record carries the reason and never the reply's content
+    # (R-17-HTTPD-9). used counts the request's bytes.
+    function answer_reply(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
+                          status: WireStatus, fields: List(HeaderField), content: List(Byte), date: UnixSeconds)
+        return FrontStep require none ensure none is
+        head_only: Boolean = request.head.method == MethodHead
+        summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
+        failure: @String = reply_failure(request, status, fields, count(content))
+        if failure?
+            return refused_reply(setting, request, used, failure, date)
+        end if
+        response: List(Byte) = write_response(status, fields, content, head_only, request.head.close, date)
+        return Respond(response = response,
+                      record = record(setting, request.head.method, summary, status, used, count(response)),
+                      used = used, close = request.head.close)
+    end answer_reply
+
+    # The front end's 500 for a worker's reply that failed the check: its
+    # record carries the reason and never the reply's content
+    # (R-17-HTTPD-9).
+    function refused_reply(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
+                           failure: String, date: UnixSeconds) return FrontStep require none ensure none is
+        head_only: Boolean = request.head.method == MethodHead
+        summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
+        response: List(Byte) = front_end_response(INTERNAL_ERROR, List(), head_only, date)
+        return Respond(response = response,
+                      record = record(setting, request.head.method, summary, INTERNAL_ERROR, used,
+                                      count(response)) & " refused_reply=""" & failure & """",
+                      used = used, close = TRUE)
+    end refused_reply
+
+    # -------------------------------------------------------------------
+    # Content syntax (R-17-HTTPD-6, R-17-HTTPD-8)
+    # -------------------------------------------------------------------
+
+    # Whether content is valid in the service's media type, checked before
+    # the request is queued: JSON is UTF-8 and strict JSON (RFC 8259, as
+    # Json.parse reads it); a form is application/x-www-form-urlencoded as
+    # browsers write it: name=value pairs joined by `&`, each pair holding
+    # a name and at most one `=`, every octet an unreserved character, `*`,
+    # `+` or a well-formed percent-encoding, and each name and value UTF-8
+    # once decoded. Octet content and no content are not checked.
+    function content_syntax(media: MediaType, content: List(Byte)) return Boolean require none ensure none is
+        if count(content) == 0
+            return TRUE
+        end if
+        case media is
+            when JsonMedia
+                return json_syntax(content)
+            when FormMedia
+                return form_syntax(content)
+            when OctetMedia | NoMediaType
+                return TRUE
+        end case
+    end content_syntax
+
+    function json_syntax(content: List(Byte)) return Boolean require none ensure none is
+        if not validate(content)
+            return FALSE
+        end if
+        parsed: ParseResult = Json.parse(decode_replacing(content))
+        return count(parsed.errors) == 0
+    end json_syntax
+
+    function form_syntax(content: List(Byte)) return Boolean require none ensure none is
+        mutable decoded: List(Byte) = List()
+        mutable equals: ElementCount = 0
+        mutable name_size: ElementCount = 0
+        mutable escape: FormEscape = 0
+        mutable high: Byte = 0
+        for octet in content
+            if escape > 0
+                digit: @Byte = hex_octet(octet)
+                if not digit?
+                    return FALSE
+                end if
+                if escape == 1
+                    high = digit
+                    escape = 2
+                else
+                    decoded = append(decoded, Byte(high * 16 + digit))
+                    escape = 0
+                end if
+            elsif octet == AMPERSAND
+                if not form_pair(decoded, equals, name_size)
+                    return FALSE
+                end if
+                decoded = List()
+                equals = 0
+                name_size = 0
+            elsif octet == EQUALS_SIGN
+                if equals > 0
+                    return FALSE
+                end if
+                equals = 1
+                if not validate(decoded)
+                    return FALSE
+                end if
+                name_size = ElementCount(count(decoded) + 1)
+                decoded = List()
+            elsif octet == PERCENT_SIGN
+                escape = 1
+            elsif octet == PLUS_SIGN
+                decoded = append(decoded, SPACE_OCTET)
+            elsif form_octet(octet)
+                decoded = append(decoded, octet)
+            else
+                return FALSE
+            end if
+        end for
+        if escape > 0
+            return FALSE
+        end if
+        return form_pair(decoded, equals, name_size)
+    end form_syntax
+
+    # -------------------------------------------------------------------
+    # The pool's answers (R-17-HTTPD-5, R-17-HTTPD-6, R-17-HTTPD-17)
+    # -------------------------------------------------------------------
+
+    # The front end's answer to a request the pool refused or a worker
+    # failed: 500 (the handler panicked), 502 (the worker ended while it
+    # held the request), 503 (queue full, queue deadline, degraded) or 504
+    # (reply deadline). A 503 carries Retry-After, retry seconds, as the
+    # front end requires of a service (R-17-HTTPD-9). It closes the
+    # connection, as every front-end error does, and its record names the
+    # cause.
+    function pool_answer(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
+                         cause: FailureCause, retry: RetrySeconds, date: UnixSeconds)
+        return FrontStep require none ensure none is
+        status: WireStatus = WireStatus(failure_status(cause))
+        head_only: Boolean = request.head.method == MethodHead
+        mutable extra: List(HeaderField) = List()
+        if status == SERVICE_UNAVAILABLE
+            extra = append(extra, HeaderField(name = "Retry-After", value = f"{retry}"))
+        end if
+        given: List(HeaderField) = extra
+        summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
+        response: List(Byte) = front_end_response(status, given, head_only, date)
+        return Respond(response = response,
+                      record = record(setting, request.head.method, summary, status, used, count(response)) &
+                               " failure=" & cause_name(cause),
+                      used = used, close = TRUE)
+    end pool_answer
+
+    # -------------------------------------------------------------------
+    # Event streams (R-17-HTTPD-9)
+    # -------------------------------------------------------------------
+
+    # The stream lifetime of the request's route when the service declares
+    # it in `events`; NONE otherwise.
+    function event_lifetime(request: RoutedRequest) return @StreamSeconds require none ensure none is
+        for event in request.service.events
+            if same_route_pattern(event.segments, request.route.segments)
+                return event.lifetime_seconds
+            end if
+        end for
+        return NONE
+    end event_lifetime
+
+    # NONE when a worker's 200 reply on an event route may open its stream;
+    # otherwise the reason it fails. It passes the reply check, carries no
+    # content (the events are the content) and sets no Content-Type, which
+    # the front end writes.
+    function stream_failure(request: RoutedRequest, fields: List(HeaderField), content_size: ElementCount)
+        return @String require none ensure none is
+        failure: @String = reply_failure(request, OK, fields, content_size)
+        if failure?
+            return failure
+        end if
+        if content_size > 0
+            return "an event stream's reply carries content"
+        end if
+        if count(values_of(fields, "content-type")) > 0
+            return "field content-type is written by the front end on an event stream"
+        end if
+        return NONE
+    end stream_failure
+
+    # The head of an event stream: the worker's fields, then
+    # `Content-Type: text/event-stream`, chunked framing and
+    # `Connection: close` (the connection ends with the stream). A HEAD
+    # request gets the same fields and no content.
+    function stream_head(fields: List(HeaderField), date: UnixSeconds) return List(Byte)
+        require none ensure none is
+        mutable text: String = "HTTP/1.1 200 OK" & LINE_END & "Date: " & http_date(date) & LINE_END
+        for field in fields
+            text = text & field.name & ": " & field.value & LINE_END
+        end for
+        text = text & "Content-Type: text/event-stream" & LINE_END & "Transfer-Encoding: chunked" & LINE_END &
+               "Connection: close" & LINE_END & LINE_END
+        head: String = text
+        return octets_of(head)
+    end stream_head
+
+    # NONE when event may be sent as one Server-Sent Events message;
+    # otherwise the reason it fails. An event is the message's lines,
+    # joined by LF (a final LF is allowed): UTF-8 with no CR and no NUL,
+    # each line a comment (starting with `:`) or one of the fields `data`,
+    # `event`, `id` and `retry`, alone or followed by `:`; a `retry` value
+    # is digits. No line is empty, so an event never holds two messages.
+    function event_failure(event: List(Byte)) return @String require none ensure none is
+        if not validate(event)
+            return "an event is not UTF-8"
+        end if
+        text: String = decode_replacing(event)
+        mutable lines: List(String) = split(text, String(LineFeed))
+        if count(lines) > 1
+            if last(lines) == ""
+                lines = left(lines, count(lines) - 1)
+            end if
+        end if
+        for line in lines
+            if count(line) == 0
+                return "an event holds an empty line"
+            end if
+            for glyph in line
+                if glyph == CarriageReturn or glyph == Nul
+                    return "an event holds CR or NUL"
+                end if
+            end for
+            if not starts_with(line, ":")
+                parts: List(String) = split(line, ":")
+                name: String = line
+                value: String = ""
+                if count(parts) > 1
+                    name = parts[1]
+                    value = trim_whitespace(right(line, count(line) - count(name) - 1))
+                end if
+                if not has_text(EVENT_FIELDS, name)
+                    return "an event line names no Server-Sent Events field"
+                end if
+                if name == "retry"
+                    if count(value) == 0
+                        return "an event's retry is not digits"
+                    end if
+                    for glyph in value
+                        if not digit_of(glyph)?
+                            return "an event's retry is not digits"
+                        end if
+                    end for
+                end if
+            end if
+        end for
+        return NONE
+    end event_failure
+
+    # One event as a chunk of the stream: the message and the empty line
+    # that ends it.
+    function event_chunk(event: List(Byte)) return List(Byte) require none ensure none is
+        mutable message: List(Byte) = event
+        if count(message) > 0
+            if last(message) == LINE_FEED_OCTET
+                message = left(message, count(message) - 1)
+            end if
+        end if
+        message = message & List(LINE_FEED_OCTET, LINE_FEED_OCTET)
+        size: String = hex_text(count(message))
+        return octets_of(size & LINE_END) & message & octets_of(LINE_END)
+    end event_chunk
+
+    # The last chunk, which ends a stream.
+    function stream_end() return List(Byte) require none ensure none is
+        return octets_of("0" & LINE_END & LINE_END)
+    end stream_end
+
+    # The record of a stream when it ends: sent counts every byte of it,
+    # and ending names why it ended.
+    function stream_record(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
+                           sent: ElementCount, ending: String) return String require none ensure none is
+        summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
+        return record(setting, request.head.method, summary, OK, used, sent) & " stream=" & ending
+    end stream_record
+
+private
+    OK: WireStatus = 200
+    BAD_REQUEST: WireStatus = 400
+    NOT_FOUND: WireStatus = 404
+    METHOD_NOT_ALLOWED: WireStatus = 405
+    REQUEST_TIMEOUT: WireStatus = 408
+    CONTENT_TOO_LARGE: WireStatus = 413
+    UNSUPPORTED_MEDIA_TYPE: WireStatus = 415
+    MISDIRECTED: WireStatus = 421
+    NO_CONTENT: WireStatus = 204
+    INTERNAL_ERROR: WireStatus = 500
+    SERVICE_UNAVAILABLE: WireStatus = 503
+    # The Retry-After of a draining front end's 503: the request was never
+    # started, so another front end, or this one restarted, may take it at
+    # once.
+    DRAIN_RETRY_SECONDS: String = "1"
+
+    CREATED: WireStatus = 201
+    RESET_CONTENT: WireStatus = 205
+    NOT_MODIFIED: WireStatus = 304
+    UNAUTHORIZED: WireStatus = 401
+    TOO_MANY_REQUESTS: WireStatus = 429
+
+    # Fields the front end writes itself (R-17-HTTPD-9): framing and
+    # connection fields. Access-Control-* is refused by its prefix. The
+    # hop-by-hop fields of RFC 9110 section 7.6.1 that the spec's list does
+    # not name (Proxy-Connection, TE, Trailer) are refused with them: no
+    # worker decides how the connection or its framing behaves.
+    FRONT_END_FIELDS: List(String) = List("content-length", "transfer-encoding", "connection", "date",
+                                          "upgrade", "keep-alive", "proxy-connection", "te", "trailer")
+    # Fields that hold one value and so appear at most once.
+    SINGLE_FIELDS: List(String) = List("location", "retry-after", "content-type")
+    # Every status a service may send (R-17-HTTPD-9); the first edition
+    # defines no profile that adds to it.
+    SERVICE_STATUSES: List(WireStatus) = List(200, 201, 202, 204, 205, 301, 302, 303, 304, 307, 308, 400, 401,
+                                              403, 404, 409, 410, 412, 422, 428, 429, 451, 500, 501, 503)
+    DAY_NAMES: List(String) = List("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    MONTH_NAMES: List(String) = List("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                     "Nov", "Dec")
+    MAX_DELAY_DIGITS = 10
+    MAX_PORT_DIGITS = 5
+    type PortValue is 0..99_999
+
+    EVENT_FIELDS: List(String) = List("data", "event", "id", "retry")
+    LINE_END: String = String(CarriageReturn, LineFeed)
+    AMPERSAND: Byte = 38
+    EQUALS_SIGN: Byte = 61
+    PERCENT_SIGN: Byte = 37
+    PLUS_SIGN: Byte = 43
+    SPACE_OCTET: Byte = 32
+    LINE_FEED_OCTET: Byte = 10
+    HEX_DIGITS: String = "0123456789abcdef"
+    type FormEscape is 0..2
+
+    # An unreserved character of RFC 3986 or `*`, which a form holds as
+    # itself.
+    function form_octet(octet: Byte) return Boolean require none ensure none is
+        return (octet >= 48 and octet <= 57) or (octet >= 65 and octet <= 90) or (octet >= 97 and octet <= 122) or
+               octet == 45 or octet == 46 or octet == 95 or octet == 126 or octet == 42
+    end form_octet
+
+    function hex_octet(octet: Byte) return @Byte require none ensure none is
+        if octet >= 48 and octet <= 57
+            return Byte(octet - 48)
+        end if
+        if octet >= 65 and octet <= 70
+            return Byte(octet - 55)
+        end if
+        if octet >= 97 and octet <= 102
+            return Byte(octet - 87)
+        end if
+        return NONE
+    end hex_octet
+
+    # A finished pair: a name (name_size - 1 octets when an `=` was seen,
+    # else all of decoded) that is not empty, and a value that is UTF-8.
+    function form_pair(decoded: List(Byte), equals: ElementCount, name_size: ElementCount) return Boolean
+        require none ensure none is
+        if equals == 0
+            return count(decoded) > 0 and validate(decoded)
+        end if
+        return name_size > 1 and validate(decoded)
+    end form_pair
+
+    function hex_text(value: ElementCount) return String require none ensure none is
+        if value == 0
+            return "0"
+        end if
+        mutable rest: ElementCount = value
+        mutable text: String = ""
+        while rest > 0
+            digit: ElementCount = remainder(rest, 16)
+            text = slice(HEX_DIGITS, digit + 1..digit + 1) & text
+            rest = quotient(rest, 16)
+        end while
+        result: String = text
+        return result
+    end hex_text
+
+    function service_status(status: WireStatus) return Boolean require none ensure none is
+        for allowed in SERVICE_STATUSES
+            if allowed == status
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end service_status
+
+    function redirect_status(status: WireStatus) return Boolean require none ensure none is
+        case status is
+            when 301 | 302 | 303 | 307 | 308
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end redirect_status
+
+    # The values of every field named name (lower case), in order.
+    function values_of(fields: List(HeaderField), name: String) return List(String) require none ensure none is
+        mutable found: List(String) = List()
+        for field in fields
+            if lower_ascii(field.name) == name
+                found = append(found, field.value)
+            end if
+        end for
+        result: List(String) = found
+        return result
+    end values_of
+
+    # A Location a reply may carry: an absolute path (never "//", which
+    # names a host), or an https URL whose host is the request's own or one
+    # of the service's redirect_hosts; a fragment, user information and an
+    # IP literal host are refused.
+    function allowed_location(location: String, host: String, redirect_hosts: List(String)) return Boolean
+        require none ensure none is
+        if starts_with(location, "/")
+            return (not starts_with(location, "//")) and origin_form(location)
+        end if
+        if not starts_with(location, "https://")
+            return FALSE
+        end if
+        rest: String = right(location, count(location) - 8)
+        authority: String = rest
+        tail: String = ""
+        at: ElementCount = 0
+        cut: ElementCount = 0
+        for glyph in rest
+            at = ElementCount(at + 1)
+            if cut == 0 and (glyph == "/" or glyph == "?")
+                cut = at
+            end if
+        end for
+        if cut > 0
+            authority = left(rest, cut - 1)
+            tail = right(rest, count(rest) - (cut - 1))
+        end if
+        if count(tail) > 0
+            path: String = tail
+            if starts_with(tail, "?")
+                path = "/" & tail
+            end if
+            if starts_with(path, "//") or (not origin_form(path))
+                return FALSE
+            end if
+        end if
+        if count(authority) == 0 or includes(authority, "@") or includes(authority, "[")
+            return FALSE
+        end if
+        parts: List(String) = split(authority, ":")
+        if count(parts) == 0 or count(parts) > 2
+            return FALSE
+        end if
+        if count(parts) == 2
+            if not port_text(parts[2])
+                return FALSE
+            end if
+        end if
+        canonical: @String = canonical_host(parts[1])
+        if (not canonical?) or ends_with(parts[1], ".")
+            return FALSE
+        end if
+        named: String = lower_ascii(canonical)
+        if parse_ip(named)?
+            return FALSE
+        end if
+        return named == host or has_text(redirect_hosts, named)
+    end allowed_location
+
+    # 1 to 5 digits naming 1 .. 65535.
+    function port_text(text: String) return Boolean require none ensure none is
+        if count(text) == 0 or count(text) > MAX_PORT_DIGITS
+            return FALSE
+        end if
+        value: PortValue = 0
+        for glyph in text
+            digit: @Byte = digit_of(glyph)
+            if not digit?
+                return FALSE
+            end if
+            value = PortValue(value * 10 + digit)
+        end for
+        return value >= 1 and value <= 65_535
+    end port_text
+
+    function digit_of(glyph: CodePoint) return @Byte require none ensure none is
+        octet: @Byte = Byte'try(Discrete.code(glyph))
+        if not octet?
+            return NONE
+        end if
+        if octet < 48 or octet > 57
+            return NONE
+        end if
+        return Byte(octet - 48)
+    end digit_of
+
+    # A challenge starts with its auth-scheme, a token (RFC 9110 section
+    # 11.6.1).
+    function auth_challenge(value: String) return Boolean require none ensure none is
+        parts: List(String) = split(value, " ")
+        if count(parts) == 0
+            return FALSE
+        end if
+        return valid_field_name(parts[1])
+    end auth_challenge
+
+    # Retry-After = HTTP-date / delay-seconds (RFC 9110 section 10.2.3):
+    # 1 to 10 digits, or an IMF-fixdate such as `Thu, 01 Jan 2026 00:00:00 GMT`.
+    function retry_after(value: String) return Boolean require none ensure none is
+        if count(value) >= 1 and count(value) <= MAX_DELAY_DIGITS
+            all_digits: Boolean = TRUE
+            for glyph in value
+                if not digit_of(glyph)?
+                    all_digits = FALSE
+                end if
+            end for
+            if all_digits
+                return TRUE
+            end if
+        end if
+        return imf_fixdate(value)
+    end retry_after
+
+    function imf_fixdate(value: String) return Boolean require none ensure none is
+        if count(value) <> 29
+            return FALSE
+        end if
+        if (not has_text(DAY_NAMES, slice(value, 1..3))) or slice(value, 4..5) <> ", " or
+           (not has_text(MONTH_NAMES, slice(value, 9..11))) or slice(value, 26..29) <> " GMT"
+            return FALSE
+        end if
+        if slice(value, 8..8) <> " " or slice(value, 12..12) <> " " or slice(value, 17..17) <> " " or
+           slice(value, 20..20) <> ":" or slice(value, 23..23) <> ":"
+            return FALSE
+        end if
+        for at in List(6, 7, 13, 14, 15, 16, 18, 19, 21, 22, 24, 25)
+            if not digit_of(value[at])?
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end imf_fixdate
+
+    group RouteMatch is
+        service: Service
+        route: Route
+        parameters: List(RouteParameter)
+    end RouteMatch
+
+    function refuse(setting: ConnectionSetting, status: WireStatus, method: @RequestMethod,
+                    routed: @RoutedSummary, head_only: Boolean, used: ElementCount, date: UnixSeconds)
+        return FrontStep require none ensure none is
+        response: List(Byte) = front_end_response(status, List(), head_only, date)
+        return Respond(response = response, record = record(setting, method, routed, status, used, count(response)),
+                      used = used, close = TRUE)
+    end refuse
+
+    # Host and routing, the method, then the content (R-17-HTTPD-8).
+    function route(setting: ConnectionSetting, head: RequestHead, after: List(Byte), head_size: ElementCount,
+                   date: UnixSeconds, draining: Boolean)
+        return FrontStep require none ensure none is
+        head_only: Boolean = head.method == MethodHead
+        if not has_text(setting.listener.hosts, head.host)
+            return refuse(setting, MISDIRECTED, head.method, NONE, head_only, head_size, date)
+        end if
+        if setting.tls_names?
+            if not has_text(setting.tls_names, head.host)
+                return refuse(setting, MISDIRECTED, head.method, NONE, head_only, head_size, date)
+            end if
+        end if
+        if head.asterisk
+            # OPTIONS * asks about the server, not a resource: S10.
+            return Unfinished(stage = "OPTIONS * (net server plan S10)", used = head_size)
+        end if
+        split: PathOutcome = path_segments(head.path)
+        segments: List(String) = List()
+        case split is
+            when PathRefused
+                return refuse(setting, split.status, head.method, NONE, head_only, head_size, date)
+            when PathSegments
+                segments = split.segments
+        end case
+        found: @RouteMatch = match_route(setting.configuration, head.host, segments)
+        if not found?
+            return refuse(setting, NOT_FOUND, head.method, NONE, head_only, head_size, date)
+        end if
+        summary: RoutedSummary = RoutedSummary(service = found.service.name, route = found.route.path)
+        if found.service.cors? and count(list_elements(head.fields, "origin")) > 0
+            # Preflight and the Access-Control-* fields of replies: S10.
+            return Unfinished(stage = "CORS (net server plan S10)", used = head_size)
+        end if
+
+        if not has_method(found.service.methods, head.method)
+            allow: List(HeaderField) = List(HeaderField(name = "Allow", value = allowed(found.service.methods)))
+            if head.method == MethodOptions
+                response: List(Byte) = write_response(NO_CONTENT, allow, List(), FALSE, head.close, date)
+                return Respond(response = response,
+                              record = record(setting, head.method, summary, NO_CONTENT, head_size,
+                                              count(response)),
+                              used = head_size, close = head.close)
+            end if
+            response: List(Byte) = front_end_response(METHOD_NOT_ALLOWED, allow, head_only, date)
+            return Respond(response = response,
+                          record = record(setting, head.method, summary, METHOD_NOT_ALLOWED, head_size,
+                                          count(response)),
+                          used = head_size, close = TRUE)
+        end if
+
+        case found.service.authentication is
+            when NoAuthentication
+            when TokenVerifier | ClientCertificate
+                return Unfinished(stage = "authentication (net server plan S10)", used = head_size)
+        end case
+        if found.service.rate?
+            return Unfinished(stage = "rate limit (net server plan S10)", used = head_size)
+        end if
+
+        case head.framing is
+            when LengthContent
+                if head.framing.size > found.service.body_limit
+                    return refuse(setting, CONTENT_TOO_LARGE, head.method, summary, head_only, head_size, date)
+                end if
+            when NoContent | ChunkedContent
+        end case
+        if carries_content(head.framing) and not media_type_matches(head.fields, found.service.media_type)
+            return refuse(setting, UNSUPPORTED_MEDIA_TYPE, head.method, summary, head_only, head_size, date)
+        end if
+
+        content: ContentOutcome = read_content(head.framing, found.service.body_limit, after)
+        case content is
+            when ContentIncomplete
+                return NeedBytes(waiting = InRequestContent)
+            when ContentRefused
+                return refuse(setting, content.status, head.method, summary, head_only,
+                              head_size + count(after), date)
+            when ContentRead
+                used: ElementCount = ElementCount(head_size + content.size)
+                if not content_syntax(found.service.media_type, content.content)
+                    # Content syntax comes before the queue (R-17-HTTPD-8),
+                    # so malformed content never wakes a worker (R-17-HTTPD-6).
+                    return refuse(setting, BAD_REQUEST, head.method, summary, head_only, used, date)
+                end if
+                if draining
+                    # The queue takes nothing while the front end drains
+                    # (R-17-HTTPD-3, R-17-HTTPD-17).
+                    response: List(Byte) = front_end_response(SERVICE_UNAVAILABLE,
+                        List(HeaderField(name = "Retry-After", value = DRAIN_RETRY_SECONDS)), head_only, date)
+                    return Respond(response = response,
+                                  record = record(setting, head.method, summary, SERVICE_UNAVAILABLE, used,
+                                                  count(response)),
+                                  used = used, close = TRUE)
+                end if
+                return Routed(request = RoutedRequest(head = head, service = found.service, route = found.route,
+                                                      parameters = found.parameters, content = content.content),
+                              used = used)
+        end case
+    end route
+
+    # The route of a service whose host is host and whose pattern matches
+    # the segments. Where two patterns match, the one with a literal
+    # segment where the other has a parameter, at the first segment they
+    # differ, is chosen; among equal patterns the first declared.
+    function match_route(configuration: Configuration, host: String, segments: List(String))
+        return @RouteMatch require none ensure none is
+        best: @RouteMatch = NONE
+        for service in configuration.services
+            for candidate in service.routes
+                if candidate.host == host
+                    parameters: @List(RouteParameter) = bind(candidate.segments, segments)
+                    if parameters?
+                        chosen: Boolean = TRUE
+                        if best?
+                            chosen = more_specific(candidate.segments, best.route.segments)
+                        end if
+                        if chosen
+                            best = RouteMatch(service = service, route = candidate, parameters = parameters)
+                        end if
+                    end if
+                end if
+            end for
+        end for
+        return best
+    end match_route
+
+    function bind(pattern: List(RouteSegment), segments: List(String)) return @List(RouteParameter)
+        require none ensure none is
+        if count(pattern) <> count(segments)
+            return NONE
+        end if
+        mutable parameters: List(RouteParameter) = List()
+        at: ElementCount = 0
+        for segment in pattern
+            at = ElementCount(at + 1)
+            actual: @String = get(segments, at)
+            if not actual?
+                return NONE
+            end if
+            case segment is
+                when LiteralSegment
+                    if segment.text <> actual
+                        return NONE
+                    end if
+                when ParameterSegment
+                    parameters = append(parameters, RouteParameter(name = segment.name, value = actual))
+            end case
+        end for
+        result: List(RouteParameter) = parameters
+        return result
+    end bind
+
+    function more_specific(first: List(RouteSegment), second: List(RouteSegment)) return Boolean
+        require none ensure none is
+        at: ElementCount = 0
+        for segment in first
+            at = ElementCount(at + 1)
+            other: @RouteSegment = get(second, at)
+            if other?
+                literal: Boolean = is_literal(segment)
+                other_literal: Boolean = is_literal(other)
+                if literal and not other_literal
+                    return TRUE
+                end if
+                if other_literal and not literal
+                    return FALSE
+                end if
+            end if
+        end for
+        return FALSE
+    end more_specific
+
+    function is_literal(segment: RouteSegment) return Boolean require none ensure none is
+        case segment is
+            when LiteralSegment
+                return TRUE
+            when ParameterSegment
+                return FALSE
+        end case
+    end is_literal
+
+    # The Allow value: the declared methods and OPTIONS, which the front
+    # end answers itself, in the order of Method.
+    function allowed(methods: List(RequestMethod)) return String require none ensure none is
+        mutable text: String = ""
+        for method in RequestMethod'range
+            if has_method(methods, method) or method == MethodOptions
+                if count(text) > 0
+                    text = text & ", "
+                end if
+                text = text & method_name(method)
+            end if
+        end for
+        result: String = text
+        return result
+    end allowed
+
+    function carries_content(framing: RequestFraming) return Boolean require none ensure none is
+        case framing is
+            when NoContent
+                return FALSE
+            when LengthContent
+                return framing.size > 0
+            when ChunkedContent
+                return TRUE
+        end case
+    end carries_content
+
+    # The Content-Type's media type (type "/" subtype, without parameters,
+    # compared without case) is the service's; a service without a media
+    # type takes no content.
+    function media_type_matches(fields: List(HeaderField), media: MediaType) return Boolean
+        require none ensure none is
+        declared: String = ""
+        case media is
+            when NoMediaType
+                return FALSE
+            when JsonMedia
+                declared = "application/json"
+            when FormMedia
+                declared = "application/x-www-form-urlencoded"
+            when OctetMedia
+                declared = "application/octet-stream"
+        end case
+        types: List(String) = List()
+        for field in fields
+            if field.name == "content-type"
+                types = append(types, field.value)
+            end if
+        end for
+        if count(types) <> 1
+            return FALSE
+        end if
+        parts: List(String) = split(types[1], ";")
+        if count(parts) == 0
+            return FALSE
+        end if
+        return lower_ascii(trim_whitespace(parts[1])) == declared
+    end media_type_matches
+end HttpServerFront

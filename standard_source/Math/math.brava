@@ -1,0 +1,613 @@
+# math.brava — Brava math library.
+#
+# Pure Brava. No external dependencies except LLVM intrinsics for
+# sqrt, fabs, floor, ceil, trunc, round, fma, minnum, maxnum.
+#
+# Every transcendental function is correctly rounded (R-02-FLOAT-REPRO-2,
+# R-17-MATH-12): sin, cos, tan in trig_kernels.brava (finding #898); atan,
+# atan2, asin, acos in atan_kernels.brava, exp in exp_kernels.brava, ln,
+# log2, log10 in log_kernels.brava and cbrt in cbrt_kernel.brava (finding
+# #952), each generated from a bit-exact model in
+# verification/tools/crmath/; power through the runtime (#622, #640).
+# Every floating-point constant is the shortest decimal literal of its
+# binary64 value (the IEEE 754 bit pattern beside it), so the proof layer
+# knows it exactly.
+#
+# Proof (R-00-VERIFY-9, R-02-FLOAT-CEILING): every body proves with the
+# interval analysis of R-00-VERIFY-5. Where the analysis cannot see a
+# bound the numerics guarantee (a reduced argument, a value rebuilt from
+# its bit pattern, an intrinsic's result), the value is narrowed with
+# `clamp` into the bound, which changes no result: each bound below is
+# stated with the reason it holds.
+#
+# Usage:
+#   use Math
+#
+#   d: Real64 = sqrt(x * x + y * y)
+#   angle: Real64 = atan2(y, x)
+
+package Math is
+
+    use Bits
+
+internal
+
+# ═══════════════════════════════════════════════════════════════════════
+# Intrinsics
+# ═══════════════════════════════════════════════════════════════════════
+
+function f64_to_bits(x: Real64) return BitPattern
+ require none ensure none is intrinsic "brava.bitcast_f64_to_i64"
+
+function bits_to_f64(x: BitPattern) return Real64
+ require none ensure none is intrinsic "brava.bitcast_i64_to_f64"
+
+# IEEE square root (correctly rounded): on x >= 0.0 the root is >= 0.0.
+function llvm_sqrt(x: Real64) return Real64
+ require x >= 0.0 ensure llvm_sqrt'result >= 0.0 is intrinsic "brava.math_sqrt"
+
+function llvm_fabs(x: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_fabs"
+
+function llvm_floor(x: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_floor"
+
+function llvm_ceil(x: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_ceil"
+
+function llvm_trunc(x: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_trunc"
+
+function llvm_round(x: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_round"
+
+function llvm_fma(x: Real64, y: Real64, z: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_fma"
+
+function llvm_minnum(x: Real64, y: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_minnum"
+
+function llvm_maxnum(x: Real64, y: Real64) return Real64
+ require none ensure none is intrinsic "brava.math_maxnum"
+
+# Bit-pattern type: the full unsigned 64-bit raw representation of a
+# Real64 value, of a hex mask, or of an extracted IEEE 754 field. It is
+# the unsigned 64-bit word (the representation Bits.Word64 has), so
+# every pattern is a value, the sign bit included, and 'bits is 64
+# (finding #827). A comparison or shift of a pattern is unsigned.
+type BitPattern is 0..2 ** 64 - 1
+
+# A binary exponent or scale (power_of_two): a signed integer
+# wide enough for every IEEE 754 binary64 exponent field less its bias.
+type ScaleExponent is -2048..2048
+
+# The multi-word kernels (exp_kernels.brava and its siblings): the
+# exponent field less one of a rounded result, and a shift in words.
+type FieldPart is 0..2046
+type WordCount is 0..64
+
+# ═══════════════════════════════════════════════════════════════════════
+# Bit helpers
+# ═══════════════════════════════════════════════════════════════════════
+
+# Powers of two and format limits.
+MIN_NORMAL:    Real64 = 2.2250738585072014e-308   # 0x0010_0000_0000_0000, 2^-1022
+TWO_1023:      Real64 = 8.98846567431158e307      # 0x7FE0_0000_0000_0000
+ONE_BELOW:     Real64 = 0.9999999999999999        # 1 - 2^-53, the largest value below 1
+
+# 2^n for a normal power: the pattern of the exponent field n + 1023.
+function power_of_two(n: ScaleExponent) return Real64
+    require n >= -1022 and n <= 1023
+    ensure power_of_two'result >= 2.2250738585072014e-308 and power_of_two'result <= 8.98846567431158e307
+is
+    mutable power: Real64 = bits_to_f64(Bits.shift_left(BitPattern(n + 1023), 52))
+    if power < MIN_NORMAL power = MIN_NORMAL end if
+    if power > TWO_1023 power = TWO_1023 end if
+    return power
+end power_of_two
+
+# ═══════════════════════════════════════════════════════════════════════
+# Trig constants (sin, cos, tan, atan, atan2, asin, acos)
+# ═══════════════════════════════════════════════════════════════════════
+
+M_PI:     Real64 = 3.141592653589793        # 0x4009_21FB_5444_2D18
+PIO2_HI:  Real64 = 1.5707963267948966       # 0x3FF9_21FB_5444_2D18
+
+# |x| below 2^-26: sin x and tan x round to x; below 2^-27 cos x rounds
+# to 1 (|x - sin x| < |x|^3 / 6 < 2^-54 |x|, |tan x - x| < 2^-54 |x| and
+# 1 - cos x < x^2 / 2 < 2^-55: within half an ulp).
+TRIG_SMALL: Real64 = 1.4901161193847656e-08 # 0x3E50_0000_0000_0000, 2^-26
+COS_SMALL:  Real64 = 7.450580596923828e-09  # 0x3E40_0000_0000_0000, 2^-27
+
+# v narrowed to -1..1 (sin, cos: a kernel value is the correctly rounded
+# sine or cosine, in -1..1, so the narrowing changes no result).
+function unit_interval(v: Real64) return Real64
+    require none
+    ensure unit_interval'result >= -1.0 and unit_interval'result <= 1.0
+is
+    mutable bounded: Real64 = v
+    if bounded < -1.0 bounded = -1.0 end if
+    if bounded > 1.0 bounded = 1.0 end if
+    return bounded
+end unit_interval
+
+# sin, cos or tan of a >= 2^-27 correctly rounded (trig_kernels.brava):
+# the 128-bit kernel under its Ziv test, the 256-bit kernel when the
+# test cannot decide.
+function trig_rounded(a: Real64, kind: TrigKind) return Real64
+    require a >= 7.450580596923828e-09
+    ensure none
+is
+    value: Real64 = trig_kernel_2(a, kind)
+    if value >= UNDECIDED return trig_kernel_4(a, kind) end if
+    return value
+end trig_rounded
+
+# ═══════════════════════════════════════════════════════════════════════
+# Inverse-trig thresholds
+# ═══════════════════════════════════════════════════════════════════════
+
+# atan x = x to the last bit below 2^-27; asin x = x below 2^-26; acos x
+# rounds to pi/2 below 2^-57.
+ATAN_TINY: Real64 = 7.450580596923828e-09    # 0x3E40_0000_0000_0000, 2^-27
+ASIN_TINY: Real64 = 1.4901161193847656e-08   # 0x3E50_0000_0000_0000, 2^-26
+ACOS_TINY: Real64 = 6.938893903907228e-18    # 0x3C60_0000_0000_0000, 2^-57
+
+public
+
+# ═══════════════════════════════════════════════════════════════════════
+# 0. Public constants and types
+# ═══════════════════════════════════════════════════════════════════════
+
+# The public constants are written as the shortest decimal literal of
+# their binary64 value (the bit pattern beside each), so a program that
+# reads them inlines a literal (finding #672).
+
+# pi: the ratio of a circle's circumference to its diameter.
+PI:  Real64 = 3.141592653589793      # 0x4009_21FB_5444_2D18
+
+# Euler's number: the base of the natural logarithm.
+EULER: Real64 = 2.718281828459045      # 0x4005_BF0A_8B14_5769
+
+# tau = 2 * pi: one turn in radians.
+TAU: Real64 = 6.283185307179586      # 0x4019_21FB_5444_2D18
+
+# Rounding modes (§17.4, R-17-MATH-9). Every rounding names its mode;
+# there is no default. HalfEven: ties to the even neighbour (0.5 -> 0,
+# 1.5 -> 2, 2.5 -> 2). HalfUp: ties away from zero (0.5 -> 1, -0.5 -> -1).
+# HalfDown: ties toward zero (0.5 -> 0, -0.5 -> 0). Floor: toward -inf.
+# Ceiling: toward +inf. TowardZero: truncate. AwayFromZero: any inexact
+# value moves away from zero. The declaration order is the ordinal the
+# runtime's rounding helpers read (runtime/fixed.brava round_up_magnitude).
+type Rounding is (HalfEven, HalfUp, HalfDown, Floor, Ceiling,
+                  TowardZero, AwayFromZero)
+
+# ═══════════════════════════════════════════════════════════════════════
+# 1. LLVM-backed functions (exact, single x86 instruction)
+# ═══════════════════════════════════════════════════════════════════════
+
+# Domain limits are `require` clauses proven at each call site
+# (R-02-FLOAT-NAN, R-17-MATH-2..4): no operation produces NaN, and there
+# is no run-time NaN check behind a proven `require`.
+function sqrt(x: Real64) return Real64
+    require x >= 0.0
+    ensure sqrt'result >= 0.0
+is
+    return llvm_sqrt(x)
+end sqrt
+
+function floor(x: Real64) return Real64 require none ensure none is
+return llvm_floor(x) end floor
+
+function ceil(x: Real64) return Real64 require none ensure none is
+return llvm_ceil(x) end ceil
+
+function truncate(x: Real64) return Real64 require none ensure none is
+return llvm_trunc(x) end truncate
+
+# Rounding names its mode; there is no default (R-17-MATH-9, finding
+# #468). Real to integer: x rounded in `mode`, an Integral that binding
+# commits to a range type (R-17-MATH-8). Compiler-provided
+# (lower/call_round.go): digits values through the LLVM rounding
+# intrinsics, delta values through runtime decimal_round.
+function round(x: T: Numeric, mode: Rounding) return Integral require none ensure none
+
+# Delta to a multiple of `step`, same type (cash rounding):
+# round(total, step = 0.05, mode = HalfUp). A step that is not positive
+# panics AssertError (the spec's `require step > 0.0`).
+function round(x: T: Numeric, step: T, mode: Rounding) return T require none ensure none
+
+function fma(x: Real64, y: Real64, z: Real64) return Real64 require none ensure none is
+return llvm_fma(x, y, z) end fma
+
+# abs, min and max (§17.4: `abs(x: T: Numeric)`, `min` / `max(a: T:
+# Comparable, b: T)`, generic over the caller's type, so the result keeps
+# T's range; R-06-STD-3). One form per family: a digits value through the
+# Real64 forms (an approximate intermediate such as `abs(a - b)` binds to
+# them as the spec's `near` example needs, R-02-FLOAT-2), a delta through
+# the Exact forms, an integer range, CodePoint or Comparable enumeration
+# through the Discrete ones; the checker holds abs to Numeric and min / max
+# to Comparable arguments (FX14), and the compiler lowers each inline.
+function abs(x: Real64) return Real64 require none ensure none is
+return llvm_fabs(x) end abs
+
+function min(a: Real64, b: Real64) return Real64 require none ensure none is
+return llvm_minnum(a, b) end min
+
+function max(a: Real64, b: Real64) return Real64 require none ensure none is
+return llvm_maxnum(a, b) end max
+
+function abs(x: T: Discrete) return T require none ensure none is
+    if x < 0
+        return -x
+    end if
+    return x
+end abs
+
+function abs(x: T: Exact) return T require none ensure none is
+    zero: T = T(0)
+    if x < zero
+        return -x
+    end if
+    return x
+end abs
+
+function min(a: T: Discrete, b: T) return T require none ensure none is
+    if b < a
+        return b
+    end if
+    return a
+end min
+
+function min(a: T: Exact, b: T) return T require none ensure none is
+    if b < a
+        return b
+    end if
+    return a
+end min
+
+function max(a: T: Discrete, b: T) return T require none ensure none is
+    if b > a
+        return b
+    end if
+    return a
+end max
+
+function max(a: T: Exact, b: T) return T require none ensure none is
+    if b > a
+        return b
+    end if
+    return a
+end max
+
+# Clamp x to [low, high]. Returns low if x < low, high if x > high,
+# else x.
+function clamp(x: Real64, low: Real64, high: Real64) return Real64
+    require low <= high
+is
+    if x < low return low end if
+    if x > high return high end if
+    return x
+end clamp
+
+# ═══════════════════════════════════════════════════════════════════════
+# 2. Trigonometry (correctly rounded, trig_kernels.brava)
+# ═══════════════════════════════════════════════════════════════════════
+
+# At a digits 1..7 type, sin, cos and tan lower to the runtime's binary32
+# kernel (runtime/realtrig32.brava, finding #617): exact Payne-Hanek
+# reduction for every binary32 argument, double-double evaluation, one
+# rounding to binary32, correctly rounded for every argument. Worst-case
+# cost: about 370 binary64 operations and 60 integer operations.
+#
+# At binary64 (finding #898) the result is the correctly rounded sine,
+# cosine or tangent for every finite argument: an exact Payne-Hanek
+# reduction (every exponent), a 128-bit fixed-point evaluation rounded
+# under a Ziv test, and a 256-bit evaluation when the test cannot decide
+# (trig_kernels.brava). Worst-case cost, in wide-word primitives
+# (multiply-wide, add-with-carry, subtract-with-borrow, leading-zero
+# count; fixed sequences, the Horner loops of fixed trip count): sin and
+# cos 463 on the fast path and 3,307 more on the slow path (3,770 in
+# all), tan 1,019 and 7,387 (8,406) plus one binary64 division per path;
+# besides them at most 220 shifts and bitwise operations and 223 table
+# reads per path.
+#
+# sin and cos lie in -1..1 (R-17-MATH-11); the final narrowing states it
+# for the analysis and changes no result.
+function sin(x: Real64) return Real64
+    require none
+    ensure sin'result >= -1.0 and sin'result <= 1.0
+is
+    if x >= TRIG_SMALL return unit_interval(trig_rounded(x, TrigKind.Sine)) end if
+    if x <= -1.4901161193847656e-08 return unit_interval(0.0 - trig_rounded(0.0 - x, TrigKind.Sine)) end if
+    return x
+end sin
+
+function cos(x: Real64) return Real64
+    require none
+    ensure cos'result >= -1.0 and cos'result <= 1.0
+is
+    if x >= COS_SMALL return unit_interval(trig_rounded(x, TrigKind.Cosine)) end if
+    if x <= -7.450580596923828e-09 return unit_interval(trig_rounded(0.0 - x, TrigKind.Cosine)) end if
+    return 1.0
+end cos
+
+# tan keeps its argument inside the principal branch (-pi/2, pi/2)
+# (R-17-MATH-4): the bound is the binary64 value nearest pi/2 inside it,
+# so every value of either format inside the branch is admitted and
+# tan's result is finite (at the bound 1.633e16; binary32 arguments are
+# compared after their exact widening, R-17-MATH-14), so |tan x| < 1.7e16
+# and the final narrowing changes no result.
+function tan(x: Real64) return Real64
+    require x >= -1.5707963267948966 and x <= 1.5707963267948966
+    ensure tan'result >= -1.7e16 and tan'result <= 1.7e16
+is
+    value: Real64 = x
+    if x >= COS_SMALL value = trig_rounded(x, TrigKind.Tangent) end if
+    if x <= -7.450580596923828e-09 value = 0.0 - trig_rounded(0.0 - x, TrigKind.Tangent) end if
+    if value < -1.7e16 value = -1.7e16 end if
+    if value > 1.7e16 value = 1.7e16 end if
+    return value
+end tan
+
+# ═══════════════════════════════════════════════════════════════════════
+# 3. Inverse trigonometry (correctly rounded, atan_kernels.brava)
+# ═══════════════════════════════════════════════════════════════════════
+
+# At a digits 1..7 type, atan, atan2, asin and acos lower to the
+# runtime's binary32 kernel (runtime/realtrig32.brava, finding #617):
+# double-double atan of a quotient, one rounding to binary32, correctly
+# rounded for every argument. Worst-case cost: about 380 binary64
+# operations.
+#
+# At binary64 (finding #952) the result is the correctly rounded atan,
+# atan2, asin or acos for every argument, in three tiers under a Ziv test
+# each (atan_kernels.brava): a double-double evaluation (finding #1680), a
+# 128-bit evaluation when that cannot decide, a 256-bit one when neither
+# can. One kernel computes B + s atan(n/d) (B = 0, pi/2 or pi) for
+# atan(|x| / 1), atan2(|y| / |x|), asin = atan(|x| / sqrt(1 - x^2)) and
+# acos = atan(sqrt(1 - x^2) / x), reducing n/d by the j/64 nearest it
+# (atan(j/64) from a table of double-doubles) in the first tier, by an
+# exactly chosen j/64 (the remainder (64 n - j d) / (64 d + j n) exact
+# before its Newton division) or, below 1/64, relative to n/d itself in the
+# integer tiers. The first tier is about 90 binary64 operations (fma
+# included) and 4 divisions, 5 and a square root for asin and acos; its
+# error is at most 2^-66.3 relative, so it decides all but about 1 argument
+# in 2,000, and an atan2 operand beyond 2^-400..2^400 (after scaling |x|
+# into [2, 4)) or a ratio beyond 2^-399..2^399 goes to the second tier.
+# Worst-case cost of the integer tiers, in wide-word primitives: atan and
+# atan2 437 on the second path and 3,347 more on the slow path (3,784 in
+# all), asin and acos 625 and 4,543 (5,168, the square root of 1 - x^2
+# included); plus, per path, 5 binary64 operations (the Newton reciprocal's
+# seed, a division; the table-index estimate, a division, two products and
+# a sum), for asin and acos 2 more (the inverse square root's seed, a
+# square root and a division); besides them at most 197 shifts and bitwise
+# operations and 88 table reads per path.
+
+# The inverse kernels: the double-double kernel under its Ziv test, the
+# 128-bit kernel when that cannot decide, the 256-bit kernel when neither
+# can (findings #1631, #1680).
+function inverse_rounded(magnitude: Real64, negative: Boolean, other: Real64, kind: InverseKind) return Real64
+    require magnitude >= 5.0e-324
+    ensure none
+is
+    value: Real64 = inverse_trig_kernel_0(magnitude, negative, other, kind)
+    if value >= UNDECIDED value = inverse_trig_kernel_2(magnitude, negative, other, kind) end if
+    if value >= UNDECIDED return inverse_trig_kernel_4(magnitude, negative, other, kind) end if
+    return value
+end inverse_rounded
+
+# atan x = x to the last bit below 2^-27 (x - atan x < x^3 / 3 < 2^-54 x,
+# under half an ulp); from 2^53 it rounds to pi/2 (pi/2 - atan x < 1/x
+# <= 2^-53, while the binary64 nearest pi/2, PIO2_HI, is 6.1e-17 below
+# it and 1.1e-16 from the midpoints beside it).
+function atan(x: Real64) return Real64 require none ensure none is
+    if x >= 9007199254740992.0 return PIO2_HI end if
+    if x <= -9007199254740992.0 return 0.0 - PIO2_HI end if
+    if x >= ATAN_TINY return inverse_rounded(x, FALSE, 1.0, InverseKind.Atan) end if
+    if x <= -7.450580596923828e-09 return inverse_rounded(0.0 - x, TRUE, 1.0, InverseKind.Atan) end if
+    return x
+end atan
+
+# atan2(y, x) = +-atan(|y| / |x|) in the quadrant of (x, y), from the
+# exact quotient (the kernel takes both operands, every exponent gap,
+# subnormal results included); atan2(0, x) is 0 or pi (R-17-MATH-5,
+# R-17-MATH-10), atan2(y, 0) is +-pi/2.
+function atan2(y: Real64, x: Real64) return Real64 require none ensure none is
+    if x <= 0.0 and x >= 0.0
+        if y > 0.0 return PIO2_HI end if
+        if y < 0.0 return 0.0 - PIO2_HI end if
+        return 0.0
+    end if
+    if y >= 5.0e-324 return inverse_rounded(y, FALSE, x, InverseKind.Atan2) end if
+    if y <= -5.0e-324 return inverse_rounded(0.0 - y, TRUE, x, InverseKind.Atan2) end if
+    if x < 0.0 return M_PI end if
+    return 0.0
+end atan2
+
+# asin x = x to the last bit below 2^-26 (asin x - x < x^3 / 6 < 2^-54.6 x);
+# asin(+-1) = +-pi/2 rounded.
+function asin(x: Real64) return Real64
+    require x >= -1.0 and x <= 1.0
+    ensure none
+is
+    if x >= 1.0 return PIO2_HI end if
+    if x <= -1.0 return 0.0 - PIO2_HI end if
+    if x >= ASIN_TINY return inverse_rounded(x, FALSE, 0.0, InverseKind.Asin) end if
+    if x <= -1.4901161193847656e-08 return inverse_rounded(0.0 - x, TRUE, 0.0, InverseKind.Asin) end if
+    return x
+end asin
+
+# acos x rounds to pi/2 below 2^-57 (|acos x - pi/2| < 1.1 |x|, while
+# PIO2_HI lies 6.1e-17 below pi/2 and 1.1e-16 from its midpoints);
+# acos 1 = 0, acos(-1) = pi rounded.
+function acos(x: Real64) return Real64
+    require x >= -1.0 and x <= 1.0
+    ensure none
+is
+    if x >= 1.0 return 0.0 end if
+    if x <= -1.0 return M_PI end if
+    if x >= ACOS_TINY return inverse_rounded(x, FALSE, 0.0, InverseKind.Acos) end if
+    if x <= -6.938893903907228e-18 return inverse_rounded(0.0 - x, TRUE, 0.0, InverseKind.Acos) end if
+    return PIO2_HI
+end acos
+
+# ═══════════════════════════════════════════════════════════════════════
+# 4. Exponential and logarithmic
+# ═══════════════════════════════════════════════════════════════════════
+
+# At a digits 1..7 type, exp lowers to the runtime's binary32 kernel
+# (runtime/realmath32.brava, finding #617), rounded once to binary32 and
+# correctly rounded for every argument. Worst-case cost: a binary64 fast path (about 40 operations) plus the double-double slow path: 26 Horner steps of about 30 binary64 operations and a 30-operation rounding.
+#
+# At binary64 (finding #952) the result is the correctly rounded exp for
+# every argument: an exact reduction x = N ln2/64 + r, a 64-bit
+# fixed-point evaluation of 2^(j/64) exp r rounded under a Ziv test, a
+# 128-bit one when that test cannot decide (3.7% of arguments), and a
+# 256-bit evaluation when that cannot either (exp_kernels.brava).
+# exp x is 1 for |x| < 2^-54 and 0 at or below -745.1332191019412 (where
+# exp x < 2^-1075). Worst-case cost, in wide-word primitives: 28 on the
+# first path, 374 more on the second and 2,992 more on the slow path
+# (3,394 in all), plus two binary64 operations per path (the index estimate, a product and a
+# sum); besides them at most 28 shifts and bitwise operations and 104
+# table reads per path.
+# The result fits the format for x <= 709.782712893384 (R-17-MATH-11:
+# x <= ln(T'last) at binary64).
+function exp(x: Real64) return Real64
+    require x <= 709.782712893384
+    ensure none
+is
+    if x <= -745.1332191019412 return 0.0 end if
+    # The 64-bit kernel under its Ziv test, the 128-bit kernel when the
+    # test cannot decide, the 256-bit kernel when that cannot either (each
+    # sign separately: the kernels' require excludes |x| < 2^-54).
+    value: Real64 = 1.0
+    if x >= 5.551115123125783e-17
+        value = exp_kernel_1(x)
+        if value < 0.0 value = exp_kernel_2(x) end if
+        if value < 0.0 value = exp_kernel_4(x) end if
+    end if
+    if x <= -5.551115123125783e-17
+        value = exp_kernel_1(x)
+        if value < 0.0 value = exp_kernel_2(x) end if
+        if value < 0.0 value = exp_kernel_4(x) end if
+    end if
+    return value
+end exp
+
+# At a digits 1..7 type, ln (and log2, log10) lowers to the runtime's binary32 kernel
+# (runtime/realmath32.brava, finding #617), rounded once to binary32 and
+# correctly rounded for every argument. Worst-case cost: a binary64 fast path (about 40 operations) plus the double-double slow path: 22 Horner steps of about 25 binary64 operations, 40 more and a 30-operation rounding.
+#
+# At binary64 (finding #952) ln, log2 and log10 are correctly rounded for
+# every argument: near 1 the series of ln(1 + u) relative to u = x - 1,
+# elsewhere two exact reciprocal steps m r1 r2 = 1 + w with tabled
+# -ln r1, -ln r2 and e ln 2 (e log10 2, e) in fixed point; a 128-bit
+# evaluation rounded under a Ziv test and a 256-bit one when the test
+# cannot decide (log_kernels.brava); a 64-bit evaluation first tries the
+# same Ziv test with a bound that follows the result's normalisation
+# (finding #1630). Exact cases are exact: ln 1 = 0,
+# log2 2^n = n, log10 10^n = n. Worst-case cost, in wide-word
+# primitives: 29 on the 64-bit tier, 332 on the 128-bit one and 2,560
+# more on the slow path (2,921 in all); besides them at most 32 shifts
+# and bitwise operations and 90 table reads per path; no binary64
+# operation.
+# ln of a binary64 value lies in -744.5..709.8.
+function ln(x: Real64) return Real64
+    require x > 0.0
+    ensure ln'result >= -750.0 and ln'result <= 712.0
+is
+    mutable value: Real64 = log_kernel_1(x, LogKind.Ln)
+    if value >= LOG_UNDECIDED value = log_kernel_2(x, LogKind.Ln) end if
+    if value >= LOG_UNDECIDED value = log_kernel_4(x, LogKind.Ln) end if
+    if value < -750.0 value = -750.0 end if
+    if value > 712.0 value = 712.0 end if
+    return value
+end ln
+
+function log10(x: Real64) return Real64
+    require x > 0.0
+    ensure none
+is
+    mutable value: Real64 = log_kernel_1(x, LogKind.Log10)
+    if value >= LOG_UNDECIDED value = log_kernel_2(x, LogKind.Log10) end if
+    if value >= LOG_UNDECIDED return log_kernel_4(x, LogKind.Log10) end if
+    return value
+end log10
+
+function log2(x: Real64) return Real64
+    require x > 0.0
+    ensure none
+is
+    mutable value: Real64 = log_kernel_1(x, LogKind.Log2)
+    if value >= LOG_UNDECIDED value = log_kernel_2(x, LogKind.Log2) end if
+    if value >= LOG_UNDECIDED return log_kernel_4(x, LogKind.Log2) end if
+    return value
+end log2
+
+# ═══════════════════════════════════════════════════════════════════════
+# 5. Powers and roots
+# ═══════════════════════════════════════════════════════════════════════
+
+# At a digits 1..7 type, cbrt lowers to the runtime's binary32 kernel
+# (runtime/realmath32.brava, finding #617), rounded once to binary32 and
+# correctly rounded for every argument. Worst-case cost: 8 binary64 Newton steps (5 operations each), a 15-operation double-double correction and a 30-operation rounding.
+#
+# At binary64 (finding #952) the result is the correctly rounded cube
+# root of every argument, exact cubes exactly: a Newton inverse cube
+# root in one- and two-word fixed point gives the significand to within
+# one, and an exact comparison of the argument with the cube of the
+# midpoint decides it (cbrt_kernel.brava; no Ziv test, no slow path).
+# Worst-case cost: 152 wide-word primitives, no binary64 operation;
+# besides them at most 34 shifts and bitwise operations and one table
+# read. The sign is applied last.
+function cbrt(x: Real64) return Real64 require none ensure none is
+    if x >= 5.0e-324 return cbrt_kernel(x) end if
+    if x <= -5.0e-324 return 0.0 - cbrt_kernel(0.0 - x) end if
+    return 0.0
+end cbrt
+
+# At a digits 1..7 type, power and `**` lowers to the runtime's binary32 kernel
+# (runtime/realmath32.brava, finding #617), rounded once to binary32 and
+# correctly rounded for every argument. Worst-case cost: the ln slow path, a double-double product and the exp slow path (about 1450 binary64 operations), or for an integral exponent at most 124 double-double steps of about 10 operations; plus a 60-operation Ziv test and, when it cannot decide, the slow path (about 6000 binary64 operations).
+# power(base, exponent): the runtime's double-double `**`
+# (runtime/realpow.brava, finding #622), rounded once to binary64 under
+# a Ziv test; a case the test cannot decide takes the exact-case test
+# and the triple-double slow path (runtime/realpowslow.brava, finding
+# #640), so the result is correctly rounded for every argument
+# (R-17-MATH-12), midpoints ties-to-even. Worst-case cost: the
+# double-double path (about 1450 binary64 operations, or 124
+# double-double steps of about 10 for an integral exponent), a 60-
+# operation Ziv test, then the slow path: about 6000 binary64
+# operations and at most 130 integer operations for the exact-case test.
+#
+# Domain: base > 0. The restriction makes the function total over
+# its declared domain; a negative or zero base would require
+# special-casing for integer exponents. For integer powers of an
+# arbitrary base, multiply explicitly or use `**`.
+# Fit (R-17-MATH-11, operator ruling 2026-11-27): the power is
+# exp(exponent * ln(base)); it is never negative (it may round to 0.0).
+# The bound is 709.78271289338, below exp's 709.782712893384 by more than
+# the two roundings of the clause: ln(base) is rounded (half an ulp) and
+# so is the product, so the clause's value may lie 2^-51 (relative)
+# below the exact exponent * ln(base). With the bound below
+# ln(2^1024 - 2^970) by that margin the exact power stays below the
+# overflow threshold and rounds to a finite value. (exp's own bound
+# would admit power(2.0, 1024.0) = 2^1024: 1024 * ln(2.0) rounds to
+# 709.782712893384 exactly.) The bound is written so no operation overflows
+# (R-02-FLOAT-CEILING): |ln(base)| <= 750, so the product is formed only
+# for |exponent| <= 1.0e305, and past that the bound is divided by the
+# exponent (a quotient of at most 7.1e-303). It is the same condition
+# on every finite argument: a nonzero ln(base) is at least 1.1e-16 in
+# magnitude, so past 1.0e305 the condition is that of ln(base)'s sign.
+function power(base: Real64, exponent: Real64) return Real64
+    require base > 0.0
+    require (exponent >= -1.0e305 and exponent <= 1.0e305 and exponent * ln(base) <= 709.78271289338) or
+            (exponent > 1.0e305 and ln(base) <= 709.78271289338 / exponent) or
+            (exponent < -1.0e305 and ln(base) >= 709.78271289338 / exponent)
+    ensure power'result >= 0.0 and power'result <= 1.7976931348623157e308
+is
+    return base ** exponent
+end power
+
+end Math

@@ -1,0 +1,131 @@
+#@test_id:           T-17-INFLATE-10-pos
+#@spec:              R-17-INFLATE-10
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ok
+#@requires-backend:  llvm
+
+# §17.42 R-17-INFLATE-10: Stored writes blocks of at most 65 535
+# bytes; Fast and Thorough choose fixed or dynamic blocks by length and
+# split input into blocks of at most 65 536 bytes.
+use Collections
+use Inflate
+use Io
+use Math
+use Bits
+
+type Size is 0..1_000_000_000
+type Wide is 0..2 ** 62
+
+function inflates_to(got: Result(Inflated, InflateError), data: List(Byte), used: ByteCount) return Boolean
+    require none
+    ensure  none
+is
+    case got is
+        when Ok
+            return got.value.data == data and got.value.consumed == used
+        when Err
+            return FALSE
+    end case
+end inflates_to
+
+function decodes_to(got: Result(List(Byte), InflateError), data: List(Byte)) return Boolean
+    require none
+    ensure  none
+is
+    case got is
+        when Ok
+            return got.value == data
+        when Err
+            return FALSE
+    end case
+end decodes_to
+
+function round_trips(label: String, data: List(Byte))
+    require none
+    ensure  none
+is
+    if count(data) > 1_000_000
+        panic "round_trips: too long"
+    end if
+    for effort in Effort'range
+        packed: List(Byte) = deflate(data, effort)
+        if not (packed == deflate(data, effort))
+            panic label & f": {effort} not deterministic"
+        end if
+        back: Result(Inflated, InflateError) = inflate(packed, count(data))
+        if not (inflates_to(back, data, count(packed)))
+            panic label & f": raw {effort}"
+        end if
+        zipped: Result(List(Byte), InflateError) = zlib_decode(zlib_encode(data, effort), count(data))
+        if not (decodes_to(zipped, data))
+            panic label & f": zlib {effort}"
+        end if
+        gzipped: Result(List(Byte), InflateError) = gzip_decode(gzip_encode(data, effort), count(data))
+        if not (decodes_to(gzipped, data))
+            panic label & f": gzip {effort}"
+        end if
+    end for
+end round_trips
+
+# Bytes from a linear congruential generator: `alphabet` distinct
+# values, so small alphabets compress and 256 does not.
+function pseudo(size: Size, alphabet: Size, seed: Size) return List(Byte)
+    require size <= 1_000_000 and alphabet >= 1 and alphabet <= 256
+    ensure  none
+is
+    mutable out: List(Byte) = List()
+    mutable state: Wide = Math.remainder(Wide(seed), 2_147_483_648)
+    for k in 1..size
+        state = Math.remainder(state * 1_103_515 + 12_345, 2_147_483_648)
+        out = append(out, Byte(Math.remainder(Math.quotient(state, 65_536), Wide(alphabet))))
+    end for
+    result: List(Byte) = out
+    return result
+end pseudo
+
+function main() require none ensure none is
+    # Stored: blocks of at most 65 535 bytes, five header bytes each.
+    big: List(Byte) = pseudo(70_000, 256, 9)
+    stored: List(Byte) = deflate(big, Effort.Stored)
+    if not (count(stored) == 70_010)
+        panic f"stored length {count(stored)}"
+    end if
+    if not (stored[1] == 0 and stored[2] == 255 and stored[3] == 255 and stored[4] == 0 and stored[5] == 0)
+        panic "first stored block"
+    end if
+    if not (stored[65_541] == 1 and stored[65_542] == 0x71 and stored[65_543] == 0x11)
+        panic "second stored block"
+    end if
+    # Fast and Thorough: a fixed block where it is shorter ...
+    for effort in List(Effort.Fast, Effort.Thorough)
+        short: List(Byte) = deflate(List(97), effort)
+        if count(short) == 0
+            panic "empty output"
+        end if
+        if not (bit_and(short[1], 7) == 3)
+            panic f"{effort}: one byte should be a final fixed block"
+        end if
+        # ... and a dynamic block where that is shorter.
+        skewed: List(Byte) = deflate(pseudo(60_000, 3, 1), effort)
+        if count(skewed) == 0
+            panic "empty output"
+        end if
+        if not (bit_and(skewed[1], 7) == 5)
+            panic f"{effort}: skewed bytes should be a final dynamic block"
+        end if
+        # Blocks of at most 65 536 input bytes: 200 000 bytes need several.
+        several: List(Byte) = deflate(pseudo(200_000, 3, 2), effort)
+        if count(several) == 0 or not (bit_and(several[1], 1) == 0)
+            panic f"{effort}: the first block of 200 000 bytes is final"
+        end if
+        back: Result(Inflated, InflateError) = inflate(several, 200_000)
+        if not (inflates_to(back, pseudo(200_000, 3, 2), count(several)))
+            panic f"{effort}: several blocks"
+        end if
+    end for
+    Io.print_line("ok")
+end main

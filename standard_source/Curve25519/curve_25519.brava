@@ -1,0 +1,90 @@
+# Raw RFC 7748 X25519 Montgomery ladder.
+package Curve25519 is
+    use Bits
+    use Collections
+    use Field25519
+    use Memory
+
+public
+    X25519_BYTES = FIELD_BYTES
+
+    function x25519_public(secret: List(Byte)) return List(Byte)
+        require count(secret) == X25519_BYTES ensure none is
+        return x25519(secret, BASE_POINT)
+    end x25519_public
+
+    function x25519(secret: List(Byte), peer: List(Byte)) return List(Byte)
+        require count(secret) == X25519_BYTES and count(peer) == X25519_BYTES ensure none is
+        initial: FieldValue = decode_fixed_field(peer)
+        factor: FieldValue = decode_fixed_field(LADDER_A24)
+        left: LadderPoint = LadderPoint(x_coordinate = field_constant(1), z_coordinate = field_constant(0))
+        right: LadderPoint = LadderPoint(x_coordinate = initial, z_coordinate = field_constant(1))
+        swap: CarryBit = 0
+        for i in 0..CURVE_BITS - 1
+            position: ScalarBitIndex = ScalarBitIndex(CURVE_BITS - 1 - i)
+            active: CarryBit = scalar_bit(secret, position)
+            left, right = swap_points(left, right, bit_xor(active, swap))
+            swap = active
+            left, right = ladder_step(left, right, initial, factor)
+        end for
+        left, right = swap_points(left, right, swap)
+        return encode_field(field_multiply(left.x_coordinate, field_inverse(left.z_coordinate)))
+    end x25519
+
+private
+    BASE_POINT: List(Byte) = List(9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    ONE_OCTET: Byte = 1
+    CURVE_BITS = 255
+    type ScalarBitIndex is 0..CURVE_BITS - 1
+    # RFC 7748 a24 = 121665 in little-endian form.
+    LADDER_A24: List(Byte) = List(0x41, 0xDB, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    group LadderPoint is
+        x_coordinate: FieldValue
+        z_coordinate: FieldValue
+    end LadderPoint
+
+    function scalar_bit(scalar: List(Byte), position: ScalarBitIndex) return CarryBit
+        require count(scalar) == X25519_BYTES ensure none is
+        # RFC 7748 clamps bits 0..2 to zero and bit 254 to one. The ladder
+        # visits only positions 0..254, so bit 255 is never loaded.
+        if position < 3
+            return 0
+        end if
+        if position == CURVE_BITS - 1
+            return 1
+        end if
+        index: ElementCount = ElementCount(shift_right(Word64(position), 3) + 1)
+        bit: ElementCount = ElementCount(bit_and(Word64(position), Word64(7)))
+        return CarryBit(bit_and(shift_right(scalar[index], bit), ONE_OCTET))
+    end scalar_bit
+
+    function swap_points(left: LadderPoint, right: LadderPoint, flag: CarryBit)
+        return LadderPoint, LadderPoint require none ensure none is
+        first_x: FieldValue, second_x: FieldValue = swap_fields(left.x_coordinate, right.x_coordinate, flag)
+        first_z: FieldValue, second_z: FieldValue = swap_fields(left.z_coordinate, right.z_coordinate, flag)
+        return LadderPoint(x_coordinate = first_x, z_coordinate = first_z),
+               LadderPoint(x_coordinate = second_x, z_coordinate = second_z)
+    end swap_points
+
+    function ladder_step(left: LadderPoint, right: LadderPoint, reference: FieldValue, factor: FieldValue)
+        return LadderPoint, LadderPoint require none ensure none is
+        sum_left: FieldValue = field_add(left.x_coordinate, left.z_coordinate)
+        sum_squared: FieldValue = field_square(sum_left)
+        difference_left: FieldValue = field_subtract(left.x_coordinate, left.z_coordinate)
+        difference_squared: FieldValue = field_square(difference_left)
+        gap: FieldValue = field_subtract(sum_squared, difference_squared)
+        sum_right: FieldValue = field_add(right.x_coordinate, right.z_coordinate)
+        difference_right: FieldValue = field_subtract(right.x_coordinate, right.z_coordinate)
+        diagonal: FieldValue = field_multiply(difference_right, sum_left)
+        opposite: FieldValue = field_multiply(sum_right, difference_left)
+        first_x: FieldValue = field_multiply(sum_squared, difference_squared)
+        first_z: FieldValue = field_multiply(gap, field_add(sum_squared, field_multiply(factor, gap)))
+        second_x: FieldValue = field_square(field_add(diagonal, opposite))
+        second_z: FieldValue = field_multiply(reference, field_square(field_subtract(diagonal, opposite)))
+        return LadderPoint(x_coordinate = first_x, z_coordinate = first_z),
+               LadderPoint(x_coordinate = second_x, z_coordinate = second_z)
+    end ladder_step
+end Curve25519

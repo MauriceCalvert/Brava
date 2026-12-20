@@ -1,0 +1,210 @@
+# pid.brava
+#
+# Robotics / control systems — a worked example.
+#
+# This example demonstrates a PID controller for a two-axis servo.
+# The control law is pure; the hardware interface is a set of
+# `is separate` slots whose provider the manifest selects.
+# The purity boundary separates what can be tested in simulation
+# from what requires real hardware.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - Contract for swappable control laws: the Controller contract
+#     defines a compute function. Pid (package PidController)
+#     implements it.
+#     A different controller (LQR, model-predictive) could be
+#     substituted without changing the servo loop.
+#
+#   - Range types for physical quantities: Angle, AngularRate,
+#     and Torque have bounds that match the hardware's physical
+#     limits. A torque command of 200 Nm on a 10 Nm motor is a
+#     type error.
+#
+#   - Approximate reals for control loop arithmetic: the PID
+#     gains, integrator state, and derivative are IEEE doubles.
+#     Exact decimal would be inappropriate — control signals are
+#     inherently approximate.
+#
+#   - A hardware boundary of `is separate` slots: encoder read and
+#     PWM write are slots whose provider the manifest selects (a
+#     simulated drive here). Everything between them is pure.
+#
+#   - Mutable integrator/derivative state: the PID controller
+#     carries state between iterations (integral sum, previous
+#     error). This state is threaded through function calls,
+#     not stored in a global.
+
+
+use Concurrent
+use Clock
+use Time
+use Format
+use Io
+use Math
+use Memory
+use PidController
+use ServoHw
+use ServoTypes
+
+# ===============================================================
+# 1. SERVO HARDWARE — the package ServoHw
+# ===============================================================
+#
+# The drive's operations are `is separate` slots in the package
+# ServoHw (ServoHw/servo_hw.brava); manifest.brava binds their
+# provider. This build binds ServoHwMocked, a simulated drive. The
+# vendor's driver library is native code the application supplies, so
+# a hardware build runs it in a separate process behind a provider
+# (R-16-CIF-1): no gateway in this program binds it directly. Every
+# slot takes and returns Brava ranges (R-16-HWTYPE-2).
+#
+# The pure packages are directories too (§12.6):
+#   ServoTypes/servo_types.brava        Angle, AngularRate, Torque, ...
+#   ControlLaw/control_law.brava        contract Controller
+#   PidController/pid_controller.brava  PID control law, anti-windup
+
+
+# ===============================================================
+# 5. SERVO DRIVER — impure, reads/writes hardware
+# ===============================================================
+#
+# (Sections 2-4 — ServoTypes, ControlLaw, PidController — are the
+# package directories listed above.)
+
+# A managed servo axis. Releasing it disables the drive and
+# closes the hardware handle.
+class Axis is Releasable
+public
+    constructor Axis(handle_value: ServoHw.ServoHandle, config_value: EncoderConfig)
+        require none
+    is
+        handle = handle_value
+        config = config_value
+    end Axis
+
+    function release(a: Axis) is
+        ServoHw.disable_drive(a.handle)
+        ServoHw.close_axis(a.handle)
+    end release
+
+    # Read the current position and velocity.
+    function read_state(a: Axis) return Angle, AngularRate is
+        raw_pos: EncoderCount = ServoHw.read_encoder(a.handle)
+        raw_vel: EncoderCount = ServoHw.read_velocity(a.handle)
+        return counts_to_angle(raw_pos, a.config),
+               counts_to_rate(raw_vel, a.config)
+    end read_state
+
+    # Write a torque command as PWM duty cycle.
+    function write_torque(a: Axis, t: Torque) is
+        # Scale ±1.0 to ±1000 for PWM.
+        duty: ServoHw.PwmDuty = round(Scaled(t) * Scaled(1000.0), HalfEven)
+        ServoHw.write_pwm(a.handle, duty)
+    end write_torque
+private
+    handle: ServoHw.ServoHandle
+    config: EncoderConfig
+end Axis
+
+# Open and enable a servo axis. Returns the raw handle; the caller
+# moves it straight into an Axis owned by a `with` (a Releasable
+# value cannot be held in a Result payload, R-15-WITH-3).
+function open(axis_num: ServoHw.AxisNumber)
+    return Result(ServoHw.ServoHandle, String)
+is
+    handle: @ServoHw.ServoHandle = ServoHw.open_axis(axis_num)
+    if not handle?
+        return Err(error = f"cannot open axis {axis_num}")
+    end if
+    ServoHw.enable_drive(handle)
+    return Ok(value = handle)
+end open
+
+
+# ===============================================================
+# 6. MAIN — two-axis servo control loop
+# ===============================================================
+
+# Iteration counter for the control loop.
+type Iteration is 0..999_999
+
+# Sleep interval in milliseconds.
+type Millis is 1..1000
+
+function main() is
+
+    # Encoder: 4096 counts/rev, 10:1 gear ratio.
+    ENCODER: EncoderConfig = EncoderConfig(
+        counts_per_revolution = 4096,
+        gear_ratio = GearRatio(10.0))
+
+    # PID gains (tuned for this motor).
+    GAINS: PidGains = PidGains(
+        kp = Gain(5.0),
+        ki = Gain(0.5),
+        kd = Gain(0.1))
+    INTEGRAL_LIMIT: Gain = Gain(50.0)
+
+    # Control loop timing.
+    DT: TimeStep = TimeStep(0.001)  # 1 kHz
+    DT_MS: Millis = 1
+    ITERATIONS: Iteration = 100          # shortened for test runs
+    HALFWAY: Iteration = Math.quotient(ITERATIONS, 2)
+
+    # Setpoints: move to 90 degrees, then to -45 degrees.
+    SETPOINT_A: Setpoint = Setpoint(
+        position = Angle(90.0),
+        velocity = AngularRate(0.0))
+    SETPOINT_B: Setpoint = Setpoint(
+        position = Angle(-45.0),
+        velocity = AngularRate(0.0))
+
+    result: Result(ServoHw.ServoHandle, String) = open(0)
+    case result is
+        when Err
+            Io.print_line(f"Servo error: {result.error}")
+        when Ok
+            with axis: Axis = Axis(result.value, ENCODER)
+
+                ctrl: Pid = pid(GAINS, INTEGRAL_LIMIT)
+                state: ControllerState = ZERO_STATE
+                setpoint: Setpoint = SETPOINT_A
+
+                for i in 0..ITERATIONS - 1
+
+                    # Switch setpoint halfway through.
+                    if i == HALFWAY
+                        setpoint = SETPOINT_B
+                        Io.print_line(f"Setpoint changed to {setpoint.position}")
+                    end if
+
+                    # Read sensors.
+                    pos: Angle, vel: AngularRate = read_state(axis)
+
+                    # Compute control output. Pure.
+                    torque: Torque, next_state: ControllerState =
+                        compute(ctrl, state, pos, vel, setpoint, DT)
+                    state = next_state
+
+                    # Write to hardware.
+                    write_torque(axis, torque)
+
+                    # Log every 100 iterations.
+                    if Math.remainder(i, 100) == 0
+                        Io.print_line(f"t={i}ms pos={fixed(pos, 2, HalfEven)} " &
+                            f"err={fixed(Gain(setpoint.position) - Gain(pos), 2, HalfEven)} " &
+                            f"torque={fixed(torque, 4, HalfEven)}")
+                    end if
+
+                    sleep(milliseconds(DT_MS))
+                end for
+
+                # Stop the motor.
+                write_torque(axis, Torque(0.0))
+                Io.print_line("Control loop complete")
+
+            end with
+    end case
+
+end main

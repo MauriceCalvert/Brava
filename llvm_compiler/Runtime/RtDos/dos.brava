@@ -1,0 +1,95 @@
+-- runtime/dos.brava -- what Dos.run / Dos.run_shell share on every platform
+-- (§17.22, finding #718): the outcome record the Dos package reads, its
+-- status codes, and the growable byte buffer a child's output is collected
+-- in. The process itself is the platform file's: dos_windows.brava
+-- (CreateProcessW over pipes) and dos_linux.brava (fork and execve over
+-- pipes), each defining dos_command_line, dos_shell_command_line and
+-- dos_exec. A command line is the platform's own text: Windows' one
+-- quoted string; Linux's arguments separated by U+0000, which no argument
+-- holds.
+--
+-- dos_exec(...)  start the command with its stdin, stdout and stderr on
+--                pipes, feed stdin, collect both outputs until the process
+--                exits (or the timeout kills it), and return
+--                Dos.DosOutcome: { status, error_code, exit_code, stdout,
+--                stderr }. Process output is taken as UTF-8 bytes.
+
+package Runtime.RtDos is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Runtime.RtStrings
+    use Memory
+
+public
+
+    WAIT_OBJECT_0:              Count = 0
+    DOS_READ_CHUNK:             Count = 65536
+
+    -- DosOutcome.status codes (Dos.DosStatus).
+    DOS_RAN:               Count = 0
+    DOS_NOT_FOUND:         Count = 1
+    DOS_PERMISSION_DENIED: Count = 2
+    DOS_TIMED_OUT:         Count = 3
+    DOS_IO_ERROR:          Count = 4
+    DOS_OTHER:             Count = 5
+
+    -- A zero-filled block of n bytes from the Store (a store loop would
+    -- be optimised to memset, which the runtime does not link).
+    function dos_zeroed(n: Count) return @Byte is
+        return acquire_zeroed(STORE_UNDESCRIBED, n)
+    end dos_zeroed
+
+    -- The code point at index i (0-based) of the String s.
+    function dos_byte(s: @Byte, i: Count) return Count is
+        return seq_slot(s, i)
+    end dos_byte
+
+    -- Append the byte b to the growable buffer buf = [length, capacity,
+    -- data].
+    function dos_buf_push(buf: @Byte, b: Count) is
+        len: Count = load_i64(buf)
+        cap: Count = load_i64(ptr_add(buf, 8))
+        if len == cap
+            new_cap: Count = cap * 2 + 64
+            data: @Byte = heap_new(new_cap)
+            if len > 0
+                Kernel32.rtl_move_memory(data, load_ptr(ptr_add(buf, 16)), len)
+            end if
+            store_ptr(ptr_add(buf, 16), data)
+            store_i64(ptr_add(buf, 8), new_cap)
+        end if
+        masked: Count = raw_bit_and(b, 255)
+        store_byte(ptr_add(load_ptr(ptr_add(buf, 16)), len), Byte(masked))
+        store_i64(buf, len + 1)
+    end dos_buf_push
+
+    function dos_buf_new() return @Byte is
+        buf: @Byte = heap_new(24)
+        store_i64(buf, 0)
+        store_i64(ptr_add(buf, 8), 0)
+        store_ptr(ptr_add(buf, 16), NONE)
+        return buf
+    end dos_buf_new
+
+    -- the String the UTF-8 bytes of buf decode to
+    function dos_buf_string(buf: @Byte) return @Byte is
+        return text_from_utf8(load_ptr(ptr_add(buf, 16)), load_i64(buf))
+    end dos_buf_string
+
+    -- The Dos.DosOutcome record.
+    function dos_outcome(status: Count, code: Count, exit_code: Count,
+                         out: @Byte, err: @Byte) return @Byte is
+        r: @Byte = heap_new(40)
+        store_i64(r, status)
+        store_i64(ptr_add(r, 8), code)
+        store_i64(ptr_add(r, 16), exit_code)
+        store_ptr(ptr_add(r, 24), dos_buf_string(out))
+        store_ptr(ptr_add(r, 32), dos_buf_string(err))
+        return r
+    end dos_outcome
+
+end Runtime.RtDos

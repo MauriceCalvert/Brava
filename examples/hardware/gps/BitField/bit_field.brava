@@ -1,0 +1,172 @@
+# BitField package — pure bit-field access over byte lists
+# (see ../gps.brava).
+#
+# Bits are numbered from 0 at the most significant bit of the first
+# byte, as protocol documents number them. Every function is pure:
+# hand it a byte list, get typed integers back (and the inverse).
+# A field is read by arithmetic (quotients and remainders by powers of
+# two); a bit is set or cleared with `Bits` (`bit_or`, `bit_and` with a
+# one-bit mask), which keeps every other bit of its byte.
+
+package BitField is
+
+    use Bits
+    use Collections
+    use Math
+
+public
+
+    # Bit position of a field's first bit within a message.
+    type BitOffset is 0..32_767
+
+    # Field width in bits.
+    type FieldWidth is 1..32
+
+    # Message size in bits.
+    type BitCount is 1..32_768
+
+    # Unsigned field value (up to 32 bits).
+    type UnsignedField is 0..4_294_967_295
+
+    # Signed (two's complement) field value (up to 32 bits).
+    type SignedField is -2_147_483_648..2_147_483_647
+
+    # A zero-filled buffer large enough for `bits` bits.
+    function make_buffer(bits: BitCount) return List(Byte)
+        ensure count(make_buffer'result) * 8 >= bits
+        ensure count(make_buffer'result) * 8 < bits + 8
+    is
+        buffer: List(Byte) = List()
+        while count(buffer) * 8 < bits
+            invariant count(buffer) * 8 < bits + 8
+            buffer = append(buffer, 0)
+        end while
+        return buffer
+    end make_buffer
+
+    # Read `width` bits starting at `offset` as an unsigned integer.
+    # The field lies inside the message (a precondition, proven at
+    # each call).
+    function read_unsigned(data: List(Byte),
+                           offset: BitOffset,
+                           width: FieldWidth) return UnsignedField
+        require offset + width <= count(data) * 8
+        ensure read_unsigned'result < 2 ** width
+    is
+        value: UnsignedField = 0
+        for k in 0..width - 1
+            # `value` holds k bits, at most 31 before the last one
+            if value >= 2_147_483_648
+                panic "bit_field: a field of more than 32 bits"
+            end if
+            value = value * 2 + bit_at(data, offset + k)
+        end for
+        if value >= 2 ** width
+            panic "bit_field: a field of more bits than its width"
+        end if
+        return value
+    end read_unsigned
+
+    # Read `width` bits starting at `offset` as a two's complement
+    # signed integer.
+    function read_signed(data: List(Byte),
+                         offset: BitOffset,
+                         width: FieldWidth) return SignedField
+        require offset + width <= count(data) * 8
+        ensure read_signed'result >= -(2 ** (width - 1))
+        ensure read_signed'result < 2 ** (width - 1)
+    is
+        raw: UnsignedField = read_unsigned(data, offset, width)
+        if raw >= 2 ** (width - 1)
+            return SignedField(raw - 2 ** width)
+        end if
+        return SignedField(raw)
+    end read_signed
+
+    # Write the low `width` bits of `value` at `offset`.
+    function write_unsigned(data: List(Byte),
+                            offset: BitOffset,
+                            width: FieldWidth,
+                            value: UnsignedField) return List(Byte)
+        require offset + width <= count(data) * 8
+        ensure count(write_unsigned'result) == count(data)
+    is
+        out: List(Byte) = data
+        # the field's bits, `at` from `offset` up to `stop`, most significant first
+        at: BitIndex = BitIndex(offset)
+        stop: BitIndex = offset + width
+        while at < stop
+            invariant offset <= at
+            invariant stop <= count(out) * 8
+            bit: Bit = Bit(Math.remainder(Math.quotient(value, 2 ** (stop - 1 - at)), 2))
+            # the bit at `at`, set in place (as `with_bit`)
+            position: BytePlace = BytePlace(Math.quotient(at, 8))
+            mask: Byte = shift_left(Byte(1), 7 - Math.remainder(at, 8))
+            if bit == 1
+                out[position + 1] = bit_or(out[position + 1], mask)
+            else
+                out[position + 1] = bit_and(out[position + 1], bit_not(mask))
+            end if
+            at = at + 1
+        end while
+        return out
+    end write_unsigned
+
+    # Write `value` as a `width`-bit two's complement field.
+    function write_signed(data: List(Byte),
+                          offset: BitOffset,
+                          width: FieldWidth,
+                          value: SignedField) return List(Byte)
+        require offset + width <= count(data) * 8 and
+                value >= -(2 ** (width - 1)) and
+                value < 2 ** (width - 1)
+        ensure count(write_signed'result) == count(data)
+    is
+        out: List(Byte) = data
+        if value < 0
+            out = write_unsigned(data, offset, width,
+                UnsignedField(value + 2 ** width))
+        else
+            out = write_unsigned(data, offset, width, UnsignedField(value))
+        end if
+        return out
+    end write_signed
+
+private
+
+    type Bit is 0..1
+    type BytePlace is 0..4_099
+    type BitIndex is 0..32_799
+    type BitShift is 0..7
+    type BytePosition is 1..4_100
+    type ByteTotal is 1..4_096
+
+    # The bit at absolute position `index`.
+    function bit_at(data: List(Byte), index: BitIndex) return Bit
+        require index < count(data) * 8
+    is
+        place: BytePlace = BytePlace(Math.quotient(index, 8))
+        byte_pos: BytePosition = place + 1
+        shift: BitShift = 7 - Math.remainder(index, 8)
+        value_b: Byte = data[byte_pos]
+        return Bit(Math.remainder(Math.quotient(value_b, 2 ** shift), 2))
+    end bit_at
+
+    # `data` with the bit at absolute position `index` set to `bit`.
+    function with_bit(data: List(Byte), index: BitIndex, bit: Bit)
+        return List(Byte)
+        require index < count(data) * 8
+    is
+        place: BytePlace = BytePlace(Math.quotient(index, 8))
+        byte_pos: BytePosition = place + 1
+        mask: Byte = shift_left(Byte(1), 7 - Math.remainder(index, 8))
+        out: List(Byte) = data
+        if bit == 1
+            out[byte_pos] = bit_or(data[byte_pos], mask)
+        else
+            out[byte_pos] = bit_and(data[byte_pos], bit_not(mask))
+        end if
+        return out
+    end with_bit
+
+end BitField

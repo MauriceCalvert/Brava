@@ -1,0 +1,96 @@
+#@test_id:           T-15-SINK-20-run_inlined_raiser_heads_chain
+#@spec:              R-15-SINK-20, R-15-INFO-1
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     direct: head check, outermost main
+#@expect-stdout:     through: head check, middle named, outermost main
+#@expect-stdout:     task: head check
+#@requires-backend:  llvm
+#@prove:             off
+
+# R-15-SINK-20 (finding #2330): a function holding a `panic` statement whose
+# raises are all its own is inlined like any other, and the call chain still names it first: its raise
+# site records it, and the runtime puts it in front of the caller it was
+# folded into. `check` (a String payload: its raise allocates nothing) is
+# small enough to fold into `outer`. A function the
+# raise passes through (`middle`, which holds a `panic` of its own and calls
+# `outer`) keeps a frame of its own, so the chain is the one a raiser kept
+# out of line always gave. A task's raiser heads the chain its joiner reads.
+# (`outer` holds no `panic`: whether it is a frame of its own is the
+# optimizer's, R-15-INFO-1, so the test does not look for it.)
+use Io
+use Task
+
+type Num is 0..1000
+
+function first(frames: List(String)) return String require none ensure none is
+    for name in frames
+        return name
+    end for
+    return ""
+end first
+
+function last(frames: List(String)) return String require none ensure none is
+    result: String = ""
+    for name in frames
+        result = name
+    end for
+    return result
+end last
+
+function names(frames: List(String), wanted: String) return Boolean require none ensure none is
+    for name in frames
+        if name == wanted
+            return TRUE
+        end if
+    end for
+    return FALSE
+end names
+
+function check(c: Num) require none ensure none is
+    if c > 3
+        panic "check: over three"
+    end if
+end check
+
+function outer(c: Num) require none ensure none is
+    check(c)
+    Io.print_line(f"after {c}")
+end outer
+
+function middle(c: Num) require none ensure none is
+    if c > 100
+        panic "middle: over a hundred"
+    end if
+    outer(c)
+end middle
+
+function worker() require none ensure none is
+    outer(7)
+end worker
+
+function main() require none ensure none is
+    try
+        outer(5)
+    when panic(e, info: PanicInfo)
+        Io.print_line("direct: head " & first(info.stack) & ", outermost " & last(info.stack))
+    end try
+    try
+        middle(6)
+    when panic(e, info: PanicInfo)
+        if names(info.stack, "middle")
+            Io.print_line("through: head " & first(info.stack) & ", middle named, outermost " & last(info.stack))
+        end if
+    end try
+    with root: TaskScope = Task.scope()
+        job: Task() = Task.start(root, worker)
+        try
+            Task.join(job)
+        when panic(e, info: PanicInfo)
+            Io.print_line("task: head " & first(info.stack))
+        end try
+    end with
+end main

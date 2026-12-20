@@ -1,0 +1,297 @@
+-- runtime/mapindex.brava — the B+ tree index of a large Map (finding #1834).
+--
+-- A Map with any key but a String (word keys, groups, classes, 128-bit and
+-- nested keys, ordered by seq_less or by the key type's `<`) of at least TREE_MIN_SLOTS / 2 pairs keeps,
+-- beside its flat seq of (key, value) pairs, a B+ tree from key to the
+-- pair's slot. The seq stays the Map's one list of pairs (every slot a real
+-- pair, so retain, release, copy and count read it unchanged); only their
+-- order is free while the tree serves: a put appends the pair and indexes
+-- its slot, a remove moves the last pair into the hole, a lookup is a
+-- descent of about four nodes. The tail field of the capacity word reads
+-- TREE_CLEAN (the pairs ascend) or TREE_DIRTY (their order is free);
+-- coll_settle, which every ordered reader calls, lays the pairs out in key
+-- order along the leaves and frees the tree (a Map in the ordinary layout
+-- of collections.brava again).
+--
+-- The tree's header block is found at the last slot of the seq's
+-- capacity: a Map in tree mode always keeps len + 3 <= capacity before an
+-- append (coll_tree_room), and the block moves with the data when it grows.
+-- Nodes are blocks of 68 words:
+--   [0] n keys   [1] 1 for a leaf   [2] next node of the level
+--   [3 .. 34] keys   leaf: [35 .. 66] pair slots
+--                    internal: [35 .. 67] children (n + 1)
+-- A leaf splits in halves and the first key of the right half goes up (a
+-- copy); an internal node splits around its middle key, which goes up.
+-- Splits happen on the way down, so an insert never climbs. A removal
+-- deletes from the leaf and rebalances nothing; a separator is a copy of a
+-- key word, so a stale one routes correctly. The header block holds
+--   [0] root   [1] pairs indexed   [2] first leaf
+
+package Runtime.RtMapindex is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMapindexL0
+    use Runtime.RtMapindexStr
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+public
+
+    function tn_new(leaf: Count) return @Byte is
+        nd: @Byte = acquire(STORE_UNDESCRIBED, TREE_NODE_BYTES)
+        store_i64(nd, 0)
+        store_i64(ptr_add(nd, 8), leaf)
+        store_ptr(ptr_add(nd, 16), NONE)
+        return nd
+    end tn_new
+
+    -- the child at position pos of parent, which is full, split in two; the
+    -- separator goes into parent (which has room) at pos
+    function tree_split(coll: @Byte, parent: @Byte, pos: Count) is
+        child: @Byte = tn_child(parent, pos)
+        n: Count = tn_count(child)
+        half: Count = raw_shift_right(n, 1)
+        right: @Byte = tn_new(raw_bit_and(load_i64(ptr_add(child, 8)), 1))
+        sep: Count = 0
+        if tn_is_leaf(child)
+            i: Count = half
+            while i < n
+                tn_key_set(right, raw_sub(i, half), tn_key(child, i))
+                tn_slot_set(right, raw_sub(i, half), tn_slot(child, i))
+                i = raw_add(i, 1)
+            end while
+            store_i64(right, raw_sub(n, half))
+            store_i64(child, half)
+            sep = tn_key(right, 0)
+            seq_dup_slot(coll, 0, sep)    -- the separator is a copy of the key: it holds a reference of its own
+        else
+            sep = tn_key(child, half)
+            i: Count = raw_add(half, 1)
+            while i < n
+                tn_key_set(right, raw_sub(i, raw_add(half, 1)), tn_key(child, i))
+                i = raw_add(i, 1)
+            end while
+            i = raw_add(half, 1)
+            while i <= n
+                tn_child_set(right, raw_sub(i, raw_add(half, 1)), tn_child(child, i))
+                i = raw_add(i, 1)
+            end while
+            store_i64(right, raw_sub(raw_sub(n, half), 1))
+            store_i64(child, half)
+        end if
+        store_ptr(ptr_add(right, 16), tn_next(child))
+        store_ptr(ptr_add(child, 16), right)
+        pn: Count = tn_count(parent)
+        j: Count = pn
+        while j > pos
+            tn_key_set(parent, j, tn_key(parent, raw_sub(j, 1)))
+            tn_child_set(parent, raw_add(j, 1), tn_child(parent, j))
+            j = raw_sub(j, 1)
+        end while
+        tn_key_set(parent, pos, sep)
+        tn_child_set(parent, raw_add(pos, 1), right)
+        store_i64(parent, raw_add(pn, 1))
+    end tree_split
+
+    -- index key (absent) with the pair slot slot
+    function tree_insert(coll: @Byte, aux: @Byte, key: Count, slot: Count, kind: Count, fnc: Count) is
+        if kind == 2
+            trie_insert(coll, aux, key, slot)
+            return
+        end if
+        root: @Byte = load_ptr(aux)
+        if tn_count(root) == TREE_FULL
+            top: @Byte = tn_new(0)
+            tn_child_set(top, 0, root)
+            tree_split(coll, top, 0)
+            store_ptr(aux, top)
+            root = top
+        end if
+        nd: @Byte = root
+        while not tn_is_leaf(nd)
+            pos: Count = tn_upper(nd, key, kind, fnc)
+            if tn_count(tn_child(nd, pos)) == TREE_FULL
+                tree_split(coll, nd, pos)
+                if not tless(key, tn_key(nd, pos), kind, fnc)
+                    pos = raw_add(pos, 1)
+                end if
+            end if
+            nd = tn_child(nd, pos)
+        end while
+        n: Count = tn_count(nd)
+        p: Count = tn_lower(nd, key, kind, fnc)
+        j: Count = n
+        while j > p
+            tn_key_set(nd, j, tn_key(nd, raw_sub(j, 1)))
+            tn_slot_set(nd, j, tn_slot(nd, raw_sub(j, 1)))
+            j = raw_sub(j, 1)
+        end while
+        tn_key_set(nd, p, key)
+        tn_slot_set(nd, p, slot)
+        store_i64(nd, raw_add(n, 1))
+        store_i64(ptr_add(aux, 8), raw_add(load_i64(ptr_add(aux, 8)), 1))
+    end tree_insert
+
+    -- the tree of the ascending Map coll (no tail), bulk built: leaves of
+    -- TREE_FILL pairs, then the levels above, TREE_FILL + 1 children each
+    function tree_build(coll: @Byte) return @Byte is
+        if coll_okind(coll) == 3
+            return trie_build(coll)
+        end if
+        pairs: Count = raw_shift_right(seq_length(coll), 1)
+        aux: @Byte = acquire(STORE_UNDESCRIBED, 32)
+        store_i64(ptr_add(aux, 24), 0)
+        store_ptr(aux, NONE)
+        store_i64(ptr_add(aux, 8), pairs)
+        store_ptr(ptr_add(aux, 16), NONE)
+        c: Count = raw_quotient(raw_add(pairs, raw_sub(TREE_FILL, 1)), TREE_FILL)
+        ptrs: @Byte = acquire(STORE_UNDESCRIBED, raw_shift_left(c, 4))   -- c nodes, c first keys
+        pos: Count = 0
+        j: Count = 0
+        prev: @Byte = NONE
+        while j < c
+            leaf: @Byte = tn_new(1)
+            k: Count = 0
+            while k < TREE_FILL and pos < pairs
+                tn_key_set(leaf, k, seq_slot(coll, raw_shift_left(pos, 1)))
+                tn_slot_set(leaf, k, raw_shift_left(pos, 1))
+                k = raw_add(k, 1)
+                pos = raw_add(pos, 1)
+            end while
+            store_i64(leaf, k)
+            if prev?
+                store_ptr(ptr_add(prev, 16), leaf)
+            else
+                store_ptr(ptr_add(aux, 16), leaf)
+            end if
+            prev = leaf
+            store_ptr(ptr_add(ptrs, raw_shift_left(j, 3)), leaf)
+            store_i64(ptr_add(ptrs, raw_shift_left(raw_add(c, j), 3)), tn_key(leaf, 0))
+            j = raw_add(j, 1)
+        end while
+        while c > 1
+            nc: Count = raw_quotient(raw_add(c, TREE_FILL), raw_add(TREE_FILL, 1))
+            up: @Byte = acquire(STORE_UNDESCRIBED, raw_shift_left(nc, 4))
+            prev = NONE
+            g: Count = 0
+            at: Count = 0
+            while g < nc
+                nd: @Byte = tn_new(0)
+                k: Count = 0
+                while k <= TREE_FILL and at < c
+                    tn_child_set(nd, k, load_ptr(ptr_add(ptrs, raw_shift_left(at, 3))))
+                    if k > 0
+                        sepk: Count = load_i64(ptr_add(ptrs, raw_shift_left(raw_add(c, at), 3)))
+                        seq_dup_slot(coll, 0, sepk)    -- each separator holds a reference of its own
+                        tn_key_set(nd, raw_sub(k, 1), sepk)
+                    end if
+                    if k == 0
+                        store_i64(ptr_add(up, raw_shift_left(raw_add(nc, g), 3)), load_i64(ptr_add(ptrs, raw_shift_left(raw_add(c, at), 3))))
+                    end if
+                    k = raw_add(k, 1)
+                    at = raw_add(at, 1)
+                end while
+                store_i64(nd, raw_sub(k, 1))
+                if prev?
+                    store_ptr(ptr_add(prev, 16), nd)
+                end if
+                prev = nd
+                store_ptr(ptr_add(up, raw_shift_left(g, 3)), nd)
+                g = raw_add(g, 1)
+            end while
+            free(ptrs)
+            ptrs = up
+            c = nc
+        end while
+        store_ptr(aux, load_ptr(ptrs))
+        free(ptrs)
+        return aux
+    end tree_build
+
+    -- the Map coll (ascending, no tail) enters tree mode: its tree built and
+    -- housed in the last slot of its capacity (grown to make it)
+    function coll_tree_enter(coll: @Byte) is
+        aux: @Byte = tree_build(coll)
+        n: Count = seq_length(coll)
+        if raw_add(n, 3) > raw_bit_and(load_i64(ptr_add(coll, 8)), SEQ_CAP_MASK)
+            seq_reserve(coll, 3)
+        end if
+        tree_aux_set(coll, aux)
+        coll_tail_set(coll, TREE_CLEAN)
+    end coll_tree_enter
+
+    -- len + 3 <= capacity again, the tree header block kept at the last slot
+    function coll_tree_room(coll: @Byte) is
+        n: Count = seq_length(coll)
+        if raw_add(n, 3) <= raw_bit_and(load_i64(ptr_add(coll, 8)), SEQ_CAP_MASK)
+            return
+        end if
+        aux: @Byte = tree_aux(coll)
+        seq_reserve(coll, 3)
+        tree_aux_set(coll, aux)
+    end coll_tree_room
+
+    -- coll's tree given back if coll is in tree mode: the free of a typed
+    -- Map (RuntimeCollections coll_free_typed), which frees its blocks
+    -- itself rather than through the release walk
+    function coll_tree_drop(coll: @Byte) is
+        if coll_tail(coll) >= TREE_DIRTY
+            coll_tree_free(coll)
+        end if
+    end coll_tree_drop
+
+    -- put into the Map in tree mode
+    function coll_tree_put(coll: @Byte, key_int: Count, v: Count, kind: Count) is
+        fnc: Count = coll_tree_fnc(coll, kind)
+        aux: @Byte = tree_aux(coll)
+        i: Count = tree_find(aux, key_int, kind, fnc)
+        if i >= 0
+            seq_drop_slot(coll, raw_add(i, 1), seq_slot(coll, raw_add(i, 1)))
+            seq_slot_set(coll, raw_add(i, 1), v)
+            seq_drop_slot(coll, i, key_int)
+            return
+        end if
+        coll_tree_room(coll)
+        aux = tree_aux(coll)
+        n: Count = seq_length(coll)
+        ascending: Boolean = coll_tail(coll) == TREE_CLEAN and (n == 0 or tless(seq_slot(coll, raw_sub(n, 2)), key_int, kind, fnc))
+        tree_insert(coll, aux, key_int, n, kind, fnc)
+        seq_append2(coll, key_int, v)
+        if not ascending
+            coll_tail_set(coll, TREE_DIRTY)
+        end if
+    end coll_tree_put
+
+    -- remove key from the Map in tree mode (no-op when absent): the last pair fills the hole
+    function coll_tree_remove(coll: @Byte, key_int: Count, kind: Count) is
+        fnc: Count = coll_tree_fnc(coll, kind)
+        aux: @Byte = tree_aux(coll)
+        i: Count = tree_remove(aux, key_int, kind, fnc)
+        if i < 0
+            return
+        end if
+        n: Count = seq_length(coll)
+        last: Count = raw_sub(n, 2)
+        seq_drop_slot(coll, i, seq_slot(coll, i))
+        seq_drop_slot(coll, raw_add(i, 1), seq_slot(coll, raw_add(i, 1)))
+        if i < last
+            mk: Count = seq_slot(coll, last)
+            seq_slot_set(coll, i, mk)
+            seq_slot_set(coll, raw_add(i, 1), seq_slot(coll, raw_add(last, 1)))
+            tree_slot_set(aux, mk, i, kind, fnc)
+            coll_tail_set(coll, TREE_DIRTY)
+        end if
+        store_i64(coll, last)
+        if kind == 2 and load_i64(ptr_add(aux, 24)) > raw_add(load_i64(ptr_add(aux, 8)), 4096)
+            coll_tree_flatten(coll)    -- dead trie nodes outnumber the pairs: rebuilt at the next out-of-order put
+        end if
+    end coll_tree_remove
+
+end Runtime.RtMapindex

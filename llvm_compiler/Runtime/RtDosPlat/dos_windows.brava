@@ -1,0 +1,351 @@
+-- runtime/dos_windows.brava -- Dos.run / Dos.run_shell over kernel32
+-- (§17.22, finding #718): the command line quoted by the MSVCRT rule
+-- args_windows.brava parses (so the child sees args[2..] verbatim), and
+-- dos_exec over CreateProcessW. Both outputs are drained in one polling
+-- loop (PeekNamedPipe), so a child filling one pipe never blocks on the
+-- other.
+
+package Runtime.RtDosPlat is
+    use Runtime.RtDos
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- SetHandleInformation / CreateProcessW constants.
+    HANDLE_FLAG_INHERIT:        Count = 1
+    STARTF_USESTDHANDLES:       Count = 256
+    CREATE_UNICODE_ENVIRONMENT: Count = 1024
+    EXTENDED_STARTUPINFO_PRESENT: Count = 524288
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST: Count = 131074
+    -- Append n backslashes.
+    function dos_push_backslashes(buf: @Byte, n: Count) is
+        k: Count = 0
+        while k < n
+            seq_append(buf, 92)
+            k = k + 1
+        end while
+    end dos_push_backslashes
+
+    -- TRUE when the argument needs quoting: empty, or holding a space,
+    -- tab, newline, vertical tab or quote.
+    function dos_needs_quotes(a: @Byte) return Boolean is
+        n: Count = seq_length(a)
+        if n == 0
+            return TRUE
+        end if
+        i: Count = 0
+        while i < n
+            c: Count = dos_byte(a, i)
+            if c == 32 or c == 9 or c == 10 or c == 11 or c == 34
+                return TRUE
+            end if
+            i = i + 1
+        end while
+        return FALSE
+    end dos_needs_quotes
+
+    -- The command line of the argument list args (a List(String)): each
+    -- argument quoted by the MSVCRT rule when needed, separated by one
+    -- space. In a quoted argument, n backslashes before a quote become
+    -- 2n + 1 and the quote is escaped; n backslashes before the closing
+    -- quote become 2n; other backslashes are literal.
+    function dos_command_line(args: @Byte) return @Byte is
+        buf: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        k: Count = seq_length(args)
+        j: Count = 0
+        while j < k
+            a: @Byte = int_to_ptr(seq_at(args, j))
+            if j > 0
+                seq_append(buf, 32)
+            end if
+            n: Count = seq_length(a)
+            if not dos_needs_quotes(a)
+                i0: Count = 0
+                while i0 < n
+                    seq_append(buf, dos_byte(a, i0))
+                    i0 = i0 + 1
+                end while
+            else
+                seq_append(buf, 34)
+                i: Count = 0
+                slashes: Count = 0
+                while i < n
+                    c: Count = dos_byte(a, i)
+                    if c == 92
+                        slashes = slashes + 1
+                    elsif c == 34
+                        dos_push_backslashes(buf, slashes * 2 + 1)
+                        seq_append(buf, 34)
+                        slashes = 0
+                    else
+                        dos_push_backslashes(buf, slashes)
+                        seq_append(buf, c)
+                        slashes = 0
+                    end if
+                    i = i + 1
+                end while
+                dos_push_backslashes(buf, slashes * 2)
+                seq_append(buf, 34)
+            end if
+            j = j + 1
+        end while
+        return buf
+    end dos_command_line
+
+    -- The command line that runs `command` through the platform shell:
+    -- cmd /c <command>.
+    function dos_shell_command_line(command: @Byte) return @Byte is
+        line: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        seq_append(line, 99)    -- c
+        seq_append(line, 109)   -- m
+        seq_append(line, 100)   -- d
+        seq_append(line, 32)
+        seq_append(line, 47)    -- /
+        seq_append(line, 99)    -- c
+        seq_append(line, 32)
+        seq_extend(line, command)
+        return line
+    end dos_shell_command_line
+
+    -- The UTF-16 environment block of lines (a List(String) of
+    -- "name=value"): each line NUL-terminated, then a final NUL.
+    function dos_env_block(lines: @Byte) return @Byte is
+        buf: @Byte = seq_new_raw_tag(SEQ_TAG_TEXT)
+        k: Count = seq_length(lines)
+        j: Count = 0
+        while j < k
+            line: @Byte = int_to_ptr(seq_at(lines, j))
+            n: Count = seq_length(line)
+            i: Count = 0
+            while i < n
+                seq_append(buf, dos_byte(line, i))
+                i = i + 1
+            end while
+            seq_append(buf, 0)
+            j = j + 1
+        end while
+        if k == 0
+            seq_append(buf, 0)
+        end if
+        seq_append(buf, 0)
+        w: @Byte = text_to_wide(buf)
+        seq_release(buf)
+        return w
+    end dos_env_block
+
+    -- Read what the pipe h holds now into buf: 1 when bytes were read,
+    -- 0 when none are waiting, 2 when the pipe is closed and empty.
+    function dos_drain(h: @Byte, buf: @Byte, cell: @Byte, chunk: @Byte) return Count is
+        store_i64(cell, 0)
+        if not Kernel32.peek_named_pipe(h, NONE, 0, NONE, cell, NONE)
+            return 2
+        end if
+        avail: Count = raw_bit_and(load_i64(cell), 4294967295)
+        if avail == 0
+            return 0
+        end if
+        if avail > DOS_READ_CHUNK
+            avail = DOS_READ_CHUNK
+        end if
+        store_i64(cell, 0)
+        if not Kernel32.read_file(h, chunk, avail, cell, NONE)
+            return 2
+        end if
+        got: Count = raw_bit_and(load_i64(cell), 4294967295)
+        i: Count = 0
+        while i < got
+            dos_buf_push(buf, Count(load_byte(ptr_add(chunk, i))))
+            i = i + 1
+        end while
+        return 1
+    end dos_drain
+
+    -- The status of a CreateProcessW failure's GetLastError code.
+    function dos_start_status(code: Count) return Count is
+        if code == 2 or code == 3
+            return DOS_NOT_FOUND
+        end if
+        if code == 5
+            return DOS_PERMISSION_DENIED
+        end if
+        return DOS_OTHER
+    end dos_start_status
+
+    -- Run the command line cmd (see the file header). stdin_data, cwd
+    -- and env_lines may be NONE; timeout_ms applies when has_timeout.
+    function dos_exec(cmd: @Byte, stdin_data: @Byte, timeout_ms: Count,
+                      has_timeout: Boolean, cwd: @Byte, env_lines: @Byte) return @Byte is
+        out: @Byte = dos_buf_new()
+        err: @Byte = dos_buf_new()
+        sa: @Byte = dos_zeroed(24)
+        store_i64(sa, 24)
+        store_i64(ptr_add(sa, 16), 1)
+        h: @Byte = dos_zeroed(48)
+        stdin_len: Count = 0
+        stdin_bytes: @Byte = NONE
+        if stdin_data?
+            stdin_len = utf8_byte_length(stdin_data)
+            stdin_bytes = text_utf8_block(stdin_data)
+        end if
+        if not Kernel32.create_pipe(h, ptr_add(h, 8), sa, 0)
+            return dos_outcome(DOS_IO_ERROR, Kernel32.get_last_error(), 0, out, err)
+        end if
+        if not Kernel32.create_pipe(ptr_add(h, 16), ptr_add(h, 24), sa, 0)
+            return dos_outcome(DOS_IO_ERROR, Kernel32.get_last_error(), 0, out, err)
+        end if
+        if not Kernel32.create_pipe(ptr_add(h, 32), ptr_add(h, 40), sa, stdin_len + 4096)
+            return dos_outcome(DOS_IO_ERROR, Kernel32.get_last_error(), 0, out, err)
+        end if
+        out_r: @Byte = load_ptr(h)
+        out_w: @Byte = load_ptr(ptr_add(h, 8))
+        err_r: @Byte = load_ptr(ptr_add(h, 16))
+        err_w: @Byte = load_ptr(ptr_add(h, 24))
+        in_r: @Byte = load_ptr(ptr_add(h, 32))
+        in_w: @Byte = load_ptr(ptr_add(h, 40))
+        Kernel32.set_handle_information(out_r, HANDLE_FLAG_INHERIT, 0)
+        Kernel32.set_handle_information(err_r, HANDLE_FLAG_INHERIT, 0)
+        Kernel32.set_handle_information(in_w, HANDLE_FLAG_INHERIT, 0)
+        -- STARTUPINFOEXW: the child inherits only its three pipe ends
+        -- (an inherited handle of this process, such as its own stdout,
+        -- would outlive a killed child in a grandchild).
+        si: @Byte = dos_zeroed(112)
+        store_i64(si, 112)
+        store_i64(ptr_add(si, 56), raw_shift_left(STARTF_USESTDHANDLES, 32))
+        store_ptr(ptr_add(si, 80), in_r)
+        store_ptr(ptr_add(si, 88), out_w)
+        store_ptr(ptr_add(si, 96), err_w)
+        inherit: @Byte = heap_new(24)
+        store_ptr(inherit, in_r)
+        store_ptr(ptr_add(inherit, 8), out_w)
+        store_ptr(ptr_add(inherit, 16), err_w)
+        list_size: @Byte = dos_zeroed(8)
+        Kernel32.initialize_proc_thread_attribute_list(NONE, 1, 0, list_size)
+        attrs: @Byte = dos_zeroed(raw_mul(raw_quotient(load_i64(list_size) + 7, 8), 8))
+        if not Kernel32.initialize_proc_thread_attribute_list(attrs, 1, 0, list_size)
+            return dos_outcome(DOS_OTHER, Kernel32.get_last_error(), 0, out, err)
+        end if
+        Kernel32.update_proc_thread_attribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit, 24, NONE, NONE)
+        store_ptr(ptr_add(si, 104), attrs)
+        pi: @Byte = dos_zeroed(24)
+        wcmd: @Byte = string_to_wide(cmd)
+        wcwd: @Byte = NONE
+        if cwd?
+            wcwd = string_to_wide(cwd)
+        end if
+        block: @Byte = NONE
+        flags: Count = EXTENDED_STARTUPINFO_PRESENT
+        if env_lines?
+            block = dos_env_block(env_lines)
+            flags = EXTENDED_STARTUPINFO_PRESENT + CREATE_UNICODE_ENVIRONMENT
+        end if
+        started: Boolean = Kernel32.create_process_w(NONE, wcmd, NONE, NONE, TRUE,
+            flags, block, wcwd, si, pi)
+        start_error: Count = 0
+        if not started
+            start_error = Kernel32.get_last_error()
+        end if
+        Kernel32.delete_proc_thread_attribute_list(attrs)
+        Kernel32.close_handle(in_r)
+        Kernel32.close_handle(out_w)
+        Kernel32.close_handle(err_w)
+        if not started
+            Kernel32.close_handle(in_w)
+            Kernel32.close_handle(out_r)
+            Kernel32.close_handle(err_r)
+            return dos_outcome(dos_start_status(start_error), start_error, 0, out, err)
+        end if
+        proc: @Byte = load_ptr(pi)
+        Kernel32.close_handle(load_ptr(ptr_add(pi, 8)))
+        cell: @Byte = dos_zeroed(8)
+        if stdin_len > 0
+            done: Count = 0
+            while done < stdin_len
+                store_i64(cell, 0)
+                if not Kernel32.write_file(in_w, ptr_add(stdin_bytes, done),
+                        stdin_len - done, cell, NONE)
+                    done = stdin_len
+                else
+                    wrote: Count = raw_bit_and(load_i64(cell), 4294967295)
+                    if wrote == 0
+                        done = stdin_len
+                    else
+                        done = done + wrote
+                    end if
+                end if
+            end while
+        end if
+        Kernel32.close_handle(in_w)
+        if stdin_bytes?
+            free(stdin_bytes)
+        end if
+        chunk: @Byte = heap_new(DOS_READ_CHUNK)
+        start: Count = Kernel32.get_tick_count()
+        out_open: Boolean = TRUE
+        err_open: Boolean = TRUE
+        exited: Boolean = FALSE
+        timed_out: Boolean = FALSE
+        running: Boolean = TRUE
+        while running
+            progressed: Boolean = FALSE
+            if out_open
+                r1: Count = dos_drain(out_r, out, cell, chunk)
+                if r1 == 2
+                    out_open = FALSE
+                elsif r1 == 1
+                    progressed = TRUE
+                end if
+            end if
+            if err_open
+                r2: Count = dos_drain(err_r, err, cell, chunk)
+                if r2 == 2
+                    err_open = FALSE
+                elsif r2 == 1
+                    progressed = TRUE
+                end if
+            end if
+            if exited and not progressed
+                -- The exit was seen before this pass, so the pipes
+                -- hold everything the process wrote.
+                running = FALSE
+            elsif not exited
+                wait: Count = 0
+                if not progressed
+                    wait = 1
+                end if
+                if Kernel32.wait_for_single_object_ex(proc, wait, FALSE) == WAIT_OBJECT_0
+                    exited = TRUE
+                elsif has_timeout
+                    elapsed: Count = raw_bit_and(raw_sub(Kernel32.get_tick_count(), start), 4294967295)
+                    if elapsed >= timeout_ms
+                        Kernel32.terminate_process(proc, 1)
+                        Kernel32.wait_for_single_object_ex(proc, 4294967295, FALSE)
+                        timed_out = TRUE
+                        exited = TRUE
+                    end if
+                end if
+            end if
+        end while
+        Kernel32.close_handle(out_r)
+        Kernel32.close_handle(err_r)
+        if timed_out
+            Kernel32.close_handle(proc)
+            return dos_outcome(DOS_TIMED_OUT, 0, 0, out, err)
+        end if
+        store_i64(cell, 0)
+        Kernel32.get_exit_code_process(proc, cell)
+        Kernel32.close_handle(proc)
+        return dos_outcome(DOS_RAN, 0, raw_bit_and(load_i64(cell), 4294967295), out, err)
+    end dos_exec
+
+end Runtime.RtDosPlat

@@ -1,0 +1,291 @@
+# dos.brava
+#
+# Execute external processes and capture their output.
+#
+# The programmer writes "use Dos". The compiler provides the
+# platform-specific implementation invisibly:
+#   Windows: CreateProcess / TerminateProcess
+#   POSIX:   fork/exec / SIGKILL
+#
+# All execution functions are impure.
+# Exit-code helpers (succeeded, failed) are pure.
+#
+# v1: synchronous execution — run() and run_shell() block until the
+#     process exits or is killed by a timeout.
+# Streaming execution lives in process.brava.
+#
+# Usage:
+#   use Dos
+#
+#   r: Result(RunResult, RunError) = run(List("git", "status"))
+#   case r is
+#       when Ok
+#           Io.print_line(r.value.stdout)
+#       when Err
+#           Io.print_error_line(r.error.message)
+#   end case
+
+package Dos is
+
+    use Memory
+    use Time
+    use Collections
+    use Environment
+    use File
+    use Math
+
+public
+
+    # ===================================================================
+    # 1. Error types
+    # ===================================================================
+
+    # Why the process did not complete normally.
+    type RunErrorKind is
+        (NotFound,  # executable not found on PATH or at path given
+         PermissionDenied,  # execute permission denied by the OS
+         TimedOut,  # process was killed after timeout elapsed
+         IoError,  # failure reading stdout/stderr or writing stdin
+         Other)  # platform-specific failure (see message field)
+
+    # Returned when a process could not be started, or was killed.
+    # partial_stdout and partial_stderr hold whatever was captured before
+    # failure — useful for diagnosing a hung or crashing build.
+    group RunError is Formattable
+
+        kind:           RunErrorKind
+        message:        String
+        partial_stdout: String
+        partial_stderr: String
+    end RunError
+
+    # ===================================================================
+    # 2. Result type
+    # ===================================================================
+
+    # Returned when the process ran and exited (any exit code).
+    # A non-zero exit_code is not an Err from Dos's perspective.
+    # The caller decides which exit codes are acceptable.
+    # Exit codes: 0..255 on POSIX, 0..4_294_967_295 on Windows.
+    # Exit codes: 0..255 on POSIX, 0..4_294_967_295 on Windows.
+    type ProcessExitCode is 0..4_294_967_295
+
+    group RunResult is Equatable, Formattable
+
+        exit_code: ProcessExitCode
+        stdout:    String
+        stderr:    String
+    end RunResult
+
+    # ===================================================================
+    # 3. Options
+    # ===================================================================
+
+    # Controls how the subprocess inherits or overrides environment
+    # variables. NONE on the RunOptions.env field means Inherit.
+    type EnvMode is
+        (Inherit,  # parent env, unchanged
+         Extend(extra: Map(String, String)),  # merge into parent env
+         Replace(env: Map(String, String)))  # replace parent env entirely
+
+    # All fields are @T: omit any you do not need; they default to NONE.
+    group RunOptions is Formattable
+
+        # Data written to the process's stdin before it is closed.
+        # NONE: stdin is closed immediately (process sees EOF on first read).
+        stdin_data:  @String = NONE
+
+        # Maximum wall-clock time allowed for the process.
+        # NONE: wait forever.
+        # v1: on expiry, the process is killed immediately with no warning
+        #     (SIGKILL on POSIX, TerminateProcess on Windows). Output
+        #     captured before the kill is in RunError.partial_stdout/stderr.
+        # v2 (planned): SIGTERM + configurable grace period, then SIGKILL.
+        timeout:     @Duration = NONE
+
+        # Working directory for the process.
+        # NONE: inherit the parent's current working directory.
+        working_dir: @String = NONE
+
+        # Environment variable control.
+        # NONE: Inherit (parent environment, unchanged).
+        env:         @EnvMode = NONE
+    end RunOptions
+
+    # ===================================================================
+    # 4. Execution — impure
+    # ===================================================================
+
+    # Execute a command directly, without a shell.
+    # args[1] is the executable path or name (resolved via PATH).
+    # Remaining elements are passed verbatim as arguments; no word
+    # splitting, no glob expansion, no injection risk.
+    # stdin is closed. stdout and stderr are captured.
+    # Returns Ok when the process ran and exited (check exit_code).
+    # Returns Err when the process could not be started or timed out.
+    function run(args: List(String))
+        return Result(RunResult, RunError) require none ensure none
+    is
+        return run(args, RunOptions())
+    end run
+
+    # As above, with options.
+    function run(args: List(String), options: RunOptions)
+        return Result(RunResult, RunError) require none ensure none
+    is
+        if count(args) == 0
+            return Err(error = RunError(kind = Other,
+                message = "no command: the argument list is empty",
+                partial_stdout = "", partial_stderr = ""))
+        end if
+        return execute(dos_command_line(args), options)
+    end run
+
+    # Execute a command through the platform shell.
+    #   Windows: cmd /c <command>
+    #   POSIX:   sh -c <command>
+    # Use only when shell features are genuinely needed: pipes,
+    # redirection, globs, or shell built-ins. For everything else,
+    # prefer run() — it is portable, safe, and unambiguous.
+    function run_shell(command: String)
+        return Result(RunResult, RunError) require none ensure none
+    is
+        return run_shell(command, RunOptions())
+    end run_shell
+
+    # As above, with options.
+    function run_shell(command: String, options: RunOptions)
+        return Result(RunResult, RunError) require none ensure none
+    is
+        return execute(dos_shell_command_line(command), options)
+    end run_shell
+
+    # ===================================================================
+    # 5. Exit code helpers — pure
+    # ===================================================================
+
+    function succeeded(r: RunResult) return Boolean require none ensure none is
+        return r.exit_code == 0
+    end succeeded
+
+    function failed(r: RunResult) return Boolean require none ensure none is
+        return r.exit_code <> 0
+    end failed
+
+private
+
+    # What the runtime reports for one execution (Runtime/dos.brava):
+    # status 0 ran, 1 not found, 2 permission denied, 3 timed out,
+    # 4 I/O error, 5 other; code is the system error of a failed start (Windows GetLastError, Linux errno).
+    type DosStatus is 0..5
+    type SystemError is 0..4_294_967_295
+    type TimeoutMillis is 0..4_294_967_295
+
+    group DosOutcome is
+        status:    DosStatus
+        code:      SystemError
+        exit_code: ProcessExitCode
+        stdout:    String
+        stderr:    String
+    end DosOutcome
+
+    MAX_TIMEOUT_MICROSECONDS = 4_294_967_295_000
+
+    # Run the command line with the options' stdin, timeout, working
+    # directory and environment.
+    function execute(command_line: String, options: RunOptions)
+        return Result(RunResult, RunError) require none ensure none
+    is
+        timeout: @Duration = options.timeout
+        has_timeout: Boolean = FALSE
+        millis: TimeoutMillis = 0
+        if timeout?
+            has_timeout = TRUE
+            us: DurationCount = total_microseconds(timeout)
+            if us >= MAX_TIMEOUT_MICROSECONDS
+                millis = 4_294_967_295
+            else
+                millis = TimeoutMillis(Math.quotient(us + 999, 1_000))
+            end if
+        end if
+        outcome: DosOutcome = dos_exec(command_line, options.stdin_data, millis,
+            has_timeout, options.working_dir, environment_lines(options.env))
+        case outcome.status is
+            when 0
+                return Ok(value = RunResult(exit_code = outcome.exit_code,
+                    stdout = outcome.stdout, stderr = outcome.stderr))
+            when 1
+                return Err(error = failure(NotFound,
+                    f"executable not found (system error {outcome.code})", outcome))
+            when 2
+                return Err(error = failure(PermissionDenied,
+                    f"permission denied (system error {outcome.code})", outcome))
+            when 3
+                return Err(error = failure(TimedOut,
+                    "the process was killed after its timeout", outcome))
+            when 4
+                return Err(error = failure(IoError,
+                    f"cannot create the pipes (system error {outcome.code})", outcome))
+            when 5
+                return Err(error = failure(Other,
+                    f"cannot start the process (system error {outcome.code})", outcome))
+        end case
+    end execute
+
+    function failure(kind: RunErrorKind, message: String, o: DosOutcome)
+        return RunError require none ensure none
+    is
+        return RunError(kind = kind, message = message,
+            partial_stdout = o.stdout, partial_stderr = o.stderr)
+    end failure
+
+internal
+    # The child's environment as "name=value" lines, or NONE to inherit
+    # the parent's: Extend keeps the parent's variables whose names it
+    # does not set (names compare exactly) and adds its own; Replace
+    # gives exactly its own.
+    function environment_lines(mode: @EnvMode) return @List(String)
+        require none ensure none
+    is
+        if not mode?
+            return NONE
+        end if
+        chosen: EnvMode = mode
+        lines: List(String) = List()
+        case chosen is
+            when Inherit
+                return NONE
+            when Extend
+                for entry in env_all()
+                    name: @String = to_string(entry.name)
+                    value: @String = to_string(entry.value)
+                    if name? and value? and not contains(chosen.extra, name)
+                        lines = append(lines, name & "=" & value)
+                    end if
+                end for
+                for key, val in chosen.extra
+                    lines = append(lines, key & "=" & val)
+                end for
+            when Replace
+                for key, val in chosen.env
+                    lines = append(lines, key & "=" & val)
+                end for
+        end case
+        return lines
+    end environment_lines
+
+    function dos_command_line(args: List(String)) return String
+        require none ensure none is external
+
+private
+    # The runtime primitives over the platform's processes (Runtime/dos.brava,
+    # dos_windows.brava, dos_linux.brava; finding #718).
+    function dos_shell_command_line(command: String) return String
+        require none ensure none is external
+    function dos_exec(command_line: String, stdin_data: @String,
+                      timeout_ms: TimeoutMillis, has_timeout: Boolean,
+                      working_dir: @String, env_lines: @List(String))
+        return DosOutcome
+        require none ensure none is external
+
+end Dos

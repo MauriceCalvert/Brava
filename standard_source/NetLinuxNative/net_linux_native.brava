@@ -1,0 +1,420 @@
+# Brava bindings for the Linux runtime's socket system calls.
+gateway NetLinuxNative is
+    use NetAddress
+    use Collections
+    use Hardware
+    use Memory
+    use NetSocketLayout
+    use NetSystem
+    use Utf8
+
+    # Linux returns negated errno values from the syscall.
+    ENOMEM: Hardware.Int64 = -12
+    EINTR: Hardware.Int64 = -4
+    ENFILE: Hardware.Int64 = -23
+    EMFILE: Hardware.Int64 = -24
+    ENOPROTOOPT: Hardware.Int64 = -92
+    ENETUNREACH: Hardware.Int64 = -101
+    EHOSTUNREACH: Hardware.Int64 = -113
+    ENOBUFS: Hardware.Int64 = -105
+    EAGAIN: Hardware.Int64 = -11
+    ENOTCONN: Hardware.Int64 = -107
+
+    AF_INET: NativeIpFamily = 2
+    AF_INET6: NativeIpFamily = 10
+    LENGTH_STORAGE_BYTES: NativeAddressSize = 8
+    EMSGSIZE: Hardware.Int64 = -90
+
+    function open_native(domain: Hardware.Int64, ipv6: Boolean, datagram: Boolean) return Hardware.Int64
+        is external "" "brava_rt_net_linux_open"
+
+    function bind_os(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_bind"
+
+    function connect_os(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_connect"
+
+    function finish_connect_os(endpoint: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_finish_connect"
+
+    function wait_os(endpoint: Hardware.Int64, write_ready: Boolean, timeout: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_wait"
+
+    function accept_os(endpoint: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_accept"
+
+    function byte_buffer(capacity: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_new"
+    function byte_prefix(data: List(Byte), size: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_prefix"
+    function buffer_data(data: List(Byte)) return Hardware.Pointer
+        is external "" "brava_rt_net_bytes_data"
+    function limit_buffer(data: List(Byte), size: Hardware.Int64)
+        is external "" "brava_rt_net_bytes_set_length"
+
+    function send_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_send_stream"
+    function receive_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_receive_stream"
+
+    function send_datagram_os(endpoint: Hardware.Int64, data: Hardware.Pointer, size: Hardware.Int64,
+                              address: Hardware.Pointer, address_size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_send_datagram"
+
+    function receive_datagram_os(endpoint: Hardware.Int64, data: Hardware.Pointer, size: Hardware.Int64,
+                                 address: Hardware.Pointer, address_size: Hardware.Pointer)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_receive_datagram"
+
+    function offset(buffer: Hardware.Pointer, bytes: Hardware.Size) return Hardware.Pointer
+        is intrinsic "brava.ptr_add"
+    function read_word(buffer: Hardware.Pointer) return Hardware.Uint64
+        is intrinsic "brava.load_i64"
+    function store_word(buffer: Hardware.Pointer, value: Hardware.Uint64)
+        is intrinsic "brava.store_i64"
+
+    function interface_index_os(endpoint: Hardware.Int64, request: Hardware.Pointer) return Hardware.Int64
+        is external "" "brava_rt_net_linux_scope_index"
+    function store_octet(buffer: Hardware.Pointer, value: Hardware.Uint8) is intrinsic "brava.store_byte"
+
+    function scope_index(name: String) return @IpScope require none ensure none is
+        IFNAME_BYTES: Hardware.Size = 16
+        IFREQ_BYTES: Hardware.Int64 = 40
+        if count(name) == 0 or count(name) >= IFNAME_BYTES
+            return NONE
+        end if
+        encoded: List(Byte) = Utf8.encode(name)
+        if count(encoded) == 0 or count(encoded) >= IFNAME_BYTES
+            return NONE
+        end if
+        request: List(Byte) = byte_buffer(IFREQ_BYTES)
+        return read_scope_index(encoded, request, IFNAME_BYTES)
+    end scope_index
+
+    # The caller keeps the request buffer alive across the ioctl.
+    function read_scope_index(encoded: List(Byte), request: List(Byte), name_bytes: Hardware.Size)
+        return @IpScope require none ensure none is
+        NO_INDEX: Hardware.Uint64 = 0
+        raw: Hardware.Pointer = buffer_data(request)
+        at: Hardware.Size = 0
+        for octet in encoded
+            if octet == IP_ZERO_OCTET
+                return NONE
+            end if
+            store_octet(offset(raw, at), Hardware.Uint8(octet))
+            at = Hardware.Size(at + 1)
+        end for
+        store_octet(offset(raw, at), Hardware.Uint8(IP_ZERO_OCTET))
+
+        endpoint: Hardware.Int64 = open_native(Hardware.Int64(AF_INET), FALSE, TRUE)
+        if endpoint < Hardware.Int64(0)
+            return NONE
+        end if
+        index_field: Hardware.Pointer = offset(raw, name_bytes)
+        store_word(index_field, NO_INDEX)
+        status: Hardware.Int64 = interface_index_os(endpoint, raw)
+        close_native(endpoint)
+        if status <> Hardware.Int64(0)
+            return NONE
+        end if
+        index: Hardware.Uint64 = read_word(index_field)
+        if index == NO_INDEX
+            return NONE
+        end if
+        return IpScope'try(index)
+    end read_scope_index
+
+    function listen_os(endpoint: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_net_linux_listen"
+
+    function query_os_name(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Pointer)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_sockname"
+
+    function close_native(endpoint: Hardware.Int64)
+        is external "" "brava_rt_net_linux_close"
+
+    function shutdown_os_output(endpoint: Hardware.Int64) return Boolean
+        is external "" "brava_rt_net_linux_shutdown_output"
+
+    function shutdown_output(endpoint: NativeSocket) return Boolean
+        require none ensure none is
+        return shutdown_os_output(Hardware.Int64(endpoint))
+    end shutdown_output
+
+    function reset_os_on_close(endpoint: Hardware.Int64)
+        is external "" "brava_rt_net_linux_reset_on_close"
+
+    function reset_on_close(endpoint: NativeSocket)
+        require none ensure none is
+        reset_os_on_close(Hardware.Int64(endpoint))
+    end reset_on_close
+
+    function shut_down_native(endpoint: Hardware.Int64)
+        is external "" "brava_rt_net_linux_shutdown"
+
+    function open_socket(family: SocketFamily, kind: SocketKind)
+        return NativeSocket, SocketStatus
+        require none ensure none is
+        EPROTONOSUPPORT: Hardware.Int64 = -93
+        ESOCKTNOSUPPORT: Hardware.Int64 = -94
+        EAFNOSUPPORT: Hardware.Int64 = -97
+
+        domain: NativeIpFamily = AF_INET
+        if family == SocketIpv6
+            domain = AF_INET6
+        end if
+        result: Hardware.Int64 = open_native(Hardware.Int64(domain), family == SocketIpv6, kind == DatagramSocket)
+        if result >= Hardware.Int64(0)
+            return NativeSocket(result), SocketReady
+        end if
+        if result == EPROTONOSUPPORT or result == ESOCKTNOSUPPORT or result == EAFNOSUPPORT or result == ENOPROTOOPT
+            return NO_SOCKET, FamilyUnavailable
+        end if
+        if result == ENOMEM or result == ENFILE or result == EMFILE or result == ENOBUFS
+            return NO_SOCKET, SocketExhausted
+        end if
+        return NO_SOCKET, SocketFailed
+    end open_socket
+
+    function accept_native_socket(endpoint: NativeSocket) return NativeSocket, SocketStatus
+        require none ensure none is
+        EPROTO: Hardware.Int64 = -71
+        ENONET: Hardware.Int64 = -64
+        EOPNOTSUPP: Hardware.Int64 = -95
+        ENETDOWN: Hardware.Int64 = -100
+        ECONNABORTED: Hardware.Int64 = -103
+        EHOSTDOWN: Hardware.Int64 = -112
+        accepted: Hardware.Int64 = accept_os(Hardware.Int64(endpoint))
+        if accepted >= Hardware.Int64(0)
+            return NativeSocket(accepted), SocketReady
+        end if
+        if accepted == EMFILE or accepted == ENFILE or accepted == ENOBUFS or accepted == ENOMEM
+            return NO_SOCKET, SocketExhausted
+        end if
+        # Linux can return a queued connection's network error directly.
+        if accepted == EAGAIN or accepted == EINTR or accepted == ECONNABORTED or accepted == ENETDOWN or
+           accepted == EPROTO or accepted == ENOPROTOOPT or accepted == EHOSTDOWN or accepted == ENONET or
+           accepted == EHOSTUNREACH or accepted == EOPNOTSUPP or accepted == ENETUNREACH
+            return NO_SOCKET, SocketPending
+        end if
+        return NO_SOCKET, SocketFailed
+    end accept_native_socket
+
+    function apply_address(endpoint: NativeSocket, connecting: Boolean, address: List(Byte))
+        return Hardware.Int64
+        require none ensure none is
+        size: Hardware.Int64 = Hardware.Int64(count(address))
+        native: Hardware.Pointer = buffer_data(address)
+        if connecting
+            return connect_os(Hardware.Int64(endpoint), native, size)
+        end if
+        return bind_os(Hardware.Int64(endpoint), native, size)
+    end apply_address
+
+    function read_endpoint(buffer: List(Byte), native_length: Hardware.Uint64)
+        return @SocketEndpoint
+        require none ensure none is
+        size: @NativeAddressSize = NativeAddressSize'try(native_length)
+        if not size?
+            return NONE
+        end if
+        checked_size: NativeAddressSize = size
+        limit_buffer(buffer, Hardware.Int64(checked_size))
+        return decode_address(buffer, AF_INET, AF_INET6)
+    end read_endpoint
+
+    function bind_native_address(endpoint: NativeSocket, address: SocketEndpoint)
+        return SocketStatus
+        require none ensure none is
+        EADDRINUSE: Hardware.Int64 = -98
+        status: Hardware.Int64 = apply_address(endpoint, false, encode_address(address, AF_INET, AF_INET6))
+        if status == Hardware.Int64(0)
+            return SocketReady
+        end if
+        if status == EADDRINUSE
+            return SocketAddressInUse
+        end if
+        return SocketFailed
+    end bind_native_address
+
+    function connect_status(status: Hardware.Int64) return ConnectStatus require none ensure none is
+        EISCONN: Hardware.Int64 = -106
+        ETIMEDOUT: Hardware.Int64 = -110
+        ECONNREFUSED: Hardware.Int64 = -111
+        EALREADY: Hardware.Int64 = -114
+        EINPROGRESS: Hardware.Int64 = -115
+        if status == Hardware.Int64(0) or status == EISCONN
+            return ConnectReady
+        end if
+        if status == EINTR or status == EINPROGRESS or status == EALREADY or status == ENOTCONN
+            return ConnectPending
+        end if
+        if status == EHOSTUNREACH or status == ENETUNREACH
+            return ConnectUnreachable
+        end if
+        if status == ECONNREFUSED
+            return ConnectRefused
+        end if
+        if status == ETIMEDOUT
+            return ConnectTimedOut
+        end if
+        if status == ENOMEM or status == ENOBUFS
+            return ConnectExhausted
+        end if
+        return ConnectFailed
+    end connect_status
+
+    function start_native_connect(endpoint: NativeSocket, destination: SocketEndpoint)
+        return ConnectStatus
+        require none ensure none is
+        return connect_status(apply_address(endpoint, true, encode_address(destination, AF_INET, AF_INET6)))
+    end start_native_connect
+
+    function finish_native_connect(endpoint: NativeSocket) return ConnectStatus
+        require none ensure none is
+        return connect_status(finish_connect_os(Hardware.Int64(endpoint)))
+    end finish_native_connect
+
+    function wait_native(endpoint: NativeSocket, interest: Readiness, timeout: WaitMilliseconds)
+        return NativeWaitCode
+        require none ensure none is
+        writing: Boolean = interest == WriteReady or interest == ConnectCompletion
+        status: Hardware.Int64 = wait_os(Hardware.Int64(endpoint), writing, Hardware.Int64(timeout))
+        if status >= Hardware.Int64(NativeWaitCode'first) and status <= Hardware.Int64(NativeWaitCode'last)
+            return NativeWaitCode(status)
+        end if
+        return WAIT_NATIVE_FAILED
+    end wait_native
+
+    function stream_error(status: Hardware.Int64) return TransferStatus require none ensure none is
+        EPIPE: Hardware.Int64 = -32
+        ECONNRESET: Hardware.Int64 = -104
+        if status == EAGAIN
+            return TransferPending
+        end if
+        if status == EPIPE or status == ECONNRESET or status == ENOTCONN
+            return TransferClosed
+        end if
+        if status == ENOBUFS or status == ENOMEM
+            return TransferExhausted
+        end if
+        return TransferFailed
+    end stream_error
+
+    function send_native_stream(endpoint: NativeSocket, data: List(Byte), limit: SocketTransferCount)
+        return SocketTransferCount, TransferStatus
+        require none ensure none is
+        bytes: List(Byte) = byte_prefix(data, Hardware.Int64(limit))
+        got: Hardware.Int64 = send_os(Hardware.Int64(endpoint), buffer_data(bytes), Hardware.Int64(limit))
+        if got < Hardware.Int64(0)
+            failure: Hardware.Int64 = got
+            return 0, stream_error(failure)
+        end if
+        if got == Hardware.Int64(0)
+            return 0, TransferClosed
+        end if
+        # Use the owned buffer after the call as well as validating the
+        # native length, so the raw pointer never outlives its list.
+        if got > Hardware.Int64(limit) or count(bytes) <> limit
+            return 0, TransferFailed
+        end if
+        return SocketTransferCount(got), TransferProgress
+    end send_native_stream
+
+    function receive_native_stream(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(List(Byte), TransferStatus)
+        require none ensure none is
+        bytes: List(Byte) = byte_buffer(Hardware.Int64(limit))
+        got: Hardware.Int64 = receive_os(Hardware.Int64(endpoint), buffer_data(bytes), Hardware.Int64(limit))
+        if got < Hardware.Int64(0)
+            failure: Hardware.Int64 = got
+            return Result.Err(error = stream_error(failure))
+        end if
+        if got > Hardware.Int64(limit)
+            return Result.Err(error = TransferFailed)
+        end if
+        limit_buffer(bytes, Hardware.Int64(got))
+        return Result.Ok(value = bytes)
+    end receive_native_stream
+
+    function write_datagram(endpoint: NativeSocket, data: List(Byte), size: SocketTransferCount, address: List(Byte))
+        return Hardware.Int64
+        require none ensure none is
+        return send_datagram_os(Hardware.Int64(endpoint), buffer_data(data), Hardware.Int64(size),
+                                buffer_data(address), Hardware.Int64(count(address)))
+    end write_datagram
+
+    function send_native_datagram(endpoint: NativeSocket, destination: SocketEndpoint,
+                                  data: List(Byte), size: SocketTransferCount)
+        return TransferStatus
+        require none ensure none is
+        payload: List(Byte) = byte_prefix(data, Hardware.Int64(size))
+        address: List(Byte) = encode_address(destination, AF_INET, AF_INET6)
+        got: Hardware.Int64 = write_datagram(endpoint, payload, size, address)
+        if got == Hardware.Int64(size)
+            return TransferProgress
+        end if
+        if got == EMSGSIZE
+            return TransferTruncated
+        end if
+        return stream_error(got)
+    end send_native_datagram
+
+    function receive_native_datagram(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(SocketDatagram, TransferStatus)
+        require none ensure none is
+        capacity: SocketTransferCount = datagram_buffer_capacity(limit)
+        payload: List(Byte) = byte_buffer(Hardware.Int64(capacity))
+        source_buffer: List(Byte) = byte_buffer(Hardware.Int64(SOCKET_ADDRESS_STORAGE_BYTES + LENGTH_STORAGE_BYTES))
+        address: Hardware.Pointer = buffer_data(source_buffer)
+        length: Hardware.Pointer = offset(address, Hardware.Size(SOCKET_ADDRESS_STORAGE_BYTES))
+        store_word(length, Hardware.Uint64(SOCKET_ADDRESS_STORAGE_BYTES))
+        got: Hardware.Int64 = receive_datagram_os(Hardware.Int64(endpoint), buffer_data(payload),
+                                                  Hardware.Int64(capacity), address, length)
+        if got < Hardware.Int64(0)
+            return Result.Err(error = stream_error(got))
+        end if
+        if got > Hardware.Int64(limit)
+            return Result.Err(error = TransferTruncated)
+        end if
+        sender: @SocketEndpoint = read_endpoint(source_buffer, read_word(length))
+        if not sender?
+            return Result.Err(error = TransferFailed)
+        end if
+        peer: SocketEndpoint = sender
+        limit_buffer(payload, got)
+        return Result.Ok(value = SocketDatagram(data = payload, sender = peer))
+    end receive_native_datagram
+
+    function listen_native(endpoint: NativeSocket) return SocketStatus
+        require none ensure none is
+        if listen_os(Hardware.Int64(endpoint)) == Hardware.Int64(0)
+            return SocketReady
+        end if
+        return SocketFailed
+    end listen_native
+
+    function query_native_port(endpoint: NativeSocket) return SocketPort, SocketStatus
+        require none ensure none is
+        buffer: List(Byte) = byte_buffer(Hardware.Int64(SOCKET_ADDRESS_STORAGE_BYTES + LENGTH_STORAGE_BYTES))
+        address: Hardware.Pointer = buffer_data(buffer)
+        length: Hardware.Pointer = offset(address, Hardware.Size(SOCKET_ADDRESS_STORAGE_BYTES))
+        store_word(length, Hardware.Uint64(SOCKET_ADDRESS_STORAGE_BYTES))
+        if query_os_name(Hardware.Int64(endpoint), address, length) <> Hardware.Int64(0)
+            return SocketPort'first, SocketFailed
+        end if
+        source: @SocketEndpoint = read_endpoint(buffer, read_word(length))
+        if source?
+            local: SocketEndpoint = source
+            return local.port, SocketReady
+        end if
+        return SocketPort'first, SocketFailed
+    end query_native_port
+
+    function shut_down_socket(endpoint: NativeSocket) require none ensure none is
+        shut_down_native(Hardware.Int64(endpoint))
+    end shut_down_socket
+
+    function close_socket(endpoint: NativeSocket) require none ensure none is
+        close_native(Hardware.Int64(endpoint))
+    end close_socket
+end NetLinuxNative

@@ -1,0 +1,89 @@
+# IETF ChaCha20-Poly1305 AEAD (RFC 8439).
+package NetChachaAead is
+    use Bits
+    use ChaChaCore
+    use Collections
+    use Hash
+    use Math
+    use Memory
+    use NetChacha20
+    use Poly1305Core
+
+public
+    function seal_record(key: Chacha20Key, nonce: List(Byte), plaintext: List(Byte), associated: List(Byte))
+        return @List(Byte) require none ensure none is
+        ciphertext: @List(Byte) = xor_stream(key, nonce, PAYLOAD_COUNTER, plaintext)
+        if not ciphertext? or count(ciphertext) > MAX_LENGTH - POLY_TAG_BYTES
+            return NONE
+        end if
+        tag: @List(Byte) = record_tag(key, nonce, ciphertext, associated)
+        if tag?
+            return ciphertext & tag
+        end if
+        return NONE
+    end seal_record
+
+    function open_record(key: Chacha20Key, nonce: List(Byte), sealed: List(Byte), associated: List(Byte))
+        return @List(Byte) require none ensure none is
+        if count(sealed) < POLY_TAG_BYTES
+            return NONE
+        end if
+        ciphertext: List(Byte) = left(sealed, count(sealed) - POLY_TAG_BYTES)
+        supplied: List(Byte) = right(sealed, POLY_TAG_BYTES)
+        expected: @List(Byte) = record_tag(key, nonce, ciphertext, associated)
+        if not expected?
+            return NONE
+        end if
+        if not constant_time_equal(Digest(bytes = expected), Digest(bytes = supplied))
+            return NONE
+        end if
+        return xor_stream(key, nonce, PAYLOAD_COUNTER, ciphertext)
+    end open_record
+
+private
+    KEY_COUNTER: Word32 = 0
+    PAYLOAD_COUNTER: Word32 = 1
+    ZERO_OCTET: Byte = 0
+    LENGTH_OCTETS = 8
+    OCTET_BITS = 8
+    OCTET_MASK: Word64 = 255
+
+    function record_tag(key: Chacha20Key, nonce: List(Byte), ciphertext: List(Byte), associated: List(Byte))
+        return @List(Byte) require none ensure none is
+        block: @List(Byte) = keystream_block(key, nonce, KEY_COUNTER)
+        if not block?
+            return NONE
+        end if
+        aad_size: ElementCount = count(associated)
+        data_size: ElementCount = count(ciphertext)
+        aad_pad: Byte = padding(aad_size)
+        data_pad: Byte = padding(data_size)
+        if aad_size + aad_pad + data_size + data_pad + 2 * LENGTH_OCTETS > MAX_LENGTH
+            return NONE
+        end if
+        zero: List(Byte) = List(ZERO_OCTET)
+        input: List(Byte) = associated & repeat(zero, aad_pad) &
+                            ciphertext & repeat(zero, data_pad) &
+                            length_le(aad_size) & length_le(data_size)
+        return authenticate(left(block, POLY_KEY_BYTES), input)
+    end record_tag
+
+    function padding(length: ElementCount) return Byte require none ensure none is
+        last: Byte = Byte(Math.remainder(length, POLY_BLOCK_BYTES))
+        if last == 0
+            return 0
+        end if
+        return Byte(POLY_BLOCK_BYTES - last)
+    end padding
+
+    function length_le(size: ElementCount) return List(Byte) require none ensure none is
+        rest: Word64 = Word64(size)
+        mutable bytes: List(Byte) = List()
+        for _ in 1..LENGTH_OCTETS
+            bytes = append(bytes, Byte(bit_and(rest, OCTET_MASK)))
+            rest = shift_right(rest, OCTET_BITS)
+        end for
+        frozen: List(Byte) = bytes
+        return frozen
+    end length_le
+end NetChachaAead

@@ -1,0 +1,1184 @@
+# display_host_browser.brava
+#
+# §17.49 Display, the browser host (R-17-DISPLAY-WEB-1..4): one page
+# served over HTTP on 127.0.0.1 and one WebSocket (RFC 6455) to it. The
+# HTTP and WebSocket server is this package, in Brava, over Net's TCP.
+# The page and its script are constants of this package; the host never
+# runs program-supplied script.
+
+package DisplayHostBrowser provides Display is
+    use Base64
+    use Bits
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use Discrete
+    use Display
+    use DisplayWire
+    use Hash
+    use Image
+    use Io
+    use Math
+    use Memory
+    use Net
+    use Panic
+    use Random
+    use Si
+    use Time
+    use Utf8
+public
+
+    # Listens on 127.0.0.1:`settings.port`, prints the page's address on
+    # standard error, then serves pages: the first page's Ready opens the
+    # window (R-17-DISPLAY-WEB-1).
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        port: Port = Port(spec.settings.port)
+        with listener: TcpListener = listen_loopback(port)
+            token: @String = drawn_token()
+            if not token?
+                _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                        detail = "no system entropy for the page's token")))
+                return
+            end if
+            site: Site = Site(port = port, prefix = "/" & token & "/",
+                              origin = f"http://127.0.0.1:{spec.settings.port}",
+                              authority = f"127.0.0.1:{spec.settings.port}", spec = spec)
+            Io.print_error_line(f"http://127.0.0.1:{spec.settings.port}{site.prefix}")
+            serve(listener, site, frames, input)
+        when Err(failure)
+            _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                    detail = error_text("the port cannot be listened on: " &
+                                                                        failure.reason))))
+        end with
+    end host_serve
+
+private
+    HEADER_LIMIT   = 65_536
+    PROBE_SECONDS  = 10
+    SILENT_SECONDS = 30
+    REQUEST_SECONDS = 10
+    VISITOR_SECONDS = 2
+    WAIT_MILLISECONDS = 50
+
+    group Site is
+        port:      Port
+        prefix:    String
+        origin:    String
+        authority: String
+        spec:      WindowSpec
+    end Site
+
+    # What the host keeps across pages: whether the window is open (the
+    # first page's Ready), whether the host has ended, the frames shown,
+    # the window size and scale, and the frame taken but not yet shown
+    # (sent again to the next page).
+    group Showing is
+        opened:  Boolean
+        stopped: Boolean
+        shown:   ShownCount
+        size:    Extent
+        scale:   ScalePercent
+        pending: @Raster
+    end Showing
+
+    group Request is
+        valid:   Boolean
+        method:  String
+        path:    String
+        headers: Map(String, String)
+        rest:    List(Byte)
+    end Request
+
+    # One WebSocket frame at the start of a buffer: Incomplete until all
+    # of it has arrived; Violation when it breaks RFC 6455 or the limits.
+    type WsFrame is
+        (Incomplete,
+         Violation(detail: ErrorText),
+         Complete(final: Boolean, opcode: Wide, payload: List(Byte), used: Wide))
+
+    # ---- The token (R-17-DISPLAY-WEB-2) ------------------------------------
+
+    function drawn_token() return @String
+        require none ensure none is
+        entropy: List(Byte) = Random.system_entropy()
+        if count(entropy) < 16
+            return NONE
+        end if
+        return hex(slice(entropy, 1..16))
+    end drawn_token
+
+    function hex(bytes: List(Byte)) return String
+        require none ensure none is
+        digits: String = "0123456789abcdef"
+        mutable text: String = ""
+        for octet in bytes
+            text = append(text, digits[Math.quotient(Wide(octet), 16) + 1])
+            text = append(text, digits[Math.remainder(Wide(octet), 16) + 1])
+        end for
+        return text
+    end hex
+
+    # ---- Serving pages -----------------------------------------------------
+
+    # Until the window opens, connections are accepted until
+    # `connect_seconds` have passed; after it, without a deadline. Each
+    # connection is one request.
+    function serve(listener: TcpListener, site: Site, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        connect_by: Instant = Clock.mark() + seconds(site.spec.settings.connect_seconds / Second)
+        mutable state: Showing = Showing(opened = FALSE, stopped = FALSE, shown = 0, size = site.spec.size,
+                                         scale = 100 * Percent, pending = NONE)
+        while TRUE
+            deadline: @Instant = NONE
+            if not state.opened
+                deadline = connect_by
+            end if
+            with connection: TcpConnection = accept(listener, deadline)
+                state = visit(connection, listener, site, frames, input, state)
+            when Err(failure)
+                if not state.opened
+                    _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Timeout,
+                                                            detail = "no page connected within connect_seconds")))
+                else
+                    _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                            detail = error_text("accepting a page failed: " &
+                                                                                failure.reason))))
+                end if
+                return
+            end with
+            if state.stopped
+                return
+            end if
+        end while
+    end serve
+
+    # One connection: a request for the page or its script, or the
+    # WebSocket upgrade that makes this connection the page's.
+    function visit(connection: TcpConnection, listener: TcpListener, site: Site, frames: Receiver(FramePart),
+                   input: Sender(HostInput), state: Showing) return Showing
+        require none ensure none is
+        mutable after: Showing = state
+        with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+            request: Request = read_request(events, Clock.mark() + seconds(REQUEST_SECONDS))
+            with output: Sender(ByteChunk) = take_output(connection)
+                upgrade: @List(Byte) = accepted_upgrade(request, site)
+                if upgrade?
+                    write_all(output, upgrade)
+                    after = run_page(listener, events, output, request.rest, site, frames, input, state)
+                else
+                    write_all(output, plain_response(request, site, FALSE))
+                end if
+            when Err(failure)
+            end with
+            drain(events, Clock.mark() + seconds(VISITOR_SECONDS))
+        when Err(failure)
+        end with
+        return after
+    end visit
+
+    # A second connection while a page is connected: served, with 409 for
+    # a second upgrade (R-17-DISPLAY-WEB-2).
+    function visit_busy(listener: TcpListener, site: Site)
+        require none ensure none is
+        with connection: TcpConnection = accept(listener, Clock.mark() + milliseconds(1))
+            with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+                request: Request = read_request(events, Clock.mark() + seconds(VISITOR_SECONDS))
+                with output: Sender(ByteChunk) = take_output(connection)
+                    write_all(output, plain_response(request, site, TRUE))
+                when Err(failure)
+                end with
+                drain(events, Clock.mark() + seconds(VISITOR_SECONDS))
+            when Err(failure)
+            end with
+        when Err(failure)
+        end with
+    end visit_busy
+
+    # Waits, up to `deadline`, for the peer to finish after our output
+    # ended, so that the response is transmitted before the release.
+    function drain(events: Receiver(ConnectionEvent), deadline: Instant)
+        require none ensure none is
+        while TRUE
+            event: @ConnectionEvent = next_event(events, deadline)
+            if not event?
+                return
+            end if
+            arrived: ConnectionEvent = event
+            case arrived is
+                when Finished | Net.Lost
+                    return
+                when Received | Accepted | PeerFinished
+            end case
+        end while
+    end drain
+
+    function next_event(events: Receiver(ConnectionEvent), deadline: Instant) return @ConnectionEvent
+        require none ensure none is
+        try
+            select
+                when event: ConnectionEvent = receive(events)
+                    return event
+                when timeout(Clock.remaining(deadline))
+                    return NONE
+            end select
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return NONE
+                when others
+                    panic failure
+            end case
+        end try
+        return NONE
+    end next_event
+
+    function write_all(output: Sender(ByteChunk), bytes: List(Byte))
+        require none ensure none is
+        mutable chunk: ByteChunk = List()
+        for octet in bytes
+            if count(chunk) < CHUNK_BYTES
+                chunk = append(chunk, octet)
+            else
+                full: ByteChunk = chunk
+                send(output, full)
+                chunk = List(octet)
+            end if
+        end for
+        if count(chunk) > 0
+            rest: ByteChunk = chunk
+            send(output, rest)
+        end if
+    end write_all
+
+    # ---- HTTP (§17.12 limits) ----------------------------------------------
+
+    function read_request(events: Receiver(ConnectionEvent), deadline: Instant) return Request
+        require none ensure none is
+        mutable buffer: List(Byte) = List()
+        while TRUE
+            ending: Wide = header_end(buffer)
+            if ending > 0
+                return parsed_request(buffer, ending)
+            end if
+            if count(buffer) >= HEADER_LIMIT
+                return broken_request()
+            end if
+            event: @ConnectionEvent = next_event(events, deadline)
+            if not event?
+                return broken_request()
+            end if
+            arrived: ConnectionEvent = event
+            case arrived is
+                when Received
+                    buffer = buffer & to_list(arrived.bytes)
+                when Accepted
+                when PeerFinished | Net.Lost | Finished
+                    return broken_request()
+            end case
+        end while
+    end read_request
+
+    function broken_request() return Request
+        require none ensure none is
+        return Request(valid = FALSE, method = "", path = "", headers = Map(), rest = List())
+    end broken_request
+
+    # The position of the last byte of the first CR LF CR LF, or 0.
+    function header_end(buffer: List(Byte)) return Wide
+        require none ensure none is
+        at: Wide = 4
+        while at <= count(buffer)
+            if buffer[at - 3] == 13 and buffer[at - 2] == 10 and buffer[at - 1] == 13 and buffer[at] == 10
+                return at
+            end if
+            at = at + 1
+        end while
+        return 0
+    end header_end
+
+    # The request line and header fields: visible ASCII, one field name
+    # each, names compared without case.
+    function parsed_request(buffer: List(Byte), ending: Wide) return Request
+        require none ensure none is
+        mutable lines: List(String) = List()
+        mutable line: List(Byte) = List()
+        at: Wide = 1
+        while at <= ending - 2
+            octet: Byte = buffer[at]
+            if octet == 13
+                if buffer[at + 1] <> 10
+                    return broken_request()
+                end if
+                lines = append(lines, Utf8.decode_replacing(line))
+                line = List()
+                at = at + 2
+            else
+                if (octet < 32 and octet <> 9) or octet > 126
+                    return broken_request()
+                end if
+                line = append(line, octet)
+                at = at + 1
+            end if
+        end while
+        if count(lines) == 0
+            return broken_request()
+        end if
+        parts: List(String) = split(lines[1], " ")
+        if count(parts) <> 3 or parts[3] <> "HTTP/1.1"
+            return broken_request()
+        end if
+        mutable headers: Map(String, String) = Map()
+        for place in 2..count(lines)
+            field: String = lines[place]
+            colon: @Wide = colon_at(field)
+            if not colon?
+                return broken_request()
+            end if
+            name: String = lower(text_part(field, 1, colon - 1))
+            if count(name) == 0 or contains(headers, name)
+                return broken_request()
+            end if
+            headers[name] = trimmed(text_part(field, colon + 1, count(field)))
+        end for
+        return Request(valid = TRUE, method = parts[1], path = parts[2], headers = headers,
+                       rest = part(buffer, ending + 1, count(buffer)))
+    end parsed_request
+
+    # `xs[first..last]`, empty when `first > last` (a slice of an empty
+    # range past the end is out of range).
+    function text_part(text: String, first: Wide, last: Wide) return String
+        require none ensure none is
+        if first > last or first < 1 or last > count(text)
+            return ""
+        end if
+        return slice(text, first..last)
+    end text_part
+
+    function colon_at(field: String) return @Wide
+        require none ensure none is
+        for place in field'range
+            if field[place] == CodePoint'code(58)
+                return place
+            end if
+        end for
+        return NONE
+    end colon_at
+
+    function lower(text: String) return String
+        require none ensure none is
+        mutable out: String = ""
+        for point in text
+            code: Wide = Discrete.code(point)
+            if code >= 65 and code <= 90
+                shifted: @CodePoint = CodePoint'code(code + 32)
+                if shifted?
+                    out = append(out, shifted)
+                end if
+            else
+                out = append(out, point)
+            end if
+        end for
+        return out
+    end lower
+
+    function trimmed(text: String) return String
+        require none ensure none is
+        first: Wide = 1
+        last: Wide = count(text)
+        while first <= last and (text[first] == CodePoint'code(32) or text[first] == CodePoint'code(9))
+            first = first + 1
+        end while
+        while last >= first and (text[last] == CodePoint'code(32) or text[last] == CodePoint'code(9))
+            last = last - 1
+        end while
+        if first > last
+            return ""
+        end if
+        return slice(text, first..last)
+    end trimmed
+
+    function header(request: Request, name: String) return String
+        require none ensure none is
+        value: @String = get(request.headers, name)
+        if value?
+            return value
+        end if
+        return ""
+    end header
+
+    function crlf() return String
+        require none ensure none is
+        return "" & CodePoint'code(13) & CodePoint'code(10)
+    end crlf
+
+    function response(status: String, kind: String, body: List(Byte), site: Site) return List(Byte)
+        require none ensure none is
+        nl: String = crlf()
+        head: String = f"HTTP/1.1 {status}" & nl & f"Content-Type: {kind}" & nl &
+                       f"Content-Length: {count(body)}" & nl & "Cache-Control: no-store" & nl &
+                       "X-Content-Type-Options: nosniff" & nl & "Referrer-Policy: no-referrer" & nl &
+                       "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; " &
+                       f"connect-src ws://{site.authority}" & nl & "Connection: close" & nl & nl
+        return Utf8.encode(head) & body
+    end response
+
+    function error_response(status: String, site: Site) return List(Byte)
+        require none ensure none is
+        return response(status, "text/plain; charset=utf-8", Utf8.encode(status), site)
+    end error_response
+
+    # The page, its script, or an error: 400 for a malformed request, 421
+    # for another Host, 405 for a method other than GET, 404 for a path
+    # outside the page's, 409 for a second page (`busy`), 400 for a bad
+    # upgrade.
+    function plain_response(request: Request, site: Site, busy: Boolean) return List(Byte)
+        require none ensure none is
+        if not request.valid
+            return error_response("400 Bad Request", site)
+        end if
+        if header(request, "host") <> site.authority
+            return error_response("421 Misdirected Request", site)
+        end if
+        if request.method <> "GET"
+            return error_response("405 Method Not Allowed", site)
+        end if
+        if request.path == site.prefix
+            return response("200 OK", "text/html; charset=utf-8", Utf8.encode(PAGE), site)
+        end if
+        if request.path == site.prefix & "display.js"
+            return response("200 OK", "text/javascript; charset=utf-8", Utf8.encode(SCRIPT), site)
+        end if
+        if request.path == site.prefix & "socket"
+            if busy
+                return error_response("409 Conflict", site)
+            end if
+            if header(request, "origin") <> site.origin
+                return error_response("403 Forbidden", site)
+            end if
+            return error_response("400 Bad Request", site)
+        end if
+        return error_response("404 Not Found", site)
+    end plain_response
+
+    # The 101 response when `request` is a valid upgrade of the socket path
+    # from the page's origin (RFC 6455 §4.2.1, version 13).
+    function accepted_upgrade(request: Request, site: Site) return @List(Byte)
+        require none ensure none is
+        if (not request.valid) or request.method <> "GET" or request.path <> site.prefix & "socket"
+            return NONE
+        end if
+        if header(request, "host") <> site.authority or header(request, "origin") <> site.origin
+            return NONE
+        end if
+        if lower(header(request, "upgrade")) <> "websocket" or header(request, "sec-websocket-version") <> "13"
+            return NONE
+        end if
+        if not has_token(lower(header(request, "connection")), "upgrade")
+            return NONE
+        end if
+        key: String = header(request, "sec-websocket-key")
+        decoded: Result(List(Byte), Base64.DecodeError) = Base64.decode(key)
+        case decoded is
+            when Err
+                return NONE
+            when Ok
+                if count(decoded.value) <> 16
+                    return NONE
+                end if
+        end case
+        digest: Digest = Hash.sha_1(Utf8.encode(key & "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+        nl: String = crlf()
+        head: String = "HTTP/1.1 101 Switching Protocols" & nl & "Upgrade: websocket" & nl &
+                       "Connection: Upgrade" & nl & "Sec-WebSocket-Accept: " & Base64.encode(digest.bytes) & nl & nl
+        return Utf8.encode(head)
+    end accepted_upgrade
+
+    # `wanted` among the comma-separated tokens of `list`.
+    function has_token(list: String, wanted: String) return Boolean
+        require none ensure none is
+        for part in split(list, ",")
+            if trimmed(part) == wanted
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_token
+
+    # ---- The page's session (R-17-DISPLAY-WEB-3, WEB-4) --------------------
+
+    function run_page(listener: TcpListener, events: Receiver(ConnectionEvent), output: Sender(ByteChunk),
+                      rest: List(Byte), site: Site, frames: Receiver(FramePart), input: Sender(HostInput),
+                      state: Showing) return Showing
+        require none ensure none is
+        mutable showing: Showing = state
+        mutable buffer: List(Byte) = rest
+        mutable partial: List(Byte) = List()
+        partial_open: Boolean = FALSE
+        ready: Boolean = FALSE
+        outstanding: Boolean = FALSE
+        mutable last: List(Byte) = List()
+        ready_by: Instant = Clock.mark() + seconds(site.spec.settings.connect_seconds / Second)
+        # the last traffic from the page, and whether a ping is unanswered
+        # since (G-DISPLAY-12: a probe after 10 s, lost after 30 s)
+        mutable heard: Instant = Clock.mark()
+        probed: Boolean = FALSE
+        send_message(output, hello_message(site.spec, FALSE))
+        while TRUE
+            # Every whole frame in the buffer.
+            while TRUE
+                frame: WsFrame = ws_frame(buffer)
+                mutable message: @List(Byte) = NONE
+                case frame is
+                    when Incomplete
+                        exit
+                    when Violation
+                        return failed(output, input, showing, frame.detail)
+                    when Complete
+                        buffer = part(buffer, frame.used + 1, count(buffer))
+                        case frame.opcode is
+                          when 0
+                            if not partial_open
+                                return failed(output, input, showing, "a continuation frame without a message")
+                            end if
+                            if count(partial) + count(frame.payload) > MESSAGE_LIMIT
+                                return failed(output, input, showing, "a message over 16 MiB")
+                            end if
+                            partial = partial & frame.payload
+                            if frame.final
+                                message = partial
+                                partial = List()
+                                partial_open = FALSE
+                            end if
+                          when 2
+                            if partial_open
+                                return failed(output, input, showing, "a new message inside a fragmented one")
+                            end if
+                            if frame.final
+                                message = frame.payload
+                            else
+                                partial = frame.payload
+                                partial_open = TRUE
+                            end if
+                          when 8
+                            send_close(output, 1000)
+                            if count(frame.payload) >= 2 and Wide(frame.payload[1]) * 256 + Wide(frame.payload[2]) == 4002
+                                _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Protocol, detail = "the page found a protocol error")))
+                                return stopped(showing)
+                            end if
+                            return page_gone(input, showing)
+                          when 9
+                            send_frame_bytes(output, 10, frame.payload)
+                          when 10
+                          when others
+                            return failed(output, input, showing, "a frame type outside the protocol")
+                        end case
+                end case
+                if message?
+                    decoded: PeerMessage = peer_message(message, FALSE)
+                    case decoded is
+                        when BadMessage
+                            return failed(output, input, showing, decoded.detail)
+                        when ReadyMessage
+                            if ready
+                                return failed(output, input, showing, "a second Ready")
+                            end if
+                            ready = TRUE
+                            last = List()
+                            largest: Wide = Math.max(Wide(1), Math.min(decoded.side, Wide(Image.MAX_SIDE)))
+                            if not showing.opened
+                                capabilities: Capabilities = Capabilities(gpu_kernels = FALSE, input = TRUE,
+                                                                          native_vector = FALSE,
+                                                                          largest = Extent(width = Side(largest),
+                                                                                           height = Side(largest)))
+                                if not report(input, HostInput.HostReady(size = decoded.size, scale = decoded.scale,
+                                                                         capabilities = capabilities))
+                                    return stopped(showing)
+                                end if
+                            elsif decoded.size <> showing.size or decoded.scale <> showing.scale
+                                if not report(input, HostInput.HostEvent(event = DisplayEvent.Resized(
+                                                  size = decoded.size, scale = decoded.scale)))
+                                    return stopped(showing)
+                                end if
+                            else
+                                # the same size: nothing to report
+                            end if
+                            showing = Showing(opened = TRUE, stopped = FALSE, shown = showing.shown,
+                                              size = decoded.size, scale = decoded.scale, pending = showing.pending)
+                        when ShownMessage
+                            if (not ready) or (not outstanding) or decoded.number <> showing.shown + 1
+                                return failed(output, input, showing, "Shown for a frame not sent")
+                            end if
+                            number: FrameNumber = FrameNumber(decoded.number)
+                            outstanding = FALSE
+                            showing = Showing(opened = TRUE, stopped = FALSE, shown = ShownCount(number),
+                                              size = showing.size, scale = showing.scale, pending = NONE)
+                            if not report(input, HostInput.HostShown(number = number))
+                                return stopped(showing)
+                            end if
+                        when InputMessage
+                            if not ready
+                                return failed(output, input, showing, "input before Ready")
+                            end if
+                            if not report(input, HostInput.HostEvent(event = decoded.event))
+                                return stopped(showing)
+                            end if
+                        when ResizeMessage
+                            if not ready
+                                return failed(output, input, showing, "Resize before Ready")
+                            end if
+                            last = List()
+                            showing = Showing(opened = TRUE, stopped = FALSE, shown = showing.shown,
+                                              size = decoded.size, scale = decoded.scale, pending = showing.pending)
+                            if not report(input, HostInput.HostEvent(event = DisplayEvent.Resized(
+                                              size = decoded.size, scale = decoded.scale)))
+                                return stopped(showing)
+                            end if
+                        when PingMessage
+                            send_message(output, pong_message(decoded.token))
+                        when PongMessage
+                    end case
+                end if
+            end while
+            # A frame taken for an earlier page is shown on this one.
+            if ready and (not outstanding) and showing.pending?
+                pending_image: Raster = showing.pending
+                last = show(output, pending_image, showing, site.spec.backdrop, last)
+                outstanding = TRUE
+                next when TRUE
+            end if
+            # Wait for the page, or for a frame when the page can show one
+            # (R-17-DISPLAY-5); between waits, answer other visitors.
+            mutable arrived: @ConnectionEvent = NONE
+            mutable first: @FramePart = NONE
+            frames_closed: Boolean = FALSE
+            try
+                if ready and (not outstanding)
+                    select
+                        when part: FramePart = receive(frames)
+                            first = part
+                        when event: ConnectionEvent = receive(events)
+                            arrived = event
+                        when timeout(milliseconds(WAIT_MILLISECONDS))
+                    end select
+                else
+                    select
+                        when event: ConnectionEvent = receive(events)
+                            arrived = event
+                        when timeout(milliseconds(WAIT_MILLISECONDS))
+                    end select
+                end if
+            when panic(failure)
+                case failure is
+                    when ChannelClosed
+                        frames_closed = TRUE
+                    when others
+                        panic failure
+                end case
+            end try
+            if frames_closed
+                if ready and (not outstanding)
+                    # the program dropped its frame end
+                    send_close(output, 1000)
+                    return stopped(showing)
+                end if
+                return page_gone(input, showing)
+            end if
+            if first?
+                assembly: Assembly = frame_after(frames, first)
+                case assembly is
+                    when Abandoned
+                        send_close(output, 1000)
+                        return stopped(showing)
+                    when Broken
+                        send_close(output, 1000)
+                        _ = report(input, HostInput.HostFailed(error = assembly.error))
+                        return stopped(showing)
+                    when Assembled
+                        showing = Showing(opened = TRUE, stopped = FALSE, shown = showing.shown,
+                                          size = showing.size, scale = showing.scale, pending = assembly.image)
+                        last = show(output, assembly.image, showing, site.spec.backdrop, last)
+                        outstanding = TRUE
+                end case
+            elsif arrived?
+                happened: ConnectionEvent = arrived
+                case happened is
+                    when Received
+                        heard = Clock.mark()
+                        probed = FALSE
+                        buffer = buffer & to_list(happened.bytes)
+                        if count(buffer) > MESSAGE_LIMIT + 16
+                            return failed(output, input, showing, "a frame over 16 MiB")
+                        end if
+                    when Accepted
+                    when PeerFinished | Net.Lost | Finished
+                        return page_gone(input, showing)
+                end case
+            else
+                if (not ready) and Clock.remaining(ready_by) == Time.ZERO_DURATION
+                    return failed(output, input, showing, "the page sent no Ready")
+                end if
+                silence: Duration = Clock.elapsed(heard)
+                if silence >= seconds(SILENT_SECONDS)
+                    send_close(output, 1001)
+                    _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Timeout,
+                                                            detail = "the page was silent for 30 seconds")))
+                    return stopped(showing)
+                end if
+                if silence >= seconds(PROBE_SECONDS) and (not probed)
+                    send_frame_bytes(output, 9, List())
+                    probed = TRUE
+                end if
+                visit_busy(listener, site)
+            end if
+        end while
+    end run_page
+
+    function stopped(showing: Showing) return Showing
+        require none ensure none is
+        return Showing(opened = showing.opened, stopped = TRUE, shown = showing.shown, size = showing.size,
+                       scale = showing.scale, pending = showing.pending)
+    end stopped
+
+    # The page closed: the user closed or reloaded the tab. The window
+    # gets CloseRequested and waits for the next page (R-17-DISPLAY-WEB-3).
+    function page_gone(input: Sender(HostInput), showing: Showing) return Showing
+        require none ensure none is
+        if showing.opened
+            if not report(input, HostInput.HostEvent(event = DisplayEvent.CloseRequested))
+                return stopped(showing)
+            end if
+        end if
+        return showing
+    end page_gone
+
+    # A protocol violation: close 1002 and lose the window with Protocol.
+    function failed(output: Sender(ByteChunk), input: Sender(HostInput), showing: Showing, detail: ErrorText)
+        return Showing
+        require none ensure none is
+        send_close(output, 1002)
+        _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Protocol, detail = detail)))
+        return stopped(showing)
+    end failed
+
+    # ---- Frames out --------------------------------------------------------
+
+    # Sends `image` over the backdrop at the window size as the bands that
+    # differ from `last` (all of them when `last` is empty or another
+    # size), in messages of at most 16 MiB; returns what the page now has.
+    function show(output: Sender(ByteChunk), image: Raster, showing: Showing, backdrop: Pixel, last: List(Byte))
+        return List(Byte)
+        require none ensure none is
+        size: Extent = showing.size
+        rgba: List(Byte) = backdrop_rgba(image, size, backdrop)
+        width: Wide = Wide(size.width)
+        height: Wide = Wide(size.height)
+        number: Wide = showing.shown + 1
+        regions: List(Wide) = changed_regions(last, rgba, width, height)
+        groups: List(Wide) = tiles_groups(regions)
+        place: Wide = 1
+        while place + 1 <= count(groups)
+            send_tiles(output, rgba, width, height, number, place + 1 == count(groups), regions, groups[place],
+                       groups[place + 1])
+            place = place + 2
+        end while
+        return rgba
+    end show
+
+    # One Tiles message of the regions `regions[first..last]` (four words
+    # each), written straight into the output's chunks.
+    function send_tiles(output: Sender(ByteChunk), rgba: List(Byte), width: Wide, height: Wide, number: Wide,
+                        final: Boolean, regions: List(Wide), first: Wide, last: Wide)
+        require none ensure none is
+        size: Wide = tiles_size(regions, first, last)
+        send(output, as_chunk(frame_head(2, size) & tiles_head(regions, first, last, number, final, width, height)))
+        place: Wide = first
+        while place + 3 <= last
+            send(output, as_chunk(region_head(regions, place)))
+            band_top: Wide = regions[place + 1]
+            start: Wide = band_offset(width, band_top)
+            finish: Wide = band_offset(width, band_top + regions[place + 3]) - 1
+            at: Wide = start
+            while at <= finish
+                send(output, as_chunk(slice(rgba, at..Math.min(at + CHUNK_BYTES - 1, finish))))
+                at = at + CHUNK_BYTES
+            end while
+            place = place + 4
+        end while
+    end send_tiles
+
+    # At most CHUNK_BYTES bytes as one output chunk, copied at once.
+    function as_chunk(bytes: List(Byte)) return ByteChunk
+        require count(bytes) <= CHUNK_BYTES ensure none is
+        empty: ByteChunk = List()
+        return empty & bytes
+    end as_chunk
+
+    # ---- WebSocket frames (RFC 6455 §5) ------------------------------------
+
+    function send_message(output: Sender(ByteChunk), message: List(Byte))
+        require none ensure none is
+        send_frame_bytes(output, 2, message)
+    end send_message
+
+    # The header of one unmasked final frame of `opcode` and `size`
+    # payload bytes.
+    function frame_head(opcode: Wide, size: Wide) return List(Byte)
+        require none ensure none is
+        mutable head: List(Byte) = List(Byte(128 + opcode))
+        case size is
+            when 0..125
+                head = append(head, Byte(size))
+            when 126..65_535
+                head = append(append(append(head, 126), Byte(Math.quotient(size, 256))), Byte(Math.remainder(size, 256)))
+            when others
+                head = append(head, 127)
+                for shift in 1..8
+                    head = append(head, Byte(Math.remainder(Math.quotient(size, 2 ** (8 * (8 - shift))), 256)))
+                end for
+        end case
+        return head
+    end frame_head
+
+    # One unmasked final frame of `opcode`.
+    function send_frame_bytes(output: Sender(ByteChunk), opcode: Wide, payload: List(Byte))
+        require none ensure none is
+        write_all(output, frame_head(opcode, count(payload)) & payload)
+    end send_frame_bytes
+
+    function send_close(output: Sender(ByteChunk), code: Wide)
+        require none ensure none is
+        send_frame_bytes(output, 8, List(Byte(Math.quotient(code, 256)), Byte(Math.remainder(code, 256))))
+    end send_close
+
+    # The frame at the start of `buffer`: client frames are masked,
+    # control frames final and at most 125 bytes, no extension bits.
+    function ws_frame(buffer: List(Byte)) return WsFrame
+        require none ensure none is
+        if count(buffer) < 2
+            return WsFrame.Incomplete
+        end if
+        first: Wide = Wide(buffer[1])
+        second: Wide = Wide(buffer[2])
+        final: Boolean = first >= 128
+        if Math.remainder(Math.quotient(first, 16), 8) <> 0
+            return WsFrame.Violation(detail = "a frame with extension bits")
+        end if
+        opcode: Wide = Math.remainder(first, 16)
+        if second < 128
+            return WsFrame.Violation(detail = "an unmasked client frame")
+        end if
+        mutable size: Wide = second - 128
+        mutable at: Wide = 3
+        case size is
+          when 126
+            if count(buffer) < 4
+                return WsFrame.Incomplete
+            end if
+            size = Wide(buffer[3]) * 256 + Wide(buffer[4])
+            at = 5
+          when 127
+            if count(buffer) < 10
+                return WsFrame.Incomplete
+            end if
+            if buffer[3] <> 0 or buffer[4] <> 0 or buffer[5] <> 0 or buffer[6] > 1
+                return WsFrame.Violation(detail = "a frame over 16 MiB")
+            end if
+            size = 0
+            for place in 3..10
+                size = size * 256 + Wide(buffer[place])
+            end for
+            at = 11
+          when others
+        end case
+        if size > MESSAGE_LIMIT
+            return WsFrame.Violation(detail = "a frame over 16 MiB")
+        end if
+        if opcode >= 8 and (size > 125 or (not final))
+            return WsFrame.Violation(detail = "a control frame over 125 bytes or fragmented")
+        end if
+        if count(buffer) < at + 3 + size
+            return WsFrame.Incomplete
+        end if
+        mask: List(Byte) = slice(buffer, at..at + 3)
+        mutable payload: List(Byte) = part(buffer, at + 4, at + 3 + size)
+        for place in payload'range
+            payload[place] = bit_xor(payload[place], mask[Math.remainder(place - 1, 4) + 1])
+        end for
+        return WsFrame.Complete(final = final, opcode = opcode, payload = payload, used = at + 3 + size)
+    end ws_frame
+
+    # ---- The page and its script (constants of the host) -------------------
+
+    PAGE: String = """
+        <!DOCTYPE html>
+        <html lang='en'>
+        <head>
+        <meta charset='utf-8'>
+        <title>Brava</title>
+        <style>html, body { margin: 0; height: 100%; overflow: hidden; background: #000; } canvas { display: block; outline: none; } #status { position: fixed; left: 8px; bottom: 8px; font: 12px monospace; color: #888; } #text { position: fixed; left: -100px; top: 0; width: 10px; height: 10px; opacity: 0; }</style>
+        </head>
+        <body>
+        <canvas id='view' tabindex='0'></canvas>
+        <div id='status'></div>
+        <textarea id='text' aria-label='keyboard input' autocomplete='off' autocapitalize='off' spellcheck='false'></textarea>
+        <script src='display.js'></script>
+        </body>
+        </html>
+        """
+
+    SCRIPT: String = """
+        'use strict';
+        (function () {
+          // Brava's Key variants, in order: the page sends a key as its position (from 1).
+          const KEYS = ['KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyI', 'KeyJ', 'KeyK', 'KeyL', 'KeyM',
+            'KeyN', 'KeyO', 'KeyP', 'KeyQ', 'KeyR', 'KeyS', 'KeyT', 'KeyU', 'KeyV', 'KeyW', 'KeyX', 'KeyY', 'KeyZ',
+            'Digit0', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
+            'Escape', 'Enter', 'Tab', 'Backspace', 'Space', 'Insert', 'Delete', 'Home', 'End',
+            'PageUp', 'PageDown', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+            'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+            'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight',
+            'SuperLeft', 'SuperRight', 'Minus', 'Equal', 'BracketLeft', 'BracketRight',
+            'Backslash', 'Semicolon', 'Quote', 'Backquote', 'Comma', 'Period', 'Slash',
+            'CapsLock', 'PrintScreen', 'ScrollLock', 'Pause', 'ContextMenu', 'Unidentified'];
+          const ALIASES = { MetaLeft: 'SuperLeft', MetaRight: 'SuperRight', OSLeft: 'SuperLeft', OSRight: 'SuperRight' };
+          const HELLO = 1, READY = 2, TILES = 3, SHOWN = 8, INPUT = 9, RESIZE = 10, PING = 11, PONG = 12;
+          const MAX_SIDE = 65535, CANVAS_SIDE = 16384;
+          const canvas = document.getElementById('view');
+          const context = canvas.getContext('2d', { alpha: false });
+          const status = document.getElementById('status');
+          const text = document.getElementById('text');
+          let socket = null, ratio = 1, resizable = true, backdrop = 'rgb(0,0,0)', screen = null, hello = false;
+        
+          function say(text) { status.textContent = text; }
+          function clamp(value, low, high) { return Math.max(low, Math.min(high, value)); }
+          function deviceSize() {
+            ratio = window.devicePixelRatio || 1;
+            return [clamp(Math.round(window.innerWidth * ratio), 1, CANVAS_SIDE),
+                    clamp(Math.round(window.innerHeight * ratio), 1, CANVAS_SIDE)];
+          }
+          function percent() { return clamp(Math.round(ratio * 100), 25, 800); }
+          function repaint() {
+            context.fillStyle = backdrop;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            if (screen) { context.putImageData(screen, 0, 0); }
+          }
+          function fit(size) {
+            canvas.width = size[0];
+            canvas.height = size[1];
+            canvas.style.width = (size[0] / ratio) + 'px';
+            canvas.style.height = (size[1] / ratio) + 'px';
+            repaint();
+          }
+          function send(type, size, fill) {
+            if (!socket || socket.readyState !== 1) { return; }
+            const buffer = new ArrayBuffer(8 + size);
+            const view = new DataView(buffer);
+            view.setUint32(0, type, true);
+            view.setUint32(4, 8 + size, true);
+            fill(view);
+            socket.send(buffer);
+          }
+          function broken(why) {
+            say('protocol error: ' + why);
+            if (socket) { socket.close(4002); }
+          }
+          function modifiers(event) {
+            return (event.shiftKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
+          }
+          function keyNumber(code) {
+            const at = KEYS.indexOf(ALIASES[code] || code);
+            return at < 0 ? KEYS.length : at + 1;
+          }
+          function position(event) {
+            const box = canvas.getBoundingClientRect();
+            return [clamp(Math.floor((event.clientX - box.left) * ratio) + 1, -MAX_SIDE, MAX_SIDE),
+                    clamp(Math.floor((event.clientY - box.top) * ratio) + 1, -MAX_SIDE, MAX_SIDE)];
+          }
+          function input(kind, size, fill) {
+            send(INPUT, 4 + size, function (view) { view.setUint32(8, kind, true); fill(view); });
+          }
+        
+          async function ready() {
+            let gpu = 0, side = CANVAS_SIDE, storage = 0;
+            try {
+              if (navigator.gpu) {
+                const adapter = await navigator.gpu.requestAdapter();
+                if (adapter) {
+                  gpu = 1;
+                  side = Math.min(adapter.limits.maxTextureDimension2D, CANVAS_SIDE);
+                  storage = Math.min(adapter.limits.maxStorageBufferBindingSize, 4294967295);
+                }
+              }
+            } catch (failure) { gpu = 0; }
+            const size = deviceSize();
+            fit(size);
+            send(READY, 24, function (view) {
+              view.setUint32(8, gpu, true);
+              view.setUint32(12, side, true);
+              view.setUint32(16, storage, true);
+              view.setUint32(20, percent(), true);
+              view.setUint32(24, size[0], true);
+              view.setUint32(28, size[1], true);
+            });
+          }
+        
+          function onHello(view, length) {
+            if (hello || length < 24) { return broken('Hello'); }
+            if (view.getUint32(8, true) !== 1) { return broken('protocol version'); }
+            backdrop = 'rgb(' + view.getUint8(12) + ',' + view.getUint8(13) + ',' + view.getUint8(14) + ')';
+            resizable = view.getUint32(16, true) === 1;
+            const titleLength = view.getUint32(20, true);
+            if (24 + titleLength !== length) { return broken('Hello length'); }
+            document.title = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(view.buffer, 24, titleLength));
+            hello = true;
+            say('');
+            ready();
+          }
+        
+          function onTiles(view, length) {
+            if (!hello || length < 32) { return broken('Tiles'); }
+            const frame = view.getBigUint64(8, true);
+            const last = view.getUint32(16, true) === 1;
+            const width = view.getUint32(20, true), height = view.getUint32(24, true), tiles = view.getUint32(28, true);
+            if (width < 1 || height < 1 || width > CANVAS_SIDE || height > CANVAS_SIDE) { return broken('Tiles size'); }
+            if (!screen || screen.width !== width || screen.height !== height) {
+              screen = new ImageData(width, height);
+            }
+            const bytes = new Uint8Array(view.buffer);
+            let at = 32;
+            for (let tile = 0; tile < tiles; tile++) {
+              if (at + 16 > length) { return broken('Tiles tile'); }
+              const x = view.getUint32(at, true), y = view.getUint32(at + 4, true);
+              const w = view.getUint32(at + 8, true), h = view.getUint32(at + 12, true);
+              at += 16;
+              if (w < 1 || h < 1 || x + w > width || y + h > height || at + 4 * w * h > length) { return broken('Tiles bounds'); }
+              for (let row = 0; row < h; row++) {
+                screen.data.set(bytes.subarray(at + 4 * w * row, at + 4 * w * (row + 1)), 4 * ((y + row) * width + x));
+              }
+              context.putImageData(screen, 0, 0, x, y, w, h);
+              at += 4 * w * h;
+            }
+            if (at !== length) { return broken('Tiles length'); }
+            if (last) {
+              requestAnimationFrame(function () {
+                requestAnimationFrame(function () {
+                  send(SHOWN, 8, function (out) { out.setBigUint64(8, frame, true); });
+                });
+              });
+            }
+          }
+        
+          function onMessage(message) {
+            if (!(message.data instanceof ArrayBuffer) || message.data.byteLength < 8) { return broken('message'); }
+            const view = new DataView(message.data);
+            const type = view.getUint32(0, true), length = view.getUint32(4, true);
+            if (length !== message.data.byteLength) { return broken('length'); }
+            if (type === HELLO) { onHello(view, length); }
+            else if (type === TILES) { onTiles(view, length); }
+            else if (type === PING && length === 16) {
+              const token = view.getBigUint64(8, true);
+              send(PONG, 8, function (out) { out.setBigUint64(8, token, true); });
+            }
+            else if (type === PONG && length === 16) { }
+            else { broken('type ' + type); }
+          }
+        
+          // Text arrives through the hidden text field (typing, IME composition,
+          // paste), in pieces of at most 64 code points.
+          function sendText(value) {
+            const points = Array.from(value);
+            for (let at = 0; at < points.length; at += 64) {
+              const bytes = new TextEncoder().encode(points.slice(at, at + 64).join(''));
+              input(3, 4 + bytes.length, function (view) {
+                view.setUint32(12, bytes.length, true);
+                new Uint8Array(view.buffer, 16, bytes.length).set(bytes);
+              });
+            }
+          }
+          text.addEventListener('input', function (event) {
+            if (event.isComposing) { return; }
+            if (text.value) { sendText(text.value); }
+            text.value = '';
+          });
+          text.addEventListener('compositionend', function () {
+            if (text.value) { sendText(text.value); }
+            text.value = '';
+          });
+          window.addEventListener('keydown', function (event) {
+            if (event.isComposing) { return; }
+            input(1, 12, function (view) {
+              view.setUint32(12, keyNumber(event.code), true);
+              view.setUint32(16, modifiers(event), true);
+              view.setUint32(20, event.repeat ? 1 : 0, true);
+            });
+            // a key that types text reaches the text field; the others do not
+            // reach the browser (except reload, full screen and the tools)
+            const typing = Array.from(event.key || '').length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+            if (!typing && event.code !== 'F5' && event.code !== 'F11' && event.code !== 'F12') { event.preventDefault(); }
+          });
+          window.addEventListener('keyup', function (event) {
+            input(2, 8, function (view) {
+              view.setUint32(12, keyNumber(event.code), true);
+              view.setUint32(16, modifiers(event), true);
+            });
+            event.preventDefault();
+          });
+          function buttonNumber(button) { return [1, 3, 2, 4, 5][button] || 0; }
+          function pointer(kind) {
+            return function (event) {
+              const at = position(event);
+              if (kind === 4) {
+                input(4, 12, function (view) {
+                  view.setInt32(12, at[0], true); view.setInt32(16, at[1], true); view.setUint32(20, modifiers(event), true);
+                });
+                return;
+              }
+              const button = buttonNumber(event.button);
+              if (button === 0) { return; }
+              if (kind === 5) { canvas.setPointerCapture(event.pointerId); text.focus(); }
+              input(kind, 16, function (view) {
+                view.setInt32(12, at[0], true); view.setInt32(16, at[1], true);
+                view.setUint32(20, button, true); view.setUint32(24, modifiers(event), true);
+              });
+              event.preventDefault();
+            };
+          }
+          canvas.addEventListener('pointermove', pointer(4));
+          canvas.addEventListener('pointerdown', pointer(5));
+          canvas.addEventListener('pointerup', pointer(6));
+          canvas.addEventListener('contextmenu', function (event) { event.preventDefault(); });
+          canvas.addEventListener('wheel', function (event) {
+            const scale = event.deltaMode === 0 ? 1.2 : (event.deltaMode === 1 ? 40 : 120);
+            const at = position(event);
+            input(7, 16, function (view) {
+              view.setInt32(12, at[0], true); view.setInt32(16, at[1], true);
+              view.setInt32(20, clamp(Math.round(event.deltaX * scale), -1200, 1200), true);
+              view.setInt32(24, clamp(Math.round(-event.deltaY * scale), -1200, 1200), true);
+            });
+            event.preventDefault();
+          }, { passive: false });
+          window.addEventListener('focus', function () { input(8, 4, function (view) { view.setUint32(12, 1, true); }); });
+          window.addEventListener('blur', function () { input(8, 4, function (view) { view.setUint32(12, 0, true); }); });
+          window.addEventListener('resize', function () {
+            if (!hello || !resizable) { return; }
+            const size = deviceSize();
+            if (size[0] === canvas.width && size[1] === canvas.height) { return; }
+            fit(size);
+            send(RESIZE, 12, function (view) {
+              view.setUint32(8, size[0], true); view.setUint32(12, size[1], true); view.setUint32(16, percent(), true);
+            });
+          });
+          window.addEventListener('pagehide', function () { if (socket) { socket.close(1000); } });
+        
+          say('connecting');
+          socket = new WebSocket('ws://' + location.host + location.pathname + 'socket');
+          socket.binaryType = 'arraybuffer';
+          socket.addEventListener('message', onMessage);
+          socket.addEventListener('close', function () { socket = null; say('disconnected: reload the page to reconnect'); });
+          text.focus();
+        })();
+        """
+
+end DisplayHostBrowser

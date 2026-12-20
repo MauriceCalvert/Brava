@@ -1,0 +1,2482 @@
+# display_host_x11.brava
+#
+# §17.49.9 Display, the X11 host (R-17-DISPLAY-X11-0..3): a client of the
+# X Window System protocol (X11R7) written in Brava, without Xlib or XCB,
+# in the program's process. The X server is a peer reached over a socket:
+# `:n` through DisplayX11Unix's Unix-domain slots, `host:n` over TCP port
+# 6000 + n through Net. Every reply, event and error is hostile input.
+#
+# Fixed-shape requests, events and the setup reply's records are read and
+# written with explicit layouts (§16.11). The setup request, the request
+# lengths and tails, the Xauthority file, the reply lengths and the
+# sequence numbers are plain Brava: their lengths depend on content in a
+# way a layout cannot state (a length in 4-byte units that counts the
+# record itself, padding to 4 bytes).
+
+package DisplayHostX11 provides Display is
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use Discrete
+    use Display
+    use DisplayX11Unix
+    use File
+    use Image
+    use Layout
+    use Math
+    use Memory
+    use Net
+    use Panic
+    use Si
+    use Task
+    use Time
+    use Utf8
+public
+
+    # Connects to `settings.x11_display`, opens the window and serves it
+    # (R-17-DISPLAY-X11-1).
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        parsed: @Place = parsed_place(spec.settings.x11_display)
+        if not parsed?
+            refuse(input, Unavailable, error_text("x11_display is not [host]:n[.screen]: " & spec.settings.x11_display))
+            return
+        end if
+        place: Place = parsed
+        if spec.size.width > MAX_WINDOW_SIDE or spec.size.height > MAX_WINDOW_SIDE
+            refuse(input, DisplayErrorKind.TooLarge, "a window side over 32767 pixels")
+            return
+        end if
+        found: Authority = authority(spec.settings.x11_authority, place)
+        if not found.valid
+            refuse(input, Unavailable, error_text("the authority file is malformed: " & spec.settings.x11_authority))
+            return
+        end if
+        if count(place.host) == 0
+            serve_unix(spec, frames, input, place, found.cookie)
+        else
+            serve_tcp(spec, frames, input, place, found.cookie)
+        end if
+    end host_serve
+
+private
+    type Wide   is -2 ** 62..2 ** 62
+    type Card16 is 0..65_535
+    type Card32 is 0..4_294_967_295
+    type Int16  is -32_768..32_767
+
+    MAX_WINDOW_SIDE  = 32_767
+    SETUP_SECONDS    = 10
+    PROBE_SECONDS    = 10
+    ANSWER_SECONDS   = 20
+    WAIT_MILLISECONDS = 200
+    READ_MILLISECONDS = 1_000
+    PROPERTY_WORDS   = 16_384
+    EVENT_BYTES      = 32
+    X11_TCP_BASE     = 6_000
+
+    # Requests (X11R7 protocol, chapter 9).
+    CREATE_WINDOW        = 1
+    DESTROY_WINDOW       = 4
+    MAP_WINDOW           = 8
+    INTERN_ATOM          = 16
+    CHANGE_PROPERTY      = 18
+    GET_PROPERTY         = 20
+    GET_INPUT_FOCUS      = 43
+    CREATE_GC            = 55
+    PUT_IMAGE            = 72
+    GET_KEYBOARD_MAPPING = 101
+
+    # Predefined atoms.
+    ATOM_ATOM             = 4
+    ATOM_RESOURCE_MANAGER = 23
+    ATOM_STRING           = 31
+    ATOM_WM_NAME          = 39
+    ATOM_WM_NORMAL_HINTS  = 40
+    ATOM_WM_SIZE_HINTS    = 41
+
+    # Events.
+    KEY_PRESS        = 2
+    KEY_RELEASE      = 3
+    BUTTON_PRESS     = 4
+    BUTTON_RELEASE   = 5
+    MOTION_NOTIFY    = 6
+    FOCUS_IN         = 9
+    FOCUS_OUT        = 10
+    EXPOSE           = 12
+    UNMAP_NOTIFY     = 18
+    MAP_NOTIFY       = 19
+    CONFIGURE_NOTIFY = 22
+    CLIENT_MESSAGE   = 33
+    MAPPING_NOTIFY   = 34
+
+    # KeyPress | KeyRelease | ButtonPress | ButtonRelease | PointerMotion
+    # | Exposure | StructureNotify | FocusChange
+    EVENT_MASK = 0x0022_804F
+
+    # The atoms the host interns, in this order.
+    WM_PROTOCOLS     = 1
+    WM_DELETE_WINDOW = 2
+    NET_WM_NAME      = 3
+    UTF8_STRING      = 4
+
+    # ---- Wire records (explicit layouts, §16.11) ----------------------------
+
+    # The first 8 bytes of the server's setup answer.
+    group SetupHead is
+        status:        Byte
+        reason_length: Byte
+        major:         Card16
+        minor:         Card16
+        extra:         Card16
+    end SetupHead
+
+    layout SetupHead is little_endian
+        status:        8 bits
+        reason_length: 8 bits
+        major:         16 bits
+        minor:         16 bits
+        extra:         16 bits
+    end SetupHead
+
+    # The fixed part of a successful setup answer after its head. Unused
+    # bytes are fields too: the protocol leaves their content undefined.
+    group SetupFixed is
+        release:       Card32
+        id_base:       Card32
+        id_mask:       Card32
+        motion:        Card32
+        vendor_length: Card16
+        max_request:   Card16
+        screens:       Byte
+        formats:       Byte
+        image_order:   Byte
+        bitmap_order:  Byte
+        scanline_unit: Byte
+        scanline_pad:  Byte
+        min_keycode:   Byte
+        max_keycode:   Byte
+        unused:        Card32
+    end SetupFixed
+
+    layout SetupFixed is little_endian
+        release:       32 bits
+        id_base:       32 bits
+        id_mask:       32 bits
+        motion:        32 bits
+        vendor_length: 16 bits
+        max_request:   16 bits
+        screens:       8 bits
+        formats:       8 bits
+        image_order:   8 bits
+        bitmap_order:  8 bits
+        scanline_unit: 8 bits
+        scanline_pad:  8 bits
+        min_keycode:   8 bits
+        max_keycode:   8 bits
+        unused:        32 bits
+    end SetupFixed
+
+    group PixmapFormat is
+        depth:          Byte
+        bits_per_pixel: Byte
+        scanline_pad:   Byte
+        unused_a:       Byte
+        unused_b:       Card32
+    end PixmapFormat
+
+    layout PixmapFormat is little_endian
+        depth:          8 bits
+        bits_per_pixel: 8 bits
+        scanline_pad:   8 bits
+        unused_a:       8 bits
+        unused_b:       32 bits
+    end PixmapFormat
+
+    group ScreenHead is
+        root:         Card32
+        colormap:     Card32
+        white:        Card32
+        black:        Card32
+        input_masks:  Card32
+        width:        Card16
+        height:       Card16
+        width_mm:     Card16
+        height_mm:    Card16
+        min_maps:     Card16
+        max_maps:     Card16
+        root_visual:  Card32
+        backing:      Byte
+        save_unders:  Byte
+        root_depth:   Byte
+        depths:       Byte
+    end ScreenHead
+
+    layout ScreenHead is little_endian
+        root:         32 bits
+        colormap:     32 bits
+        white:        32 bits
+        black:        32 bits
+        input_masks:  32 bits
+        width:        16 bits
+        height:       16 bits
+        width_mm:     16 bits
+        height_mm:    16 bits
+        min_maps:     16 bits
+        max_maps:     16 bits
+        root_visual:  32 bits
+        backing:      8 bits
+        save_unders:  8 bits
+        root_depth:   8 bits
+        depths:       8 bits
+    end ScreenHead
+
+    group DepthHead is
+        depth:    Byte
+        unused_a: Byte
+        visuals:  Card16
+        unused_b: Card32
+    end DepthHead
+
+    layout DepthHead is little_endian
+        depth:    8 bits
+        unused_a: 8 bits
+        visuals:  16 bits
+        unused_b: 32 bits
+    end DepthHead
+
+    group VisualType is
+        id:            Card32
+        class_code:    Byte
+        bits_per_rgb:  Byte
+        entries:       Card16
+        red_mask:      Card32
+        green_mask:    Card32
+        blue_mask:     Card32
+        unused:        Card32
+    end VisualType
+
+    layout VisualType is little_endian
+        id:            32 bits
+        class_code:    8 bits
+        bits_per_rgb:  8 bits
+        entries:       16 bits
+        red_mask:      32 bits
+        green_mask:    32 bits
+        blue_mask:     32 bits
+        unused:        32 bits
+    end VisualType
+
+    # KeyPress, KeyRelease, ButtonPress, ButtonRelease, MotionNotify.
+    group InputEvent is
+        code:        Byte
+        detail:      Byte
+        sequence:    Card16
+        time:        Card32
+        root:        Card32
+        event:       Card32
+        child:       Card32
+        root_x:      Int16
+        root_y:      Int16
+        event_x:     Int16
+        event_y:     Int16
+        state:       Card16
+        same_screen: Byte
+        unused:      Byte
+    end InputEvent
+
+    layout InputEvent is little_endian
+        code:        8 bits
+        detail:      8 bits
+        sequence:    16 bits
+        time:        32 bits
+        root:        32 bits
+        event:       32 bits
+        child:       32 bits
+        root_x:      16 bits signed
+        root_y:      16 bits signed
+        event_x:     16 bits signed
+        event_y:     16 bits signed
+        state:       16 bits
+        same_screen: 8 bits
+        unused:      8 bits
+    end InputEvent
+
+    group ExposeEvent is
+        code:     Byte
+        unused_a: Byte
+        sequence: Card16
+        window:   Card32
+        left:     Card16
+        top:      Card16
+        width:    Card16
+        height:   Card16
+        later:    Card16
+        unused_b: Card16
+        unused_c: Card32
+        unused_d: Card32
+        unused_e: Card32
+    end ExposeEvent
+
+    layout ExposeEvent is little_endian
+        code:     8 bits
+        unused_a: 8 bits
+        sequence: 16 bits
+        window:   32 bits
+        left:     16 bits
+        top:      16 bits
+        width:    16 bits
+        height:   16 bits
+        later:    16 bits
+        unused_b: 16 bits
+        unused_c: 32 bits
+        unused_d: 32 bits
+        unused_e: 32 bits
+    end ExposeEvent
+
+    group ConfigureEvent is
+        code:      Byte
+        unused_a:  Byte
+        sequence:  Card16
+        event:     Card32
+        window:    Card32
+        above:     Card32
+        left:      Int16
+        top:       Int16
+        width:     Card16
+        height:    Card16
+        border:    Card16
+        override:  Byte
+        unused_b:  Byte
+        unused_c:  Card32
+    end ConfigureEvent
+
+    layout ConfigureEvent is little_endian
+        code:      8 bits
+        unused_a:  8 bits
+        sequence:  16 bits
+        event:     32 bits
+        window:    32 bits
+        above:     32 bits
+        left:      16 bits signed
+        top:       16 bits signed
+        width:     16 bits
+        height:    16 bits
+        border:    16 bits
+        override:  8 bits
+        unused_b:  8 bits
+        unused_c:  32 bits
+    end ConfigureEvent
+
+    # MapNotify and UnmapNotify.
+    group MapEvent is
+        code:     Byte
+        unused_a: Byte
+        sequence: Card16
+        event:    Card32
+        window:   Card32
+        flag:     Byte
+        unused_b: Byte
+        unused_c: Card16
+        unused_d: Card32
+        unused_e: Card32
+        unused_f: Card32
+        unused_g: Card32
+    end MapEvent
+
+    layout MapEvent is little_endian
+        code:     8 bits
+        unused_a: 8 bits
+        sequence: 16 bits
+        event:    32 bits
+        window:   32 bits
+        flag:     8 bits
+        unused_b: 8 bits
+        unused_c: 16 bits
+        unused_d: 32 bits
+        unused_e: 32 bits
+        unused_f: 32 bits
+        unused_g: 32 bits
+    end MapEvent
+
+    # FocusIn and FocusOut.
+    group FocusEvent is
+        code:     Byte
+        detail:   Byte
+        sequence: Card16
+        event:    Card32
+        mode:     Byte
+        unused_a: Byte
+        unused_b: Card16
+        unused_c: Card32
+        unused_d: Card32
+        unused_e: Card32
+        unused_f: Card32
+        unused_g: Card32
+    end FocusEvent
+
+    layout FocusEvent is little_endian
+        code:     8 bits
+        detail:   8 bits
+        sequence: 16 bits
+        event:    32 bits
+        mode:     8 bits
+        unused_a: 8 bits
+        unused_b: 16 bits
+        unused_c: 32 bits
+        unused_d: 32 bits
+        unused_e: 32 bits
+        unused_f: 32 bits
+        unused_g: 32 bits
+    end FocusEvent
+
+    group ClientMessageEvent is
+        code:     Byte
+        format:   Byte
+        sequence: Card16
+        window:   Card32
+        kind:     Card32
+        data_a:   Card32
+        data_b:   Card32
+        data_c:   Card32
+        data_d:   Card32
+        data_e:   Card32
+    end ClientMessageEvent
+
+    layout ClientMessageEvent is little_endian
+        code:     8 bits
+        format:   8 bits
+        sequence: 16 bits
+        window:   32 bits
+        kind:     32 bits
+        data_a:   32 bits
+        data_b:   32 bits
+        data_c:   32 bits
+        data_d:   32 bits
+        data_e:   32 bits
+    end ClientMessageEvent
+
+    group MappingEvent is
+        code:     Byte
+        unused_a: Byte
+        sequence: Card16
+        request:  Byte
+        first:    Byte
+        total:    Byte
+        unused_b: Byte
+        unused_c: Card32
+        unused_d: Card32
+        unused_e: Card32
+        unused_f: Card32
+        unused_g: Card32
+        unused_h: Card32
+    end MappingEvent
+
+    layout MappingEvent is little_endian
+        code:     8 bits
+        unused_a: 8 bits
+        sequence: 16 bits
+        request:  8 bits
+        first:    8 bits
+        total:    8 bits
+        unused_b: 8 bits
+        unused_c: 32 bits
+        unused_d: 32 bits
+        unused_e: 32 bits
+        unused_f: 32 bits
+        unused_g: 32 bits
+        unused_h: 32 bits
+    end MappingEvent
+
+    group ErrorPacket is
+        code:     Byte
+        error:    Byte
+        sequence: Card16
+        value:    Card32
+        minor:    Card16
+        major:    Byte
+        unused_a: Byte
+        unused_b: Card32
+        unused_c: Card32
+        unused_d: Card32
+        unused_e: Card32
+        unused_f: Card32
+    end ErrorPacket
+
+    layout ErrorPacket is little_endian
+        code:     8 bits
+        error:    8 bits
+        sequence: 16 bits
+        value:    32 bits
+        minor:    16 bits
+        major:    8 bits
+        unused_a: 8 bits
+        unused_b: 32 bits
+        unused_c: 32 bits
+        unused_d: 32 bits
+        unused_e: 32 bits
+        unused_f: 32 bits
+    end ErrorPacket
+
+    # Requests: fixed fields are wire constants in the layout's byte order.
+    group CreateWindowRequest is
+        window:     Card32
+        parent:     Card32
+        width:      Card16
+        height:     Card16
+        background: Card32
+        event_mask: Card32
+    end CreateWindowRequest
+
+    layout CreateWindowRequest is little_endian
+        8 bits = 1             # CreateWindow
+        8 bits = 0             # depth: CopyFromParent
+        16 bits = 11           # length 8 + 3 values
+        window:     32 bits
+        parent:     32 bits
+        16 bits = 0            # x
+        16 bits = 0            # y
+        width:      16 bits
+        height:     16 bits
+        16 bits = 0            # border width
+        8 bits = 1             # class InputOutput
+        8 bits = 0
+        32 bits = 0            # visual: CopyFromParent
+        32 bits = 0x812        # value mask: background-pixel | bit-gravity | event-mask
+        background: 32 bits
+        8 bits = 1             # bit gravity NorthWest
+        reserved 24 bits
+        event_mask: 32 bits
+    end CreateWindowRequest
+
+    group CreateGcRequest is
+        gc:       Card32
+        drawable: Card32
+    end CreateGcRequest
+
+    layout CreateGcRequest is little_endian
+        8 bits = 55            # CreateGC
+        8 bits = 0
+        16 bits = 5            # length 4 + 1 value
+        gc:       32 bits
+        drawable: 32 bits
+        32 bits = 0x0001_0000  # value mask: graphics-exposures
+        32 bits = 0            # graphics-exposures FALSE
+    end CreateGcRequest
+
+    # MapWindow and DestroyWindow.
+    group WindowRequest is
+        opcode: Byte
+        window: Card32
+    end WindowRequest
+
+    layout WindowRequest is little_endian
+        opcode: 8 bits
+        8 bits = 0
+        16 bits = 2            # length
+        window: 32 bits
+    end WindowRequest
+
+    group InternAtomHead is
+        length:      Card16
+        name_length: Card16
+    end InternAtomHead
+
+    layout InternAtomHead is little_endian
+        8 bits = 16            # InternAtom
+        8 bits = 0             # only-if-exists FALSE
+        length:      16 bits
+        name_length: 16 bits
+        16 bits = 0
+    end InternAtomHead
+
+    group ChangePropertyHead is
+        length:   Card16
+        window:   Card32
+        property: Card32
+        kind:     Card32
+        format:   Byte
+        units:    Card32
+    end ChangePropertyHead
+
+    layout ChangePropertyHead is little_endian
+        8 bits = 18            # ChangeProperty
+        8 bits = 0             # mode Replace
+        length:   16 bits
+        window:   32 bits
+        property: 32 bits
+        kind:     32 bits
+        format:   8 bits
+        reserved 24 bits
+        units:    32 bits
+    end ChangePropertyHead
+
+    group GetPropertyRequest is
+        window:   Card32
+        property: Card32
+        words:    Card32
+    end GetPropertyRequest
+
+    layout GetPropertyRequest is little_endian
+        8 bits = 20            # GetProperty
+        8 bits = 0             # delete FALSE
+        16 bits = 6            # length
+        window:   32 bits
+        property: 32 bits
+        32 bits = 0            # type: AnyPropertyType
+        32 bits = 0            # long-offset
+        words:    32 bits
+    end GetPropertyRequest
+
+    group KeyboardRequest is
+        first: Byte
+        total: Byte
+    end KeyboardRequest
+
+    layout KeyboardRequest is little_endian
+        8 bits = 101           # GetKeyboardMapping
+        8 bits = 0
+        16 bits = 2            # length
+        first: 8 bits
+        total: 8 bits
+        16 bits = 0
+    end KeyboardRequest
+
+    group PutImageHead is
+        length:   Card16
+        drawable: Card32
+        gc:       Card32
+        width:    Card16
+        height:   Card16
+        left:     Int16
+        top:      Int16
+    end PutImageHead
+
+    layout PutImageHead is little_endian
+        8 bits = 72            # PutImage
+        8 bits = 2             # format ZPixmap
+        length:   16 bits
+        drawable: 32 bits
+        gc:       32 bits
+        width:    16 bits
+        height:   16 bits
+        left:     16 bits signed
+        top:      16 bits signed
+        8 bits = 0             # left-pad
+        8 bits = 24            # depth
+        16 bits = 0
+    end PutImageHead
+
+    # ---- Places and authority (R-17-DISPLAY-X11-1) --------------------------
+
+    group Place is
+        host:   String
+        number: Wide
+        screen: Wide
+    end Place
+
+    # `[host]:n[.screen]`: a host without `:`, a display number of 1 to 5
+    # digits within 0..65_535, a screen of 1 to 3 digits within 0..255.
+    function parsed_place(text: String) return @Place
+        require none ensure none is
+        colon: Wide = 0
+        for place in text'range
+            if text[place] == CodePoint'code(58)
+                if colon > 0
+                    return NONE
+                end if
+                colon = place
+            end if
+        end for
+        if colon == 0
+            return NONE
+        end if
+        host: String = text_part(text, 1, colon - 1)
+        tail: String = text_part(text, colon + 1, count(text))
+        dot: Wide = 0
+        for place in tail'range
+            if tail[place] == CodePoint'code(46) and dot == 0
+                dot = place
+            end if
+        end for
+        number_text: String = tail
+        screen: Wide = 0
+        if dot > 0
+            number_text = text_part(tail, 1, dot - 1)
+            screen_number: Wide = decimal(text_part(tail, dot + 1, count(tail)), 3)
+            if screen_number < 0 or screen_number > 255
+                return NONE
+            end if
+            screen = screen_number
+        end if
+        number: Wide = decimal(number_text, 5)
+        if number < 0 or number > 65_535
+            return NONE
+        end if
+        return Place(host = host, number = number, screen = screen)
+    end parsed_place
+
+    # The value of 1 to `digits` decimal digits, or -1.
+    function decimal(text: String, digits: Wide) return Wide
+        require none ensure none is
+        if count(text) < 1 or count(text) > digits
+            return -1
+        end if
+        value: Wide = 0
+        for point in text
+            code: Wide = Discrete.code(point)
+            if code < 48 or code > 57
+                return -1
+            end if
+            value = value * 10 + code - 48
+        end for
+        return value
+    end decimal
+
+    function text_part(text: String, first: Wide, last: Wide) return String
+        require none ensure none is
+        if first > last or first < 1 or last > count(text)
+            return ""
+        end if
+        return slice(text, first..last)
+    end text_part
+
+    function part(xs: List(Byte), first: Wide, last: Wide) return List(Byte)
+        require none ensure none is
+        if first > last or first < 1 or last > count(xs)
+            return List()
+        end if
+        return slice(xs, first..last)
+    end part
+
+    group Authority is
+        valid:  Boolean
+        cookie: List(Byte)
+    end Authority
+
+    # The MIT-MAGIC-COOKIE-1 of the first entry of the Xauthority file at
+    # `path` that matches `place`; no cookie when the path is empty, the
+    # file cannot be read or no entry matches. An entry matches when its
+    # display number is the place's and its family is FamilyWild
+    # (65_535), or FamilyLocal (256) for `:n` and for the hosts
+    # `localhost` and `127.0.0.1`, or FamilyInternet (0) with the four
+    # bytes of a dotted IPv4 host. A file that ends inside an entry is
+    # malformed.
+    function authority(path: String, place: Place) return Authority
+        require none ensure none is
+        none_found: Authority = Authority(valid = TRUE, cookie = List())
+        if count(path) == 0
+            return none_found
+        end if
+        read: Result(List(Byte), FileError) = File.read_bytes(path)
+        bytes: List(Byte) = List()
+        case read is
+            when Err
+                return none_found
+            when Ok
+                bytes = read.value
+        end case
+        number: List(Byte) = Utf8.encode(f"{place.number}")
+        internet: @List(Byte) = ipv4_bytes(place.host)
+        local: Boolean = count(place.host) == 0 or place.host == "localhost" or place.host == "127.0.0.1"
+        at: Wide = 1
+        total: Wide = count(bytes)
+        while at <= total
+            if at + 1 > total
+                return Authority(valid = FALSE, cookie = List())
+            end if
+            family: Wide = Wide(bytes[at]) * 256 + Wide(bytes[at + 1])
+            mutable fields: List(List(Byte)) = List()
+            next_at: Wide = at + 2
+            for field in 1..4
+                if next_at + 1 > total
+                    return Authority(valid = FALSE, cookie = List())
+                end if
+                size: Wide = Wide(bytes[next_at]) * 256 + Wide(bytes[next_at + 1])
+                if next_at + 1 + size > total
+                    return Authority(valid = FALSE, cookie = List())
+                end if
+                fields = append(fields, part(bytes, next_at + 2, next_at + 1 + size))
+                next_at = next_at + 2 + size
+            end for
+            at = next_at
+            if count(fields) == 4
+                address: List(Byte) = fields[1]
+                matches: Boolean = family == 65_535 or (family == 256 and local)
+                if internet? and family == 0
+                    wanted: List(Byte) = internet
+                    matches = address == wanted
+                end if
+                if matches and fields[2] == number and fields[3] == Utf8.encode("MIT-MAGIC-COOKIE-1")
+                    return Authority(valid = TRUE, cookie = fields[4])
+                end if
+            end if
+        end while
+        return none_found
+    end authority
+
+    # The four bytes of a dotted IPv4 literal.
+    function ipv4_bytes(host: String) return @List(Byte)
+        require none ensure none is
+        parts: List(String) = split(host, ".")
+        if count(parts) <> 4
+            return NONE
+        end if
+        mutable out: List(Byte) = List()
+        for piece in parts
+            value: Wide = decimal(piece, 3)
+            if value < 0 or value > 255
+                return NONE
+            end if
+            out = append(out, Byte(value))
+        end for
+        result: List(Byte) = out
+        return result
+    end ipv4_bytes
+
+    function refuse(input: Sender(HostInput), kind: DisplayErrorKind, detail: ErrorText)
+        require none ensure none is
+        _ = report(input, HostInput.HostFailed(error = DisplayError(kind = kind, detail = detail)))
+    end refuse
+
+    # ---- Transports ----------------------------------------------------------
+
+    # `host:n`: TCP port 6000 + n through Net.
+    function serve_tcp(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput), place: Place,
+                       cookie: List(Byte))
+        require none ensure none is
+        if place.number > 65_535 - X11_TCP_BASE
+            refuse(input, Unavailable, "a TCP display number over 59535")
+            return
+        end if
+        port: Port = Port(X11_TCP_BASE + place.number)
+        with connection: TcpConnection = connect(place.host, port, Clock.mark() + seconds(SETUP_SECONDS))
+            with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+                with output: Sender(ByteChunk) = take_output(connection)
+                    converse(spec, frames, input, events, output, place, cookie)
+                when Err(failure)
+                    refuse(input, Unavailable, "the X server connection has no output")
+                end with
+            when Err(failure)
+                refuse(input, Unavailable, "the X server connection has no input")
+            end with
+        when Err(failure)
+            refuse(input, Unavailable, error_text(f"cannot connect to the X server at {place.host}:{port}: " &
+                                                  failure.reason))
+        end with
+    end serve_tcp
+
+    # A Unix-domain socket, closed when the host ends.
+    class UnixLink is Releasable
+    public
+        constructor UnixLink(opened: UnixSocket) require none is
+            socket = opened
+        end UnixLink
+
+        function link_socket(link: UnixLink) return UnixSocket
+            require none ensure none is
+            return link.socket
+        end link_socket
+
+        function release(link: UnixLink)
+            require none ensure none is
+            unix_close(link.socket)
+        end release
+    private
+        socket: UnixSocket
+    end UnixLink
+
+    # `:n`: the socket /tmp/.X11-unix/X<n> (R-17-DISPLAY-X11-0). A reader
+    # task turns its bytes into connection events and a writer task sends
+    # the host's chunks, so the host itself works as over TCP.
+    function serve_unix(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput), place: Place,
+                        cookie: List(Byte))
+        require none ensure none is
+        path: String = f"/tmp/.X11-unix/X{place.number}"
+        opened: UnixOpened = unix_connect(UnixDisplayNumber(place.number))
+        pending: Boolean = FALSE
+        case opened.outcome is
+            when UnixAbsent
+                refuse(input, Unavailable, error_text("no X server socket at " & path))
+                return
+            when UnixRefused
+                refuse(input, Unavailable, error_text("the X server socket refused the connection: " & path))
+                return
+            when UnixClosed | UnixFailed
+                refuse(input, Unavailable, error_text("cannot connect to the X server socket " & path))
+                return
+            when UnixPending
+                pending = TRUE
+            when UnixDone
+        end case
+        with link: UnixLink = UnixLink(opened.socket)
+            socket: UnixSocket = link_socket(link)
+            if pending
+                waited: UnixWaitOutcome = unix_wait(socket, TRUE, SETUP_SECONDS * 1_000)
+                finished: Boolean = FALSE
+                case waited is
+                    when UnixReady
+                        case unix_finish(socket) is
+                            when UnixDone
+                                finished = TRUE
+                            when UnixPending | UnixAbsent | UnixRefused | UnixClosed | UnixFailed
+                        end case
+                    when UnixTimedOut | UnixCancelled | UnixWaitFailed
+                end case
+                if not finished
+                    refuse(input, Unavailable, error_text("cannot connect to the X server socket " & path))
+                    return
+                end if
+            end if
+            with workers: TaskScope = Task.scope()
+                with events_out: Sender(ConnectionEvent), events_in: Receiver(ConnectionEvent) = Channel.channel(64)
+                    with chunks_out: Sender(ByteChunk), chunks_in: Receiver(ByteChunk) = Channel.channel(4)
+                        Task.detach(workers, unix_reader, socket, events_out)
+                        Task.detach(workers, unix_writer, socket, chunks_in)
+                        converse(spec, frames, input, events_in, chunks_out, place, cookie)
+                    end with
+                end with
+            end with
+        end with
+    end serve_unix
+
+    function lost_event(detail: String) return ConnectionEvent
+        require none ensure none is
+        return ConnectionEvent.Lost(error = NetTransferError(reason = detail))
+    end lost_event
+
+    function unix_reader(socket: UnixSocket, events: Sender(ConnectionEvent))
+        require none ensure none is
+        try
+            while TRUE
+                waited: UnixWaitOutcome = unix_wait(socket, FALSE, READ_MILLISECONDS)
+                case waited is
+                    when UnixTimedOut
+                    when UnixCancelled
+                        return
+                    when UnixWaitFailed
+                        send(events, lost_event("waiting on the X server socket failed"))
+                        return
+                    when UnixReady
+                        got: UnixReceived = unix_receive(socket)
+                        case got.outcome is
+                            when UnixDone
+                                if count(got.bytes) == 0
+                                    send(events, ConnectionEvent.PeerFinished)
+                                    return
+                                end if
+                                send(events, ConnectionEvent.Received(bytes = as_chunk(got.bytes)))
+                            when UnixPending
+                            when UnixAbsent | UnixRefused | UnixClosed | UnixFailed
+                                send(events, lost_event("reading the X server socket failed"))
+                                return
+                        end case
+                end case
+            end while
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return
+                when others
+                    panic failure
+            end case
+        end try
+    end unix_reader
+
+    function unix_writer(socket: UnixSocket, chunks: Receiver(ByteChunk))
+        require none ensure none is
+        try
+            while TRUE
+                chunk: ByteChunk = receive(chunks)
+                bytes: List(Byte) = to_list(chunk)
+                total: Wide = count(bytes)
+                done: Wide = 0
+                while done < total
+                    sent: UnixSent = unix_send(socket, part(bytes, done + 1, total))
+                    case sent.outcome is
+                        when UnixDone
+                            done = done + sent.sent
+                        when UnixPending
+                            waited: UnixWaitOutcome = unix_wait(socket, TRUE, READ_MILLISECONDS)
+                            case waited is
+                                when UnixReady | UnixTimedOut
+                                when UnixCancelled | UnixWaitFailed
+                                    return
+                            end case
+                        when UnixAbsent | UnixRefused | UnixClosed | UnixFailed
+                            return
+                    end case
+                end while
+            end while
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return
+                when others
+                    panic failure
+            end case
+        end try
+    end unix_writer
+
+    # At most CHUNK_BYTES bytes as one output chunk, copied at once.
+    function as_chunk(bytes: List(Byte)) return ByteChunk
+        require count(bytes) <= CHUNK_BYTES ensure none is
+        empty: ByteChunk = List()
+        return empty & bytes
+    end as_chunk
+
+    # `bytes[first..last]` to the server in chunks; FALSE once the
+    # connection is gone.
+    function transmit_part(output: Sender(ByteChunk), bytes: List(Byte), first: Wide, last: Wide) return Boolean
+        require none ensure none is
+        try
+            at: Wide = first
+            while at <= last
+                upto: Wide = Math.min(at + CHUNK_BYTES - 1, last)
+                send(output, as_chunk(slice(bytes, at..upto)))
+                at = upto + 1
+            end while
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return FALSE
+                when others
+                    panic failure
+            end case
+        end try
+        return TRUE
+    end transmit_part
+
+    function transmit(output: Sender(ByteChunk), bytes: List(Byte)) return Boolean
+        require none ensure none is
+        return transmit_part(output, bytes, 1, count(bytes))
+    end transmit
+
+    # ---- Reading the server ------------------------------------------------
+
+    type Arrival is (BytesArrived(bytes: List(Byte)), Silent, Ended(detail: ErrorText))
+
+    # The next bytes from the server, or Silent after `wait`.
+    function arrival(events: Receiver(ConnectionEvent), wait: Duration) return Arrival
+        require none ensure none is
+        try
+            select
+                when event: ConnectionEvent = receive(events)
+                    return connection_arrival(event)
+                when timeout(wait)
+                    return Arrival.Silent
+            end select
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return Arrival.Ended(detail = "the X server connection closed")
+                when others
+                    panic failure
+            end case
+        end try
+        return Arrival.Silent
+    end arrival
+
+    function connection_arrival(event: ConnectionEvent) return Arrival
+        require none ensure none is
+        case event is
+            when Received
+                return Arrival.BytesArrived(bytes = to_list(event.bytes))
+            when Accepted
+                return Arrival.Silent
+            when PeerFinished | Finished
+                return Arrival.Ended(detail = "the X server closed the connection")
+            when Net.Lost
+                return Arrival.Ended(detail = error_text("the X server connection failed: " & event.error.reason))
+        end case
+    end connection_arrival
+
+    function word16(bytes: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        if at < 1 or at + 1 > count(bytes)
+            return 0
+        end if
+        return Wide(bytes[at]) + 256 * Wide(bytes[at + 1])
+    end word16
+
+    function word32(bytes: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        if at < 1 or at + 3 > count(bytes)
+            return 0
+        end if
+        return Wide(bytes[at]) + 256 * Wide(bytes[at + 1]) + 65_536 * Wide(bytes[at + 2]) +
+               16_777_216 * Wide(bytes[at + 3])
+    end word32
+
+    function padded(size: Wide) return Wide
+        require none ensure none is
+        return Math.quotient(size + 3, 4) * 4
+    end padded
+
+    function zeros(size: Wide) return List(Byte)
+        require none ensure none is
+        if size <= 0
+            return List()
+        end if
+        return repeat(List(Byte(0)), size)
+    end zeros
+
+    # ---- Connection setup (R-17-DISPLAY-X11-1) ----------------------------
+
+    # The client's setup request: byte order `l` (little-endian),
+    # protocol 11.0, and MIT-MAGIC-COOKIE-1 when there is a cookie.
+    function setup_request(cookie: List(Byte)) return List(Byte)
+        require none ensure none is
+        name: List(Byte) = List()
+        if count(cookie) > 0
+            name = Utf8.encode("MIT-MAGIC-COOKIE-1")
+        end if
+        head: List(Byte) = List(Byte(0x6C), Byte(0), Byte(11), Byte(0), Byte(0), Byte(0),
+                                Byte(Math.remainder(count(name), 256)), Byte(Math.quotient(count(name), 256)),
+                                Byte(Math.remainder(count(cookie), 256)), Byte(Math.quotient(count(cookie), 256)),
+                                Byte(0), Byte(0))
+        return head & name & zeros(padded(count(name)) - count(name)) & cookie &
+               zeros(padded(count(cookie)) - count(cookie))
+    end setup_request
+
+    # What the host keeps of the setup answer: the resource ids, the
+    # request limit in bytes, the keycodes, the root window and how a
+    # pixel's bytes are ordered for the server (the byte of each channel
+    # within a 32-bit pixel in the server's image byte order).
+    group Server is
+        id_base:     Wide
+        id_step:     Wide
+        max_request: Wide
+        min_keycode: Wide
+        max_keycode: Wide
+        root:        Wide
+        red_shift:   Wide
+        green_shift: Wide
+        blue_shift:  Wide
+        red_at:      Wide
+        green_at:    Wide
+        blue_at:     Wide
+        spare_at:    Wide
+    end Server
+
+    type SetupOutcome is (Usable(server: Server), Unusable(error: DisplayError))
+
+    function unusable(kind: DisplayErrorKind, detail: ErrorText) return SetupOutcome
+        require none ensure none is
+        return SetupOutcome.Unusable(error = DisplayError(kind = kind, detail = detail))
+    end unusable
+
+    function malformed_setup() return SetupOutcome
+        require none ensure none is
+        return unusable(Protocol, "a malformed setup reply")
+    end malformed_setup
+
+    # A whole successful setup answer (`answer`, its 8-byte head
+    # included), checked field by field (R-17-DISPLAY-X11-1, X11-3).
+    function parsed_setup(answer: List(Byte), screen: Wide) return SetupOutcome
+        require none ensure none is
+        total: Wide = count(answer)
+        if total < 40
+            return malformed_setup()
+        end if
+        fixed_read: @SetupFixed = NONE
+        fixed_read_result: Result(SetupFixed, LayoutDecodeError) = Layout.decode(SetupFixed, slice(answer, 9..40))
+        case fixed_read_result is
+            when Ok
+                fixed_read = fixed_read_result.value
+            when Err
+        end case
+        if not fixed_read?
+            return malformed_setup()
+        end if
+        fixed: SetupFixed = fixed_read
+        if fixed.max_request < 4_096 or fixed.min_keycode < 8 or fixed.max_keycode < fixed.min_keycode or
+           fixed.image_order > 1
+            return malformed_setup()
+        end if
+        mask: Wide = Wide(fixed.id_mask)
+        base: Wide = Wide(fixed.id_base)
+        if mask == 0 or overlap(base, mask)
+            return malformed_setup()
+        end if
+        step: Wide = 1
+        while Math.remainder(Math.quotient(mask, step), 2) == 0
+            step = step * 2
+        end while
+        if Math.quotient(mask, step) < 3
+            return malformed_setup()
+        end if
+        at: Wide = 41 + padded(Wide(fixed.vendor_length))
+        # pixmap formats: depth 24 must have 32 bits per pixel, padded to 32
+        found_format: Boolean = FALSE
+        for format in 1..Wide(fixed.formats)
+            if at + 7 > total
+                return malformed_setup()
+            end if
+            format_read: Result(PixmapFormat, LayoutDecodeError) = Layout.decode(PixmapFormat, slice(answer, at..at + 7))
+            case format_read is
+                when Err
+                    return malformed_setup()
+                when Ok
+                    if format_read.value.depth == 24 and format_read.value.bits_per_pixel == 32 and
+                       format_read.value.scanline_pad <= 32 and format_read.value.scanline_pad >= 8
+                        found_format = TRUE
+                    end if
+            end case
+            at = at + 8
+        end for
+        if screen >= Wide(fixed.screens)
+            return unusable(Unavailable, error_text(f"the X server has no screen {screen}"))
+        end if
+        for index in 0..Wide(fixed.screens) - 1
+            if at + 39 > total
+                return malformed_setup()
+            end if
+            screen_read: @ScreenHead = NONE
+            screen_read_result: Result(ScreenHead, LayoutDecodeError) = Layout.decode(ScreenHead, slice(answer, at..at + 39))
+            case screen_read_result is
+                when Ok
+                    screen_read = screen_read_result.value
+                when Err
+            end case
+            if not screen_read?
+                return malformed_setup()
+            end if
+            head: ScreenHead = screen_read
+            at = at + 40
+            mutable chosen: @VisualType = NONE
+            for depth in 1..Wide(head.depths)
+                if at + 7 > total
+                    return malformed_setup()
+                end if
+                depth_read: @DepthHead = NONE
+                depth_read_result: Result(DepthHead, LayoutDecodeError) = Layout.decode(DepthHead, slice(answer, at..at + 7))
+                case depth_read_result is
+                    when Ok
+                        depth_read = depth_read_result.value
+                    when Err
+                end case
+                if not depth_read?
+                    return malformed_setup()
+                end if
+                depth_head: DepthHead = depth_read
+                at = at + 8
+                for visual in 1..Wide(depth_head.visuals)
+                    if at + 23 > total
+                        return malformed_setup()
+                    end if
+                    visual_read: Result(VisualType, LayoutDecodeError) = Layout.decode(VisualType,
+                                                                                         slice(answer, at..at + 23))
+                    case visual_read is
+                        when Err
+                            return malformed_setup()
+                        when Ok
+                            if visual_read.value.id == head.root_visual and depth_head.depth == 24
+                                chosen = visual_read.value
+                            end if
+                    end case
+                    at = at + 24
+                end for
+            end for
+            if index == screen
+                if not chosen?
+                    return unusable(Unavailable, "the root window has no visual of depth 24")
+                end if
+                visual: VisualType = chosen
+                red: Wide = channel_shift(Wide(visual.red_mask))
+                green: Wide = channel_shift(Wide(visual.green_mask))
+                blue: Wide = channel_shift(Wide(visual.blue_mask))
+                if (not found_format) or head.root_depth <> 24 or visual.class_code <> 4 or red < 0 or green < 0 or
+                   blue < 0 or red == green or red == blue or green == blue
+                    return unusable(Unavailable,
+                                    "the X server has no TrueColor visual of depth 24 at 32 bits per pixel")
+                end if
+                spare: Wide = 48 - red - green - blue
+                return SetupOutcome.Usable(server = Server(
+                    id_base = base, id_step = step, max_request = 4 * Wide(fixed.max_request),
+                    min_keycode = Wide(fixed.min_keycode), max_keycode = Wide(fixed.max_keycode),
+                    root = Wide(head.root), red_shift = red, green_shift = green, blue_shift = blue,
+                    red_at = byte_at(red, fixed.image_order), green_at = byte_at(green, fixed.image_order),
+                    blue_at = byte_at(blue, fixed.image_order), spare_at = byte_at(spare, fixed.image_order)))
+            end if
+        end for
+        return malformed_setup()
+    end parsed_setup
+
+    # The shift of a channel mask that is one whole byte of the low 24
+    # bits (0, 8 or 16), else -1.
+    function channel_shift(mask: Wide) return Wide
+        require none ensure none is
+        case mask is
+            when 0xFF
+                return 0
+            when 0xFF00
+                return 8
+            when 0xFF_0000
+                return 16
+            when others
+                return -1
+        end case
+    end channel_shift
+
+    # The position (0..3) within a pixel's four bytes of the byte at
+    # `shift`, in the server's image byte order (0 LSBFirst, 1 MSBFirst).
+    function byte_at(shift: Wide, order: Byte) return Wide
+        require none ensure none is
+        if order == 0
+            return Math.quotient(shift, 8)
+        end if
+        return 3 - Math.quotient(shift, 8)
+    end byte_at
+
+    # ---- The session ---------------------------------------------------------
+
+    type Phase is (Starting, Mapping, Running)
+    type ReplyKind is (AtomReply, KeyboardReply, PropertyReply, FocusReply)
+
+    # A request whose reply is awaited: its sequence number, what it
+    # asked and, for an atom, its slot, for a frame's round trip, the
+    # frame's number (0 for a liveness probe).
+    group Awaited is
+        sequence: Wide
+        kind:     ReplyKind
+        number:   Wide
+    end Awaited
+
+    group Session is
+        phase:        Phase
+        window:       Wide
+        gc:           Wide
+        sequence:     Wide
+        atoms:        List(Wide)
+        keysyms:      List(Wide)
+        per_keycode:  Wide
+        scale:        ScalePercent
+        size:         Extent
+        mapped:       Boolean
+        focus:        Wide           # 0 unknown, 1 focused, 2 not
+        shown:        ShownCount
+        showing:      Boolean        # a frame's round trip is outstanding
+        repaint:      Boolean
+        heard:        Instant
+        probe:        @Instant
+    end Session
+
+    type Step is (Going, Failing(error: DisplayError), Ending)
+
+    function failing(kind: DisplayErrorKind, detail: ErrorText) return Step
+        require none ensure none is
+        return Step.Failing(error = DisplayError(kind = kind, detail = detail))
+    end failing
+
+    # Sends one request; when a reply is awaited it joins `waiting`.
+    function request(output: Sender(ByteChunk), mutable session: Session, mutable waiting: List(Awaited),
+                     bytes: List(Byte), awaits: Boolean, kind: ReplyKind, number: Wide) return Boolean
+        require none ensure none is
+        sequence: Wide = session.sequence + 1
+        session = Session(from session, sequence = sequence)
+        if awaits
+            waiting = append(waiting, Awaited(sequence = sequence, kind = kind, number = number))
+        end if
+        return transmit(output, bytes)
+    end request
+
+    function intern_atom(name: String) return List(Byte)
+        require none ensure none is
+        text: List(Byte) = Utf8.encode(name)
+        size: Wide = count(text)
+        head: List(Byte) = Layout.encode(InternAtomHead(length = Card16(2 + Math.quotient(padded(size), 4)),
+                                                        name_length = Card16(size)))
+        return head & text & zeros(padded(size) - size)
+    end intern_atom
+
+    function change_property(window: Wide, property: Wide, kind: Wide, format: Wide, data: List(Byte))
+        return List(Byte)
+        require none ensure none is
+        size: Wide = count(data)
+        units: Wide = Math.quotient(size * 8, format)
+        head: List(Byte) = Layout.encode(ChangePropertyHead(length = Card16(6 + Math.quotient(padded(size), 4)),
+                                                            window = Card32(window), property = Card32(property),
+                                                            kind = Card32(kind), format = Byte(format),
+                                                            units = Card32(units)))
+        return head & data & zeros(padded(size) - size)
+    end change_property
+
+    function words(values: List(Wide)) return List(Byte)
+        require none ensure none is
+        mutable out: List(Byte) = List()
+        for value in values
+            out = append(out, Byte(Math.remainder(value, 256)))
+            out = append(out, Byte(Math.remainder(Math.quotient(value, 256), 256)))
+            out = append(out, Byte(Math.remainder(Math.quotient(value, 65_536), 256)))
+            out = append(out, Byte(Math.remainder(Math.quotient(value, 16_777_216), 256)))
+        end for
+        result: List(Byte) = out
+        return result
+    end words
+
+    # The title in Latin-1 for WM_NAME: other code points become `?`.
+    function latin1(text: String) return List(Byte)
+        require none ensure none is
+        mutable out: List(Byte) = List()
+        for point in text
+            code: Wide = Discrete.code(point)
+            if code <= 255
+                out = append(out, Byte(code))
+            else
+                out = append(out, Byte(63))
+            end if
+        end for
+        result: List(Byte) = out
+        return result
+    end latin1
+
+    function input_focus() return List(Byte)
+        require none ensure none is
+        return List(Byte(GET_INPUT_FOCUS), Byte(0), Byte(1), Byte(0))
+    end input_focus
+
+    # Talks to the server for the window's whole life: setup, the window,
+    # then frames and events until the program drops its frame end or the
+    # window is lost.
+    function converse(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput),
+                      events: Receiver(ConnectionEvent), output: Sender(ByteChunk), place: Place, cookie: List(Byte))
+        require none ensure none is
+        if not transmit(output, setup_request(cookie))
+            refuse(input, Unavailable, "the X server connection closed")
+            return
+        end if
+        setup_by: Instant = Clock.mark() + seconds(SETUP_SECONDS)
+        mutable buffer: List(Byte) = List()
+        wanted: Wide = 8
+        while count(buffer) < wanted
+            remaining: Duration = Clock.remaining(setup_by)
+            if remaining == Time.ZERO_DURATION
+                refuse(input, Timeout, "the X server did not answer the setup within 10 seconds")
+                return
+            end if
+            came: Arrival = arrival(events, remaining)
+            case came is
+                when BytesArrived
+                    buffer = buffer & came.bytes
+                when Silent
+                when Ended
+                    refuse(input, Unavailable, came.detail)
+                    return
+            end case
+            if wanted == 8 and count(buffer) >= 8
+                wanted = 8 + 4 * word16(buffer, 7)
+            end if
+        end while
+        head_read: @SetupHead = NONE
+        head_read_result: Result(SetupHead, LayoutDecodeError) = Layout.decode(SetupHead, slice(buffer, 1..8))
+        case head_read_result is
+            when Ok
+                head_read = head_read_result.value
+            when Err
+        end case
+        if not head_read?
+            refuse(input, Protocol, "a malformed setup reply")
+            return
+        end if
+        head: SetupHead = head_read
+        case head.status is
+            when 0
+                reason: String = Utf8.decode_replacing(part(buffer, 9, 8 + Wide(head.reason_length)))
+                refuse(input, Refused, error_text("the X server refused the connection: " & reason))
+                return
+            when 1
+                if head.major <> 11
+                    refuse(input, Protocol, error_text(f"the X server speaks protocol {head.major}, not 11"))
+                    return
+                end if
+            when 2
+                refuse(input, Refused, "the X server asks for further authentication")
+                return
+            when others
+                refuse(input, Protocol, "a setup reply with an unknown status")
+                return
+        end case
+        outcome: SetupOutcome = parsed_setup(slice(buffer, 1..wanted), place.screen)
+        case outcome is
+            when Unusable
+                refuse(input, outcome.error.kind, outcome.error.detail)
+            when Usable
+                run(spec, frames, input, events, output, outcome.server, part(buffer, wanted + 1, count(buffer)))
+        end case
+    end converse
+
+    # Creates the window and serves it.
+    function run(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput),
+                 events: Receiver(ConnectionEvent), output: Sender(ByteChunk), server: Server, rest: List(Byte))
+        require none ensure none is
+        window: Wide = server.id_base + server.id_step
+        gc: Wide = server.id_base + 2 * server.id_step
+        mutable session: Session = Session(phase = Starting, window = window, gc = gc, sequence = 0,
+                                           atoms = List(Wide(0), Wide(0), Wide(0), Wide(0)), keysyms = List(),
+                                           per_keycode = 0, scale = 100 * Percent, size = spec.size, mapped = FALSE,
+                                           focus = 0, shown = 0, showing = FALSE, repaint = FALSE,
+                                           heard = Clock.mark(), probe = NONE)
+        mutable waiting: List(Awaited) = List()
+        opening_by: Instant = Clock.mark() + seconds(SETUP_SECONDS)
+        backdrop: Pixel = spec.backdrop
+        background: Wide = Wide(backdrop.red) * 2 ** server.red_shift + Wide(backdrop.green) * 2 ** server.green_shift +
+                           Wide(backdrop.blue) * 2 ** server.blue_shift
+        names: List(String) = List("WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING")
+        sent: Boolean = TRUE
+        for slot in 1..4
+            sent = sent and request(output, mutable session, mutable waiting, intern_atom(names[slot]), TRUE,
+                                    AtomReply, slot)
+        end for
+        keycodes: Wide = server.max_keycode - server.min_keycode + 1
+        sent = sent and request(output, mutable session, mutable waiting,
+                                Layout.encode(KeyboardRequest(first = Byte(server.min_keycode), total = Byte(keycodes))),
+                                TRUE, KeyboardReply, 0)
+        sent = sent and request(output, mutable session, mutable waiting,
+                                Layout.encode(GetPropertyRequest(window = Card32(server.root),
+                                                                 property = ATOM_RESOURCE_MANAGER,
+                                                                 words = PROPERTY_WORDS)),
+                                TRUE, PropertyReply, 0)
+        sent = sent and request(output, mutable session, mutable waiting,
+                                Layout.encode(CreateWindowRequest(window = Card32(window), parent = Card32(server.root),
+                                                                  width = Card16(spec.size.width),
+                                                                  height = Card16(spec.size.height),
+                                                                  background = Card32(background),
+                                                                  event_mask = EVENT_MASK)),
+                                FALSE, FocusReply, 0)
+        sent = sent and request(output, mutable session, mutable waiting,
+                                Layout.encode(CreateGcRequest(gc = Card32(gc), drawable = Card32(window))),
+                                FALSE, FocusReply, 0)
+        if not sent
+            refuse(input, Unavailable, "the X server connection closed")
+            return
+        end if
+        mutable buffer: List(Byte) = rest
+        at: Wide = 1
+        mutable current: @Raster = NONE
+        while TRUE
+            # Every whole reply, error and event in the buffer.
+            while TRUE
+                available: Wide = count(buffer) - at + 1
+                if available < EVENT_BYTES
+                    exit
+                end if
+                code: Wide = Wide(buffer[at])
+                size: Wide = EVENT_BYTES
+                if code == 1
+                    if count(waiting) == 0
+                        lose(input, output, session, Protocol, "a reply to no request")
+                        return
+                    end if
+                    length: Wide = word32(buffer, at + 4)
+                    if length > reply_limit(waiting[1], server)
+                        lose(input, output, session, Protocol, "a reply longer than its request allows")
+                        return
+                    end if
+                    size = 32 + 4 * length
+                    if available < size
+                        exit
+                    end if
+                end if
+                item: List(Byte) = slice(buffer, at..at + size - 1)
+                at = at + size
+                mutable step: Step = Step.Going
+                if code == 1
+                    step = replied(item, input, output, spec, server, mutable session, mutable waiting)
+                elsif code == 0
+                    step = server_error(item)
+                elsif code == KEY_RELEASE and available >= 2 * EVENT_BYTES and
+                      autorepeat(item, slice(buffer, at..at + EVENT_BYTES - 1))
+                    # A release and a press of the same key at the same time:
+                    # the server's autorepeat, one repeated press.
+                    repeat_press: List(Byte) = slice(buffer, at..at + EVENT_BYTES - 1)
+                    at = at + EVENT_BYTES
+                    step = key_event(repeat_press, TRUE, input, server, session)
+                else
+                    step = event(item, input, output, server, mutable session, mutable waiting)
+                end if
+                case step is
+                    when Going
+                    when Failing
+                        lose(input, output, session, step.error.kind, step.error.detail)
+                        return
+                    when Ending
+                        return
+                end case
+            end while
+            if at > 1
+                buffer = part(buffer, at, count(buffer))
+                at = 1
+            end if
+            # Opening: once the replies are in, name the window, map it,
+            # then wait for MapNotify (R-17-DISPLAY-X11-1).
+            case session.phase is
+                when Starting
+                    if count(waiting) == 0
+                        if not name_and_map(output, mutable session, mutable waiting, spec, server)
+                            refuse(input, Unavailable, "the X server connection closed")
+                            return
+                        end if
+                        session = Session(from session, phase = Mapping)
+                    end if
+                when Mapping
+                    if session.mapped
+                        capabilities: Capabilities = Capabilities(gpu_kernels = FALSE, input = TRUE,
+                                                                  native_vector = FALSE,
+                                                                  largest = Extent(width = MAX_WINDOW_SIDE,
+                                                                                   height = MAX_WINDOW_SIDE))
+                        session = Session(from session, phase = Running)
+                        if not report(input, HostInput.HostReady(size = session.size, scale = session.scale,
+                                                                 capabilities = capabilities))
+                            return
+                        end if
+                    end if
+                when Running
+            end case
+            if session.phase <> Running and Clock.remaining(opening_by) == Time.ZERO_DURATION
+                refuse(input, Timeout, "the X server did not show the window within 10 seconds")
+                return
+            end if
+            # An exposed window shows the current frame again.
+            if session.repaint
+                session = Session(from session, repaint = FALSE)
+                if current?
+                    image: Raster = current
+                    if not paint(output, server, mutable session, image, backdrop)
+                        lose(input, output, session, Unavailable, "the X server connection closed")
+                        return
+                    end if
+                end if
+            end if
+            # Wait for the server, or for a frame when one can be shown
+            # (R-17-DISPLAY-5): mapped, and the last frame's round trip done.
+            can_take: Boolean = session.phase == Running and session.mapped and (not session.showing)
+            mutable first: @FramePart = NONE
+            mutable came: Arrival = Arrival.Silent
+            gone: Boolean = FALSE
+            if can_take
+                polled: FramePoll = poll_frame(frames)
+                case polled is
+                    when GotPart
+                        first = polled.part
+                    when NoPart
+                        try
+                            select
+                                when part_in: FramePart = receive(frames)
+                                    first = part_in
+                                when event_in: ConnectionEvent = receive(events)
+                                    came = connection_arrival(event_in)
+                                when timeout(milliseconds(WAIT_MILLISECONDS))
+                            end select
+                        when panic(failure)
+                            case failure is
+                                when ChannelClosed
+                                    gone = TRUE
+                                when others
+                                    panic failure
+                            end case
+                        end try
+                    when PartsGone
+                        gone = TRUE
+                end case
+            else
+                came = arrival(events, milliseconds(WAIT_MILLISECONDS))
+            end if
+            if gone
+                # The program dropped its frame end (R-17-DISPLAY-14).
+                _ = transmit(output, Layout.encode(WindowRequest(opcode = DESTROY_WINDOW, window = Card32(window))))
+                return
+            end if
+            if first?
+                assembly: Assembly = frame_after(frames, first)
+                case assembly is
+                    when Abandoned
+                        _ = transmit(output, Layout.encode(WindowRequest(opcode = DESTROY_WINDOW,
+                                                                         window = Card32(window))))
+                        return
+                    when Broken
+                        lose(input, output, session, assembly.error.kind, assembly.error.detail)
+                        return
+                    when Assembled
+                        current = assembly.image
+                        number: Wide = session.shown + 1
+                        if not paint(output, server, mutable session, assembly.image, backdrop)
+                            lose(input, output, session, Unavailable, "the X server connection closed")
+                            return
+                        end if
+                        # The reply to GetInputFocus comes after the server has
+                        # drawn every strip: the frame is shown then.
+                        if not request(output, mutable session, mutable waiting, input_focus(), TRUE, FocusReply,
+                                       number)
+                            lose(input, output, session, Unavailable, "the X server connection closed")
+                            return
+                        end if
+                        session = Session(from session, showing = TRUE)
+                end case
+            end if
+            case came is
+                when BytesArrived
+                    buffer = buffer & came.bytes
+                    session = Session(from session, heard = Clock.mark(), probe = NONE)
+                when Ended
+                    if session.phase == Running
+                        lose(input, output, session, Unavailable, came.detail)
+                    else
+                        refuse(input, Unavailable, came.detail)
+                    end if
+                    return
+                when Silent
+                    # Deadlines (R-17-DISPLAY-X11-3): a probe after 10 s of
+                    # silence; no answer 20 s later loses the window.
+                    probing: @Instant = session.probe
+                    if probing?
+                        if Clock.elapsed(probing) >= seconds(ANSWER_SECONDS)
+                            lose(input, output, session, Timeout, "the X server was silent for 30 seconds")
+                            return
+                        end if
+                    elsif session.phase == Running and Clock.elapsed(session.heard) >= seconds(PROBE_SECONDS)
+                        if not request(output, mutable session, mutable waiting, input_focus(), TRUE, FocusReply, 0)
+                            lose(input, output, session, Unavailable, "the X server connection closed")
+                            return
+                        end if
+                        session = Session(from session, probe = Clock.mark())
+                    else
+                        # not yet time to probe
+                    end if
+            end case
+        end while
+    end run
+
+    type FramePoll is (GotPart(part: FramePart), NoPart, PartsGone)
+
+    # A frame part if one is waiting, without blocking; PartsGone once the
+    # program has dropped its frame end (a select whose only receiver is
+    # closed and empty panics ChannelClosed, R-13-CLIFE-4).
+    function poll_frame(frames: Receiver(FramePart)) return FramePoll
+        require none ensure none is
+        try
+            select
+                when got: FramePart = receive(frames)
+                    return FramePoll.GotPart(part = got)
+                when timeout(Time.ZERO_DURATION)
+                    return FramePoll.NoPart
+            end select
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return FramePoll.PartsGone
+                when others
+                    panic failure
+            end case
+        end try
+        return FramePoll.NoPart
+    end poll_frame
+
+    # Loses the window: reports the error and destroys the window.
+    function lose(input: Sender(HostInput), output: Sender(ByteChunk), session: Session, kind: DisplayErrorKind,
+                  detail: ErrorText)
+        require none ensure none is
+        refuse(input, kind, detail)
+        if session.phase <> Starting
+            _ = transmit(output, Layout.encode(WindowRequest(opcode = DESTROY_WINDOW, window = Card32(session.window))))
+        end if
+    end lose
+
+    # Names the window, asks for WM_DELETE_WINDOW, fixes its size when it
+    # is not resizable, and maps it.
+    function name_and_map(output: Sender(ByteChunk), mutable session: Session, mutable waiting: List(Awaited),
+                          spec: WindowSpec, server: Server) return Boolean
+        require none ensure none is
+        window: Wide = session.window
+        atoms: List(Wide) = session.atoms
+        sent: Boolean = request(output, mutable session, mutable waiting,
+                                change_property(window, ATOM_WM_NAME, ATOM_STRING, 8, latin1(spec.title)),
+                                FALSE, FocusReply, 0)
+        sent = sent and request(output, mutable session, mutable waiting,
+                                change_property(window, atoms[NET_WM_NAME], atoms[UTF8_STRING], 8,
+                                                Utf8.encode(spec.title)),
+                                FALSE, FocusReply, 0)
+        sent = sent and request(output, mutable session, mutable waiting,
+                                change_property(window, atoms[WM_PROTOCOLS], ATOM_ATOM, 32,
+                                                words(List(atoms[WM_DELETE_WINDOW]))),
+                                FALSE, FocusReply, 0)
+        if not spec.resizable
+            # WM_NORMAL_HINTS: PMinSize | PMaxSize, both the window size.
+            width: Wide = Wide(spec.size.width)
+            height: Wide = Wide(spec.size.height)
+            hints: List(Wide) = List(Wide(48), Wide(0), Wide(0), Wide(0), Wide(0), width, height, width, height,
+                                     Wide(0), Wide(0), Wide(0), Wide(0), Wide(0), Wide(0), Wide(0), Wide(0), Wide(0))
+            sent = sent and request(output, mutable session, mutable waiting,
+                                    change_property(window, ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS, 32,
+                                                    words(hints)),
+                                    FALSE, FocusReply, 0)
+        end if
+        sent = sent and request(output, mutable session, mutable waiting,
+                                Layout.encode(WindowRequest(opcode = MAP_WINDOW, window = Card32(window))),
+                                FALSE, FocusReply, 0)
+        return sent
+    end name_and_map
+
+    # The longest reply, in 4-byte units after the first 32 bytes, that
+    # the awaited request allows.
+    function reply_limit(awaited: Awaited, server: Server) return Wide
+        require none ensure none is
+        case awaited.kind is
+            when AtomReply | FocusReply
+                return 0
+            when KeyboardReply
+                return 255 * (server.max_keycode - server.min_keycode + 1)
+            when PropertyReply
+                return PROPERTY_WORDS
+        end case
+    end reply_limit
+
+    # An error from the server ends the window (R-17-DISPLAY-X11-3).
+    function server_error(item: List(Byte)) return Step
+        require none ensure none is
+        read: Result(ErrorPacket, LayoutDecodeError) = Layout.decode(ErrorPacket, item)
+        case read is
+            when Err
+                return failing(Protocol, "a malformed error")
+            when Ok
+                return failing(Protocol, error_text(f"the X server reported error {read.value.error} for request {read.value.major}"))
+        end case
+    end server_error
+
+    # A reply, matched with the oldest awaited request by its sequence
+    # number and checked against what that request can produce.
+    function replied(item: List(Byte), input: Sender(HostInput), output: Sender(ByteChunk), spec: WindowSpec,
+                     server: Server, mutable session: Session, mutable waiting: List(Awaited)) return Step
+        require none ensure none is
+        if count(waiting) == 0
+            return failing(Protocol, "a reply to no request")
+        end if
+        awaited: Awaited = waiting[1]
+        if word16(item, 3) <> Math.remainder(awaited.sequence, 65_536)
+            return failing(Protocol, "a reply out of sequence")
+        end if
+        waiting = part_awaited(waiting)
+        size: Wide = count(item)
+        case awaited.kind is
+            when AtomReply
+                atom: Wide = word32(item, 9)
+                if atom == 0 or awaited.number < 1 or awaited.number > 4
+                    return failing(Protocol, "InternAtom answered with no atom")
+                end if
+                mutable atoms: List(Wide) = session.atoms
+                atoms[awaited.number] = atom
+                kept: List(Wide) = atoms
+                session = Session(from session, atoms = kept)
+            when KeyboardReply
+                per: Wide = Wide(item[2])
+                keycodes: Wide = server.max_keycode - server.min_keycode + 1
+                if word32(item, 5) <> per * keycodes
+                    return failing(Protocol, "a keyboard mapping of the wrong length")
+                end if
+                mutable symbols: List(Wide) = List()
+                place: Wide = 33
+                while place + 3 <= size
+                    symbols = append(symbols, word32(item, place))
+                    place = place + 4
+                end while
+                kept_symbols: List(Wide) = symbols
+                session = Session(from session, keysyms = kept_symbols, per_keycode = per)
+            when PropertyReply
+                format: Wide = Wide(item[2])
+                kind: Wide = word32(item, 9)
+                value_length: Wide = word32(item, 17)
+                if kind <> 0
+                    if format <> 8 or 32 + value_length > size
+                        # not text: no Xft.dpi in it
+                        return Step.Going
+                    end if
+                    session = Session(from session, scale = resource_scale(part(item, 33, 32 + value_length)))
+                end if
+            when FocusReply
+                if awaited.number > 0
+                    number: @FrameNumber = FrameNumber'try(awaited.number)
+                    if not number?
+                        return failing(Protocol, "a frame number out of range")
+                    end if
+                    session = Session(from session, showing = FALSE, shown = ShownCount(awaited.number))
+                    if not report(input, HostInput.HostShown(number = number))
+                        return Step.Ending
+                    end if
+                end if
+        end case
+        return Step.Going
+    end replied
+
+    function part_awaited(waiting: List(Awaited)) return List(Awaited)
+        require none ensure none is
+        if count(waiting) <= 1
+            return List()
+        end if
+        return slice(waiting, 2..count(waiting))
+    end part_awaited
+
+    # The scale from `Xft.dpi` in the RESOURCE_MANAGER text: dpi / 96 as
+    # a percent, rounded half up, clamped to ScalePercent; 100 when there
+    # is no such line or its value is not `digits[.digits]`.
+    function resource_scale(text: List(Byte)) return ScalePercent
+        require none ensure none is
+        lines: List(String) = split(Utf8.decode_replacing(text), Utf8.decode_replacing(List(Byte(10))))
+        for line in lines
+            if starts_with(line, "Xft.dpi:")
+                value: String = trim_blank(text_part(line, 9, count(line)))
+                mantissa: Wide = 0
+                places: Wide = 0
+                digits: Wide = 0
+                after_dot: Boolean = FALSE
+                for point in value
+                    code: Wide = Discrete.code(point)
+                    if code == 46 and not after_dot
+                        after_dot = TRUE
+                    elsif code >= 48 and code <= 57 and digits < 9
+                        mantissa = mantissa * 10 + code - 48
+                        digits = digits + 1
+                        if after_dot
+                            places = places + 1
+                        end if
+                    else
+                        return 100 * Percent
+                    end if
+                end for
+                if digits == 0
+                    return 100 * Percent
+                end if
+                unit: Wide = 10 ** places
+                percent: Wide = Math.quotient(200 * mantissa + 96 * unit, 192 * unit)
+                return ScalePercent(Math.max(Wide(25), Math.min(Wide(800), percent)) * Percent)
+            end if
+        end for
+        return 100 * Percent
+    end resource_scale
+
+    function trim_blank(text: String) return String
+        require none ensure none is
+        first: Wide = 1
+        last: Wide = count(text)
+        while first <= last and (text[first] == CodePoint'code(32) or text[first] == CodePoint'code(9))
+            first = first + 1
+        end while
+        while last >= first and (text[last] == CodePoint'code(32) or text[last] == CodePoint'code(9) or
+                                 text[last] == CodePoint'code(13))
+            last = last - 1
+        end while
+        return text_part(text, first, last)
+    end trim_blank
+
+    # ---- Events (R-17-DISPLAY-X11-2) -----------------------------------------
+
+    # Whether the bit `bit` (a power of two) is set in `value`.
+    function held_bit(value: Wide, bit: Wide) return Boolean
+        require none ensure none is
+        return Math.remainder(Math.quotient(value, bit), 2) == 1
+    end held_bit
+
+    # Whether two 32-bit values share a set bit.
+    function overlap(first: Wide, second: Wide) return Boolean
+        require none ensure none is
+        bit: Wide = 1
+        while bit <= 2 ** 31
+            if held_bit(first, bit) and held_bit(second, bit)
+                return TRUE
+            end if
+            bit = bit * 2
+        end while
+        return FALSE
+    end overlap
+
+    function modifiers_of(state: Wide) return Modifiers
+        require none ensure none is
+        return Modifiers(shift = held_bit(state, 1), control = held_bit(state, 4),
+                         alt = held_bit(state, 8), super = held_bit(state, 64))
+    end modifiers_of
+
+    function position_of(column: Int16, row: Int16) return PointerPosition
+        require none ensure none is
+        return PointerPosition(column = PlacementCoordinate(Wide(column) + 1),
+                               row = PlacementCoordinate(Wide(row) + 1))
+    end position_of
+
+    # Whether `release` (a KeyRelease) and `press` are the server's
+    # autorepeat: a KeyPress of the same key at the same time.
+    function autorepeat(release: List(Byte), press: List(Byte)) return Boolean
+        require none ensure none is
+        return Wide(press[1]) == KEY_PRESS and press[2] == release[2] and word32(press, 5) == word32(release, 5)
+    end autorepeat
+
+    function event(item: List(Byte), input: Sender(HostInput), output: Sender(ByteChunk), server: Server,
+                   mutable session: Session, mutable waiting: List(Awaited)) return Step
+        require none ensure none is
+        # the top bit marks an event another client sent (SendEvent)
+        code: Wide = Math.remainder(Wide(item[1]), 128)
+        running: Boolean = session.phase == Running
+        case code is
+            when KEY_PRESS | KEY_RELEASE
+                if running
+                    return key_event(item, FALSE, input, server, session)
+                end if
+            when BUTTON_PRESS | BUTTON_RELEASE | MOTION_NOTIFY
+                if running
+                    return pointer_event(item, input)
+                end if
+            when FOCUS_IN | FOCUS_OUT
+                read: Result(FocusEvent, LayoutDecodeError) = Layout.decode(FocusEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed focus event")
+                    when Ok
+                        mode: Wide = Wide(read.value.mode)
+                        detail: Wide = Wide(read.value.detail)
+                        # grabs, and focus moving within the window or to the
+                        # pointer, do not change whether the window has it
+                        if running and mode <> 1 and mode <> 2 and detail <> 2 and detail < 5
+                            state: Wide = 1
+                            if code == FOCUS_OUT
+                                state = 2
+                            end if
+                            if state <> session.focus
+                                session = Session(from session, focus = state)
+                                return reported(input, DisplayEvent.FocusChanged(focused = state == 1))
+                            end if
+                        end if
+                end case
+            when EXPOSE
+                read: Result(ExposeEvent, LayoutDecodeError) = Layout.decode(ExposeEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed Expose")
+                    when Ok
+                        if read.value.later == 0
+                            session = Session(from session, repaint = TRUE)
+                        end if
+                end case
+            when MAP_NOTIFY | UNMAP_NOTIFY
+                read: Result(MapEvent, LayoutDecodeError) = Layout.decode(MapEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed MapNotify")
+                    when Ok
+                        if Wide(read.value.window) == session.window
+                            session = Session(from session, mapped = code == MAP_NOTIFY)
+                        end if
+                end case
+            when CONFIGURE_NOTIFY
+                read: Result(ConfigureEvent, LayoutDecodeError) = Layout.decode(ConfigureEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed ConfigureNotify")
+                    when Ok
+                        if Wide(read.value.window) == session.window
+                            width: @Side = Side'try(Wide(read.value.width))
+                            height: @Side = Side'try(Wide(read.value.height))
+                            if (not width?) or (not height?)
+                                return failing(Protocol, "a window size out of range")
+                            end if
+                            size: Extent = Extent(width = width, height = height)
+                            if size <> session.size
+                                session = Session(from session, size = size)
+                                if running
+                                    return reported(input, DisplayEvent.Resized(size = size, scale = session.scale))
+                                end if
+                            end if
+                        end if
+                end case
+            when CLIENT_MESSAGE
+                read: Result(ClientMessageEvent, LayoutDecodeError) = Layout.decode(ClientMessageEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed ClientMessage")
+                    when Ok
+                        message: ClientMessageEvent = read.value
+                        atoms: List(Wide) = session.atoms
+                        if running and message.format == 32 and Wide(message.kind) == atoms[WM_PROTOCOLS] and
+                           Wide(message.data_a) == atoms[WM_DELETE_WINDOW]
+                            return reported(input, DisplayEvent.CloseRequested)
+                        end if
+                end case
+            when MAPPING_NOTIFY
+                read: Result(MappingEvent, LayoutDecodeError) = Layout.decode(MappingEvent, item)
+                case read is
+                    when Err
+                        return failing(Protocol, "a malformed MappingNotify")
+                    when Ok
+                        # the keyboard mapping changed: fetch it again
+                        if read.value.request == 1
+                            keycodes: Wide = server.max_keycode - server.min_keycode + 1
+                            if not request(output, mutable session, mutable waiting,
+                                           Layout.encode(KeyboardRequest(first = Byte(server.min_keycode),
+                                                                         total = Byte(keycodes))),
+                                           TRUE, KeyboardReply, 0)
+                                return failing(Unavailable, "the X server connection closed")
+                            end if
+                        end if
+                end case
+            when others
+                # any other event is skipped by its fixed size
+        end case
+        return Step.Going
+    end event
+
+    function reported(input: Sender(HostInput), happened: DisplayEvent) return Step
+        require none ensure none is
+        if not report(input, HostInput.HostEvent(event = happened))
+            return Step.Ending
+        end if
+        return Step.Going
+    end reported
+
+    function pointer_event(item: List(Byte), input: Sender(HostInput)) return Step
+        require none ensure none is
+        read: @InputEvent = NONE
+        read_result: Result(InputEvent, LayoutDecodeError) = Layout.decode(InputEvent, item)
+        case read_result is
+            when Ok
+                read = read_result.value
+            when Err
+        end case
+        if not read?
+            return failing(Protocol, "a malformed pointer event")
+        end if
+        happened: InputEvent = read
+        code: Wide = Math.remainder(Wide(happened.code), 128)
+        at: PointerPosition = position_of(happened.event_x, happened.event_y)
+        held: Modifiers = modifiers_of(Wide(happened.state))
+        if code == MOTION_NOTIFY
+            return reported(input, DisplayEvent.PointerMoved(at = at, modifiers = held))
+        end if
+        button: Wide = Wide(happened.detail)
+        pressed: Boolean = code == BUTTON_PRESS
+        case button is
+            when 4 | 5 | 6 | 7
+                # wheel notches: 4 away from the user, 5 towards, 6 left, 7 right
+                if not pressed
+                    return Step.Going
+                end if
+                vertical: WheelSteps = 0
+                horizontal: WheelSteps = 0
+                case button is
+                    when 4
+                        vertical = 120
+                    when 5
+                        vertical = -120
+                    when 6
+                        horizontal = -120
+                    when others
+                        horizontal = 120
+                end case
+                return reported(input, DisplayEvent.Wheel(at = at, horizontal = horizontal, vertical = vertical))
+            when 1 | 2 | 3 | 8 | 9
+                which: PointerButton = Primary
+                case button is
+                    when 2
+                        which = Middle
+                    when 3
+                        which = Secondary
+                    when 8
+                        which = Back
+                    when 9
+                        which = Forward
+                    when others
+                        which = Primary
+                end case
+                if pressed
+                    return reported(input, DisplayEvent.PointerPressed(at = at, button = which, modifiers = held))
+                end if
+                return reported(input, DisplayEvent.PointerReleased(at = at, button = which, modifiers = held))
+            when others
+                return Step.Going
+        end case
+    end pointer_event
+
+    # A key event: the key named by its keysym in the first level, and,
+    # for a press, the text of the keysym its modifiers select.
+    function key_event(item: List(Byte), repeated: Boolean, input: Sender(HostInput), server: Server,
+                       session: Session) return Step
+        require none ensure none is
+        read: @InputEvent = NONE
+        read_result: Result(InputEvent, LayoutDecodeError) = Layout.decode(InputEvent, item)
+        case read_result is
+            when Ok
+                read = read_result.value
+            when Err
+        end case
+        if not read?
+            return failing(Protocol, "a malformed key event")
+        end if
+        happened: InputEvent = read
+        state: Wide = Wide(happened.state)
+        held: Modifiers = modifiers_of(state)
+        keycode: Wide = Wide(happened.detail)
+        lower: Wide = keysym_at(session, server, keycode, 0)
+        upper: Wide = keysym_at(session, server, keycode, 1)
+        if upper == 0
+            upper = upper_case(lower)
+            lower = lower_case(lower)
+        end if
+        key: Key = key_of(lower)
+        if Math.remainder(Wide(happened.code), 128) == KEY_RELEASE
+            return reported(input, DisplayEvent.KeyReleased(key = key, modifiers = held))
+        end if
+        step: Step = reported(input, DisplayEvent.KeyPressed(key = key, modifiers = held, repeated = repeated))
+        case step is
+            when Going
+            when Failing | Ending
+                return step
+        end case
+        # Text: Shift, or Lock on a letter, selects the second level; no
+        # text while Control, Alt (Mod1) or Super (Mod4) is held.
+        if held_bit(state, 4) or held_bit(state, 8) or held_bit(state, 64)
+            return Step.Going
+        end if
+        shifted: Boolean = held_bit(state, 1)
+        if held_bit(state, 2) and lower <> upper
+            shifted = not shifted
+        end if
+        symbol: Wide = lower
+        if shifted
+            symbol = upper
+        end if
+        point: @CodePoint = keysym_text(symbol)
+        if point?
+            return reported(input, DisplayEvent.TextEntered(text = event_text("" & point)))
+        end if
+        return Step.Going
+    end key_event
+
+    function keysym_at(session: Session, server: Server, keycode: Wide, level: Wide) return Wide
+        require none ensure none is
+        if level >= session.per_keycode or keycode < server.min_keycode
+            return 0
+        end if
+        index: Wide = (keycode - server.min_keycode) * session.per_keycode + level + 1
+        if index > count(session.keysyms)
+            return 0
+        end if
+        return session.keysyms[index]
+    end keysym_at
+
+    # The case pair of a Latin-1 letter keysym.
+    function upper_case(symbol: Wide) return Wide
+        require none ensure none is
+        if (symbol >= 0x61 and symbol <= 0x7A) or (symbol >= 0xE0 and symbol <= 0xFE and symbol <> 0xF7)
+            return symbol - 32
+        end if
+        return symbol
+    end upper_case
+
+    function lower_case(symbol: Wide) return Wide
+        require none ensure none is
+        if (symbol >= 0x41 and symbol <= 0x5A) or (symbol >= 0xC0 and symbol <= 0xDE and symbol <> 0xD7)
+            return symbol + 32
+        end if
+        return symbol
+    end lower_case
+
+    # The code point a keysym types: Latin-1 keysyms are their code
+    # point, 0x0100_0000 + c is code point c; other keysyms type nothing.
+    function keysym_text(symbol: Wide) return @CodePoint
+        require none ensure none is
+        if (symbol >= 0x20 and symbol <= 0x7E) or (symbol >= 0xA0 and symbol <= 0xFF)
+            return CodePoint'code(symbol)
+        end if
+        if symbol >= 0x0100_00A0 and symbol <= 0x0110_FFFF
+            return CodePoint'code(symbol - 0x0100_0000)
+        end if
+        return NONE
+    end keysym_text
+
+    # The key a first-level keysym names, by its place on a US layout.
+    function key_of(symbol: Wide) return Key
+        require none ensure none is
+        if symbol >= 0x61 and symbol <= 0x7A
+            return keyed(symbol - 0x61 + 1)
+        end if
+        if symbol >= 0x41 and symbol <= 0x5A
+            return keyed(symbol - 0x41 + 1)
+        end if
+        if symbol >= 0x30 and symbol <= 0x39
+            return keyed(symbol - 0x30 + 27)
+        end if
+        if symbol >= 0xFFBE and symbol <= 0xFFC9
+            return keyed(symbol - 0xFFBE + 52)
+        end if
+        case symbol is
+            when 0xFF1B
+                return Key.Escape
+            when 0xFF0D | 0xFF8D
+                return Key.Enter
+            when 0xFF09 | 0xFE20
+                return Key.Tab
+            when 0xFF08
+                return Key.Backspace
+            when 0x20
+                return Key.Space
+            when 0xFF63
+                return Key.Insert
+            when 0xFFFF
+                return Key.Delete
+            when 0xFF50
+                return Key.Home
+            when 0xFF57
+                return Key.End
+            when 0xFF55
+                return Key.PageUp
+            when 0xFF56
+                return Key.PageDown
+            when 0xFF51
+                return Key.ArrowLeft
+            when 0xFF53
+                return Key.ArrowRight
+            when 0xFF52
+                return Key.ArrowUp
+            when 0xFF54
+                return Key.ArrowDown
+            when 0xFFE1
+                return Key.ShiftLeft
+            when 0xFFE2
+                return Key.ShiftRight
+            when 0xFFE3
+                return Key.ControlLeft
+            when 0xFFE4
+                return Key.ControlRight
+            when 0xFFE9
+                return Key.AltLeft
+            when 0xFFEA
+                return Key.AltRight
+            when 0xFFEB
+                return Key.SuperLeft
+            when 0xFFEC
+                return Key.SuperRight
+            when 0x2D
+                return Key.Minus
+            when 0x3D
+                return Key.Equal
+            when 0x5B
+                return Key.BracketLeft
+            when 0x5D
+                return Key.BracketRight
+            when 0x5C
+                return Key.Backslash
+            when 0x3B
+                return Key.Semicolon
+            when 0x27
+                return Key.Quote
+            when 0x60
+                return Key.Backquote
+            when 0x2C
+                return Key.Comma
+            when 0x2E
+                return Key.Period
+            when 0x2F
+                return Key.Slash
+            when 0xFFE5
+                return Key.CapsLock
+            when 0xFF61
+                return Key.PrintScreen
+            when 0xFF14
+                return Key.ScrollLock
+            when 0xFF13
+                return Key.Pause
+            when 0xFF67
+                return Key.ContextMenu
+            when others
+                return Key.Unidentified
+        end case
+    end key_of
+
+    function keyed(position: Wide) return Key
+        require none ensure none is
+        key: @Key = Discrete.try_val(Key, position)
+        if key?
+            return key
+        end if
+        return Key.Unidentified
+    end keyed
+
+    # ---- Frames out (R-17-DISPLAY-X11-2) -----------------------------------
+
+    # The part of a window of `size` a frame paints: all of it, or its
+    # first rows that a raster holds (MAX_PIXELS); the rest keeps the
+    # window's background, the backdrop.
+    function painted(size: Extent) return Extent
+        require none ensure none is
+        width: Wide = Wide(size.width)
+        height: Wide = Wide(size.height)
+        rows: Wide = Math.min(height, Math.quotient(Wide(Image.MAX_PIXELS), width))
+        return Extent(width = size.width, height = Side(Math.max(Wide(1), rows)))
+    end painted
+
+    # Sends `image` on the backdrop at the window size as PutImage
+    # strips of whole rows, each within the server's request limit; a row
+    # longer than the limit goes in pieces.
+    function paint(output: Sender(ByteChunk), server: Server, mutable session: Session, image: Raster, backdrop: Pixel)
+        return Boolean
+        require none ensure none is
+        size: Extent = painted(session.size)
+        mutable pixels: List(Byte) = backdrop_rgba(image, size, backdrop)
+        # RGBA to the server's pixel bytes, in place.
+        red_at: Wide = server.red_at
+        green_at: Wide = server.green_at
+        blue_at: Wide = server.blue_at
+        spare_at: Wide = server.spare_at
+        total: Wide = count(pixels)
+        at: Wide = 1
+        while at + 3 <= total
+            red: Byte = pixels[at]
+            green: Byte = pixels[at + 1]
+            blue: Byte = pixels[at + 2]
+            pixels[at + red_at] = red
+            pixels[at + green_at] = green
+            pixels[at + blue_at] = blue
+            pixels[at + spare_at] = 0
+            at = at + 4
+        end while
+        width: Wide = Wide(size.width)
+        height: Wide = Wide(size.height)
+        row_bytes: Wide = 4 * width
+        room: Wide = server.max_request - 24
+        rows_per: Wide = Math.quotient(room, row_bytes)
+        window: Card32 = Card32(session.window)
+        gc: Card32 = Card32(session.gc)
+        # each strip is a request: the sequence numbers count it
+        if rows_per >= 1
+            top: Wide = 0
+            while top < height
+                rows: Wide = Math.min(rows_per, height - top)
+                bytes: Wide = rows * row_bytes
+                head: List(Byte) = Layout.encode(PutImageHead(length = Card16(Math.quotient(24 + bytes, 4)),
+                                                              drawable = window, gc = gc, width = Card16(width),
+                                                              height = Card16(rows), left = 0, top = Int16(top)))
+                session = Session(from session, sequence = session.sequence + 1)
+                if not (transmit(output, head) and
+                        transmit_part(output, pixels, top * row_bytes + 1, (top + rows) * row_bytes))
+                    return FALSE
+                end if
+                top = top + rows
+            end while
+        else
+            columns_per: Wide = Math.quotient(room, 4)
+            for row in 0..height - 1
+                left: Wide = 0
+                while left < width
+                    columns: Wide = Math.min(columns_per, width - left)
+                    head: List(Byte) = Layout.encode(PutImageHead(length = Card16(6 + columns), drawable = window,
+                                                                  gc = gc, width = Card16(columns), height = 1,
+                                                                  left = Int16(left), top = Int16(row)))
+                    first: Wide = row * row_bytes + 4 * left + 1
+                    session = Session(from session, sequence = session.sequence + 1)
+                    if not (transmit(output, head) and transmit_part(output, pixels, first, first + 4 * columns - 1))
+                        return FALSE
+                    end if
+                    left = left + columns
+                end while
+            end for
+        end if
+        return TRUE
+    end paint
+
+end DisplayHostX11

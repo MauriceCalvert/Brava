@@ -1,0 +1,122 @@
+#@test_id:           T-16-LAYOUT-3-run_derived
+#@spec:              R-16-LAYOUT-3, R-16-LAYOUT-2, R-16-LAYOUT-11
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     2 127 250 | 5 none -3 | 1 201 | 2 172 2 300 | C 9
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.11.2 R-16-LAYOUT-3 (finding #570): derived wire fields.
+# Probe: present(gain) as one bit, a sentinel 0xFF for an absent level,
+# a signed 6-bit shift, alignment to a byte. Encoding
+# Probe(gain = NONE, level = NONE, shift = -3, ...) gives
+# 0 | 11111111 | 111101 then align 8: 0111_1111 1111_1101 ... so the
+# Packet: a tag(body) line with listed codes selects the union variant
+# placed bare: C = 12 in 4 bits, then y = 9 in 4 bits = 201. Wide: a
+# varint field, 300 = 172 2 (7 data bits per byte, low group first).
+use Io
+use Layout
+use Memory
+
+type Gain is 0..7
+type Level is 0..200
+type Offset is -32..31
+type Small is 0..15
+
+group Probe is
+    gain: @Gain
+    level: @Level
+    shift: Offset
+end Probe
+
+layout Probe is big_endian
+    present(gain): 1 bit
+    gain: 3 bits
+    present(level): unless 0xFF
+    level: 8 bits
+    shift: 6 bits signed
+    align 8
+end Probe
+
+type Body is (A(x: Small), B, C(y: Small))
+
+group Packet is
+    body: Body
+end Packet
+
+layout Packet is big_endian
+    tag(body): 4 bits (A = 3, B = 7, C = 12)
+    body
+end Packet
+
+type Big is 0..100000
+
+group Wide is
+    field_n: Big
+end Wide
+
+layout Wide is big_endian
+    field_n: varint 7 bits per byte
+end Wide
+
+# A default for an absent value is a user function (R-08-ONE-1).
+function present_or(r: @T, d: T) return T require none ensure none is
+    if r?
+        return r
+    end if
+    return d
+end present_or
+
+function level_text(p: Probe) return String require none ensure none is
+    if p.level?
+        return f"{present_or(p.level, 0)}"
+    end if
+    return "none"
+end level_text
+
+function describe(b: Body) return String require none ensure none is
+    case b is
+        when A
+            return f"A {b.x}"
+        when B
+            return "B"
+        when C
+            return f"C {b.y}"
+    end case
+end describe
+
+function main() require none ensure none is
+    value_p: Probe = Probe(gain = NONE, level = NONE, shift = -3)
+    pb: List(Byte) = Layout.encode(value_p)
+    value_q: Probe = Probe(gain = 5, level = NONE, shift = -3)
+    rq: Result(Probe, LayoutDecodeError) = Layout.decode(Probe, Layout.encode(value_q))
+    back: String = "err"
+    case rq is
+        when Ok
+            back = f"{present_or(rq.value.gain, 0)} {level_text(rq.value)} {rq.value.shift}"
+        when Err
+            back = f"err {rq.error.reason} {rq.error.field_path}"
+    end case
+    value_a: List(Byte) = Layout.encode(Packet(body = C(y = 9)))
+    value_w: List(Byte) = Layout.encode(Wide(field_n = 300))
+    rw: Result(Wide, LayoutDecodeError) = Layout.decode(Wide, value_w)
+    wn: Big = 0
+    case rw is
+        when Ok
+            wn = rw.value.field_n
+        when Err
+            wn = 0
+    end case
+    rp: Result(Packet, LayoutDecodeError) = Layout.decode(Packet, value_a)
+    body: String = "err"
+    case rp is
+        when Ok
+            body = describe(rp.value.body)
+        when Err
+            body = f"err {rp.error.reason}"
+    end case
+    Io.print_line(f"{count(pb)} {pb[1]} {pb[2]} | {back} | {count(value_a)} {value_a[1]} | {count(value_w)} {value_w[1]} {value_w[2]} {wn} | {body}")
+end main

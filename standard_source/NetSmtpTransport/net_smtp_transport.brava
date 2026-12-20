@@ -1,0 +1,317 @@
+# Synchronous SMTP submission over a leased stream with an absolute deadline.
+package NetSmtpTransport is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetProtocolStream
+    use NetSmtp
+    use NetSmtpSubmission
+    use NetSmtpWire
+    use NetSystem
+
+public
+    # This entry point is used only after the caller selects cleartext submission.
+    function submit_clear(lease: SocketLease, hello_name: String, envelope: SmtpEnvelope,
+                          message: List(Byte), deadline: Instant) return Result(SmtpDelivery, SmtpFailure)
+        require none ensure none is
+        settings: SubmissionPeer = SubmissionPeer(hostname = hello_name, hello_name = hello_name, security = Cleartext)
+        return submit_message(lease, settings, envelope, message, NONE, deadline)
+    end submit_clear
+
+    group SubmissionPeer is
+        hostname: String
+        hello_name: String
+        security: SubmissionSecurity
+    end SubmissionPeer
+
+    function submit_message(lease: SocketLease, peer: SubmissionPeer, envelope: SmtpEnvelope, message: List(Byte),
+                            trust: @TrustSettings, deadline: Instant) return Result(SmtpDelivery, SmtpFailure)
+        require none ensure none is
+        hello: @List(Byte) = ehlo_command(peer.hello_name)
+        if not hello? or count(envelope.recipients) == 0
+            return Result.Err(error = InvalidSubmission)
+        end if
+        frame: DataFrame = encode_data(message)
+        case frame is
+            when DataMalformed
+                return Result.Err(error = InvalidSubmission)
+            when DataLimitExceeded
+                return Result.Err(error = SmtpLimitExceeded)
+            when DataReady
+                ready: Result(ProtocolStream, SmtpFailure) = prepare(lease, peer, hello, trust, deadline)
+                case ready is
+                    when Err
+                        return Result.Err(error = ready.error)
+                    when Ok
+                        return deliver(lease, ready.value, envelope, frame.bytes, deadline)
+                end case
+        end case
+    end submit_message
+
+private
+    REPLY_CHUNK: SocketTransferCount = 4096
+    SERVICE_CLOSING: SmtpCode = 421
+    FIRST_NEGATIVE: SmtpCode = 400
+
+    group SubmissionReply is
+        reply: SmtpReply
+        stream: ProtocolStream
+    end SubmissionReply
+
+    function prepare(lease: SocketLease, peer: SubmissionPeer, hello: List(Byte), trust: @TrustSettings,
+                     deadline: Instant) return Result(ProtocolStream, SmtpFailure) require none ensure none is
+        stream: ProtocolStream = PlainStream
+        if peer.security == ImplicitTls
+            secure: Result(ProtocolStream, SmtpFailure) = upgrade(lease, peer.hostname, trust, deadline)
+            case secure is
+                when Err
+                    return Result.Err(error = secure.error)
+                when Ok
+                    stream = secure.value
+            end case
+        end if
+        greeting: Result(SubmissionReply, SmtpFailure) = read_response(lease, stream, deadline)
+        case greeting is
+            when Err
+                return Result.Err(error = greeting.error)
+            when Ok
+                if next_action(GreetingReply, peer.security, greeting.value.reply) <> SendEhlo
+                    return Result.Err(error = reject_submission(lease, greeting.value, deadline))
+                end if
+                stream = greeting.value.stream
+        end case
+        extended: Result(SubmissionReply, SmtpFailure) = exchange(lease, stream, hello, deadline)
+        case extended is
+            when Err
+                return Result.Err(error = extended.error)
+            when Ok
+                action: SubmissionAction = next_action(EhloReply, peer.security, extended.value.reply)
+                case action is
+                    when SendMail
+                        return Result.Ok(value = extended.value.stream)
+                    when SendStartTls
+                        return start_tls(lease, peer, hello, trust, deadline)
+                    when TlsUnavailable
+                        quit_after_reply(lease, extended.value, deadline)
+                        return Result.Err(error = SmtpSecurityFailure)
+                    when SendEhlo | BeginTls | ChooseRecipient | AcceptRecipient | RejectRecipient |
+                         SendMessage | ServerAccepted | RejectTransaction | UnexpectedReply
+                        return Result.Err(error = reject_submission(lease, extended.value, deadline))
+                end case
+        end case
+    end prepare
+
+    function start_tls(lease: SocketLease, peer: SubmissionPeer, hello: List(Byte), trust: @TrustSettings,
+                       deadline: Instant) return Result(ProtocolStream, SmtpFailure) require none ensure none is
+        reply: Result(SubmissionReply, SmtpFailure) = exchange(lease, PlainStream, starttls_command(), deadline)
+        case reply is
+            when Err
+                return Result.Err(error = reply.error)
+            when Ok
+                action: SubmissionAction = next_action(StartTlsReply, peer.security, reply.value.reply)
+                if action <> BeginTls
+                    quit_after_reply(lease, reply.value, deadline)
+                    return Result.Err(error = SmtpSecurityFailure)
+                end if
+        end case
+        secure: Result(ProtocolStream, SmtpFailure) = upgrade(lease, peer.hostname, trust, deadline)
+        case secure is
+            when Err
+                return Result.Err(error = secure.error)
+            when Ok
+                # The pre-TLS EHLO state is discarded. Reissue EHLO under TLS.
+                reply_tls: Result(SubmissionReply, SmtpFailure) = exchange(lease, secure.value, hello, deadline)
+                case reply_tls is
+                    when Err
+                        return Result.Err(error = reply_tls.error)
+                    when Ok
+                        if next_action(SecureEhloReply, peer.security, reply_tls.value.reply) <> SendMail
+                            return Result.Err(error = reject_submission(lease, reply_tls.value, deadline))
+                        end if
+                        return Result.Ok(value = reply_tls.value.stream)
+                end case
+        end case
+    end start_tls
+
+    function upgrade(lease: SocketLease, hostname: String, trust: @TrustSettings, deadline: Instant)
+        return Result(ProtocolStream, SmtpFailure) require none ensure none is
+        anchors: TrustSettings = submission_trust(trust, deadline)
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = SmtpTimeout)
+        end if
+        secured: Result(ProtocolStream, StreamProblem) = upgrade_stream(lease, hostname, NONE, anchors, deadline)
+        case secured is
+            when Err
+                return Result.Err(error = stream_failure(secured.error))
+            when Ok
+                return Result.Ok(value = secured.value)
+        end case
+    end upgrade
+
+    function submission_trust(trust: @TrustSettings, deadline: Instant) return TrustSettings require none ensure none is
+        if trust?
+            return trust
+        end if
+        return configured_trust(deadline)
+    end submission_trust
+
+    function deliver(lease: SocketLease, initial: ProtocolStream, envelope: SmtpEnvelope,
+                     frame: List(Byte), deadline: Instant) return Result(SmtpDelivery, SmtpFailure)
+        require none ensure none is
+        stream: ProtocolStream = initial
+        from_reply: Result(SubmissionReply, SmtpFailure) = exchange(lease, stream, sender_command(envelope.sender), deadline)
+        case from_reply is
+            when Err
+                return Result.Err(error = from_reply.error)
+            when Ok
+                if next_action(MailReply, Cleartext, from_reply.value.reply) <> ChooseRecipient
+                    return Result.Err(error = reject_submission(lease, from_reply.value, deadline))
+                end if
+                stream = from_reply.value.stream
+        end case
+
+        decisions: List(SmtpRecipientReply) = List()
+        any_accepted: Boolean = FALSE
+        for recipient in envelope.recipients
+            reply: Result(SubmissionReply, SmtpFailure) = exchange(lease, stream, recipient_command(recipient), deadline)
+            case reply is
+                when Err
+                    return Result.Err(error = reply.error)
+                when Ok
+                    action: SubmissionAction = next_action(RecipientReply, Cleartext, reply.value.reply)
+                    if action <> AcceptRecipient and action <> RejectRecipient
+                        return Result.Err(error = reject_submission(lease, reply.value, deadline))
+                    end if
+                    stream = reply.value.stream
+                    accepted: Boolean = action == AcceptRecipient
+                    any_accepted = any_accepted or accepted
+                    decisions = append(decisions, SmtpRecipientReply(recipient = recipient, code = reply.value.reply.code,
+                                                                    accepted = accepted))
+            end case
+        end for
+        if not any_accepted
+            quit_session(lease, stream, deadline)
+            return Result.Err(error = RecipientsRejected(recipients = decisions))
+        end if
+
+        data_reply: Result(SubmissionReply, SmtpFailure) = exchange(lease, stream, data_command(), deadline)
+        case data_reply is
+            when Err
+                return Result.Err(error = data_reply.error)
+            when Ok
+                if next_action(DataReply, Cleartext, data_reply.value.reply) <> SendMessage
+                    return Result.Err(error = reject_delivery(lease, data_reply.value, decisions, deadline))
+                end if
+                stream = data_reply.value.stream
+        end case
+
+        completion: Result(SubmissionReply, SmtpFailure) = exchange(lease, stream, frame, deadline)
+        case completion is
+            when Err
+                return Result.Err(error = completion.error)
+            when Ok
+                if next_action(MessageReply, Cleartext, completion.value.reply) <> ServerAccepted
+                    return Result.Err(error = reject_delivery(lease, completion.value, decisions, deadline))
+                end if
+                # After the server accepts DATA a failed QUIT cannot undo acceptance.
+                quit_session(lease, completion.value.stream, deadline)
+                return Result.Ok(value = SmtpDelivery(recipients = decisions, message_code = completion.value.reply.code))
+        end case
+    end deliver
+
+    function exchange(lease: SocketLease, stream: ProtocolStream, output: List(Byte), deadline: Instant)
+        return Result(SubmissionReply, SmtpFailure) require none ensure none is
+        written: Result(ProtocolStream, StreamProblem) = send_bytes(lease, stream, output, deadline)
+        case written is
+            when Err
+                return Result.Err(error = stream_failure(written.error))
+            when Ok
+                return read_response(lease, written.value, deadline)
+        end case
+    end exchange
+
+    function read_response(lease: SocketLease, initial: ProtocolStream, deadline: Instant)
+        return Result(SubmissionReply, SmtpFailure) require none ensure none is
+        stream: ProtocolStream = initial
+        reader: ReplyReader = new_reply()
+        while TRUE
+            received: Result(StreamRead, StreamProblem) = receive_bytes(lease, stream, REPLY_CHUNK, deadline)
+            case received is
+                when Err
+                    return Result.Err(error = stream_failure(received.error))
+                when Ok
+                    if received.value.finished or count(received.value.bytes) == 0
+                        return Result.Err(error = SmtpIoFailure)
+                    end if
+                    stream = received.value.stream
+                    state: ReplyStep = read_reply(reader, received.value.bytes)
+                    case state is
+                        when ReplyPending
+                            reader = state.state
+                        when ReplyReady
+                            if count(state.remainder) <> 0
+                                return Result.Err(error = SmtpProtocolFailure)
+                            end if
+                            return Result.Ok(value = SubmissionReply(reply = state.reply, stream = stream))
+                        when ReplyMalformed
+                            return Result.Err(error = SmtpProtocolFailure)
+                        when ReplyLimitExceeded
+                            return Result.Err(error = SmtpLimitExceeded)
+                    end case
+            end case
+        end while
+    end read_response
+
+    function stream_failure(problem: StreamProblem) return SmtpFailure require none ensure none is
+        case problem is
+            when StreamTimedOut
+                return SmtpTimeout
+            when StreamIoFailed
+                return SmtpIoFailure
+            when StreamTlsFailed | StreamCertificateRejected
+                return SmtpSecurityFailure
+        end case
+    end stream_failure
+
+    function reject_submission(lease: SocketLease, response: SubmissionReply, deadline: Instant)
+        return SmtpFailure require none ensure none is
+        quit_after_reply(lease, response, deadline)
+        if response.reply.code >= FIRST_NEGATIVE
+            return ServerRejected(code = response.reply.code)
+        end if
+        return SmtpProtocolFailure
+    end reject_submission
+
+    function reject_delivery(lease: SocketLease, response: SubmissionReply, recipients: List(SmtpRecipientReply),
+                             deadline: Instant) return SmtpFailure require none ensure none is
+        quit_after_reply(lease, response, deadline)
+        if response.reply.code >= FIRST_NEGATIVE
+            return MessageRejected(code = response.reply.code, recipients = recipients)
+        end if
+        return SmtpProtocolFailure
+    end reject_delivery
+
+    function quit_after_reply(lease: SocketLease, response: SubmissionReply, deadline: Instant)
+        require none ensure none is
+        if response.reply.code <> SERVICE_CLOSING
+            quit_session(lease, response.stream, deadline)
+        end if
+    end quit_after_reply
+
+    function quit_session(lease: SocketLease, stream: ProtocolStream, deadline: Instant)
+        require none ensure none is
+        written: Result(ProtocolStream, StreamProblem) = send_bytes(lease, stream, quit_command(), deadline)
+        case written is
+            when Err
+            when Ok
+                reply: Result(SubmissionReply, SmtpFailure) = read_response(lease, written.value, deadline)
+                case reply is
+                    when Err
+                        finish_stream(lease, written.value, deadline)
+                    when Ok
+                        finish_stream(lease, reply.value.stream, deadline)
+                end case
+        end case
+    end quit_session
+end NetSmtpTransport

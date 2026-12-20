@@ -1,0 +1,253 @@
+# Poly1305 in radix 2^26 (RFC 8439). Each product fits a 64-bit word.
+package Poly1305Core is
+    use Bits
+    use Collections
+    use Memory
+
+public
+    POLY_KEY_BYTES = 32
+    POLY_BLOCK_BYTES = 16
+    POLY_TAG_BYTES = POLY_BLOCK_BYTES
+
+    function authenticate(key: List(Byte), data: List(Byte)) return @List(Byte) require none ensure none is
+        if count(key) <> POLY_KEY_BYTES
+            return NONE
+        end if
+        accum: Limbs = absorb(Limbs(limb0 = 0, limb1 = 0, limb2 = 0, limb3 = 0, limb4 = 0),
+                              clamp_factor(key), data, FALSE)
+        return final_tag(accum, right(key, POLY_BLOCK_BYTES))
+    end authenticate
+
+    function authenticate_aead(key: List(Byte), associated: List(Byte), ciphertext: List(Byte))
+        return @List(Byte) require none ensure none is
+        if count(key) <> POLY_KEY_BYTES
+            return NONE
+        end if
+        return authenticate_aead_fixed(key, associated, ciphertext)
+    end authenticate_aead
+
+    function authenticate_aead_fixed(key: List(Byte), associated: List(Byte), ciphertext: List(Byte))
+        return List(Byte) require count(key) == POLY_KEY_BYTES ensure none is
+        factor: Limbs = clamp_factor(key)
+        zero: Limbs = Limbs(limb0 = 0, limb1 = 0, limb2 = 0, limb3 = 0, limb4 = 0)
+        associated_accum: Limbs = absorb(zero, factor, associated, TRUE)
+        ciphertext_accum: Limbs = absorb(associated_accum, factor, ciphertext, TRUE)
+        lengths: List(Byte) = length_le(count(associated)) & length_le(count(ciphertext))
+        accum: Limbs = absorb(ciphertext_accum, factor, lengths, TRUE)
+        return final_tag(accum, right(key, POLY_BLOCK_BYTES))
+    end authenticate_aead_fixed
+
+private
+    LIMB_BITS = 26
+    WORD_BITS = 32
+    WORD_BYTES = 4
+    OCTET_BITS = 8
+    OCTET_MASK: Word64 = 255
+    LENGTH_OCTETS = 8
+    LIMB_MASK: Word64 = 2 ** LIMB_BITS - 1
+    # The accumulator's second limb can receive the final folded carry.
+    LOOSE_LIMB_MASK: Word64 = 2 ** (LIMB_BITS + 1) - 1
+    WORD_MASK: Word64 = 2 ** WORD_BITS - 1
+    WORD_AND_LIMB_DIFFERENCE = WORD_BITS - LIMB_BITS
+    FULL_BLOCK_MARKER: Word64 = 2 ** (POLY_BLOCK_BYTES * OCTET_BITS - 4 * LIMB_BITS)
+    MODULUS_FOLD = 5
+    CLAMP_A: Word64 = 0x3FFFFFF
+    CLAMP_B: Word64 = 0x3FFFF03
+    CLAMP_C: Word64 = 0x3FFC0FF
+    CLAMP_D: Word64 = 0x3F03FFF
+    CLAMP_E: Word64 = 0x00FFFFF
+    ZERO_OCTET: Byte = 0
+    ONE_OCTET: Byte = 1
+    type Multiplicand is 0..2 ** 29 - 1
+    type TightLimb is 0..LIMB_MASK
+    type LooseLimb is 0..LOOSE_LIMB_MASK
+    type LimbShift is 0..32
+    type WordOffset is 0..POLY_BLOCK_BYTES - WORD_BYTES
+    type CarryWord is 0..2 ** (64 - LIMB_BITS) - 1
+    type PackedWord is 0..WORD_MASK
+
+    group Limbs is
+        limb0: Word64
+        limb1: Word64
+        limb2: Word64
+        limb3: Word64
+        limb4: Word64
+    end Limbs
+
+    function clamp_factor(key: List(Byte)) return Limbs
+        require count(key) == POLY_KEY_BYTES ensure none is
+        words: Limbs = input_limbs(left(key, POLY_BLOCK_BYTES))
+        return Limbs(limb0 = bit_and(words.limb0, CLAMP_A), limb1 = bit_and(words.limb1, CLAMP_B),
+                              limb2 = bit_and(words.limb2, CLAMP_C), limb3 = bit_and(words.limb3, CLAMP_D),
+                              limb4 = bit_and(words.limb4, CLAMP_E))
+    end clamp_factor
+
+    # Each AEAD segment is independently padded to a full block.
+    # The length trailer is a separate final block.
+    function absorb(initial: Limbs, factor: Limbs, data: List(Byte), padded: Boolean) return Limbs
+        require none ensure none is
+        accum: Limbs = initial
+        consumed: ElementCount = 0
+        size: ElementCount = count(data)
+        while consumed < size invariant size == count(data) invariant consumed <= size
+            through: ElementCount = size
+            if size - consumed > POLY_BLOCK_BYTES
+                through = ElementCount(consumed + POLY_BLOCK_BYTES)
+            end if
+            input: List(Byte) = slice(data, consumed + 1..through)
+            if count(input) == POLY_BLOCK_BYTES or padded
+                raw: Limbs = input_limbs(input)
+                marked: Limbs = Limbs(from raw, limb4 = bit_or(bit_and(raw.limb4, Word64(0xFF_FFFF)), FULL_BLOCK_MARKER))
+                accum = add_block(accum, marked, factor)
+            else
+                marked: List(Byte) = input & List(ONE_OCTET)
+                accum = add_block(accum, input_limbs(marked), factor)
+            end if
+            consumed = through
+        end while
+        return accum
+    end absorb
+
+    function length_le(size: ElementCount) return List(Byte) require none ensure none is
+        rest: Word64 = Word64(size)
+        mutable bytes: List(Byte) = List()
+        for _ in 1..LENGTH_OCTETS
+            bytes = append(bytes, Byte(bit_and(rest, OCTET_MASK)))
+            rest = shift_right(rest, OCTET_BITS)
+        end for
+        finished: List(Byte) = bytes
+        return finished
+    end length_le
+
+    function input_limbs(bytes: List(Byte)) return Limbs require none ensure none is
+        word0: Word64 = read_word_le(bytes, 0)
+        word1: Word64 = read_word_le(bytes, WORD_BYTES)
+        word2: Word64 = read_word_le(bytes, WORD_BYTES * 2)
+        word3: Word64 = read_word_le(bytes, WORD_BYTES * 3)
+        spill: LimbShift = WORD_AND_LIMB_DIFFERENCE
+        return Limbs(limb0 = bit_and(word0, LIMB_MASK),
+                     limb1 = next_limb(word0, word1, spill),
+                     limb2 = next_limb(word1, word2, spill * 2),
+                     limb3 = next_limb(word2, word3, spill * 3),
+                     limb4 = shift_right(word3, WORD_BITS - spill * 4))
+    end input_limbs
+
+    function next_limb(low: Word64, high: Word64, crossover: LimbShift) return Word64 require none ensure none is
+        return bit_and(bit_or(shift_right(low, WORD_BITS - crossover), shift_left(bit_and(high, WORD_MASK), crossover)), LIMB_MASK)
+    end next_limb
+
+    function tight(value: Word64) return TightLimb require none ensure none is
+        return TightLimb(bit_and(value, LIMB_MASK))
+    end tight
+
+    function add_block(accum: Limbs, input: Limbs, factor: Limbs) return Limbs require none ensure none is
+        sum_a: Multiplicand = tight(accum.limb0) + tight(input.limb0)
+        sum_b: Multiplicand = LooseLimb(bit_and(accum.limb1, Word64(0x07FF_FFFF))) + tight(input.limb1)
+        sum_c: Multiplicand = tight(accum.limb2) + tight(input.limb2)
+        sum_d: Multiplicand = tight(accum.limb3) + tight(input.limb3)
+        sum_e: Multiplicand = tight(accum.limb4) + tight(input.limb4)
+        ra: TightLimb = tight(bit_and(factor.limb0, CLAMP_A))
+        rb: TightLimb = tight(bit_and(factor.limb1, CLAMP_B))
+        rc: TightLimb = tight(bit_and(factor.limb2, CLAMP_C))
+        rd: TightLimb = tight(bit_and(factor.limb3, CLAMP_D))
+        re: TightLimb = tight(bit_and(factor.limb4, CLAMP_E))
+        sb: Multiplicand = rb * MODULUS_FOLD
+        sc: Multiplicand = rc * MODULUS_FOLD
+        sd: Multiplicand = rd * MODULUS_FOLD
+        se: Multiplicand = re * MODULUS_FOLD
+        mul_a: Word64 = sum_a * ra + sum_b * se + sum_c * sd + sum_d * sc + sum_e * sb
+        mul_b: Word64 = sum_a * rb + sum_b * ra + sum_c * se + sum_d * sd + sum_e * sc + carry(mul_a)
+        mul_c: Word64 = sum_a * rc + sum_b * rb + sum_c * ra + sum_d * se + sum_e * sd + carry(mul_b)
+        mul_d: Word64 = sum_a * rd + sum_b * rc + sum_c * rb + sum_d * ra + sum_e * se + carry(mul_c)
+        mul_e: Word64 = sum_a * re + sum_b * rd + sum_c * rc + sum_d * rb + sum_e * ra + carry(mul_d)
+        folded: Word64 = Word64(bit_and(mul_a, LIMB_MASK) + carry(mul_e) * MODULUS_FOLD)
+        return Limbs(limb0 = bit_and(folded, LIMB_MASK), limb1 = bit_and(mul_b, LIMB_MASK) + carry(folded),
+                     limb2 = bit_and(mul_c, LIMB_MASK), limb3 = bit_and(mul_d, LIMB_MASK), limb4 = bit_and(mul_e, LIMB_MASK))
+    end add_block
+
+    function final_tag(accum: Limbs, pad: List(Byte)) return List(Byte)
+        require none ensure none is
+        words: Limbs = canonical_limbs(accum)
+        spill: LimbShift = WORD_AND_LIMB_DIFFERENCE
+        pack: List(PackedWord) = List(
+            pack_word(words.limb0, words.limb1, LIMB_BITS, 0),
+            pack_word(words.limb1, words.limb2, LIMB_BITS - spill, spill),
+            pack_word(words.limb2, words.limb3, LIMB_BITS - spill * 2, spill * 2),
+            pack_word(words.limb3, words.limb4, LIMB_BITS - spill * 3, spill * 3))
+        incoming: CarryBit = 0
+        mutable output: List(Byte) = List()
+        for i in 1..4
+            pad_word: PackedWord = PackedWord(bit_and(read_word_le(pad, (i - 1) * WORD_BYTES), WORD_MASK))
+            sum: Word64 = pack[i] + pad_word + incoming
+            incoming = CarryBit(bit_and(shift_right(sum, WORD_BITS), Word64(1)))
+            output = output & write_word_le(sum)
+        end for
+        frozen: List(Byte) = output
+        return frozen
+    end final_tag
+
+    function canonical_limbs(accum: Limbs) return Limbs require none ensure none is
+        cc: Word64 = bit_and(accum.limb2, LIMB_MASK) + carry(bit_and(accum.limb1, LOOSE_LIMB_MASK))
+        dd: Word64 = bit_and(accum.limb3, LIMB_MASK) + carry(cc)
+        ee: Word64 = bit_and(accum.limb4, LIMB_MASK) + carry(dd)
+        aa: Word64 = bit_and(accum.limb0, LIMB_MASK) + carry(ee) * MODULUS_FOLD
+        bb: Word64 = bit_and(accum.limb1, LIMB_MASK) + carry(aa)
+        aa = bit_and(aa, LIMB_MASK)
+        cc = bit_and(cc, LIMB_MASK) + carry(bb)
+        bb = bit_and(bb, LIMB_MASK)
+        dd = bit_and(dd, LIMB_MASK) + carry(cc)
+        cc = bit_and(cc, LIMB_MASK)
+        ee = bit_and(ee, LIMB_MASK) + carry(dd)
+        dd = bit_and(dd, LIMB_MASK)
+
+        # Adding five crosses bit 130 exactly when the accumulator >= p.
+        next_a: Word64 = aa + MODULUS_FOLD
+        next_b: Word64 = bb + carry(next_a)
+        next_c: Word64 = cc + carry(next_b)
+        next_d: Word64 = dd + carry(next_c)
+        next_e: Word64 = ee + carry(next_d)
+        reduce: CarryBit = CarryBit(bit_and(Word64(carry(next_e)), Word64(1)))
+        return Limbs(limb0 = choose(aa, next_a, reduce), limb1 = choose(bb, next_b, reduce),
+                     limb2 = choose(cc, next_c, reduce), limb3 = choose(dd, next_d, reduce),
+                     limb4 = choose(ee, next_e, reduce))
+    end canonical_limbs
+
+    function choose(original: Word64, reduced: Word64, flag: CarryBit) return Word64 require none ensure none is
+        mask: Word64 = LIMB_MASK * Word64(bit_and(flag, CarryBit(1)))
+        return bit_xor(original, bit_and(bit_xor(original, bit_and(reduced, LIMB_MASK)), mask))
+    end choose
+
+    function carry(value: Word64) return CarryWord require none ensure none is
+        return CarryWord(bit_and(shift_right(value, LIMB_BITS), Word64(CarryWord'last)))
+    end carry
+
+    function pack_word(low: Word64, high: Word64, left_shift: LimbShift, right_shift: LimbShift)
+        return PackedWord require none ensure none is
+        return PackedWord(bit_and(bit_or(shift_right(low, right_shift), shift_left(bit_and(high, WORD_MASK), left_shift)), WORD_MASK))
+    end pack_word
+
+    # A short final block is zero-extended. Only byte availability can
+    # affect control flow here, and it depends on public block lengths.
+    function read_word_le(bytes: List(Byte), skip: WordOffset) return Word64
+        require none ensure none is
+        word: Word64 = 0
+        for i in 1..WORD_BYTES
+            octet: @Byte = get(bytes, ElementCount(skip + i))
+            if octet?
+                word = bit_or(word, shift_left(Word64(octet), (i - 1) * OCTET_BITS))
+            end if
+        end for
+        return word
+    end read_word_le
+
+    function write_word_le(word: Word64) return List(Byte) require none ensure none is
+        part: Word64 = word
+        mutable bytes: List(Byte) = List()
+        for _ in 1..WORD_BYTES
+            bytes = append(bytes, Byte(bit_and(part, OCTET_MASK)))
+            part = shift_right(part, OCTET_BITS)
+        end for
+        frozen: List(Byte) = bytes
+        return frozen
+    end write_word_le
+end Poly1305Core

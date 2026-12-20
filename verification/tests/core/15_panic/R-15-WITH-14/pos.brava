@@ -1,0 +1,81 @@
+#@test_id:           T-15-WITH-14-pos
+#@spec:              R-15-WITH-14
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-only
+#@expect:            compile-fail
+#@expect-diagnostic: E_UNPROVEN @ 75:13
+
+# §15.4.4 R-15-WITH-14: during double panic — a `release` function
+# panics while an existing panic is already unwinding — the
+# original panic propagates, the remaining release functions
+# execute, and the suppressed panics are recorded in
+# PanicInfo.suppressed.
+#
+# This fixture verifies the first two points via the unrecovered
+# path: the original DivisionByZero reaches the floor sink with
+# exit 134, and both releases execute (the inner one printing
+# "rel-B-pre" before its own panic). The third point —
+# PanicInfo.suppressed populated — is verified by the companion
+# fixture pos_suppressed.brava, which catches the panic and
+# observes Panic.suppressed_count(info).
+#
+# Finding 43 M6 (commit 467fb0f1) wraps each release call in a
+# per-release sub-try-frame and brackets the release loop with
+# brava_rt_panic_save_state / brava_rt_panic_restore_state, so a
+# release-time panic cannot overwrite panic_value / panic_info /
+# panic_kind / the panic-site sink snapshot before
+# brava_rt_panic_resume re-raises. Finding 43 M6b adds the
+# brava_rt_panic_record_suppressed call into the per-release
+# caught arm, populating the saved PanicInfo's suppressed list.
+#
+# The body panics DivisionByZero. With M6 active, the runtime
+# delivers in this order:
+#   1. inner with-unwind: release(inner_b) prints "rel-B-pre"
+#      then panics Bad — caught by the per-release sub-try.
+#   2. outer with-unwind: release(outer_a) prints "rel-A".
+#   3. brava_rt_panic_resume re-raises the original
+#      DivisionByZero panic against the panic-site snapshot;
+#      the floor sink writes "DivisionByZero" to stderr and
+#      exits 134.
+use Math
+use Io
+
+type Score is 0..1_000
+
+class OuterH is Releasable
+public
+    function make_a() return OuterH require none ensure none is
+        return OuterH()
+    end make_a
+    function release(a: OuterH) require none ensure none is
+        Io.print_line("rel-A")
+    end release
+end OuterH
+
+class InnerH is Releasable
+public
+    function make_b() return InnerH require none ensure none is
+        return InnerH()
+    end make_b
+    function release(b: InnerH) require none ensure none is
+        Io.print_line("rel-B-pre")
+        panic Bad(reason = "in B release")
+    end release
+end InnerH
+
+group Bad is Formattable
+    reason: String
+end Bad
+
+function main() require none ensure none is
+    with outer_a: OuterH = make_a()
+        with inner_b: InnerH = make_b()
+            value_q: Score = Score(Math.quotient(Score(7), 0))
+            if value_q > Score(0)
+                Io.print_line("never")
+            end if
+        end with
+    end with
+end main

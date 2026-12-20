@@ -1,0 +1,180 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-utf8
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     utf8: 2000 mutated byte strings decoded and agreeing
+
+# R-00-INPUT-3 / R-00-INPUT-5 / R-00-INPUT-6, the deterministic fuzz driver
+# of #2067 over Utf8: a fixed-seed generator mutates a valid byte string
+# holding one-, two-, three- and four-byte sequences. For every mutant,
+# decode answers Ok or Err exactly as validate does; an Ok text encodes back
+# to the same bytes (one spelling) and has try_char_count characters;
+# decode_replacing always answers a text whose bytes validate; and the
+# streaming validator split at a drawn point agrees with validate (every
+# partition gives one result).
+
+use Bits
+use Collections
+use Io
+use Utf8
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# A hostile byte: a boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 6)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function same_bytes(left: List(Byte), right: List(Byte)) return Boolean require none ensure none is
+    return left == right
+end same_bytes
+
+function fuzz_utf8(seed: Seed) return Tally require none ensure none is
+    corpus: List(Byte) = List(Byte(97), Byte(195), Byte(169), Byte(226), Byte(130), Byte(172), Byte(240), Byte(159),
+        Byte(152), Byte(128), Byte(98), Byte(237), Byte(159), Byte(191), Byte(244), Byte(143), Byte(191), Byte(191))
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        data: List(Byte) = mutant(corpus, state)
+        valid: Boolean = Utf8.validate(data)
+        decoded: Result(String, Utf8.DecodeError) = Utf8.decode(data)
+        counted: Result(Utf8.ByteOffset, Utf8.DecodeError) = Utf8.try_char_count(data)
+        case decoded is
+            when Ok
+                if not valid
+                    panic "decode accepted bytes that validate rejects"
+                end if
+                if not same_bytes(Utf8.encode(decoded.value), data)
+                    panic "decode then encode changed the bytes"
+                end if
+                case counted is
+                    when Ok
+                        if counted.value <> count(decoded.value)
+                            panic "try_char_count disagrees with decode"
+                        end if
+                    when Err
+                        panic "try_char_count rejected decodable bytes"
+                end case
+            when Err
+                if valid
+                    panic "decode rejected bytes that validate accepts"
+                end if
+                case counted is
+                    when Ok
+                        panic "try_char_count accepted undecodable bytes"
+                    when Err
+                        if counted.error.byte_offset <> decoded.error.byte_offset
+                            panic "decode and try_char_count disagree on the offset"
+                        end if
+                end case
+        end case
+        replaced: String = Utf8.decode_replacing(data)
+        if not Utf8.validate(Utf8.encode(replaced))
+            panic "decode_replacing produced invalid bytes"
+        end if
+        cut: Place = place_in(next_seed(state), count(data) + 1)
+        first_part: List(Byte) = piece(data, 1, cut)
+        second_part: List(Byte) = piece(data, cut, count(data) + 1)
+        middle: Utf8.ValidatorState = Utf8.validate_streaming(Utf8.INITIAL_STATE, first_part)
+        finished: Utf8.ValidatorState = Utf8.validate_streaming(middle, second_part)
+        if (finished == Utf8.ACCEPT) <> valid
+            panic "streaming validation depends on the partition"
+        end if
+        done = done + 1
+    end for
+    return done
+end fuzz_utf8
+
+function main() require none ensure none is
+    Io.print_line(f"utf8: {fuzz_utf8(20261214)} mutated byte strings decoded and agreeing")
+end main

@@ -1,0 +1,66 @@
+#@test_id:           T-13-PANICTO-2-run_record_formatter_timeout
+#@spec:              R-13-PANICTO-2, R-15-PANIC-6, R-15-SINK-15
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     record image Stuck
+#@expect-stdout:     record suppressed 1
+#@expect-stdout:     record entry SinkTimeout
+#@requires-backend:  llvm
+#@prove:             off
+
+# R-15-PANIC-6, R-15-SINK-15, R-13-PANICTO-2 (finding #1320): a task whose
+# panic payload's to_string never returns still reports on panic_to. The
+# parent's sink gives the walk its 100 ms budget; the formatter is killed at
+# its next preemption point, the record is the one built from the fallback
+# image (the payload's type name) and carries the SinkTimeout.
+use Time
+use Io
+use Panic
+use Channel
+use Concurrent
+use Task
+
+class Stuck is Formattable
+public
+    function make() return Stuck require none ensure none is
+        return Stuck()
+    end make
+
+    function to_string(s: Stuck) return String require none ensure none is
+        while TRUE
+        end while
+        return "never"
+    end to_string
+private
+    constructor Stuck()
+        require none
+    is
+    end Stuck
+end Stuck
+
+function raise_stuck() require none ensure none is
+    panic make()
+end raise_stuck
+
+function quiet(r: PanicRecord) return SinkResult require none ensure none is
+    return SinkResult(outcome = Continue)
+end quiet
+
+function main() require none ensure none is
+    with errors_out: Sender(PanicRecord), errors: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+        with a: SinkHandle = register(quiet, SinkOptions(budget = milliseconds(100)))
+            with root: TaskScope = Task.scope()
+                Concurrent.detach(root, raise_stuck, panic_to = errors_out)
+                rec: PanicRecord = receive(errors)
+                Io.print_line("record image " & rec.payload_image)
+                Io.print_line(f"record suppressed {count(rec.info.suppressed)}")
+                for s in rec.info.suppressed
+                    Io.print_line("record entry " & s.source)
+                end for
+            end with
+        end with
+    end with
+end main

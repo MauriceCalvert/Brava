@@ -1,0 +1,152 @@
+-- runtime/channels_l0.brava -- a layer of channels.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtChannelsL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRemoteLinkL0
+    use Runtime.RtSchedL0
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreCount
+    use Memory
+
+public
+
+    CH_QUEUE:     Count = 0
+
+    CH_CAP:       Count = 8
+
+    CH_SENDERS:   Count = 16
+
+    CH_RECEIVERS: Count = 24
+
+    CH_LOCK:      Count = 32
+
+    CH_WAITERS:   Count = 40
+
+    CH_WL_HEAD:   Count = 48
+
+    CH_WL_COUNT:  Count = 56
+
+    CH_WIDTH:     Count = 64
+
+    CH_DRAINED:   Count = 72   -- the last Receiver went (R-13-CLIFE-7)
+
+    CH_TAGS:      Count = 80
+
+    CH_SCOPE:     Count = 88
+
+    CH_SCOPE_NEXT: Count = 96
+
+    CH_IO_SINK:   Count = 104  -- a closed I/O input accepts and drops sends
+
+    CH_IO_FINAL:  Count = 112  -- terminal I/O event after the regular queue
+
+    CH_IO_TRANSFER: Count = 120
+
+    CH_BYTES:     Count = 128
+
+    IO_TRANSFER_IDLE: Count = 1
+
+    IO_TRANSFER_BUSY: Count = 2
+
+    IO_TRANSFER_STOPPED: Count = 3
+
+    -- chan_put's flag: the value was accepted into a drained channel and
+    -- is the caller's to drop (CHAN_PUT_DROP added to the code)
+    CHAN_PUT_DROP: Count = 4
+
+    -- the end of a side: 0 send, 1 receive
+    function chan_side_word(ch: @Byte, side: Count) return @Byte is
+        if side <> 0
+            return ptr_add(ch, CH_RECEIVERS)
+        end if
+        return ptr_add(ch, CH_SENDERS)
+    end chan_side_word
+
+    -- The number of cells the queue of ch holds (its words over the width).
+    function chan_cells(ch: @Byte, q: @Byte) return Count is
+        return raw_quotient(seq_length(q), rd(ch, CH_WIDTH))
+    end chan_cells
+
+    function chan_lock(ch: @Byte) is
+        Kernel32.acquire_srw_lock_exclusive(ptr_add(ch, CH_LOCK))
+    end chan_lock
+
+    function chan_unlock(ch: @Byte) is
+        Kernel32.release_srw_lock_exclusive(ptr_add(ch, CH_LOCK))
+    end chan_unlock
+
+    -- Is the channel bounded and holding n cells at its capacity?
+    function chan_at_cap(ch: @Byte, n: Count) return Boolean is
+        cap: Count = rd(ch, CH_CAP)
+        return cap > 0 and n >= cap
+    end chan_at_cap
+
+    -- chan_q_take_first(q): the oldest word moved out of the non-empty
+    -- queue (its reference, if it holds one, goes with it).
+    function chan_q_take_first(q: @Byte) return Count is
+        len: Count = load_i64(q)
+        cells: @Byte = load_ptr(ptr_add(q, 16))
+        v: Count = load_i64(cells)
+        Kernel32.rtl_move_memory(cells, ptr_add(cells, 8), raw_shift_left(raw_sub(len, 1), 3))
+        store_i64(q, raw_sub(len, 1))
+        return v
+    end chan_q_take_first
+
+    -- ── Sender tags and the scope's chain (finding #1289, R-13-SCOPE-5) ──
+
+    -- Only the private I/O bridge sets this flag. A sender that outlives
+    -- its transport must keep accepting values without retaining them.
+    function io_channel_keep_sending(ch: @Byte) is
+        atomic_store(ptr_add(ch, CH_IO_SINK), 1)
+    end io_channel_keep_sending
+
+    function io_channel_has_sender(ch: @Byte) return Boolean is
+        return not sched_end_gone(ch, 0)
+    end io_channel_has_sender
+
+    -- Has every reference to end `side` of ch been dropped? Never for a
+    -- callback object (its foreign side stays).
+    function sched_end_gone(ch: @Byte, side: Count) return Boolean is
+        if not rdp(ch, CH_QUEUE)?
+            return FALSE
+        end if
+        return atomic_load(chan_side_word(ch, side)) <= 0
+    end sched_end_gone
+
+    -- Add d to the waiters of ch (a callback object has none).
+    function chan_waiters_add(ch: @Byte, d: Count) is
+        if rdp(ch, CH_QUEUE)?
+            _ = atomic_add(ptr_add(ch, CH_WAITERS), d)
+            fence()
+        end if
+    end chan_waiters_add
+
+    function chan_waiters_add_all(arr: @Byte, n: Count, d: Count) is
+        i: Count = 0
+        while i < n
+            target: Count = rd(arr, raw_shift_left(i, 3))
+            if raw_bit_and(target, 1) <> 0
+                link: @Byte = int_to_ptr(raw_sub(target, 1))
+                _ = atomic_add(ptr_add(link, RL_WAITERS), d)
+            else
+                chan_waiters_add(int_to_ptr(target), d)
+            end if
+            i = raw_add(i, 1)
+        end while
+    end chan_waiters_add_all
+
+public
+
+    -- An end's dup (chan_retain) and drop (chan_release): a holder takes or
+    -- gives back a reference to end `side` of ch (R-13-CLIFE-1). ch may be
+    -- NONE (a binding declared without a value). Neither raises (a drop
+    -- never raises, R-00-RC-3).
+    function chan_retain(ch: @Byte, side: Count) is
+        if ch?
+            _ = atomic_add(chan_side_word(ch, side), 1)
+            dup(ch)
+        end if
+    end chan_retain
+
+end Runtime.RtChannelsL0

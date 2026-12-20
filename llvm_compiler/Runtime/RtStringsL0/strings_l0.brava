@@ -1,0 +1,179 @@
+-- runtime/strings_l0.brava -- a layer of strings.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtStringsL0 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Memory
+
+public
+
+    -- the bytes of a text-encoding chunk (text_write)
+    TEXT_CHUNK: Count = 4096
+
+public
+
+    -- text_wide_units(s): the UTF-16 code units of the String s.
+    function text_wide_units(s: @Byte) return Count is
+        n: Count = seq_length(s)
+        units: Count = n
+        i: Count = 0
+        while i < n
+            if seq_slot(s, i) >= 0x10000
+                units = raw_add(units, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        return units
+    end text_wide_units
+
+public
+
+    -- utf8_width(cp): the bytes of the UTF-8 encoding of the code point cp.
+    function utf8_width(cp: Count) return Count is
+        if cp < 0x80
+            return 1
+        end if
+        if cp < 0x800
+            return 2
+        end if
+        if cp < 0x10000
+            return 3
+        end if
+        return 4
+    end utf8_width
+
+public
+
+    -- utf8_byte_length(s): the bytes of the UTF-8 encoding of the String s.
+    function utf8_byte_length(s: @Byte) return Count is
+        n: Count = seq_length(s)
+        total: Count = 0
+        i: Count = 0
+        while i < n
+            -- (raw: at most 4 bytes per slot, far below the word's bound)
+            total = raw_add(total, utf8_width(seq_slot(s, i)))
+            i = raw_add(i, 1)
+        end while
+        return total
+    end utf8_byte_length
+
+public
+
+    -- utf8_word(cp): the UTF-8 encoding of cp as the low bytes of a word
+    -- (its first byte the lowest: the word's little-endian store writes
+    -- them in order). Raises nothing: raw arithmetic, no Byte conversion.
+    function utf8_word(cp: Count) return Count is
+        if cp < 0x80
+            return cp
+        end if
+        if cp < 0x800
+            return raw_bit_or(raw_bit_or(raw_shift_right(cp, 6), 192),
+                              raw_shift_left(raw_bit_or(raw_bit_and(cp, 63), 128), 8))
+        end if
+        if cp < 0x10000
+            return raw_bit_or(raw_bit_or(raw_bit_or(raw_shift_right(cp, 12), 224),
+                              raw_shift_left(raw_bit_or(raw_bit_and(raw_shift_right(cp, 6), 63), 128), 8)),
+                              raw_shift_left(raw_bit_or(raw_bit_and(cp, 63), 128), 16))
+        end if
+        return raw_bit_or(raw_bit_or(raw_bit_or(raw_bit_or(raw_shift_right(cp, 18), 240),
+                          raw_shift_left(raw_bit_or(raw_bit_and(raw_shift_right(cp, 12), 63), 128), 8)),
+                          raw_shift_left(raw_bit_or(raw_bit_and(raw_shift_right(cp, 6), 63), 128), 16)),
+                          raw_shift_left(raw_bit_or(raw_bit_and(cp, 63), 128), 24))
+    end utf8_word
+
+public
+
+    -- utf8_put(buf, at, cp): writes the UTF-8 encoding of cp at buf + at
+    -- (one word store: buf holds 8 bytes past the last byte written);
+    -- the bytes written.
+    function utf8_put(buf: @Byte, at: Count, cp: Count) return Count is
+        store_i64(ptr_add(buf, at), utf8_word(cp))
+        return utf8_width(cp)
+    end utf8_put
+
+public
+
+    -- text_utf8_into(s, from, buf, cap): encodes the code points of s from
+    -- index `from` (0-based) into buf, as many whole ones as cap bytes
+    -- hold: the index after the last one encoded and the bytes written.
+    -- buf holds cap + 8 bytes (utf8_put's word store).
+    function text_utf8_into(s: @Byte, from: Count, buf: @Byte, cap: Count) return Count, Count is
+        n: Count = seq_length(s)
+        i: Count = from
+        at: Count = 0
+        while i < n
+            cp: Count = seq_slot(s, i)
+            exit when raw_add(at, utf8_width(cp)) > cap
+            at = raw_add(at, utf8_put(buf, at, cp))
+            i = raw_add(i, 1)
+        end while
+        return i, at
+    end text_utf8_into
+
+public
+
+    -- text_write_via(handle, s, buf, cap): writes the UTF-8 encoding of s to
+    -- the handle, encoded chunk by chunk into buf (cap bytes, at least 4,
+    -- and 8 more of slack).
+    function text_write_via(handle: @Byte, s: @Byte, buf: @Byte, cap: Count) is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            next: Count = i
+            bytes: Count = 0
+            next, bytes = text_utf8_into(s, i, buf, cap)
+            Kernel32.write_file(handle, buf, bytes, NONE, NONE)
+            i = next
+        end while
+    end text_write_via
+
+public
+
+    -- text_write_static(handle, s): text_write without allocating, for the
+    -- panic path: the chunks are encoded in the static text buffer
+    -- (static_block.brava STATIC_TEXT), under its spin lock. Raises nothing.
+    function text_write_static(handle: @Byte, s: @Byte) is
+        lock: @Byte = ptr_add(static_block(), STATIC_TEXT_LOCK)
+        store_lock(lock)
+        text_write_via(handle, s, ptr_add(static_block(), STATIC_TEXT), raw_sub(STATIC_TEXT_BYTES, 8))
+        store_unlock(lock)
+    end text_write_static
+
+    -- ====================================================================
+    -- Strings the runtime builds
+    -- ====================================================================
+
+public
+
+    -- seq_release(s): gives back one reference to the seq s: the last frees
+    -- it (its slots by its descriptor); an immortal one is never freed.
+    function seq_release(s: @Byte) is
+        if s?
+            if drop(s)
+                seq_free(s)
+            end if
+        end if
+    end seq_release
+
+public
+
+    -- seq_match_at(s, at, sub): whether s's slots from `at` on start with
+    -- sub's (at + count(sub) <= count(s)).
+    function seq_match_at(s: @Byte, at: Count, sub: @Byte) return Boolean is
+        m: Count = seq_length(sub)
+        j: Count = 0
+        while j < m
+            if seq_slot(s, raw_add(at, j)) <> seq_slot(sub, j)
+                return FALSE
+            end if
+            j = raw_add(j, 1)
+        end while
+        return TRUE
+    end seq_match_at
+
+end Runtime.RtStringsL0

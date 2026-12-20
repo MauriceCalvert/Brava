@@ -1,0 +1,277 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-x509-f
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     x509: rounds 12501..15000 of 20000 mutants, 137 parsed, 137 judged, 45 accepted
+#@run-seconds:       75
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the X.509 reader
+# and the TLS server path validation (finding #2217): 20,000 mutants (flip a
+# byte to a hostile value, truncate, splice, rotate; one to three in a row)
+# of an Ed25519 leaf and its constrained CA. For every mutant
+# read_certificate answers a value or NONE with no panic; a parsed
+# certificate keeps its signed bytes (the exact DER of its TBSCertificate)
+# and its identity and name-constraint checks answer; every parsed leaf
+# mutant is judged as a peer under the seed CA and every parsed CA mutant as
+# the trust anchor of the seed leaf, and no changed peer certificate is ever
+# accepted. The one LCG stream of 20,000 mutants (seed 20261216) is split in
+# eight fixtures of 2,500 rounds so each fits the verifier's run budgets with
+# room to spare (finding #2221; 5,000 rounds overran the 60 s guarded-heap
+# budget): run_fuzz_net_x509_a runs rounds 1..2500, _b 2501..5000, _c
+# 5001..7500, _d 7501..10000, _e 10001..12500, _f 12501..15000, _g
+# 15001..17500, _h 17501..20000. Each advances the state past the earlier
+# rounds first, so the eight together judge exactly the mutants of the
+# single run (1103 parsed, 1103 judged, 345 accepted in all).
+
+use Bits
+use Time
+use Collections
+use Discrete
+use Io
+use Memory
+use NetCertificateIdentity
+use NetDer
+use NetPkix
+use NetX509
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+STREAM_ROUNDS: Tally = 20_000
+FIRST_ROUND: Tally = 12_501
+LAST_ROUND: Tally = 15_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+# The seeds: verification/scenarios/net_pkix/fuzz_seeds.py (Ed25519, reproducible).
+LEAF_HEX: String = "30820243308201f5a003020102020400fedcba300506032b65703038310b300906035504061302434831293011060355040a0c0a42726176612066757a7a301406035504030c0d46757a7a20434120c3a974c3a9301e170d3230303130313030303030305a170d3430303130313030303030305a3027310b30090603550406130243483118301606035504030c0f776972652e62726176612e74657374302a300506032b65700321007fd74cbff0d467e452fdd0543d023b0221bfbd77105c892e34b055e72051b3d8a38201303082012c300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301306a0603551d1104633061820f776972652e62726176612e7465737482112a2e77696c642e62726176612e746573748704c0000204871020010db8000000000000000000000004810e6f70734062726176612e74657374861368747470733a2f2f62726176612e746573742f306a0603551d2004633061305f06092b0601040181fd59013052302206082b06010505070201161668747470733a2f2f62726176612e746573742f637073302c06082b060105050702023020300f0c05427261766130060201010201020c0d6578706c696369742074657874301f0603551d230418301680144ba666b3a636d987b499c290233a4451ba9a62c4300506032b6570034100cc681aef3111309fe1a04728590fd1430309c19e1725fc94145aa0110a2723886ac6211f8e93de5e6f1073c8d1109d843e028fbae60e007c1fbbb555bbf7070d"
+CA_HEX: String = "3082024f30820201a00302010202081234567890abcdef300506032b65703038310b300906035504061302434831293011060355040a0c0a42726176612066757a7a301406035504030c0d46757a7a20434120c3a974c3a93020170d3230303130313030303030305a180f32303630303130313030303030305a3038310b300906035504061302434831293011060355040a0c0a42726176612066757a7a301406035504030c0d46757a7a20434120c3a974c3a9302a300506032b6570032100e160253ac1d155802ae2c852bd69a2046396e7f908219ee78b64693e1014b555a38201253082012130120603551d130101ff040830060101ff020102300e0603551d0f0101ff04040302010630730603551d1e0101ff04693067a051300c820a62726176612e74657374300a8708c0000200ffffff003022872020010db8000000000000000000000000ffffffff0000000000000000000000003011a40f300d310b3009060355040613024348a1123010820e6261642e62726176612e74657374301e0603551d2004173015300b06092b0601040181fd590130060604551d200030120603551d240101ff04083006800101810102300d0603551d360101ff040302010330240603551d210101ff041a3018301606092b0601040181fd590106092b0601040181fd5902301d0603551d0e041604144ba666b3a636d987b499c290233a4451ba9a62c4300506032b65700341006eb7fc99d5b29b5bb5ebdd3421cae523ab49a3323407f968807f075c2a63e4a1efd7ffc791a5d3ddaede42305f10d92b4f8f8d16b811981450072ef0647ab00c"
+
+function seed_pick(state: Seed, leaf: List(Byte), ca: List(Byte)) return List(Byte) require none ensure none is
+    if bit_and(shift_right(state, 11), 1) == 0
+        return leaf
+    end if
+    return ca
+end seed_pick
+
+# A hostile byte: a DER boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 8)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when 5
+            return Byte(0x81)
+        when 6
+            return Byte(0x1F)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+IDENTITY: String = "wire.brava.test"
+
+function fixed_utc() return Timestamp require none ensure none is
+    parsed: Result(Timestamp, String) = Time.parse_timestamp("2026-01-01T00:00:00Z")
+    case parsed is
+        when Ok
+            return parsed.value
+        when Err
+            panic "invalid fixture time"
+    end case
+end fixed_utc
+
+function keeps_signed_bytes(wire: List(Byte), cert: Certificate) return Boolean require none ensure none is
+    root: @DerItem = read_der(wire)
+    if not root?
+        return FALSE
+    end if
+    first: @DerItem = read_item(wire, root.content, root.after)
+    if not first?
+        return FALSE
+    end if
+    encoded: @List(Byte) = encoded_bytes(wire, first)
+    return encoded? and encoded == cert.signed_der
+end keeps_signed_bytes
+
+function judge(peer: List(Byte), anchor: List(Byte), utc: Timestamp) return CertificateDecision
+    require none ensure none is
+    no_denials: List(List(Byte)) = List()
+    return verify_server_chain(List(peer), List(anchor), no_denials, IDENTITY, utc)
+end judge
+
+function fuzz_x509(seed: Seed) return Tally, Tally, Tally require none ensure none is
+    leaf: List(Byte) = from_hex(LEAF_HEX)
+    ca: List(Byte) = from_hex(CA_HEX)
+    utc: Timestamp = fixed_utc()
+    if judge(leaf, ca, utc) <> CertificateAccepted
+        panic "the seed chain is not accepted"
+    end if
+    mutable state: Seed = seed
+    for skipped in 1..FIRST_ROUND - 1
+        state = next_seed(state)
+    end for
+    mutable parsed: Tally = 0
+    mutable accepted: Tally = 0
+    mutable judged: Tally = 0
+    for round in FIRST_ROUND..LAST_ROUND
+        state = next_seed(state)
+        corpus: List(Byte) = seed_pick(state, leaf, ca)
+        wire: List(Byte) = mutant(corpus, state)
+        cert: @Certificate = read_certificate(wire)
+        if cert?
+            if parsed < Tally'last
+                parsed = parsed + 1
+            end if
+            if not keeps_signed_bytes(wire, cert)
+                panic "the certificate reader changed the signed DER"
+            end if
+            named: Boolean = matches_identity(cert, IDENTITY)
+            constrained: Boolean = permits_names(cert, cert)
+            decision: CertificateDecision = UntrustedCertificate
+            if corpus == leaf
+                decision = judge(wire, ca, utc)
+                if decision == CertificateAccepted and wire <> leaf
+                    panic "a changed peer certificate was accepted"
+                end if
+            else
+                decision = judge(leaf, wire, utc)
+            end if
+            if judged < Tally'last
+                judged = judged + 1
+            end if
+            if decision == CertificateAccepted
+                if accepted < Tally'last
+                    accepted = accepted + 1
+                end if
+            end if
+        end if
+    end for
+    return parsed, judged, accepted
+end fuzz_x509
+
+function main() require none ensure none is
+    parsed: Tally, judged: Tally, accepted: Tally = fuzz_x509(20261216)
+    Io.print_line(f"x509: rounds {FIRST_ROUND}..{LAST_ROUND} of {STREAM_ROUNDS} mutants, {parsed} parsed, {judged} judged, " &
+        f"{accepted} accepted")
+end main

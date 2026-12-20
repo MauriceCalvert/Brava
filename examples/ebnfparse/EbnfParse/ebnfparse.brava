@@ -1,0 +1,1394 @@
+# ebnfparse.brava — package EbnfParse: W3C EBNF to a Parse grammar.
+#
+# translate reads a grammar written in the EBNF notation of the W3C XML
+# Recommendation (section 6, "Notation") and returns the text of a Brava
+# package with one Parse rule function per production (§17.22.3). The
+# program ../ebnfparse.brava reads the grammar file and writes the
+# package; ebnfparse.md describes the notation and the translation.
+#
+# The notation read:
+#
+#   symbol ::= expression        a production ([n] labels are skipped)
+#   #xN                          the character with code point N (hex)
+#   [a-zA-Z], [#xN-#xN]          a character in a range
+#   [abc], [#xN#xN#xN]           a character in an enumeration
+#   [^a-z], [^abc], [^#xN]       a character not in the set
+#   "string", 'string'          the literal text
+#   (expression)                 grouping
+#   A?  A*  A+                   optional, zero or more, one or more
+#   A B                          A followed by B
+#   A | B                        A or B
+#   A - B                        what A matches, except a span B matches
+#   /* ... */                    a comment
+#   [ wfc: ... ], [ vc: ... ]    a constraint note, skipped
+#
+# The translation:
+#
+#   - Each production becomes a function p_<name>() returning a
+#     Parser(Match). A reference to a production on a cycle of
+#     references is rule(p_<name>); any other reference is the plain call
+#     p_<name>(), so a grammar without recursion stays rule-free and is
+#     matched by the rule-free matcher (R-17-PARSE-26).
+#   - A production whose only self-references end its top-level
+#     alternatives, A ::= x A | y, is rewritten into the repetition
+#     A ::= x* y: the same language, matched without right recursion.
+#   - Character classes are folded: an alternation of single characters,
+#     a reference to a production that is one, and a difference of two
+#     of them become one class. A class of one character is char(c);
+#     any other is a private constant CLASS_n built from char_range, so
+#     its range contracts are proved where the constant is built.
+#     Surrogate code points are never members.
+#   - An alternation becomes pick(List(...)), a private wrapper of
+#     choice whose guard proves the list is not empty.
+#   - A - B becomes except(a, b) (R-17-PARSE-28) unless both sides are
+#     classes. B must not reach a recursive production.
+#
+# The generated package proves clean: it is written once, put in a
+# directory named like it, and used by any program like any package.
+
+package EbnfParse is
+
+    use Memory
+    use Discrete
+    use Collections
+    use Math
+
+public
+
+    # A code point, a place in a grammar's text, a node of the tree.
+    type Code is 0..1_114_111
+    type Pos is 0..4_294_967_298
+    type NodeId is 0..4_294_967_296
+    # A signed work value: a hex digit (-1 for none), a code point in the making.
+    type Big is -1..1_000_000_000
+
+    # What translate produces.
+    group Translation is
+        text: String                 # the Brava package
+        productions: Pos             # how many productions the grammar has
+        start: String                # the start symbol
+        recursive: List(String)      # the productions matched through rule
+        rewritten: List(String)      # the right recursions made repetitions
+    end Translation
+
+    # Translate the W3C EBNF grammar source into the Brava package
+    # package_name. start names the start symbol; "" takes the first
+    # production. Err gives the reason the grammar is not translated.
+    function translate(source: String, package_name: String, start: String)
+        return Result(Translation, String) require none ensure none is
+        mutable read_arena: List(Node) = List(empty_node())
+        mutable read_prods: List(Production) = List()
+        why: String = read_grammar(source, mutable read_arena, mutable read_prods)
+        if why <> ""
+            return Err(why)
+        end if
+        # The loans are over: the results move to plain bindings, which
+        # any function may read (a `mutable` binding is only ever
+        # borrowed, never retained, R-00-MUTABLE-21).
+        arena: List(Node) = read_arena
+        read: List(Production) = read_prods
+        if count(read) == 0
+            return Err("the grammar has no production")
+        end if
+        names: Map(String, Pos) = Map()
+        for k in read'range
+            if get(names, read[k].name)?
+                return Err("production " & read[k].name & " is defined twice")
+            end if
+            names = put(names, read[k].name, Pos(k))
+        end for
+        # Every reference names a production.
+        for prod in read
+            for target in refs_of(arena, prod.body)
+                if not get(names, target)?
+                    return Err("production " & prod.name & " refers to undefined symbol " & target)
+                end if
+            end for
+        end for
+        start_name: String = start
+        if start_name == ""
+            start_name = prod_in(read, 1).name
+        end if
+        if not get(names, start_name)?
+            return Err("the start symbol " & start_name & " is not a production")
+        end if
+        # Right recursion into repetition: each rewrite returns the arena
+        # grown by its new nodes, and the productions are rebuilt.
+        rewritten: List(String) = List()
+        rebuilt: List(Production) = List()
+        for prod in read
+            grown: List(Node), new_body: NodeId = tail_rewrite(arena, prod.name, prod.body)
+            arena = grown
+            if new_body <> prod.body
+                rewritten = append(rewritten, prod.name)
+            end if
+            rebuilt = append(rebuilt, Production(name = prod.name, body = new_body))
+        end for
+        prods: List(Production) = rebuilt
+        on_cycle: List(Boolean) = cycles(arena, prods, names)
+        reaches: List(Boolean) = reaches_cycle(arena, prods, names, on_cycle)
+        recursive: List(String) = List()
+        for k in prods'range
+            if flag_in(on_cycle, k)
+                recursive = append(recursive, prods[k].name)
+            end if
+        end for
+        fn_names: List(String) = function_names(prods)
+        ctx: Context = Context(arena = arena, prods = prods, names = names, on_cycle = on_cycle,
+            reaches = reaches, fn_names = fn_names)
+        # The production functions.
+        body_text: String = ""
+        mutable classes: List(String) = List()
+        for k in prods'range
+            code: String, err: String = expr_code(ctx, prods[k].body, prods[k].name, TRUE, mutable classes)
+            if err <> ""
+                return Err(err)
+            end if
+            body_text = body_text & NEWLINE & "    # " & prods[k].name & NEWLINE &
+                "    function " & text_in(fn_names, k) & "() return Parser(Match) require none ensure none is" & NEWLINE &
+                "        return " & code & NEWLINE &
+                "    end " & text_in(fn_names, k) & NEWLINE
+        end for
+        start_at: @Pos = get(names, start_name)
+        start_ref: String = ""
+        if start_at?
+            start_ref = ref_code(ctx, start_at)
+        end if
+        class_text: String = ""
+        for k in classes'range
+            class_text = class_text & f"    CLASS_{k}: Parser(Match) = " & classes[k] & NEWLINE
+        end for
+        if class_text <> ""
+            class_text = NEWLINE & "    # The character classes." & NEWLINE & class_text
+        end if
+        text_out: String = header(package_name, start_name, count(prods), recursive, rewritten) &
+            "package " & package_name & " is" & NEWLINE & NEWLINE &
+            "    use Parse" & NEWLINE & NEWLINE &
+            "public" & NEWLINE &
+            body_text & NEWLINE &
+            "    # The whole grammar, from the start symbol " & start_name & "." & NEWLINE &
+            "    GRAMMAR: Parser(Match) = " & start_ref & NEWLINE & NEWLINE &
+            "private" & NEWLINE & NEWLINE &
+            "    # The alternation of options; with none it matches nothing." & NEWLINE &
+            "    function pick(options: List(Parser(Match))) return Parser(Match) require none ensure none is" & NEWLINE &
+            "        if count(options) >= 1" & NEWLINE &
+            "            return choice(options)" & NEWLINE &
+            "        end if" & NEWLINE &
+            "        return NOTHING" & NEWLINE &
+            "    end pick" & NEWLINE & NEWLINE &
+            "    # Matches no text at all." & NEWLINE &
+            "    NOTHING: Parser(Match) = except(text(" & DOUBLED & "), text(" & DOUBLED & "))" & NEWLINE &
+            class_text & NEWLINE &
+            "end " & package_name & NEWLINE
+        return Ok(Translation(text = text_out, productions = count(prods), start = start_name,
+            recursive = recursive, rewritten = rewritten))
+    end translate
+
+private
+
+    # The line break written into the package.
+    NEWLINE: String = "" & LineFeed
+    DOUBLED: String = """"""   # the Brava literal for the empty string
+
+    # The largest code point and the surrogate block, never a member.
+    MAX_CODE = 1_114_111
+    SURROGATE_LOW = 55_296
+    SURROGATE_HIGH = 57_343
+
+    # A node of the grammar's tree, kept in one list (the arena; node 0
+    # is no node). A KClass holds its ranges los[k] .. his[k], ascending
+    # and disjoint.
+    type Kind is (KRef, KLit, KClass, KSeq, KAlt, KOpt, KStar, KPlus, KDiff)
+
+    group Node is
+        kind: Kind
+        text: String               # a KRef's name, a KLit's text
+        los: List(Code)
+        his: List(Code)
+        kids: List(NodeId)
+    end Node
+
+    group Production is
+        name: String
+        body: NodeId
+    end Production
+
+    # What the code writer needs.
+    group Context is
+        arena: List(Node)
+        prods: List(Production)
+        names: Map(String, Pos)
+        on_cycle: List(Boolean)
+        reaches: List(Boolean)
+        fn_names: List(String)
+    end Context
+
+    function empty_node() return Node require none ensure none is
+        return Node(kind = KSeq, text = "", los = List(), his = List(), kids = List())
+    end empty_node
+
+    function make_node(kind: Kind, kids: List(NodeId)) return Node require none ensure none is
+        return Node(kind = kind, text = "", los = List(), his = List(), kids = kids)
+    end make_node
+
+    function add_node(mutable arena: List(Node), node: Node) return NodeId require none ensure none is
+        arena = append(arena, node)
+        return count(arena) - 1
+    end add_node
+
+    # The id of the arena's last node (add_node's result).
+    function last_id(arena: List(Node)) return NodeId require none ensure none is
+        if count(arena) < 1 or count(arena) - 1 > NodeId'last
+            panic "EbnfParse: a place outside its list"
+        end if
+        return count(arena) - 1
+    end last_id
+
+    function node_of(arena: List(Node), id: NodeId) return Node require none ensure none is
+        if id + 1 >= 1 and id + 1 <= count(arena)
+            return arena[id + 1]
+        end if
+        return empty_node()
+    end node_of
+
+    # ------------------------------------------------------------------
+    # Checked access: every place is inside its list by construction, so
+    # these panic only when the translator itself is wrong.
+    # ------------------------------------------------------------------
+
+    function pos_at(xs: List(Pos), place: Integral) return Pos require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end pos_at
+
+    function id_at(xs: List(NodeId), place: Integral) return NodeId require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end id_at
+
+    function code_in(xs: List(Code), place: Integral) return Code require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end code_in
+
+    function set_code(mutable xs: List(Code), place: Integral, value: Code) require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        xs[place] = value
+    end set_code
+
+    function flag_in(xs: List(Boolean), place: Integral) return Boolean require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end flag_in
+
+    function set_flag(mutable xs: List(Boolean), place: Integral, value: Boolean) require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        xs[place] = value
+    end set_flag
+
+    function text_in(xs: List(String), place: Integral) return String require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end text_in
+
+    function row_in(xs: List(List(Pos)), place: Integral) return List(Pos) require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end row_in
+
+    function prod_in(xs: List(Production), place: Integral) return Production require none ensure none is
+        if place < 1 or place > count(xs)
+            panic "EbnfParse: a place outside its list"
+        end if
+        return xs[place]
+    end prod_in
+
+    # The character at place of s as a String ("" outside it).
+    function char_in(s: String, place: Integral) return String require none ensure none is
+        if place < 1 or place > count(s)
+            return ""
+        end if
+        return "" & s[place]
+    end char_in
+
+    # v as a Code (v is one by construction).
+    function as_code(v: Integral) return Code require none ensure none is
+        found: @Code = Code'try(v)
+        if found?
+            return found
+        end if
+        panic "EbnfParse: a code point outside Code"
+    end as_code
+
+    # The code point of point.
+    function code_of(point: CodePoint) return Code require none ensure none is
+        found: @Code = Code'try(Discrete.code(point))
+        if found?
+            return found
+        end if
+        panic "EbnfParse: a code point outside Code"
+    end code_of
+
+    # n + 1, staying at Pos'last.
+    function bump(n: Pos) return Pos require none ensure none is
+        if n >= Pos'last
+            return n
+        end if
+        return n + 1
+    end bump
+
+    # pos moved on by, at most to just past the end of src.
+    function step(src: String, pos: Pos, by: Pos) return Pos require none ensure none is
+        if pos + by > count(src) + 1
+            return count(src) + 1
+        end if
+        return pos + by
+    end step
+
+    # src from position first up to, not including, upto ("" when empty).
+    function piece(src: String, first: Pos, upto: Pos) return String require none ensure none is
+        if first >= 1 and upto >= first + 1 and upto - 1 <= count(src)
+            return slice(src, first..upto - 1)
+        end if
+        return ""
+    end piece
+
+    # ------------------------------------------------------------------
+    # Reading the grammar
+    # ------------------------------------------------------------------
+
+    # The character at pos as a String ("" past the end).
+    function char_at(src: String, pos: Pos) return String require none ensure none is
+        return char_in(src, pos)
+    end char_at
+
+    function code_at(src: String, pos: Pos) return Code require none ensure none is
+        if pos >= 1 and pos <= count(src)
+            found: @Code = Code'try(Discrete.code(src[pos]))
+            if found?
+                return found
+            end if
+        end if
+        return 0
+    end code_at
+
+    function is_letter(c: Code) return Boolean require none ensure none is
+        return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+    end is_letter
+
+    function is_digit(c: Code) return Boolean require none ensure none is
+        return c >= 48 and c <= 57
+    end is_digit
+
+    function is_name_char(c: Code) return Boolean require none ensure none is
+        # A letter, a digit, "_", "-" or ".".
+        return is_letter(c) or is_digit(c) or c == 95 or c == 45 or c == 46
+    end is_name_char
+
+    function is_space(c: Code) return Boolean require none ensure none is
+        return c == 32 or c == 9 or c == 10 or c == 13
+    end is_space
+
+    # Whether src holds lit at pos.
+    function looking_at(src: String, pos: Pos, lit: String) return Boolean require none ensure none is
+        at: Pos = pos
+        for c in lit
+            if at < 1 or at > count(src)
+                return FALSE
+            end if
+            if src[at] <> c
+                return FALSE
+            end if
+            at = step(src, at, 1)
+        end for
+        return TRUE
+    end looking_at
+
+    # A constraint note: "[" then a word ending in ":" (wfc:, vc:).
+    function at_note(src: String, pos: Pos) return Boolean require none ensure none is
+        if char_at(src, pos) <> "["
+            return FALSE
+        end if
+        at: Pos = step(src, pos, 1)
+        while at <= count(src) and is_space(code_at(src, at))
+            at = step(src, at, 1)
+        end while
+        word_start: Pos = at
+        while at <= count(src) and is_letter(code_at(src, at))
+            at = step(src, at, 1)
+        end while
+        return at > word_start and char_at(src, at) == ":"
+    end at_note
+
+    # Skip white space, comments and constraint notes.
+    function skip_space(src: String, mutable pos: Pos) require none ensure none is
+        while pos <= count(src)
+            if is_space(code_at(src, pos))
+                pos = step(src, pos, 1)
+            elsif looking_at(src, pos, "/*")
+                pos = step(src, pos, 2)
+                while pos <= count(src) and not looking_at(src, pos, "*/")
+                    pos = step(src, pos, 1)
+                end while
+                pos = step(src, pos, 2)
+            elsif at_note(src, pos)
+                while pos <= count(src) and char_at(src, pos) <> "]"
+                    pos = step(src, pos, 1)
+                end while
+                pos = step(src, pos, 1)
+            else
+                return
+            end if
+        end while
+    end skip_space
+
+    # The end of a production label "[n]" at pos (pos when none).
+    function label_end(src: String, pos: Pos) return Pos require none ensure none is
+        if char_at(src, pos) <> "["
+            return pos
+        end if
+        at: Pos = step(src, pos, 1)
+        while at <= count(src) and (is_letter(code_at(src, at)) or is_digit(code_at(src, at)))
+            at = step(src, at, 1)
+        end while
+        if at > pos + 1 and char_at(src, at) == "]"
+            return step(src, at, 1)
+        end if
+        return pos
+    end label_end
+
+    # The end of the name at pos (pos when none).
+    function name_end(src: String, pos: Pos) return Pos require none ensure none is
+        if not is_letter(code_at(src, pos)) and char_at(src, pos) <> "_"
+            return pos
+        end if
+        at: Pos = pos
+        while at <= count(src) and is_name_char(code_at(src, at))
+            at = step(src, at, 1)
+        end while
+        return at
+    end name_end
+
+    # Whether a new production begins at pos: an optional label, a name
+    # and "::=".
+    function production_ahead(src: String, pos: Pos) return Boolean require none ensure none is
+        mutable at: Pos = label_end(src, pos)
+        skip_space(src, mutable at)
+        mutable after: Pos = name_end(src, at)
+        if after == at
+            return FALSE
+        end if
+        skip_space(src, mutable after)
+        return looking_at(src, after, "::=")
+    end production_ahead
+
+    function location(src: String, pos: Pos) return String require none ensure none is
+        line: Pos = 1
+        col: Pos = 1
+        at: Pos = 1
+        while at < pos and at <= count(src)
+            if code_at(src, at) == 10
+                line = bump(line)
+                col = 1
+            else
+                col = bump(col)
+            end if
+            at = step(src, at, 1)
+        end while
+        return f"line {line}, column {col}"
+    end location
+
+    # Read every production of src into prods; the reason it fails, or "".
+    function read_grammar(src: String, mutable arena: List(Node), mutable prods: List(Production))
+        return String require none ensure none is
+        mutable pos: Pos = 1
+        while TRUE
+            skip_space(src, mutable pos)
+            exit when pos > count(src)
+            pos = label_end(src, pos)
+            skip_space(src, mutable pos)
+            after: Pos = name_end(src, pos)
+            if after == pos
+                return "a production name expected at " & location(src, pos)
+            end if
+            name: String = piece(src, pos, after)
+            pos = after
+            skip_space(src, mutable pos)
+            if not looking_at(src, pos, "::=")
+                return "::= expected after " & name & " at " & location(src, pos)
+            end if
+            pos = step(src, pos, 3)
+            mutable err: String = ""
+            body: NodeId = read_alt(src, mutable pos, mutable arena, mutable err)
+            if err <> ""
+                failure: String = err       # move out of the mutable local
+                return failure
+            end if
+            prods = append(prods, Production(name = name, body = body))
+        end while
+        return ""
+    end read_grammar
+
+    # Whether the expression being read ends at pos.
+    function expression_ends(src: String, pos: Pos) return Boolean require none ensure none is
+        here: String = char_at(src, pos)
+        return pos > count(src) or here == "|" or here == ")" or production_ahead(src, pos)
+    end expression_ends
+
+    # alternation: sequence ("|" sequence)*
+    function read_alt(src: String, mutable pos: Pos, mutable arena: List(Node), mutable err: String)
+        return NodeId require none ensure none is
+        options: List(NodeId) = List(read_seq(src, mutable pos, mutable arena, mutable err))
+        skip_space(src, mutable pos)
+        while err == "" and char_at(src, pos) == "|"
+            pos = step(src, pos, 1)
+            options = append(options, read_seq(src, mutable pos, mutable arena, mutable err))
+            skip_space(src, mutable pos)
+        end while
+        if count(options) == 1
+            return options[1]
+        end if
+        return add_node(mutable arena, make_node(KAlt, options))
+    end read_alt
+
+    # sequence: item ("-" item)? item*
+    function read_seq(src: String, mutable pos: Pos, mutable arena: List(Node), mutable err: String)
+        return NodeId require none ensure none is
+        items: List(NodeId) = List()
+        while err == ""
+            skip_space(src, mutable pos)
+            exit when expression_ends(src, pos)
+            item: NodeId = read_item(src, mutable pos, mutable arena, mutable err)
+            exit when err <> ""
+            skip_space(src, mutable pos)
+            if char_at(src, pos) == "-"
+                pos = step(src, pos, 1)
+                skip_space(src, mutable pos)
+                if expression_ends(src, pos)
+                    err = "an expression expected after - at " & location(src, pos)
+                    return 0
+                end if
+                excluded: NodeId = read_item(src, mutable pos, mutable arena, mutable err)
+                item = add_node(mutable arena, make_node(KDiff, List(item, excluded)))
+            end if
+            items = append(items, item)
+        end while
+        if err == "" and count(items) == 0
+            err = "an empty alternative at " & location(src, pos) & " (W3C EBNF writes an optional part with ?)"
+            return 0
+        end if
+        if count(items) == 1
+            return items[1]
+        end if
+        return add_node(mutable arena, make_node(KSeq, items))
+    end read_seq
+
+    # item: primary ("?" | "*" | "+")*
+    function read_item(src: String, mutable pos: Pos, mutable arena: List(Node), mutable err: String)
+        return NodeId require none ensure none is
+        item: NodeId = read_primary(src, mutable pos, mutable arena, mutable err)
+        while err == ""
+            here: String = char_at(src, pos)
+            if here == "?"
+                item = add_node(mutable arena, make_node(KOpt, List(item)))
+            elsif here == "*"
+                item = add_node(mutable arena, make_node(KStar, List(item)))
+            elsif here == "+"
+                item = add_node(mutable arena, make_node(KPlus, List(item)))
+            else
+                return item
+            end if
+            pos = step(src, pos, 1)
+        end while
+        return item
+    end read_item
+
+    function read_primary(src: String, mutable pos: Pos, mutable arena: List(Node), mutable err: String)
+        return NodeId require none ensure none is
+        here: String = char_at(src, pos)
+        if here == "("
+            pos = step(src, pos, 1)
+            inner: NodeId = read_alt(src, mutable pos, mutable arena, mutable err)
+            if err <> ""
+                return 0
+            end if
+            skip_space(src, mutable pos)
+            if char_at(src, pos) <> ")"
+                err = ") expected at " & location(src, pos)
+                return 0
+            end if
+            pos = step(src, pos, 1)
+            return inner
+        end if
+        if here == """" or here == "'"
+            close_at: Pos = step(src, pos, 1)
+            while close_at <= count(src) and char_at(src, close_at) <> here
+                close_at = step(src, close_at, 1)
+            end while
+            if close_at > count(src)
+                err = "an unterminated literal at " & location(src, pos)
+                return 0
+            end if
+            lit: String = piece(src, step(src, pos, 1), close_at)
+            pos = step(src, close_at, 1)
+            return add_node(mutable arena, Node(kind = KLit, text = lit, los = List(), his = List(), kids = List()))
+        end if
+        if looking_at(src, pos, "#x")
+            ok: Boolean, value: Code = read_hex(src, mutable pos)
+            if not ok
+                err = "a hexadecimal code point expected at " & location(src, pos)
+                return 0
+            end if
+            return add_class(mutable arena, List(value), List(value), FALSE)
+        end if
+        if here == "["
+            return read_class(src, mutable pos, mutable arena, mutable err)
+        end if
+        after: Pos = name_end(src, pos)
+        if after > pos
+            name: String = piece(src, pos, after)
+            pos = after
+            return add_node(mutable arena, Node(kind = KRef, text = name, los = List(), his = List(), kids = List()))
+        end if
+        err = "an expression expected at " & location(src, pos)
+        return 0
+    end read_primary
+
+    # "#x" and hexadecimal digits at pos.
+    function read_hex(src: String, mutable pos: Pos) return Boolean, Code require none ensure none is
+        at: Pos = step(src, pos, 2)
+        value: Big = 0
+        digits: Pos = 0
+        while at <= count(src)
+            digit: Big = hex_value(code_at(src, at))
+            exit when digit < 0
+            if value > MAX_CODE or value < 0 or digit > 15 or digit < 0
+                return FALSE, 0
+            end if
+            value = value * 16 + digit
+            digits = bump(digits)
+            at = step(src, at, 1)
+        end while
+        if digits == 0 or value > MAX_CODE
+            return FALSE, 0
+        end if
+        pos = at
+        return TRUE, as_code(value)
+    end read_hex
+
+    function hex_value(c: Code) return Big require none ensure none is
+        if is_digit(c)
+            return c - 48
+        end if
+        if c >= 65 and c <= 70
+            return c - 55
+        end if
+        if c >= 97 and c <= 102
+            return c - 87
+        end if
+        return -1
+    end hex_value
+
+    # "[" "^"? (char ("-" char)?)+ "]", a char being #xN or any
+    # character but "]".
+    function read_class(src: String, mutable pos: Pos, mutable arena: List(Node), mutable err: String)
+        return NodeId require none ensure none is
+        start_at: Pos = pos
+        pos = step(src, pos, 1)
+        negated: Boolean = FALSE
+        if char_at(src, pos) == "^"
+            negated = TRUE
+            pos = step(src, pos, 1)
+        end if
+        los: List(Code) = List()
+        his: List(Code) = List()
+        while TRUE
+            if pos > count(src)
+                err = "an unterminated character class at " & location(src, start_at)
+                return 0
+            end if
+            exit when char_at(src, pos) == "]" and count(los) >= 1
+            ok: Boolean, low: Code = class_char(src, mutable pos)
+            if not ok
+                err = "a bad character in the class at " & location(src, pos)
+                return 0
+            end if
+            high: Code = low
+            if char_at(src, pos) == "-" and char_at(src, step(src, pos, 1)) <> "]"
+                pos = step(src, pos, 1)
+                ok2: Boolean, upper: Code = class_char(src, mutable pos)
+                if (not ok2) or upper < low
+                    err = "a bad range in the class at " & location(src, pos)
+                    return 0
+                end if
+                high = upper
+            end if
+            los = append(los, low)
+            his = append(his, high)
+        end while
+        pos = step(src, pos, 1)
+        return add_class(mutable arena, los, his, negated)
+    end read_class
+
+    function class_char(src: String, mutable pos: Pos) return Boolean, Code require none ensure none is
+        if looking_at(src, pos, "#x")
+            return read_hex(src, mutable pos)
+        end if
+        if pos > count(src)
+            return FALSE, 0
+        end if
+        point: Code = code_at(src, pos)
+        pos = step(src, pos, 1)
+        return TRUE, point
+    end class_char
+
+    function add_class(mutable arena: List(Node), los: List(Code), his: List(Code), negated: Boolean)
+        return NodeId require none ensure none is
+        lo2: List(Code), hi2: List(Code) = normalise(los, his)
+        lo_n: List(Code), hi_n: List(Code) = complement(lo2, hi2)
+        if not negated
+            lo_n = lo2
+            hi_n = hi2
+        end if
+        lo3: List(Code), hi3: List(Code) = no_surrogates(lo_n, hi_n)
+        return add_node(mutable arena, Node(kind = KClass, text = "", los = lo3, his = hi3, kids = List()))
+    end add_class
+
+    # ------------------------------------------------------------------
+    # Character classes: ascending, disjoint ranges
+    # ------------------------------------------------------------------
+
+    # The ranges sorted by their low end and merged.
+    function normalise(los: List(Code), his: List(Code)) return List(Code), List(Code)
+        require none ensure none is
+        # The pairs, then sorted by their low end (exchange sort: classes
+        # are short).
+        mutable sorted_lo: List(Code) = List()
+        mutable sorted_hi: List(Code) = List()
+        for k in los'range
+            if k <= count(his)
+                sorted_lo = append(sorted_lo, los[k])
+                sorted_hi = append(sorted_hi, code_in(his, k))
+            end if
+        end for
+        # Places are counted, not positions: the lends below give
+        # sorted_lo a new value, and positions die with their list's
+        # value (R-02-POS-6).
+        for pass in 1..count(sorted_lo)
+            _ = pass
+            for k in 2..count(sorted_lo)
+                place: @Pos = Pos'try(k)       # a class is never too long for Pos
+                if place?
+                    at: Pos = place
+                    if code_in(sorted_lo, at - 1) > code_in(sorted_lo, at)
+                        low_before: Code = code_in(sorted_lo, at - 1)
+                        high_before: Code = code_in(sorted_hi, at - 1)
+                        set_code(mutable sorted_lo, at - 1, code_in(sorted_lo, at))
+                        set_code(mutable sorted_hi, at - 1, code_in(sorted_hi, at))
+                        set_code(mutable sorted_lo, at, low_before)
+                        set_code(mutable sorted_hi, at, high_before)
+                    end if
+                end if
+            end for
+        end for
+        lo_out: List(Code) = List()
+        mutable hi_out: List(Code) = List()
+        for k in 1..count(sorted_lo)
+            last: Pos = count(hi_out)
+            if last >= 1 and sorted_lo[k] <= code_in(hi_out, last) + 1
+                if code_in(sorted_hi, k) > code_in(hi_out, last)
+                    set_code(mutable hi_out, last, code_in(sorted_hi, k))
+                end if
+            else
+                lo_out = append(lo_out, sorted_lo[k])
+                hi_out = append(hi_out, code_in(sorted_hi, k))
+            end if
+        end for
+        merged_hi: List(Code) = hi_out     # move out of the mutable local
+        return lo_out, merged_hi
+    end normalise
+
+    # Every code point not in the (normalised) ranges.
+    function complement(los: List(Code), his: List(Code)) return List(Code), List(Code)
+        require none ensure none is
+        lo_out: List(Code) = List()
+        hi_out: List(Code) = List()
+        next_low: Big = 0
+        for k in los'range
+            if los[k] > next_low
+                lo_out = append(lo_out, as_code(next_low))
+                hi_out = append(hi_out, as_code(los[k] - 1))
+            end if
+            next_low = code_in(his, k) + 1
+        end for
+        if next_low <= MAX_CODE
+            lo_out = append(lo_out, as_code(next_low))
+            hi_out = append(hi_out, as_code(MAX_CODE))
+        end if
+        return lo_out, hi_out
+    end complement
+
+    function union_of(alo: List(Code), ahi: List(Code), blo: List(Code), bhi: List(Code))
+        return List(Code), List(Code) require none ensure none is
+        return normalise(alo & blo, ahi & bhi)
+    end union_of
+
+    # a - b = not (not a or b).
+    function minus(alo: List(Code), ahi: List(Code), blo: List(Code), bhi: List(Code))
+        return List(Code), List(Code) require none ensure none is
+        nlo: List(Code), nhi: List(Code) = complement(alo, ahi)
+        ulo: List(Code), uhi: List(Code) = union_of(nlo, nhi, blo, bhi)
+        return complement(ulo, uhi)
+    end minus
+
+    function no_surrogates(los: List(Code), his: List(Code)) return List(Code), List(Code)
+        require none ensure none is
+        return minus(los, his, List(Code(SURROGATE_LOW)), List(Code(SURROGATE_HIGH)))
+    end no_surrogates
+
+    # ------------------------------------------------------------------
+    # Analysis
+    # ------------------------------------------------------------------
+
+    # The production names node id refers to, through its whole subtree.
+    function refs_of(arena: List(Node), id: NodeId) return List(String) require none ensure none is
+        out: List(String) = List()
+        todo: List(NodeId) = List(id)
+        next: Pos = 1
+        while next <= count(todo)
+            node: Node = node_of(arena, id_at(todo, next))
+            next = bump(next)
+            if node.kind == KRef
+                out = append(out, node.text)
+            end if
+            for kid in node.kids
+                todo = append(todo, kid)
+            end for
+        end while
+        return out
+    end refs_of
+
+    # How many times name is referred to under node id.
+    function ref_count(arena: List(Node), id: NodeId, name: String) return Pos require none ensure none is
+        total: Pos = 0
+        for target in refs_of(arena, id)
+            if target == name
+                total = bump(total)
+            end if
+        end for
+        return total
+    end ref_count
+
+    # A ::= x A | y becomes A ::= x* y when A's only references to itself
+    # end top-level alternatives and some alternative has none. The new
+    # body's node, or body when the shape does not hold.
+    function tail_rewrite(arena: List(Node), name: String, body: NodeId) return List(Node), NodeId
+        require none ensure none is
+        grown: List(Node) = arena
+        top: Node = node_of(arena, body)
+        options: List(NodeId) = List(body)
+        if top.kind == KAlt
+            options = top.kids
+        end if
+        prefixes: List(NodeId) = List()
+        bases: List(NodeId) = List()
+        for option in options
+            node: Node = node_of(arena, option)
+            last_kid: NodeId = 0
+            if node.kind == KSeq and count(node.kids) >= 2
+                last_kid = id_at(node.kids, count(node.kids))
+            end if
+            last_node: Node = node_of(arena, last_kid)
+            if last_kid <> 0 and last_node.kind == KRef and last_node.text == name
+                before: List(NodeId) = List()
+                kids: List(NodeId) = node.kids
+                for k in kids'range
+                    if k < count(kids)
+                        before = append(before, kids[k])
+                    end if
+                end for
+                prefix: NodeId = id_at(before, 1)
+                if count(before) >= 2
+                    grown = append(grown, make_node(KSeq, before))
+                    prefix = last_id(grown)
+                end if
+                prefixes = append(prefixes, prefix)
+            else
+                bases = append(bases, option)
+            end if
+        end for
+        if count(prefixes) == 0 or count(bases) == 0
+            return arena, body
+        end if
+        # The name's references are exactly the tails.
+        if ref_count(arena, body, name) <> count(prefixes)
+            return arena, body
+        end if
+        loop_part: NodeId = id_at(prefixes, 1)
+        if count(prefixes) >= 2
+            grown = append(grown, make_node(KAlt, prefixes))
+            loop_part = last_id(grown)
+        end if
+        base_part: NodeId = id_at(bases, 1)
+        if count(bases) >= 2
+            grown = append(grown, make_node(KAlt, bases))
+            base_part = last_id(grown)
+        end if
+        grown = append(grown, make_node(KStar, List(loop_part)))
+        star: NodeId = last_id(grown)
+        grown = append(grown, make_node(KSeq, List(star, base_part)))
+        return grown, last_id(grown)
+    end tail_rewrite
+
+    # The productions each production refers to, by place.
+    function edges(arena: List(Node), prods: List(Production), names: Map(String, Pos)) return List(List(Pos))
+        require none ensure none is
+        out: List(List(Pos)) = List()
+        for prod in prods
+            targets: List(Pos) = List()
+            for target in refs_of(arena, prod.body)
+                at: @Pos = get(names, target)
+                if at?
+                    targets = append(targets, at)
+                end if
+            end for
+            out = append(out, targets)
+        end for
+        return out
+    end edges
+
+    # Whether each production lies on a cycle of references.
+    function cycles(arena: List(Node), prods: List(Production), names: Map(String, Pos)) return List(Boolean)
+        require none ensure none is
+        graph: List(List(Pos)) = edges(arena, prods, names)
+        out: List(Boolean) = List()
+        for k in prods'range
+            mutable seen: List(Boolean) = List(Boolean).fill(count(prods), FALSE)
+            todo: List(Pos) = row_in(graph, k)
+            next: Pos = 1
+            found: Boolean = FALSE
+            while next <= count(todo) and not found
+                here: Pos = pos_at(todo, next)
+                next = bump(next)
+                if here == k
+                    found = TRUE
+                elsif not flag_in(seen, here)
+                    set_flag(mutable seen, here, TRUE)
+                    for after in row_in(graph, here)
+                        todo = append(todo, after)
+                    end for
+                else
+                    _ = here
+                end if
+            end while
+            out = append(out, found)
+        end for
+        return out
+    end cycles
+
+    # Whether each production reaches a production on a cycle (itself
+    # included): its parser then holds a rule.
+    function reaches_cycle(arena: List(Node), prods: List(Production), names: Map(String, Pos),
+                           on_cycle: List(Boolean)) return List(Boolean) require none ensure none is
+        graph: List(List(Pos)) = edges(arena, prods, names)
+        mutable out: List(Boolean) = on_cycle
+        changed: Boolean = TRUE
+        while changed
+            changed = FALSE
+            for k in prods'range
+                if not flag_in(out, k)
+                    for target in row_in(graph, k)
+                        if flag_in(out, target) and not flag_in(out, k)
+                            set_flag(mutable out, k, TRUE)
+                            changed = TRUE
+                        end if
+                    end for
+                end if
+            end for
+        end while
+        reached: List(Boolean) = out    # move out of the mutable local
+        return reached
+    end reaches_cycle
+
+    # The class node id denotes, when it denotes a single character:
+    # a class, a one-character literal, an alternation or difference of
+    # classes, or a reference to a production that is one.
+    function class_of(ctx: Context, id: NodeId, depth: Pos) return Boolean, List(Code), List(Code)
+        require none ensure none is
+        node: Node = node_of(ctx.arena, id)
+        if depth > 64
+            return FALSE, List(), List()
+        end if
+        case node.kind is
+        when KClass
+            return TRUE, node.los, node.his
+        when KLit
+            if count(node.text) == 1
+                only: Code = code_of(node.text[1])
+                return TRUE, List(only), List(only)
+            end if
+            return FALSE, List(), List()
+        when KAlt
+            lo_all: List(Code) = List()
+            hi_all: List(Code) = List()
+            for kid in node.kids
+                ok: Boolean, klo: List(Code), khi: List(Code) = class_of(ctx, kid, bump(depth))
+                if not ok
+                    return FALSE, List(), List()
+                end if
+                ulo: List(Code), uhi: List(Code) = union_of(lo_all, hi_all, klo, khi)
+                lo_all = ulo
+                hi_all = uhi
+            end for
+            return TRUE, lo_all, hi_all
+        when KDiff
+            if count(node.kids) == 2
+                ok_a: Boolean, alo: List(Code), ahi: List(Code) = class_of(ctx, id_at(node.kids, 1), bump(depth))
+                ok_b: Boolean, blo: List(Code), bhi: List(Code) = class_of(ctx, id_at(node.kids, 2), bump(depth))
+                if ok_a and ok_b
+                    dlo: List(Code), dhi: List(Code) = minus(alo, ahi, blo, bhi)
+                    return TRUE, dlo, dhi
+                end if
+            end if
+            return FALSE, List(), List()
+        when KRef
+            at: @Pos = get(ctx.names, node.text)
+            if at?
+                if not flag_in(ctx.on_cycle, at)
+                    return class_of(ctx, prod_in(ctx.prods, at).body, bump(depth))
+                end if
+            end if
+            return FALSE, List(), List()
+        when KSeq
+            if count(node.kids) == 1
+                return class_of(ctx, id_at(node.kids, 1), bump(depth))
+            end if
+            return FALSE, List(), List()
+        when KOpt, KStar, KPlus
+            return FALSE, List(), List()
+        end case
+    end class_of
+
+    # Whether node id's parser holds a rule: it refers to a production
+    # that reaches a cycle.
+    function holds_rule(ctx: Context, id: NodeId) return Boolean require none ensure none is
+        for target in refs_of(ctx.arena, id)
+            at: @Pos = get(ctx.names, target)
+            if at?
+                if flag_in(ctx.reaches, at)
+                    return TRUE
+                end if
+            end if
+        end for
+        return FALSE
+    end holds_rule
+
+    # ------------------------------------------------------------------
+    # Writing Brava
+    # ------------------------------------------------------------------
+
+    # The function name of each production: p_ and its name in lower
+    # case with "_" between words, made distinct.
+    function function_names(prods: List(Production)) return List(String) require none ensure none is
+        out: List(String) = List()
+        for prod in prods
+            base: String = "p_" & snake(prod.name)
+            candidate: String = base
+            suffix: Pos = 2
+            while includes_text(out, candidate)
+                candidate = base & f"_{suffix}"
+                suffix = bump(suffix)
+            end while
+            out = append(out, candidate)
+        end for
+        return out
+    end function_names
+
+    function includes_text(xs: List(String), s: String) return Boolean require none ensure none is
+        for x in xs
+            if x == s
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end includes_text
+
+    LOWER: String = "abcdefghijklmnopqrstuvwxyz"
+
+    # s and a "_", unless s is empty or already ends in one.
+    function with_separator(s: String) return String require none ensure none is
+        if count(s) == 0 or char_in(s, count(s)) == "_"
+            return s
+        end if
+        return s & "_"
+    end with_separator
+
+    # NameStartChar -> name_start_char, XMLDecl -> xml_decl, S -> s.
+    function snake(name: String) return String require none ensure none is
+        out: String = ""
+        for k in name'range
+            at: Pos = k
+            here: Code = code_of(name[k])
+            is_upper: Boolean = here >= 65 and here <= 90
+            if is_upper
+                prev_lower: Boolean = FALSE
+                next_lower: Boolean = FALSE
+                prev_upper: Boolean = FALSE
+                if at >= 2
+                    before: Code = code_of(name[at - 1])
+                    prev_lower = (before >= 97 and before <= 122) or is_digit(before)
+                    prev_upper = before >= 65 and before <= 90
+                end if
+                if at + 1 <= count(name)
+                    after: Code = code_of(name[at + 1])
+                    next_lower = after >= 97 and after <= 122
+                end if
+                if prev_lower or (prev_upper and next_lower)
+                    out = with_separator(out)
+                end if
+                out = out & char_in(LOWER, here - 64)
+            elsif is_letter(here) or is_digit(here)
+                out = out & name[k]
+            else
+                out = with_separator(out)
+            end if
+        end for
+        # One "_" between words, none at the ends.
+        tidy: String = out
+        while char_in(tidy, count(tidy)) == "_"
+            tidy = piece(tidy, 1, count(tidy))
+        end while
+        if count(tidy) == 0
+            return "x"
+        end if
+        return tidy
+    end snake
+
+    # An integer with "_" between groups of three digits.
+    function grouped(n: Integral) return String require none ensure none is
+        digits: String = f"{n}"
+        out: String = ""
+        left: Pos = count(digits)
+        for k in digits'range
+            out = out & digits[k]
+            if left >= 1
+                left = left - 1
+            end if
+            if left >= 1 and Math.remainder(left, 3) == 0
+                out = out & "_"
+            end if
+        end for
+        return out
+    end grouped
+
+    # The String expression for text: printable ASCII runs in literals,
+    # every other character by its code point.
+    function text_code(s: String) return String require none ensure none is
+        if count(s) == 0
+            return """"""
+        end if
+        parts: List(String) = List()
+        run: String = ""
+        for c in s
+            point: Code = code_of(c)
+            if point >= 32 and point <= 126
+                if point == 34
+                    run = run & """"""
+                else
+                    run = run & c
+                end if
+            else
+                if count(run) >= 1
+                    parts = append(parts, """" & run & """")
+                    run = ""
+                end if
+                parts = append(parts, "String(CodePoint'code(" & grouped(point) & "))")
+            end if
+        end for
+        if count(run) >= 1
+            parts = append(parts, """" & run & """")
+        end if
+        return join(parts, " & ")
+    end text_code
+
+    function join(parts: List(String), sep: String) return String require none ensure none is
+        out: String = ""
+        for k in parts'range
+            if k >= 2
+                out = out & sep
+            end if
+            out = out & parts[k]
+        end for
+        return out
+    end join
+
+    # The parser of a class: one char_range per range.
+    function class_code(los: List(Code), his: List(Code), mutable classes: List(String))
+        return String, String require none ensure none is
+        if count(los) == 0
+            return "", "a character class that holds no character"
+        end if
+        if count(los) == 1 and code_in(los, 1) == code_in(his, 1)
+            return "char(" & text_code("" & char_of(code_in(los, 1))) & ")", ""
+        end if
+        # A class with a range or several members becomes a package
+        # constant: its char_range contracts are proved where it is built.
+        ranges: List(String) = List()
+        for k in los'range
+            if los[k] == code_in(his, k)
+                ranges = append(ranges, "char(" & text_code("" & char_of(los[k])) & ")")
+            else
+                ranges = append(ranges, "char_range(" & text_code("" & char_of(los[k])) & ", " &
+                    text_code("" & char_of(code_in(his, k))) & ")")
+            end if
+        end for
+        built: String = text_in(ranges, 1)
+        if count(ranges) >= 2
+            built = "choice(List(" & join(ranges, ", ") & "))"
+        end if
+        for k in classes'range
+            if classes[k] == built
+                return f"CLASS_{k}", ""
+            end if
+        end for
+        classes = append(classes, built)
+        return f"CLASS_{count(classes)}", ""
+    end class_code
+
+    # The code point c (never a surrogate here) as a CodePoint.
+    function char_of(c: Code) return CodePoint require none ensure none is
+        point: @CodePoint = CodePoint'code(c)
+        if point?
+            return point
+        end if
+        return " "
+    end char_of
+
+    # The reference to production at.
+    function ref_code(ctx: Context, at: Pos) return String require none ensure none is
+        if at >= 1 and at <= count(ctx.fn_names)
+            if flag_in(ctx.on_cycle, at)
+                return "rule(" & text_in(ctx.fn_names, at) & ")"
+            end if
+            return text_in(ctx.fn_names, at) & "()"
+        end if
+        return "text("""")"
+    end ref_code
+
+    # The Parse expression of node id, and an error ("" when none).
+    # top puts a top-level alternation's options on lines of their own.
+    function expr_code(ctx: Context, id: NodeId, prod: String, top: Boolean, mutable classes: List(String))
+        return String, String
+        require none ensure none is
+        node: Node = node_of(ctx.arena, id)
+        is_class: Boolean, clo: List(Code), chi: List(Code) = class_of(ctx, id, 0)
+        if is_class and node.kind <> KRef
+            return class_code(clo, chi, mutable classes)
+        end if
+        case node.kind is
+        when KRef
+            at: @Pos = get(ctx.names, node.text)
+            if at?
+                return ref_code(ctx, at), ""
+            end if
+            return "", "undefined symbol " & node.text
+        when KLit
+            if count(node.text) == 1
+                return "char(" & text_code(node.text) & ")", ""
+            end if
+            return "text(" & text_code(node.text) & ")", ""
+        when KClass
+            return class_code(node.los, node.his, mutable classes)
+        when KSeq
+            if count(node.kids) == 0
+                return "text("""")", ""
+            end if
+            parts: List(String) = List()
+            for kid in node.kids
+                part: String, err: String = expr_code(ctx, kid, prod, FALSE, mutable classes)
+                if err <> ""
+                    return "", err
+                end if
+                parts = append(parts, part)
+            end for
+            if count(parts) == 1
+                return text_in(parts, 1), ""
+            end if
+            return "(" & join(parts, " & ") & ")", ""
+        when KAlt
+            options: List(String) = List()
+            for kid in node.kids
+                option: String, err2: String = expr_code(ctx, kid, prod, FALSE, mutable classes)
+                if err2 <> ""
+                    return "", err2
+                end if
+                options = append(options, option)
+            end for
+            if top
+                return "pick(List(" & NEWLINE & "            " &
+                    join(options, "," & NEWLINE & "            ") & "))", ""
+            end if
+            return "pick(List(" & join(options, ", ") & "))", ""
+        when KOpt, KStar, KPlus
+            inner: String, err3: String = expr_code(ctx, id_at(node.kids, 1), prod, FALSE, mutable classes)
+            if err3 <> ""
+                return "", err3
+            end if
+            if node.kind == KOpt
+                return "optional(" & inner & ")", ""
+            end if
+            if node.kind == KStar
+                return "zero_or_more(" & inner & ")", ""
+            end if
+            return "one_or_more(" & inner & ")", ""
+        when KDiff
+            if holds_rule(ctx, id_at(node.kids, 2))
+                return "", "in production " & prod & ", the right side of - refers to a recursive " &
+                    "production; it must be regular (rule-free)"
+            end if
+            left: String, err4: String = expr_code(ctx, id_at(node.kids, 1), prod, FALSE, mutable classes)
+            right: String, err5: String = expr_code(ctx, id_at(node.kids, 2), prod, FALSE, mutable classes)
+            if err4 <> ""
+                return "", err4
+            end if
+            if err5 <> ""
+                return "", err5
+            end if
+            return "except(" & left & ", " & right & ")", ""
+        end case
+    end expr_code
+
+    # The generated file's opening comment.
+    function header(package_name: String, start: String, total: Pos, recursive: List(String),
+                    rewritten: List(String)) return String require none ensure none is
+        out: String = "# " & package_name & " — generated by ebnfparse from a W3C EBNF grammar." & NEWLINE &
+            "# Regenerate it rather than edit it (examples/ebnfparse)." & NEWLINE & "#" & NEWLINE &
+            f"# {total} productions; the start symbol is " & start & "." & NEWLINE
+        if count(recursive) >= 1
+            out = out & "# Matched through rule (recursive): " & join(recursive, ", ") & "." & NEWLINE
+        else
+            out = out & "# No production is recursive: the grammar is rule-free." & NEWLINE
+        end if
+        if count(rewritten) >= 1
+            out = out & "# Right recursion made repetition: " & join(rewritten, ", ") & "." & NEWLINE
+        end if
+        return out & NEWLINE
+    end header
+
+end EbnfParse

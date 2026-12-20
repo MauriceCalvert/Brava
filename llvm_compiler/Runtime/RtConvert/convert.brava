@@ -1,0 +1,310 @@
+-- runtime/convert.brava — value→String conversions and small integer math.
+
+package Runtime.RtConvert is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtRyu64
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Runtime.RtStrings
+    use Memory
+
+public
+
+    -- seq_flip(s, from): reverses the order of s's slots from `from` on, in
+    -- place (a formatter writes its digits least significant first).
+    function seq_flip(s: @Byte, from: Count) is
+        i: Count = from
+        j: Count = raw_sub(seq_length(s), 1)
+        while i < j
+            t: Count = seq_slot(s, i)
+            seq_slot_set(s, i, seq_slot(s, j))
+            seq_slot_set(s, j, t)
+            i = raw_add(i, 1)
+            j = raw_sub(j, 1)
+        end while
+    end seq_flip
+
+    -- Decimal formatting for i64: the code points of its digits, built
+    -- directly. Handles negative values and zero. A negative value is
+    -- divided as it is (the remainder truncates toward zero, so each digit
+    -- is the remainder's magnitude): its negation overflows for the
+    -- smallest 64-bit value (finding #1075).
+    function int_to_string(value: Count) return @Byte is
+        -- (the room is exactly the text's length: its digits, and a sign
+        -- for a negative value; one block, no unused slots, finding #1284)
+        room: Count = 1
+        rest: Count = raw_quotient(value, 10)
+        while rest <> 0
+            room = raw_add(room, 1)
+            rest = raw_quotient(rest, 10)
+        end while
+        if value < 0
+            room = raw_add(room, 1)
+        end if
+        s: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, room, SEQ_TAG_TEXT)
+        v: Count = value
+        if v == 0
+            seq_append(s, 48)
+        end if
+        while v <> 0
+            digit: Count = raw_remainder(v, 10)
+            if digit < 0
+                digit = raw_sub(0, digit)
+            end if
+            seq_append(s, raw_add(digit, 48))
+            v = raw_quotient(v, 10)
+        end while
+        if value < 0
+            seq_append(s, 45)
+        end if
+        seq_flip(s, 0)
+        return s
+    end int_to_string
+
+    -- int_text_length(value): the number of code points of value's decimal
+    -- text: its digits, and a sign for a negative value (the length of
+    -- int_to_string(value), without building it).
+    function int_text_length(value: Count) return Count is
+        room: Count = 1
+        rest: Count = raw_quotient(value, 10)
+        while rest <> 0
+            room = raw_add(room, 1)
+            rest = raw_quotient(rest, 10)
+        end while
+        if value < 0
+            room = raw_add(room, 1)
+        end if
+        return room
+    end int_text_length
+
+    -- seq_append_int(s, value): value's decimal text appended to s, the
+    -- slots written in place from the last digit back (int_to_string's text
+    -- with no block of its own and no copy: an f-string's integer piece,
+    -- finding #1284). The room is reserved first (an f-string made it).
+    function seq_append_int(s: @Byte, value: Count) is
+        n: Count = int_text_length(value)
+        seq_reserve(s, n)
+        len:  Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        tag:  Count = seq_tag(s)
+        -- (raw: len + n <= capacity once reserved)
+        pos: Count = raw_sub(raw_add(len, n), 1)
+        v:   Count = value
+        digit: Count = raw_remainder(v, 10)
+        if digit < 0
+            digit = raw_sub(0, digit)
+        end if
+        slot_store(data, pos, tag, raw_add(digit, 48))
+        v = raw_quotient(v, 10)
+        while v <> 0
+            pos = raw_sub(pos, 1)
+            digit = raw_remainder(v, 10)
+            if digit < 0
+                digit = raw_sub(0, digit)
+            end if
+            slot_store(data, pos, tag, raw_add(digit, 48))
+            v = raw_quotient(v, 10)
+        end while
+        if value < 0
+            slot_store(data, len, tag, 45)
+        end if
+        store_i64(s, raw_add(len, n))
+    end seq_append_int
+
+    -- Hexadecimal formatting for i64. Returns "0x" followed by exactly
+    -- 16 uppercase hex digits, zero-padded to the full 64-bit value.
+    -- Negative values show as their two's complement bit pattern.
+    function hex_to_string(value: Count) return @Byte is
+        s: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, 18, SEQ_TAG_TEXT)
+        seq_append(s, 48)                                 -- '0'
+        seq_append(s, 120)                                -- 'x'
+        i: Count = 0
+        while i < 16
+            nibble: Count = raw_bit_and(raw_shift_right(value, raw_shift_left(raw_sub(15, i), 2)), 0xF)
+            if nibble < 10
+                seq_append(s, raw_add(nibble, 48))
+            else
+                seq_append(s, raw_add(nibble, 55))
+            end if
+            i = raw_add(i, 1)
+        end while
+        return s
+    end hex_to_string
+
+    -- real_to_string: shortest decimal that round-trips to the same f64,
+    -- plain or scientific per R-17-FORMAT-2 (0.5, 1500.0, 1.0e+22, 5.0e-324;
+    -- NaN / +Inf / -Inf spelled out). Backed by
+    -- the Ryū kernel in ryu64.brava (finding #266); previously a stub that
+    -- returned the empty string for every input.
+    function real_to_string(value: Real64) return @Byte is
+        return ryu_format_f64(value)
+    end real_to_string
+
+    -- real32_to_string: as real_to_string, for a digits 1..7 value: the
+    -- shortest decimal that round-trips to the same binary32 (finding
+    -- #606).
+    function real32_to_string(value: Real64) return @Byte is
+        return ryu_format_f32(value)
+    end real32_to_string
+
+    -- real_write / real32_write: the text real_to_string /
+    -- real32_to_string return, written at buf (RYU_SCRATCH = 128 bytes)
+    -- with nothing allocated; the result is its length. A payload
+    -- formatter writes a real value into the panic image with these
+    -- (R-15-SINK-20).
+    function real_write(value: Real64, buf: @Byte) return Count is
+        return ryu_write_f64(value, buf)
+    end real_write
+
+    function real32_write(value: Real64, buf: @Byte) return Count is
+        return ryu_write_f32(value, buf)
+    end real32_write
+
+    -- Count exponentiation via repeated squaring.
+    function int_power(base: Count, exp: Count) return Count is
+        result: Count = 1
+        b: Count = base
+        e: Count = exp
+        -- a ** 0 is 1, 0 ** 0 included (R-00-SEM_ARITH-1); the exponent of
+        -- an integer power is a natural number, a negative one a RangeOverflow
+        -- (R-00-REALPOW-1, proven absent; finding #996)
+        if e < 0
+            panic_range_overflow()
+        end if
+        if e == 0
+            return 1
+        end if
+        -- square only while bits remain: the square after the last bit
+        -- would overflow for a result near the 64-bit limit (2 ** 32)
+        while TRUE
+            if raw_remainder(e, 2) == 1
+                result = result * b
+            end if
+            e = raw_quotient(e, 2)
+            exit when e == 0
+            b = b * b
+        end while
+        return result
+    end int_power
+
+    -- Finding #48 M5/M6 (2026-05-20) — fixed-point formatter backing
+    -- the `:.N` digits format specifier and the bare digits f-string
+    -- form. The lowerer's LLVM wrapper brava_rt_exact_format takes a
+    -- double value and decimal count, multiplies by 10^decimals,
+    -- rounds, splits sign, then calls this helper with the resulting
+    -- signed i64. We separate the FP rounding (which needs LLVM
+    -- intrinsics) from the integer-string assembly (pure Brava) so
+    -- the bulk of the logic stays in the source tree the toolchain
+    -- builds end-to-end.
+    --
+    -- decimals == 0 emits just the integer (no `.`); otherwise the
+    -- fraction is zero-padded to exactly `decimals` digits.
+    function exact_format_int(scaled: Count, decimals: Count) return @Byte is
+        v: Count = scaled
+        negative: Boolean = FALSE
+        if v < 0
+            negative = TRUE
+            v = -v
+        end if
+        scale: Count = int_power(10, decimals)
+        integer_part:  Count = raw_quotient(v, scale)
+        fraction_part: Count = raw_remainder(v, scale)
+        int_str: @Byte = int_to_string(integer_part)
+        if decimals == 0
+            if negative
+                return text_concat_release("-", int_str)
+            end if
+            return int_str
+        end if
+        frac_str: @Byte = pad_left_zero(fraction_part, decimals)
+        -- (each intermediate String is this function's own: given back
+        -- once joined, P8)
+        middle: @Byte = text_concat_release(int_str, ".")
+        body:   @Byte = text_concat_release(middle, frac_str)
+        if negative
+            return text_concat_release("-", body)
+        end if
+        return body
+    end exact_format_int
+
+    -- Format a non-negative integer as a zero-padded decimal string of
+    -- exactly `width` digits. Digits overflowing the width are
+    -- truncated from the left; in practice the lowerer's
+    -- exact_format wrapper guarantees `value < 10^width`, so this
+    -- branch is unreachable for well-formed inputs but stays
+    -- defensive against future callers.
+    function pad_left_zero(value: Count, width: Count) return @Byte is
+        s: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, width, SEQ_TAG_TEXT)
+        v:   Count = value
+        pos: Count = 0
+        while pos < width
+            seq_append(s, raw_add(raw_remainder(v, 10), 48))
+            v = raw_quotient(v, 10)
+            pos = raw_add(pos, 1)
+        end while
+        seq_flip(s, 0)
+        return s
+    end pad_left_zero
+
+    function bool_to_string(value: Boolean) return @Byte is
+        if value
+            return "TRUE"
+        else
+            return "FALSE"
+        end if
+    end bool_to_string
+
+    -- Finding #52 M2 (2026-05-21) — Ada-style delta formatter.
+    -- Format an already-scaled fixed-point value to a decimal string,
+    -- inserting the decimal point after `natural_k` fractional digits
+    -- and zero-extending or truncating to `requested_k` fractional
+    -- digits. When `requested_k < natural_k` the truncated fraction
+    -- digit is rounded half-up; when `requested_k > natural_k` the
+    -- extra positions are zero-padded.
+    --
+    -- The lowerer's LLVM wrapper brava_rt_decimal_to_string narrows
+    -- the i128 scaled value to i64 before calling; values outside the
+    -- i64 range are not yet supported in M2.
+    function decimal_to_string(scaled: Count, natural_k: Count,
+                               requested_k: Count) return @Byte is
+        if requested_k == natural_k
+            return exact_format_int(scaled, requested_k)
+        end if
+        if requested_k > natural_k
+            extra: Count = requested_k - natural_k
+            promoted: Count = scaled * int_power(10, extra)
+            return exact_format_int(promoted, requested_k)
+        end if
+        -- requested_k < natural_k: scale down with half-up rounding.
+        shrink: Count = natural_k - requested_k
+        scale:  Count = int_power(10, shrink)
+        negative: Boolean = FALSE
+        v:        Count = scaled
+        if v < 0
+            negative = TRUE
+            v = -v
+        end if
+        quotient: Count = raw_quotient(v, scale)
+        remainder: Count = raw_remainder(v, scale)
+        twice: Count = remainder * 2
+        rounded: Count = quotient
+        if twice > scale
+            rounded = quotient + 1
+        end if
+        if twice == scale
+            -- Half-to-even: round to even integer.
+            if raw_remainder(quotient, 2) == 1
+                rounded = quotient + 1
+            end if
+        end if
+        if negative
+            rounded = -rounded
+        end if
+        return exact_format_int(rounded, requested_k)
+    end decimal_to_string
+
+end Runtime.RtConvert

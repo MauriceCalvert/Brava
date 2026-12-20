@@ -1,0 +1,62 @@
+package Runtime.RtNetSocketRefs is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Memory
+
+public
+    NET_REF_OWNERS: Count = 0
+    NET_REF_SOCKET: Count = 8
+    NET_REF_CLOSED: Count = 16
+
+    -- Readiness tasks keep the native endpoint reserved while their
+    -- operations are in flight. Closing the owner's lease stops admitting
+    -- work; the last reference returns the endpoint for native close.
+    function net_ref_new(endpoint: Count) return Count is
+        ref: @Byte = heap_new(24)
+        store_i64(ptr_add(ref, NET_REF_OWNERS), 1)
+        store_i64(ptr_add(ref, NET_REF_SOCKET), endpoint)
+        store_i64(ptr_add(ref, NET_REF_CLOSED), 0)
+        return ptr_to_int(ref)
+    end net_ref_new
+
+    function net_ref_keep(address: Count) is
+        ref: @Byte = int_to_ptr(address)
+        _ = atomic_add(ptr_add(ref, NET_REF_OWNERS), 1)
+    end net_ref_keep
+
+    function net_ref_live_endpoint(address: Count) return Count is
+        ref: @Byte = int_to_ptr(address)
+        if atomic_load(ptr_add(ref, NET_REF_CLOSED)) <> 0
+            return -1
+        end if
+        return atomic_load(ptr_add(ref, NET_REF_SOCKET))
+    end net_ref_live_endpoint
+
+    function net_ref_take_endpoint(address: Count) return Count is
+        ref: @Byte = int_to_ptr(address)
+        slot: @Byte = ptr_add(ref, NET_REF_SOCKET)
+        endpoint: Count = atomic_load(slot)
+        while endpoint <> -1
+            previous: Count = compare_swap(slot, endpoint, -1)
+            if previous == endpoint
+                return endpoint
+            end if
+            endpoint = previous
+        end while
+        return -1
+    end net_ref_take_endpoint
+
+    function net_ref_drop(address: Count, owner: Boolean) return Count is
+        ref: @Byte = int_to_ptr(address)
+        if owner
+            atomic_store(ptr_add(ref, NET_REF_CLOSED), 1)
+        end if
+        if atomic_add(ptr_add(ref, NET_REF_OWNERS), -1) == 1
+            endpoint: Count = net_ref_take_endpoint(address)
+            free(ref)
+            return endpoint
+        end if
+        return -1
+    end net_ref_drop
+end Runtime.RtNetSocketRefs

@@ -1,0 +1,194 @@
+# Sha256 package — the algorithm: pad, process_block, hash, to_hex.
+# Pure function. Input bytes in, 32-byte digest out. Follows
+# FIPS 180-4 step by step. See ../sha256.brava.
+
+package Sha256 is
+
+    use Bits
+    use Math
+    use Collections
+    use Sha256Constants
+    use Sha256Ops
+
+public
+
+    # Hash state: eight 32-bit words.
+    group HashState is
+        h0: Word32
+        h1: Word32
+        h2: Word32
+        h3: Word32
+        h4: Word32
+        h5: Word32
+        h6: Word32
+        h7: Word32
+    end HashState
+
+    # Compute the SHA-256 digest of a byte list.
+    # Pure: bytes in, 32 bytes out.
+    function hash(data: List(Byte)) return List(Byte) is
+        padded: List(Byte) = pad(data)
+        state: HashState = HashState(
+            h0 = H0_INIT, h1 = H1_INIT,
+            h2 = H2_INIT, h3 = H3_INIT,
+            h4 = H4_INIT, h5 = H5_INIT,
+            h6 = H6_INIT, h7 = H7_INIT)
+        # Process each 512-bit (64-byte) block. Lists are 1-based:
+        # a block starting at byte `first` occupies first .. first + 63.
+        # The padded length is a multiple of 64, so the blocks cover it.
+        first: Cursor = 1
+        while first + 63 <= count(padded)
+            block: List(Byte) = slice(padded, first..first + 63)
+            state = process_block(state, block)
+            first = first + 64
+        end while
+
+        # Produce the final digest.
+        return state_to_bytes(state)
+    end hash
+
+    # Compute the hex string representation of a digest.
+    function to_hex(digest: List(Byte)) return String is
+        HEX_CHARS: String = "0123456789abcdef"
+        result: String = ""
+        for b in digest
+            high: Nibble = Nibble(Math.quotient(b, 16))
+            low: Nibble = Nibble(Math.remainder(b, 16))
+            result = result & HEX_CHARS[high + 1] & HEX_CHARS[low + 1]
+        end for
+        return result
+    end to_hex
+
+private
+
+    # Byte counts and positions within a message.
+    type ByteCount is 0..MAX_LENGTH
+
+    # The first byte of the next block: one past the last block may be
+    # MAX_LENGTH + 1.
+    type Cursor is 1..MAX_LENGTH + 1
+
+    # A step of the message schedule, one past the last.
+    type Round is 1..65
+
+    # Number of zero bytes of the padding.
+    type ZeroCount is 0..63
+
+    # One hexadecimal digit's value.
+    type Nibble is 0..15
+
+    # Pad the message (FIPS 180-4, Section 5.1.1).
+    # Append bit '1', then zeros, then 64-bit length.
+    # Total length must be a multiple of 512 bits (64 bytes).
+    function pad(data: List(Byte)) return List(Byte) is
+        msg_len: ByteCount = count(data)
+        bit_len: Word64 = Word64(msg_len * 8)
+        # After appending 0x80 (1 byte) and length (8 bytes), pad to
+        # the next multiple of 64: msg_len + 1 + zero_count + 8 is a
+        # multiple of 64.
+        zero_count: ZeroCount = Math.remainder(55 - msg_len, 64)
+        # Original message.
+        result: List(Byte) = data
+        # Append 0x80.
+        result = append(result, Byte(0x80))
+        # Append zeros.
+        for i in 1..zero_count
+            result = append(result, Byte(0))
+        end for
+        # Append 64-bit big-endian length.
+        for i in 0..7
+            result = append(result,
+                Byte(bit_and(shift_right(bit_len, (7 - i) * 8), Word64(0xFF))))
+        end for
+        return result
+    end pad
+
+    # Process a single 512-bit block (FIPS 180-4, Section 6.2.2).
+    function process_block(state: HashState,
+                            block: List(Byte))
+        return HashState
+        require count(block) == 64
+    is
+        # Step 1: Prepare the message schedule. FIPS numbers it
+        # W[0..63]; Brava lists are 1-based, so the standard's W[t]
+        # is w[t + 1] here (and likewise ROUND_CONSTANTS).
+        value_w: List(Word32) = List()
+
+        # Step 2: Initialise working variables.
+        value_a: Word32 = state.h0
+        value_b: Word32 = state.h1
+        value_c: Word32 = state.h2
+        value_d: Word32 = state.h3
+        value_e: Word32 = state.h4
+        value_f: Word32 = state.h5
+        value_g: Word32 = state.h6
+        value_h: Word32 = state.h7
+        # W[0..15]: 32-bit words from the block, big-endian; W[16..63]:
+        # derived from earlier entries. The schedule holds the t - 1
+        # words before w[step].
+        step: Round = 1
+        while step <= 64 invariant count(value_w) == step - 1
+            word: Word32 = 0
+            if step <= 16
+                pos: ByteCount = step * 4 - 3
+                word = block[pos] * 2 ** 24 + block[pos + 1] * 2 ** 16 +
+                    block[pos + 2] * 2 ** 8 + block[pos + 3]
+            else
+                word = add32(
+                    add32(small_sigma1(value_w[step - 2]), value_w[step - 7]),
+                    add32(small_sigma0(value_w[step - 15]), value_w[step - 16]))
+            end if
+            value_w = append(value_w, word)
+            step = step + 1
+        end while
+
+        # Step 3: 64 compression rounds.
+        for i in 1..64 invariant count(value_w) == 64
+            t1: Word32 = add32(add32(add32(value_h, big_sigma1(value_e)),
+                               add32(ch(value_e, value_f, value_g), ROUND_CONSTANTS[i])), value_w[i])
+            t2: Word32 = add32(big_sigma0(value_a), maj(value_a, value_b, value_c))
+            value_h = value_g
+            value_g = value_f
+            value_f = value_e
+            value_e = add32(value_d, t1)
+            value_d = value_c
+            value_c = value_b
+            value_b = value_a
+            value_a = add32(t1, t2)
+        end for
+
+        # Step 4: Update hash state.
+        return HashState(
+            h0 = add32(state.h0, value_a),
+            h1 = add32(state.h1, value_b),
+            h2 = add32(state.h2, value_c),
+            h3 = add32(state.h3, value_d),
+            h4 = add32(state.h4, value_e),
+            h5 = add32(state.h5, value_f),
+            h6 = add32(state.h6, value_g),
+            h7 = add32(state.h7, value_h))
+    end process_block
+
+    # Convert the final hash state to 32 bytes, big-endian.
+    function state_to_bytes(state: HashState)
+        return List(Byte) is
+        return word32_to_bytes(state.h0) &
+             word32_to_bytes(state.h1) &
+             word32_to_bytes(state.h2) &
+             word32_to_bytes(state.h3) &
+             word32_to_bytes(state.h4) &
+             word32_to_bytes(state.h5) &
+             word32_to_bytes(state.h6) &
+             word32_to_bytes(state.h7)
+    end state_to_bytes
+
+    # Return 4 bytes (big-endian) of a Word32.
+    function word32_to_bytes(val: Word32) return List(Byte) is
+        return List(
+            Byte(bit_and(shift_right(val, 24), Word32(0xFF))),
+            Byte(bit_and(shift_right(val, 16), Word32(0xFF))),
+            Byte(bit_and(shift_right(val,  8), Word32(0xFF))),
+            Byte(bit_and(            val,      Word32(0xFF))))
+    end word32_to_bytes
+
+end Sha256

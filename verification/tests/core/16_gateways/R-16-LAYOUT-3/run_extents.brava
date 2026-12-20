@@ -1,0 +1,112 @@
+#@test_id:           T-16-LAYOUT-3-run_extents
+#@spec:              R-16-LAYOUT-3, R-16-LAYOUT-13, R-16-LAYOUT-6
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     2: 1 2 | 2: 5 7 -> 5 7 255  | Truncated 16 | 2 9 -> 2 3 4 9  | Truncated 8 Boxed.items
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.11.2 R-16-LAYOUT-13 (finding #572): list extents and sizes.
+# Tail: 8-bit items `to end`; 01 02 decodes to [1, 2] (byte form: the
+# elements fill whole bytes, R-16-LAYOUT-13).
+# Run: 8-bit items `until 0xFF`; 05 07 FF decodes to [5, 7], and
+# encoding writes the terminator back.
+# Boxed: size(items) in bytes, then items `to end` inside that size,
+# then an 8-bit trailer: 02 03 04 09 is size 2, items [3, 4], trailer 9;
+# Run without its terminator is Truncated at the message end; a size
+# reaching past the message is Truncated at the field.
+use Io
+use Layout
+
+type Small is 0..15
+type Mark is 0..254
+type Trail is 0..255
+
+group Tail is
+    items: List(Small)
+end Tail
+
+layout Tail is big_endian
+    items: 8 bits each, to end
+end Tail
+
+group Run is
+    items: List(Mark)
+end Run
+
+layout Run is big_endian
+    items: 8 bits each, until 0xFF
+end Run
+
+group Boxed is
+    items: List(Trail)
+    trailer: Trail
+end Boxed
+
+layout Boxed is big_endian
+    size(items): 8 bits in bytes
+    items: 8 bits each, to end
+    trailer: 8 bits
+end Boxed
+
+function bytes_text(b: List(Byte)) return String require none ensure none is
+    out: String = ""
+    for x in b
+        out = out & f"{x} "
+    end for
+    return out
+end bytes_text
+
+function tail(b: List(Byte)) return String require none ensure none is
+    value_r: Result(Tail, LayoutDecodeError) = Layout.decode(Tail, b)
+    case value_r is
+        when Ok
+            return f"{count(value_r.value.items)}: {value_r.value.items[1]} {value_r.value.items[2]}"
+        when Err
+            return f"{value_r.error.reason} {value_r.error.bit_offset}"
+    end case
+end tail
+
+function run(b: List(Byte)) return String require none ensure none is
+    value_r: Result(Run, LayoutDecodeError) = Layout.decode(Run, b)
+    case value_r is
+        when Ok
+            value_e: Result(List(Byte), LayoutEncodeError) = Layout.encode(value_r.value)
+            case value_e is
+                when Ok
+                    return f"{count(value_r.value.items)}: {value_r.value.items[1]} {value_r.value.items[2]} -> {bytes_text(value_e.value)}"
+                when Err
+                    return f"{value_e.error.reason}"
+            end case
+        when Err
+            return f"{value_r.error.reason} {value_r.error.bit_offset}"
+    end case
+end run
+
+function boxed(b: List(Byte)) return String require none ensure none is
+    value_r: Result(Boxed, LayoutDecodeError) = Layout.decode(Boxed, b)
+    case value_r is
+        when Ok
+            value_e: Result(List(Byte), LayoutEncodeError) = Layout.encode(value_r.value)
+            case value_e is
+                when Ok
+                    return f"{count(value_r.value.items)} {value_r.value.trailer} -> {bytes_text(value_e.value)}"
+                when Err
+                    return f"{value_e.error.reason}"
+            end case
+        when Err
+            return f"{value_r.error.reason} {value_r.error.bit_offset} {value_r.error.field_path}"
+    end case
+end boxed
+
+function main() require none ensure none is
+    value_a: String = tail(List(0x01, 0x02))
+    value_b: String = run(List(0x05, 0x07, 0xFF))
+    value_c: String = run(List(0x05, 0x07))
+    value_d: String = boxed(List(0x02, 0x03, 0x04, 0x09))
+    value_e: String = boxed(List(0x05, 0x03))
+    Io.print_line(f"{value_a} | {value_b} | {value_c} | {value_d} | {value_e}")
+end main

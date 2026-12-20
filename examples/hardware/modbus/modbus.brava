@@ -1,0 +1,321 @@
+# modbus.brava
+#
+# Industrial automation / SCADA — a worked example.
+#
+# This example demonstrates brava in industrial control: polling a
+# PLC's holding registers over Modbus TCP. The protocol is simple
+# (request bytes, response bytes), the parsing is pure, and the
+# poll loop uses channels for concurrent device monitoring.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - A provider-bound Tcp package: the trust boundary for network I/O.
+#
+#   - Pure packet parsing: Modbus frames are simple byte sequences
+#     with a 7-byte MBAP header and a payload. Parsing is pure
+#     arithmetic. Fully testable without a PLC.
+#
+#   - Poll loop with sleep: the main loop reads registers at a
+#     fixed interval, using sleep to pace the reads. This is the
+#     standard SCADA polling pattern.
+#
+#   - An optional result for device discovery: scan a range of
+#     unit IDs, return the first that responds, NONE if none does.
+#
+#   - with/Releasable for TCP connection cleanup: the connection
+#     is closed on all exit paths — normal return, panic, or
+#     cancellation.
+#
+#   - Constrained integer types for register addresses: a Modbus
+#     holding register address is 0..65535 (16-bit). A coil
+#     address is the same range. The types prevent mixing them.
+#
+# MODBUS TCP IN BRIEF
+#
+# Modbus TCP wraps classic Modbus RTU in a TCP envelope. Each
+# request/response has:
+#
+#   MBAP Header (7 bytes):
+#     Transaction ID:  2 bytes (echoed in response)
+#     Protocol ID:     2 bytes (always 0x0000 for Modbus)
+#     Length:           2 bytes (remaining byte count)
+#     Unit ID:          1 byte  (slave address, 1..247)
+#
+#   PDU (Protocol Data Unit):
+#     Function code:    1 byte  (3 = read holding registers)
+#     Data:             variable
+#
+# This is a teaching example. A real SCADA system handles
+# multiple devices, connection pooling, error recovery, alarms,
+# and historian logging.
+
+
+# ===============================================================
+# LAYOUT
+# ===============================================================
+#
+# The namespace is the source tree (§12.6): each package lives in
+# its own directory beside this program file.
+#
+#   ModbusTypes/       2. Modbus types — pure vocabulary
+#   ModbusProtocol/    3. Modbus protocol — pure packet construction
+#                         and parsing
+#   ProcessTypes/      5. Process types — pure domain vocabulary
+#
+#   Tcp/               1. TCP - `is separate` socket slots
+#   TcpMocked/            their provider: a simulated PLC
+#
+# The Modbus connection that wraps Tcp (section 4) is declared in this
+# program file, below.
+
+
+use Memory
+use Concurrent
+use Clock
+use Time
+use Io
+use ModbusProtocol
+use ModbusTypes
+use ProcessTypes
+use Tcp
+
+
+# ===============================================================
+# 1. TCP - the trust boundary
+# ===============================================================
+#
+# Tcp/ declares the socket operations as `is separate` slots; the build
+# manifest binds their provider (section 12.14 of the spec). This
+# example binds TcpMocked/, a simulated PLC, and ClockMocked for virtual
+# time, so the poll loop runs instantly and deterministically. A
+# production build binds a provider gateway over the socket API and
+# ClockWindows; this file is the same in both builds. Code names Tcp's
+# members qualified: Tcp.connect, Tcp.Socket.
+
+
+# ===============================================================
+# 4. MODBUS CONNECTION — typed TCP wrapper
+# ===============================================================
+#
+# Wraps the TCP gateway in a Modbus-aware API. Sends requests,
+# receives responses, validates headers. Implements Releasable
+# for deterministic connection cleanup.
+
+# A managed Modbus TCP connection.
+class Connection is Releasable
+public
+    constructor Connection(socket_value: Tcp.Socket,
+                           host_value: String,
+                           port_value: Tcp.PortNumber)
+        require none
+    is
+        socket = socket_value
+        host = host_value
+        port = port_value
+    end Connection
+
+    function host(c: Connection) return String is
+        return c.host
+    end host
+
+    function port(c: Connection) return Tcp.PortNumber is
+        return c.port
+    end port
+
+    function release(c: Connection) require none ensure none is
+        Tcp.close(c.socket)
+    end release
+
+    # Read holding registers from a device: one request/response
+    # exchange under the given transaction ID. A Releasable class
+    # is never copied (R-07-TEMPLATE-3), so the caller owns the
+    # transaction counter and the connection stays unchanged.
+    function read_holding_registers(conn: Connection,
+                      txn: TransactionId,
+                      unit: UnitId,
+                      start: RegisterAddress,
+                      quantity: RegisterCount)
+        return Result(RegisterBlock, String) is
+        if quantity < 1
+            return Result.Err(error = "no registers asked for")
+        end if
+        request: List(Byte) = build_read_holding(
+            unit, txn, start, quantity)
+
+        # Send the request and receive the response.
+        response: List(Byte) = Tcp.transact(conn.socket, request,
+            Tcp.ByteCount(MBAP_HEADER_LENGTH + 2 + quantity * 2),
+            Tcp.TimeoutMs(RESPONSE_TIMEOUT_MS))
+
+        if count(response) == 0
+            return Result.Err(error = "timeout waiting for response")
+        end if
+
+        if not validate_response(request, response) or count(response) < MBAP_HEADER_LENGTH + 2
+            return Result.Err(error = "response header mismatch")
+        end if
+
+        # Parse the register values.
+        parsed: Result(RegisterBlock, ModbusError) =
+            parse_read_holding_response(response)
+        case parsed is
+            when Ok
+                return Result.Ok(value = RegisterBlock(
+                    start_address = start,
+                    values = parsed.value.values))
+            when Err
+                return Result.Err(
+                    error = f"Modbus error: {parsed.error.error} " &
+                          f"from unit {parsed.error.unit_id}")
+        end case
+    end read_holding_registers
+
+private
+    socket: Tcp.Socket
+    host: String
+    port: Tcp.PortNumber
+end Connection
+
+# The transaction ID after txn (wraps at 16 bits; 0 is reserved
+# for discovery).
+function next_transaction(txn: TransactionId) return TransactionId is
+    if txn == 65_535
+        return TransactionId(1)
+    end if
+    return TransactionId(txn + 1)
+end next_transaction
+
+# Open a TCP socket to a Modbus server. The caller wraps a
+# successful socket in a Connection bound by `with`.
+function open(host: String,
+              port: Tcp.PortNumber) return Result(Tcp.Socket, String) is
+    sock: Tcp.Socket = Tcp.connect(host, port)
+    if sock == Tcp.INVALID_SOCKET
+        return Result.Err(
+            error = f"cannot connect to {host}:{port}")
+    end if
+    return Result.Ok(value = sock)
+end open
+
+# Scan a range of unit IDs and return the first that responds.
+# The result is NONE when no candidate responds.
+function find_first_device(conn: Connection,
+                           candidates: List(UnitId))
+    return @UnitId is
+    for unit in candidates
+        if responds(conn, unit)
+            return unit
+        end if
+    end for
+    return NONE
+end find_first_device
+
+
+# Test whether a unit responds to a diagnostic read
+# (transaction ID 0 is reserved for discovery).
+function responds(conn: Connection,
+                  unit: UnitId) return Boolean is
+    result: Result(RegisterBlock, String) =
+        read_holding_registers(conn, TransactionId(0), unit,
+            RegisterAddress(0), RegisterCount(1))
+    case result is
+        when Ok
+            return TRUE
+        when Err
+            return FALSE
+    end case
+end responds
+
+
+# ===============================================================
+# 6. MAIN — SCADA poll loop
+# ===============================================================
+#
+# Opens a Modbus TCP connection, finds a device, then polls its
+# holding registers at a fixed interval. Uses sleep to pace reads.
+# Uses 'with' for deterministic connection cleanup.
+
+type PollInterval is 100..99_999
+type PollCount is 1..1_000
+type CandidateId is 1..10
+
+HOST: String = "192.168.1.100"
+PORT: Tcp.PortNumber = 502
+POLL_INTERVAL_MS: PollInterval = 1_000
+POLLS: PollCount = 5
+
+# Register map (device-specific):
+#   40001 (address 0): Temperature (tenths °C)
+#   40002 (address 1): Pressure (tenths bar)
+#   40003 (address 2): Flow rate (tenths L/h)
+TEMP_REG: RegisterAddress = 0
+READ_COUNT: RegisterCount = 3
+
+function main() is
+    result: Result(Tcp.Socket, String) = open(HOST, PORT)
+    case result is
+        when Err
+            Io.print_line(f"Connection error: {result.error}")
+        when Ok
+            with conn: Connection = Connection(result.value, HOST, PORT)
+                monitor(conn)
+            end with
+            # Connection closed automatically by Releasable.release().
+    end case
+end main
+
+# Scan for a device, then poll it POLLS times.
+function monitor(conn: Connection) is
+    # Scan for the first responding device.
+    mutable candidates: List(UnitId) = List()
+    for i in CandidateId'range
+        candidates = append(candidates, UnitId(i))
+    end for
+
+    device: @UnitId = find_first_device(conn, candidates)
+    if not device?
+        Io.print_line("No Modbus devices found")
+        return
+    end if
+
+    unit: UnitId = device
+    Io.print_line(f"Found device at unit ID {unit}")
+
+    # Poll loop. Each request carries the next transaction ID.
+    txn: TransactionId = 1
+    for poll in 1..POLLS
+        read_result: Result(RegisterBlock, String) =
+            read_holding_registers(conn, txn, unit,
+                TEMP_REG, READ_COUNT)
+        txn = next_transaction(txn)
+
+        case read_result is
+            when Ok
+                regs: List(RegisterValue) = read_result.value.values
+                if count(regs) < 3
+                    Io.print_line("Read error: short response")
+                    next
+                end if
+                temp_reg: RegisterValue = regs[1]
+                pres_reg: RegisterValue = regs[2]
+                if temp_reg > 10_000 or pres_reg > 5_000
+                    Io.print_line("Read error: reading out of range")
+                    next
+                end if
+                temp: Temperature = decode_temperature(temp_reg)
+                pres: Pressure = decode_pressure(pres_reg)
+                flow: FlowRate = decode_flow_rate(regs[3])
+
+                Io.print_line(
+                    f"T={display_temperature(temp)} " &
+                    f"P={display_pressure(pres)} " &
+                    f"Q={flow}")
+
+            when Err
+                Io.print_line(f"Read error: {read_result.error}")
+        end case
+
+        # Sleep between polls.
+        sleep(milliseconds(POLL_INTERVAL_MS))
+    end for
+end monitor

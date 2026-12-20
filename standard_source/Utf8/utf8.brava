@@ -1,0 +1,581 @@
+# utf8.brava
+#
+# The pure codec between bytes and strings (§17.30): strict and lossy
+# decoding of bytes into a String, encoding of a String into bytes,
+# validation (also streaming), byte-level parsers' single-code-point
+# helpers. A String is a List(CodePoint) whose storage is not observable
+# (§3.6); UTF-8 is the encoding of the outside world's bytes.
+#
+# The package is byte-level only. Normalisation, case folding,
+# collation, and grapheme-cluster segmentation are not here; UTF-16
+# transcoding lives at the gateway boundary that wraps the platform's
+# conversion calls.
+#
+# Implementation (R-17-UTF8-11, R-17-UTF8-13): pure Brava, no gateway
+# and no `is external`. The validator is Bjoern Hoehrmann's flag-state
+# DFA (the two tables below, states renumbered so that ACCEPT is 0,
+# REJECT is 12 and the rest are 1..7); the decoder reads one sequence at
+# a time, naming the first invalid one with its kind (R-17-UTF8-15); the
+# encoder is a four-arm branch on code-point magnitude.
+#
+# Usage:
+#   use Utf8
+#
+#   text: Result(String, Utf8.DecodeError) = Utf8.decode(network_bytes)
+#   wire: List(Byte) = Utf8.encode("héllo")
+#   size = Utf8.byte_length("héllo")
+#
+# `CodePoint` is Core's `code` enumeration (R-02-CODE-2, R-17-UTF8-14):
+# the package declares none of its own. It has no surrogate members, so
+# encoding always succeeds and there is no encode error.
+
+package Utf8 is
+
+    use Collections
+    use Bits
+    use Discrete
+    use Math
+    use Memory
+
+private
+
+    # A byte's class in the DFA (0..11).
+    type ByteClass is 0 .. 11
+
+    # The accumulator of a code point's number while its bytes are read.
+    type Accumulator is 0 .. 0x1F_FFFF
+
+    # A byte count of at most four bytes per element of a List.
+    type ByteTotal is 0 .. 4 * MAX_LENGTH
+
+    # A code point's number (its Unicode scalar value, `Discrete.code`).
+    type ScalarValue is 0 .. 0x10_FFFF
+
+    # What one sequence at an offset is: a code point and its width, or the
+    # kind of its first fault and the bytes up to (not including) it,
+    # lead byte included, which are the maximal prefix of a valid sequence
+    # that `decode_replacing` replaces by one Replacement.
+    group Scan is Equatable
+        valid:    Boolean
+        cp:       CodePoint
+        width:    ByteWidth
+        kind:     DecodeErrorKind
+        consumed: ByteWidth
+    end Scan
+
+    # DFA byte classes: entry b + 1 is the class of byte b.
+    BYTE_CLASS: List(ByteClass) = List(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        8, 8, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3,
+        11, 6, 6, 6, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8)
+
+    # DFA transitions: entry state * 12 + class + 1 is the next state.
+    # States 8..11 and 13..15 are never entered and reject.
+    TRANSITION: List(ValidatorState) = List(
+        0, 12, 1, 2, 4, 7, 6, 12, 12, 12, 3, 5,
+        12, 0, 12, 12, 12, 12, 12, 0, 12, 0, 12, 12,
+        12, 1, 12, 12, 12, 12, 12, 1, 12, 1, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 1, 12, 12, 12, 12,
+        12, 1, 12, 12, 12, 12, 12, 12, 12, 1, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 2, 12, 2, 12, 12,
+        12, 2, 12, 12, 12, 12, 12, 2, 12, 2, 12, 12,
+        12, 2, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+        12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12)
+
+    # One DFA step.
+    function step(state: ValidatorState, b: Byte)
+        return ValidatorState
+        require none
+        ensure  none
+    is
+        return TRANSITION[state * 12 + BYTE_CLASS[b + 1] + 1]
+    end step
+
+    function accepted(cp: CodePoint, width: ByteWidth) return Scan
+        require none
+        ensure  none
+    is
+        return Scan(valid = TRUE, cp = cp, width = width,
+                    kind = InvalidLeadByte, consumed = width)
+    end accepted
+
+    function rejected(kind: DecodeErrorKind, consumed: ByteWidth) return Scan
+        require none
+        ensure  none
+    is
+        return Scan(valid = FALSE, cp = Nul, width = 1,
+                    kind = kind, consumed = consumed)
+    end rejected
+
+    # The sequence at `start`: its first fault, or its code point.
+    function scan(bytes: List(Byte), start: Integral) return Scan
+        require start >= 0 and start < count(bytes)
+        ensure  none
+    is
+        first_byte: @Byte = get(bytes, start + 1)
+        if not first_byte?
+            return rejected(TruncatedSequence, 1)
+        end if
+        lead: Byte = first_byte
+        width: ByteWidth = 1
+        value: Accumulator = 0
+        second_low: Byte = 0x80
+        second_high: Byte = 0xBF
+        if lead < 0x80
+            first: @CodePoint = CodePoint'code(lead)
+            if not first?
+                return rejected(InvalidLeadByte, 1)
+            end if
+            single: CodePoint = first
+            return accepted(single, 1)
+        end if
+        if lead < 0xC0
+            return rejected(InvalidLeadByte, 1)
+        end if
+        if lead < 0xC2
+            return rejected(OverlongEncoding, 1)
+        end if
+        if lead >= 0xF8
+            return rejected(InvalidLeadByte, 1)
+        end if
+        if lead >= 0xF5
+            return rejected(CodePointTooLarge, 1)
+        end if
+        if lead < 0xE0
+            width = 2
+            value = lead - 0xC0
+        end if
+        if lead >= 0xE0 and lead < 0xF0
+            width = 3
+            value = lead - 0xE0
+            if lead == 0xE0
+                second_low = 0xA0
+            end if
+            if lead == 0xED
+                second_high = 0x9F
+            end if
+        end if
+        if lead >= 0xF0
+            width = 4
+            value = lead - 0xF0
+            if lead == 0xF0
+                second_low = 0x90
+            end if
+            if lead == 0xF4
+                second_high = 0x8F
+            end if
+        end if
+        for k in 1..width - 1
+            fetched: @Byte = get(bytes, start + k + 1)
+            if not fetched?
+                return rejected(TruncatedSequence, k)
+            end if
+            next_byte: Byte = fetched
+            if next_byte < 0x80 or next_byte > 0xBF
+                return rejected(InvalidContinuation, k)
+            end if
+            if k == 1
+                if next_byte < second_low
+                    return rejected(OverlongEncoding, k)
+                end if
+                if next_byte > second_high
+                    if lead == 0xED
+                        return rejected(SurrogateCodePoint, k)
+                    end if
+                    return rejected(CodePointTooLarge, k)
+                end if
+            end if
+            value = Math.remainder(value * 64 + (next_byte - 0x80), 0x20_0000)
+        end for
+        found: @CodePoint = CodePoint'code(value)
+        if not found?
+            return rejected(CodePointTooLarge, width)
+        end if
+        decoded_cp: CodePoint = found
+        return accepted(decoded_cp, width)
+    end scan
+
+    # The offset after the sequence of `width` bytes at `start`.
+    function after(bytes: List(Byte), start: ByteOffset, width: Integral)
+        return ByteOffset
+        require none
+        ensure  none
+    is
+        moved: @ByteOffset = ByteOffset'try(start + width)
+        if moved?
+            reached: ByteOffset = moved
+            return reached
+        end if
+        return ByteOffset(count(bytes))
+    end after
+
+public
+
+    # ===================================================================
+    # 1. Types and constants
+    # ===================================================================
+
+    # The UTF-8 encoded width of a single code point: 1 to 4 bytes.
+    type ByteWidth is 1 .. 4
+
+    # State of the streaming validator. Initial value is `INITIAL_STATE`;
+    # after each chunk the new state is fed into the next call. Final
+    # state equal to `ACCEPT` means all chunks together form valid UTF-8.
+    # A state of `REJECT` is permanent.
+    type ValidatorState is 0 .. 15
+
+    INITIAL_STATE: ValidatorState = 0
+    ACCEPT:        ValidatorState = 0
+    REJECT:        ValidatorState = 12
+
+    # Result payload for `try_decode_at`.
+    group Decoded is Equatable, Formattable
+        cp:    CodePoint
+        width: ByteWidth
+    end Decoded
+
+    # ===================================================================
+    # 2. Error types
+    # ===================================================================
+
+    type DecodeErrorKind is (
+        InvalidLeadByte,
+        TruncatedSequence,
+        InvalidContinuation,
+        OverlongEncoding,
+        SurrogateCodePoint,
+        CodePointTooLarge)
+
+    # Byte offset in a byte sequence; a List holds at most MAX_LENGTH.
+    type ByteOffset is 0..MAX_LENGTH
+
+    # Failure detail of the decoders: the kind of the first invalid
+    # sequence and the byte offset of its lead byte (R-17-UTF8-15).
+    group DecodeError is Equatable, Formattable
+        kind:        DecodeErrorKind
+        byte_offset: ByteOffset
+    end DecodeError
+
+    # ===================================================================
+    # 3. Strings
+    # ===================================================================
+
+    # `bytes` decoded, or the kind and offset of the first invalid
+    # sequence (R-17-UTF8-15).
+    function decode(bytes: List(Byte)) return Result(String, DecodeError)
+        require none
+        ensure  none
+    is
+        mutable text: String = ""
+        start: ByteOffset = 0
+        while start < count(bytes)
+            seen: Scan = scan(bytes, start)
+            if not seen.valid
+                return Result.Err(error = DecodeError(kind = seen.kind,
+                                                      byte_offset = start))
+            end if
+            text = append(text, seen.cp)
+            start = after(bytes, start, seen.width)
+        end while
+        decoded_text: String = text
+        return Result.Ok(value = decoded_text)
+    end decode
+
+    # `bytes` decoded, each maximal invalid prefix replaced by one
+    # `Replacement` (the WHATWG rule, R-17-UTF8-7); never fails.
+    function decode_replacing(bytes: List(Byte)) return String
+        require none
+        ensure  none
+    is
+        mutable text: String = ""
+        start: ByteOffset = 0
+        while start < count(bytes)
+            seen: Scan = scan(bytes, start)
+            if seen.valid
+                text = append(text, seen.cp)
+                start = after(bytes, start, seen.width)
+            else
+                text = append(text, Replacement)
+                start = after(bytes, start, seen.consumed)
+            end if
+        end while
+        replaced_text: String = text
+        return replaced_text
+    end decode_replacing
+
+    # The UTF-8 bytes of `s`.
+    function encode(s: String) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable bytes: List(Byte) = List()
+        for glyph in s
+            bytes = bytes & encode_code_point(glyph)
+        end for
+        encoded_bytes: List(Byte) = bytes
+        return encoded_bytes
+    end encode
+
+    # The number of the UTF-8 bytes of `s`, computed without building
+    # them (at most four times the length of `s`).
+    function byte_length(s: String) return Integral
+        require none
+        ensure  none
+    is
+        total: ByteTotal = 0
+        for glyph in s
+            if total <= ByteTotal'last - 4
+                total = total + encoded_length(glyph)
+            end if
+        end for
+        return total
+    end byte_length
+
+    # ===================================================================
+    # 4. Validation
+    # ===================================================================
+
+    # TRUE iff `bytes` is a well-formed UTF-8 sequence: no overlong
+    # encodings, no surrogates in scalar form, no code points above
+    # U+10FFFF, no truncated multi-byte sequences. Allocation-free.
+    function validate(bytes: List(Byte)) return Boolean
+        require none
+        ensure  none
+    is
+        state: ValidatorState = INITIAL_STATE
+        for position in 1 .. count(bytes)
+            state = step(state, bytes[position])
+            exit when state == REJECT
+        end for
+        return state == ACCEPT
+    end validate
+
+    # Streaming validation: process one chunk, return the updated
+    # state. A returned REJECT is permanent.
+    function validate_streaming(state: ValidatorState, bytes: List(Byte))
+        return ValidatorState
+        require none
+        ensure  none
+    is
+        current: ValidatorState = state
+        for b in bytes
+            exit when current == REJECT
+            current = step(current, b)
+        end for
+        return current
+    end validate_streaming
+
+    # ===================================================================
+    # 5. Counting
+    # ===================================================================
+
+    # Number of code points in `bytes`, which must be valid UTF-8
+    # (R-17-UTF8-5): the number of times the DFA completes a code point.
+    function char_count(bytes: List(Byte)) return Integral
+        require validate(bytes)
+        ensure  none
+    is
+        state: ValidatorState = INITIAL_STATE
+        total: ByteOffset = 0
+        for b in bytes
+            state = step(state, b)
+            if state == ACCEPT and total < ByteOffset'last
+                total = total + 1
+            end if
+        end for
+        return total
+    end char_count
+
+    # Number of code points in `bytes`, or the first invalid sequence.
+    # Use for untrusted byte data (network, files, foreign input).
+    function try_char_count(bytes: List(Byte))
+        return Result(ByteOffset, DecodeError)
+        require none
+        ensure  none
+    is
+        start: ByteOffset = 0
+        total: ByteOffset = 0
+        while start < count(bytes)
+            seen: Scan = scan(bytes, start)
+            if not seen.valid
+                return Result.Err(error = DecodeError(kind = seen.kind,
+                                                      byte_offset = start))
+            end if
+            if total < ByteOffset'last
+                total = total + 1
+            end if
+            start = after(bytes, start, seen.width)
+        end while
+        return Result.Ok(value = total)
+    end try_char_count
+
+    # ===================================================================
+    # 6. Decoding (bytes -> code point)
+    # ===================================================================
+
+    # The code point starting at `byte_offset`, a lead byte of valid
+    # `bytes` (R-17-UTF8-6), and the bytes it occupies.
+    function decode_at(bytes: List(Byte), byte_offset: Integral)
+        return CodePoint, ByteWidth
+        require byte_offset >= 0 and byte_offset < count(bytes) and validate(bytes)
+        ensure  none
+    is
+        # (the guard states the precondition's range to the prover)
+        if byte_offset < 0 or byte_offset >= count(bytes)
+            return Replacement, 1
+        end if
+        seen: Scan = scan(bytes, byte_offset)
+        return seen.cp, seen.width
+    end decode_at
+
+    # Decode at `byte_offset`; the first invalid sequence there is an
+    # Err (an offset outside `bytes` is a truncated sequence at the end).
+    function try_decode_at(bytes: List(Byte), byte_offset: Integral)
+        return Result(Decoded, DecodeError)
+        require none
+        ensure  none
+    is
+        size: ByteOffset = ByteOffset(count(bytes))
+        if byte_offset < 0 or byte_offset >= size
+            return Result.Err(error = DecodeError(kind = TruncatedSequence,
+                                                  byte_offset = size))
+        end if
+        start: ByteOffset = ByteOffset(byte_offset)
+        seen: Scan = scan(bytes, start)
+        if not seen.valid
+            return Result.Err(error = DecodeError(kind = seen.kind,
+                                                  byte_offset = start))
+        end if
+        return Result.Ok(value = Decoded(cp = seen.cp, width = seen.width))
+    end try_decode_at
+
+    # Yield successive code points of valid `bytes` (R-17-UTF8-7).
+    function iterate(bytes: List(Byte))
+        yield CodePoint
+        require validate(bytes)
+        ensure  none
+    is
+        start: ByteOffset = 0
+        while start < count(bytes)
+            seen: Scan = scan(bytes, start)
+            exit when not seen.valid
+            yield seen.cp
+            start = after(bytes, start, seen.width)
+        end while
+    end iterate
+
+    # Yield successive code points of `bytes`, substituting
+    # `Replacement` for each maximal invalid prefix. Never panics.
+    function iterate_lossy(bytes: List(Byte))
+        yield CodePoint
+        require none
+        ensure  none
+    is
+        start: ByteOffset = 0
+        while start < count(bytes)
+            seen: Scan = scan(bytes, start)
+            if seen.valid
+                yield seen.cp
+                start = after(bytes, start, seen.width)
+            else
+                yield Replacement
+                start = after(bytes, start, seen.consumed)
+            end if
+        end while
+    end iterate_lossy
+
+    # ===================================================================
+    # 7. Encoding (code point -> bytes)
+    # ===================================================================
+
+    # Encode a single code point as UTF-8 bytes. Every CodePoint is
+    # a scalar value (no surrogate members), so it always succeeds.
+    function encode_code_point(cp: CodePoint) return List(Byte)
+        require none
+        ensure  none
+    is
+        scalar: @ScalarValue = ScalarValue'try(Discrete.code(cp))
+        if not scalar?
+            return List(Byte(0xEF), Byte(0xBF), Byte(0xBD))
+        end if
+        value: ScalarValue = scalar
+        if value < 0x80
+            return List(Byte(value))
+        end if
+        if value < 0x800
+            return List(Byte(0xC0 + Math.quotient(value, 64)),
+                        Byte(0x80 + Math.remainder(value, 64)))
+        end if
+        if value < 0x1_0000
+            return List(Byte(0xE0 + Math.quotient(value, 4096)),
+                        Byte(0x80 + Math.remainder(Math.quotient(value, 64), 64)),
+                        Byte(0x80 + Math.remainder(value, 64)))
+        end if
+        return List(Byte(0xF0 + Math.quotient(value, 262_144)),
+                    Byte(0x80 + Math.remainder(Math.quotient(value, 4096), 64)),
+                    Byte(0x80 + Math.remainder(Math.quotient(value, 64), 64)),
+                    Byte(0x80 + Math.remainder(value, 64)))
+    end encode_code_point
+
+    # UTF-8 encoded length of `cp` in bytes. Pure: useful for
+    # buffer-size pre-computation.
+    function encoded_length(cp: CodePoint) return ByteWidth
+        require none
+        ensure  none
+    is
+        if cp < CodePoint'code(0x00_0080)
+            return 1
+        end if
+        if cp < CodePoint'code(0x00_0800)
+            return 2
+        end if
+        if cp < CodePoint'code(0x01_0000)
+            return 3
+        end if
+        return 4
+    end encoded_length
+
+    # ===================================================================
+    # 8. Predicates
+    # ===================================================================
+
+    # TRUE iff `cp` is a noncharacter: 0xFDD0..0xFDEF and the last two
+    # code points of every plane. Noncharacters are valid scalar values
+    # and pass through the codec; this predicate is for callers who want
+    # to reject them at application level.
+    function is_noncharacter(cp: CodePoint) return Boolean
+        require none
+        ensure  none
+    is
+        if cp >= CodePoint'code(0x00_FDD0) and cp <= CodePoint'code(0x00_FDEF)
+            return TRUE
+        end if
+        scalar: @ScalarValue = ScalarValue'try(Discrete.code(cp))
+        if not scalar?
+            return FALSE
+        end if
+        low_word: ScalarValue = Bits.bit_and(scalar, 0x00_FFFF)
+        return low_word == 0x00_FFFE or low_word == 0x00_FFFF
+    end is_noncharacter
+
+end Utf8

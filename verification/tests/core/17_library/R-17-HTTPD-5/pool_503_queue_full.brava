@@ -1,0 +1,86 @@
+#@test_id:           T-17-HTTPD-5-pool_503_queue_full
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-17
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     first: send ticket 1 to worker 1 life 1 until 5000
+#@expect-stdout:     second: nothing
+#@expect-stdout:     second queued
+#@expect-stdout:     third: answer ticket 3 503 queue_full
+#@expect-stdout:     after the reply: send ticket 2 to worker 1 life 1 until 5200
+# R-17-HTTPD-5: a request arriving at a full queue gets 503 at once; a
+# queued request goes to the worker when its reply frees it.
+use Collections
+use HttpServerPool
+use Io
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+function main() require none ensure none is
+    pool: Pool = ready_pool(1, 1, 1_000, 5_000)
+    first: Arrival = arrive(pool, 0)
+    report("first", first.events)
+    second: Arrival = arrive(first.pool, 100)
+    report("second", second.events)
+    if queued(second.pool, second.ticket)
+        print_line("second queued")
+    end if
+    third: Arrival = arrive(second.pool, 150)
+    report("third", third.events)
+    replied: PoolStep = worker_replied(third.pool, 1, 1, first.ticket, 200, NONE)
+    if not replied.accepted
+        panic "the worker's reply was not accepted"
+    end if
+    report("after the reply", replied.events)
+end main

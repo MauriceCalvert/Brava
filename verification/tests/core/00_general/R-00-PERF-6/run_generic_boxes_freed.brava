@@ -1,0 +1,140 @@
+#@test_id:           T-00-PERF-6-run_generic_boxes_freed
+#@spec:              R-00-PERF-6, R-00-PERF-3, R-07-PARAM-1
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     10
+#@expect-stdout:     done
+#@prove:             off
+
+# R-00-PERF-6 (phase P3, finding #793 bullet 1): a value of type T in a
+# generic body is owned as in a monomorphic one. An instance (of the
+# unit's own generic or of a consumed package's, Query's here) gives
+# back the holders it binds and borrows the ones it reads; a generic
+# field of type T holding a 128-bit value owns its box (a group's
+# template copy shares it, the last drop frees it); a yield function's stream, a query
+# step's intermediate result and a `yield a, b` pack are freed once
+# consumed; instances of one generic class whose T differs in
+# representation each give back what their own fields hold. 200 rounds leave nothing behind.
+use Io
+use Collections
+use Memory
+use Query
+
+type Wide is 0 .. 2 ** 100
+type Money is delta 0.01 -1000.0..1000.0
+type Small is 0..1000
+type Acc is 0..100000000
+
+class Cell(T) is
+public
+    function cell(x: T) return Cell(T) require none ensure none is
+        return Cell(x, Small(1))
+    end cell
+    function item(c: Cell(T)) return T require none ensure none is
+        return c.value
+    end item
+    function bumped(c: Cell(T)) return Cell(T) require none ensure none is
+        return Cell(c.value, Small(2))
+    end bumped
+private
+    constructor Cell(v: T, t: Small) require none is
+        value = v
+        tag = t
+    end Cell
+    value: T
+    tag: Small
+end Cell
+
+group Pair(K, V) is
+    key: K
+    value: V
+end Pair
+
+function largest(s: List(T: Comparable)) return T require count(s) >= 1 ensure none is
+    mutable best: T = s[1]
+    for element in s
+        if element > best
+            best = element
+        end if
+    end for
+    return best
+end largest
+
+function as_set(s: List(T: Equatable)) return Set(T) require none ensure none is
+    result: Set(T) = Set()
+    for element in s
+        result = add(result, element)
+    end for
+    return result
+end as_set
+
+function round() return Acc require none ensure none is
+    total: Acc = 0
+    # Instances whose T differs in representation share the layout of
+    # Cell, never its release walk: a word, a 128-bit box, an optional's
+    # box.
+    present: @Small = Small(5)
+    value_o: Cell(@Small) = cell(present)
+    value_k: Cell(Small) = cell(Small(4))
+    value_l: Cell(Money) = cell(Money(1.25))
+    got: @Small = item(value_o)
+    if got? and item(value_k) == 4 and item(value_l) == Money(1.25)
+        total = total + 1
+    end if
+    xs: List(Wide) = List(Wide(2 ** 70), Wide(3), Wide(3))
+    ys: List(Wide) = List(Wide(3), Wide(2 ** 71))
+    if max(xs) == 2 ** 70 and largest(xs) == 2 ** 70
+        total = total + 1
+    end if
+    value_u: List(Wide) = union(xs, ys)
+    value_i: List(Wide) = Query.intersect(xs, ys)
+    value_d: List(Wide) = Query.difference(xs, ys)
+    value_s: Set(Wide) = to_set(xs)
+    value_t: Set(Wide) = as_set(xs)
+    total = total + count(value_u) + count(value_i) + count(value_d) + count(value_s) + count(value_t)
+    for k, v in indexed(xs)
+        if v == 3
+            total = total + k
+        end if
+    end for
+    for v in xs.select(it + 1)
+        if v > 4
+            total = total + 1
+        end if
+    end for
+    for v in xs.where(it > 3).take(1)
+        if v > 4
+            total = total + 1
+        end if
+    end for
+    for v in xs.order_by_descending(it).take(2)
+        if v > 2
+            total = total + 1
+        end if
+    end for
+    value_c: Cell(Money) = cell(Money(2.50))
+    value_e: Cell(Money) = bumped(value_c)
+    if item(value_e) == Money(2.50)
+        total = total + 1
+    end if
+    value_p: Pair(Money, Small) = Pair(key = Money(-2.50), value = 8)
+    value_q: Pair(Money, Small) = Pair(from value_p, value = 9)
+    if value_q.key == Money(-2.50)
+        total = total + 1
+    end if
+    return total
+end round
+
+function main() require none ensure none is
+    sum: Acc = 0
+    for n in 1..200
+        sum = sum + round()
+    end for
+    if sum <> 200 * 22
+        panic "wrong total"
+    end if
+    Io.print_line("done")
+end main

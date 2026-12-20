@@ -1,0 +1,463 @@
+package Dos is
+    use Clock
+    use Time
+    use Collections
+    use Discrete
+    use Information
+    use Math
+    use Memory
+    use Panic
+    use Streams
+
+public
+    type StreamMode is (InheritStream, Pipe, DiscardStream)
+    type ProcessErrorKind is (StartFailed, PipeUnavailable, WaitFailed, WaitTimedOut, TerminationFailed,
+        StartTimedOut, RestrictionUnavailable)
+    type SignalNumber is 1..127
+    type ProcessStatus is (Exited(code: ProcessExitCode), Signalled(signal: SignalNumber))
+    PROCESS_TIMED_OUT = -4_097
+    PROCESS_RESTRICTION_UNAVAILABLE = -4_098
+
+    group ProcessError is
+        kind: ProcessErrorKind
+        native_code: @NativeErrorCode = NONE
+    end ProcessError
+
+    group SpawnOptions is
+        stdin_mode: StreamMode = DiscardStream
+        stdout_mode: StreamMode = InheritStream
+        stderr_mode: StreamMode = InheritStream
+        working_dir: @String = NONE
+        env: @EnvMode = NONE
+        restrict_inheritance: Boolean = FALSE
+        contain_process_tree: Boolean = FALSE
+        shutdown_grace: @Duration = NONE
+    end SpawnOptions
+
+    class Process is Releasable
+    public
+        function start_process(args: List(String)) return Result(Process, ProcessError)
+            require none ensure none is
+            return start_process(args, SpawnOptions())
+        end start_process
+
+        function start_process(args: List(String), options: SpawnOptions)
+            return Result(Process, ProcessError)
+            require none ensure none is
+            return acquire_process(args, options, -1, -1)
+        end start_process
+
+        function start_process_bounded(args: List(String), options: SpawnOptions,
+                                       startup_deadline: @Instant, transfer_deadline: @Instant)
+            return Result(Process, ProcessError)
+            require none ensure none is
+            return acquire_process(args, options, native_deadline(startup_deadline), native_deadline(transfer_deadline))
+        end start_process_bounded
+
+        function take_stdin(process: Process) return Result(PipeWriter, ProcessError)
+            require none ensure none is
+            return open_pipe_writer(process, process.deadline)
+        end take_stdin
+
+        function take_stdout(process: Process) return Result(PipeReader, ProcessError)
+            require none ensure none is
+            return open_pipe_reader(process, StdoutPipe, process.deadline)
+        end take_stdout
+
+        function take_stderr(process: Process) return Result(PipeReader, ProcessError)
+            require none ensure none is
+            return open_pipe_reader(process, StderrPipe, process.deadline)
+        end take_stderr
+
+        function wait(process: Process) return Result(ProcessStatus, ProcessError)
+            require none ensure none is
+            return wait_process(raw_token(process.lease), NONE)
+        end wait
+
+        function wait_for(process: Process, timeout: Duration) return Result(ProcessStatus, ProcessError)
+            require none ensure none is
+            return wait_process(raw_token(process.lease), timeout)
+        end wait_for
+
+        function terminate(process: Process) return Result(Boolean, ProcessError)
+            require none ensure none is
+            if dos_stream_terminate(raw_token(process.lease))
+                return Ok(value = TRUE)
+            end if
+            return Err(error = ProcessError(kind = TerminationFailed))
+        end terminate
+
+        function release(process: Process) require none ensure none is
+            grace: @Duration = process.grace
+            if grace?
+                dos_stream_release(raw_token(process.lease), duration_milliseconds(grace))
+            else
+                dos_stream_release(raw_token(process.lease), 0)
+            end if
+        end release
+
+        function process_token(process: Process) return ProcessToken
+            require none ensure none is
+            return process.lease
+        end process_token
+        function acquire_process(args: List(String), options: SpawnOptions, startup: Count, transfer: Count)
+            return Result(Process, ProcessError)
+            require none ensure none is
+            if count(args) == 0
+                return Result.Err(error = ProcessError(kind = StartFailed))
+            end if
+            if count(args[1]) == 0
+                return Result.Err(error = ProcessError(kind = StartFailed))
+            end if
+            for argument in args
+                if not valid_process_text(argument)
+                    return Result.Err(error = ProcessError(kind = StartFailed))
+                end if
+            end for
+            directory: @String = options.working_dir
+            if directory? and not valid_process_text(directory)
+                return Result.Err(error = ProcessError(kind = StartFailed))
+            end if
+            environment: @List(String) = environment_lines(options.env)
+            if environment?
+                for entry in environment
+                    if not valid_process_text(entry)
+                        return Result.Err(error = ProcessError(kind = StartFailed))
+                    end if
+                end for
+            end if
+            budget: Count = native_remaining(startup)
+            if budget == 0
+                return Err(error = ProcessError(kind = StartTimedOut))
+            end if
+            token: Count = dos_stream_spawn(dos_command_line(args), options.working_dir,
+                environment, native_mode(options.stdin_mode),
+                native_mode(options.stdout_mode), native_mode(options.stderr_mode),
+                options.restrict_inheritance, options.contain_process_tree, budget)
+            if token == PROCESS_TIMED_OUT
+                return Err(error = ProcessError(kind = StartTimedOut))
+            end if
+            if token == PROCESS_RESTRICTION_UNAVAILABLE
+                return Err(error = ProcessError(kind = RestrictionUnavailable))
+            end if
+            if token < 0
+                return Result.Err(error = ProcessError(kind = StartFailed, native_code = NativeErrorCode'try(token)))
+            end if
+            unclaimed: Boolean = TRUE
+            try
+                with process: Process = Process(token, options.shutdown_grace, transfer)
+                    unclaimed = FALSE
+                    return Result.Ok(value = process)
+                end with
+            when panic(failure)
+                if unclaimed
+                    dos_stream_release(token, 0)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected process acquisition panic"
+                end case
+            end try
+        end acquire_process
+
+    private
+        constructor Process(native: Count, shutdown_grace: @Duration, transfer_deadline: Count) require none is
+            lease = ProcessToken(native)
+            grace = shutdown_grace
+            deadline = transfer_deadline
+        end Process
+        lease: ProcessToken
+        grace: @Duration
+        deadline: Count
+    end Process
+
+    class PipeReader is ByteReader, Releasable
+    public
+        function read_bytes(mutable source: PipeReader, limit: ReadLimit)
+            return Result(ReadStep, StreamError)
+            require none ensure none is
+            return read_pipe(source, limit)
+        end read_bytes
+
+        function read_pipe(source: PipeReader, limit: ReadLimit)
+            return Result(ReadStep, StreamError)
+            require none ensure none is
+            return read_pipe_budget(source, limit, native_remaining(source.deadline))
+        end read_pipe
+
+        function read_pipe_until(source: PipeReader, limit: ReadLimit, deadline: @Instant)
+            return Result(ReadStep, StreamError)
+            require none ensure none is
+            return read_pipe_budget(source, limit, pipe_budget(deadline, source.deadline))
+        end read_pipe_until
+
+        function release(source: PipeReader) require none ensure none is
+            dos_stream_close_pipe(source.native)
+        end release
+
+        function open_pipe_reader(process: Process, output: PipeOutput, deadline: Count) return Result(PipeReader, ProcessError)
+            require none ensure none is
+            index: Count = 1
+            if output == StderrPipe
+                index = 2
+            end if
+            descriptor: Count = dos_stream_take(raw_token(process_token(process)), index)
+            if descriptor < 0
+                return Result.Err(error = ProcessError(kind = PipeUnavailable))
+            end if
+            unclaimed: Boolean = TRUE
+            try
+                with source: PipeReader = PipeReader(descriptor, deadline)
+                    unclaimed = FALSE
+                    return Result.Ok(value = source)
+                end with
+            when panic(failure)
+                if unclaimed
+                    dos_stream_close_pipe(descriptor)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected pipe acquisition panic"
+                end case
+            end try
+        end open_pipe_reader
+        function read_pipe_budget(source: PipeReader, limit: ReadLimit, budget: Count)
+            return Result(ReadStep, StreamError)
+            require none ensure none is
+            bytes: @List(Byte) = dos_stream_read(source.native, Count(limit / Octet), budget)
+            if bytes?
+                # The runtime reserves the length above the requested limit for expiry.
+                if count(bytes) > limit
+                    return Err(error = StreamError(kind = StreamTimedOut))
+                end if
+                if count(bytes) == 0
+                    return Ok(value = EndOfStream)
+                end if
+                return Ok(value = Data(bytes = bytes))
+            end if
+            return Err(error = StreamError(kind = IoFailure, message = "pipe read failed"))
+        end read_pipe_budget
+
+    private
+        constructor PipeReader(descriptor: Count, transfer_deadline: Count) require none is
+            native = descriptor
+            deadline = transfer_deadline
+        end PipeReader
+        native: Count
+        deadline: Count
+    end PipeReader
+
+    class PipeWriter is ByteWriter, Releasable
+    public
+        function write_bytes(mutable target: PipeWriter, bytes: List(Byte))
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            return write_pipe(target, bytes)
+        end write_bytes
+
+        function write_pipe(target: PipeWriter, bytes: List(Byte))
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            return write_pipe_budget(target, bytes, native_remaining(target.deadline))
+        end write_pipe
+
+        function write_pipe_until(target: PipeWriter, bytes: List(Byte), deadline: @Instant)
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            return write_pipe_budget(target, bytes, pipe_budget(deadline, target.deadline))
+        end write_pipe_until
+
+        function release(target: PipeWriter) require none ensure none is
+            dos_stream_close_pipe(target.native)
+        end release
+
+        function open_pipe_writer(process: Process, deadline: Count) return Result(PipeWriter, ProcessError)
+            require none ensure none is
+            descriptor: Count = dos_stream_take(raw_token(process_token(process)), 0)
+            if descriptor < 0
+                return Result.Err(error = ProcessError(kind = PipeUnavailable))
+            end if
+            unclaimed: Boolean = TRUE
+            try
+                with target: PipeWriter = PipeWriter(descriptor, deadline)
+                    unclaimed = FALSE
+                    return Result.Ok(value = target)
+                end with
+            when panic(failure)
+                if unclaimed
+                    dos_stream_close_pipe(descriptor)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected pipe acquisition panic"
+                end case
+            end try
+        end open_pipe_writer
+        function write_pipe_budget(target: PipeWriter, bytes: List(Byte), budget: Count)
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            if count(bytes) == 0
+                return Ok(value = 0)
+            end if
+            wrote: Count = dos_stream_write(target.native, bytes, budget)
+            if wrote == PROCESS_TIMED_OUT
+                return Err(error = StreamError(kind = StreamTimedOut))
+            end if
+            if wrote == -32
+                return Err(error = StreamError(kind = BrokenPipe))
+            end if
+            if (wrote <= 0) or (wrote > count(bytes)) or (wrote * Octet > MAX_CHUNK_BYTES)
+                return Err(error = StreamError(kind = IoFailure, message = "pipe write failed"))
+            end if
+            return Ok(value = WriteCount(wrote * Octet))
+        end write_pipe_budget
+
+    private
+        constructor PipeWriter(descriptor: Count, transfer_deadline: Count) require none is
+            native = descriptor
+            deadline = transfer_deadline
+        end PipeWriter
+        native: Count
+        deadline: Count
+    end PipeWriter
+
+private
+    function valid_process_text(text: String) return Boolean require none ensure none is
+        for glyph in text
+            if Discrete.code(glyph) == 0
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_process_text
+
+    type PipeOutput is (StdoutPipe, StderrPipe)
+
+    class ProcessToken is
+    public
+        constructor ProcessToken(native: Count) require none is
+            token = native
+        end ProcessToken
+
+        function raw_token(lease: ProcessToken) return Count require none ensure none is
+            return lease.token
+        end raw_token
+    private
+        token: Count
+    end ProcessToken
+
+    function native_mode(mode: StreamMode) return Count require none ensure none is
+        case mode is
+            when InheritStream
+                return 0
+            when Pipe
+                return 1
+            when DiscardStream
+                return 2
+        end case
+    end native_mode
+
+    function wait_process(token: Count, timeout: @Duration)
+        return Result(ProcessStatus, ProcessError)
+        require none ensure none is
+        start: Count = dos_stream_now()
+        while TRUE
+            status: Count = dos_stream_poll(token)
+            if status <> -2
+                if status >= 0 and status <= ProcessExitCode'last
+                    return Ok(value = Exited(code = ProcessExitCode(status)))
+                end if
+                if status > 4_294_967_296 and status <= 4_294_967_423
+                    return Ok(value = Signalled(signal = SignalNumber(status - 4_294_967_296)))
+                end if
+                return Err(error = ProcessError(kind = WaitFailed))
+            end if
+            if timeout?
+                if (dos_stream_now() - start) * 1_000 >= total_microseconds(timeout)
+                    return Err(error = ProcessError(kind = WaitTimedOut))
+                end if
+            end if
+            dos_stream_pause()
+        end while
+    end wait_process
+
+    function dos_stream_spawn(command_line: String, working_dir: @String, env_lines: @List(String),
+                              stdin_mode: Count, stdout_mode: Count, stderr_mode: Count,
+                              restrict_inheritance: Boolean, contain_process_tree: Boolean, startup_budget: Count) return Count
+        require none ensure none is external
+    function dos_stream_take(token: Count, index: Count) return Count
+        require none ensure none is external
+    function dos_stream_poll(token: Count) return Count
+        require none ensure none is external
+    function dos_stream_terminate(token: Count) return Boolean
+        require none ensure none is external
+    function dos_stream_release(token: Count, grace: Count)
+        panics none require none ensure none is external
+    function dos_stream_close_pipe(descriptor: Count)
+        panics none require none ensure none is external
+    function native_deadline(deadline: @Instant) return Count require none ensure none is
+        if deadline?
+            left: Duration = remaining(deadline)
+            reading: Count = dos_stream_now()
+            if left == ZERO_DURATION
+                return reading
+            end if
+            # A native millisecond reading is rounded down. Preserve the
+            # final partial millisecond when converting a live deadline.
+            return reading + duration_milliseconds(left) + 1
+        end if
+        return -1
+    end native_deadline
+
+    function native_remaining(deadline: Count) return Count require none ensure none is
+        if deadline < 0
+            return -1
+        end if
+        reading: Count = dos_stream_now()
+        if deadline <= reading
+            return 0
+        end if
+        return deadline - reading
+    end native_remaining
+
+    function pipe_budget(operation: @Instant, endpoint: Count) return Count require none ensure none is
+        expiry: Count = native_deadline(operation)
+        if endpoint >= 0 and (expiry < 0 or endpoint < expiry)
+            return native_remaining(endpoint)
+        end if
+        return native_remaining(expiry)
+    end pipe_budget
+
+    function duration_milliseconds(duration: Duration) return Count require none ensure none is
+        return Count(Math.quotient(total_microseconds(duration) + 999, 1_000))
+    end duration_milliseconds
+
+    function dos_stream_read(descriptor: Count, limit: Count, budget: Count) return @List(Byte)
+        require none ensure none is external
+    function dos_stream_write(descriptor: Count, bytes: List(Byte), budget: Count) return Count
+        require none ensure none is external
+    function dos_stream_pause()
+        require none ensure none is external
+    function dos_stream_now() return Count
+        require none ensure none is external
+end Dos

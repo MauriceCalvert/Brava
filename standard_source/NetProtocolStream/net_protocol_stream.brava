@@ -1,0 +1,106 @@
+# Shared byte-stream operations for application protocols over TCP or TLS.
+package NetProtocolStream is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetSystem
+    use NetTlsApplication
+    use NetTlsClient
+
+public
+    type ProtocolStream is (PlainStream, SecureStream(session: TlsSession))
+    type StreamProblem is (StreamTimedOut, StreamIoFailed, StreamTlsFailed, StreamCertificateRejected)
+
+    group StreamRead is
+        bytes: List(Byte)
+        stream: ProtocolStream
+        finished: Boolean
+    end StreamRead
+
+    function upgrade_stream(lease: SocketLease, hostname: String, protocol: @String, trust: TrustSettings,
+                            deadline: Instant) return Result(ProtocolStream, StreamProblem) require none ensure none is
+        session: Result(TlsSession, TlsHandshakeFailure) =
+            negotiate_tls(lease, hostname, protocol, trust, network_utc(), deadline)
+        case session is
+            when Ok
+                return Result.Ok(value = SecureStream(session = session.value))
+            when Err
+                case session.error is
+                    when TlsHandshakeFailed
+                        return Result.Err(error = stream_problem(StreamTlsFailed, deadline))
+                    when TlsCertificateRejected
+                        return Result.Err(error = StreamCertificateRejected)
+                end case
+        end case
+    end upgrade_stream
+
+    function send_bytes(lease: SocketLease, stream: ProtocolStream, bytes: List(Byte), deadline: Instant)
+        return Result(ProtocolStream, StreamProblem) require none ensure none is
+        case stream is
+            when PlainStream
+                if not write_all(lease, bytes, deadline)
+                    return Result.Err(error = stream_problem(StreamIoFailed, deadline))
+                end if
+                return Result.Ok(value = PlainStream)
+            when SecureStream
+                next: @TlsSession = write_tls(lease, stream.session, bytes, deadline)
+                if not next?
+                    return Result.Err(error = stream_problem(StreamTlsFailed, deadline))
+                end if
+                return Result.Ok(value = SecureStream(session = next))
+        end case
+    end send_bytes
+
+    function receive_bytes(lease: SocketLease, stream: ProtocolStream, read_length: SocketTransferCount,
+                           deadline: Instant) return Result(StreamRead, StreamProblem) require none ensure none is
+        case stream is
+            when PlainStream
+                bytes: Result(List(Byte), TransferStatus) = receive_stream_until(lease, read_length, deadline)
+                case bytes is
+                    when Ok
+                        return Result.Ok(value = StreamRead(bytes = bytes.value, stream = PlainStream, finished = count(bytes.value) == 0))
+                    when Err
+                        case bytes.error is
+                            when TransferClosed
+                                empty: List(Byte) = List()
+                                return Result.Ok(value = StreamRead(bytes = empty, stream = PlainStream, finished = TRUE))
+                            when TransferTimedOut
+                                return Result.Err(error = StreamTimedOut)
+                            when TransferProgress | TransferPending | TransferExhausted | TransferTruncated | TransferFailed
+                                return Result.Err(error = StreamIoFailed)
+                        end case
+                end case
+            when SecureStream
+                bytes: TlsRead = read_tls(lease, stream.session, deadline)
+                case bytes is
+                    when TlsReadFailed
+                        return Result.Err(error = stream_problem(StreamTlsFailed, deadline))
+                    when TlsClosed
+                        empty: List(Byte) = List()
+                        advanced: ProtocolStream = SecureStream(session = bytes.session)
+                        return Result.Ok(value = StreamRead(bytes = empty, stream = advanced, finished = TRUE))
+                    when TlsData
+                        advanced: ProtocolStream = SecureStream(session = bytes.session)
+                        return Result.Ok(value = StreamRead(bytes = bytes.bytes, stream = advanced, finished = FALSE))
+                end case
+        end case
+    end receive_bytes
+
+    function finish_stream(lease: SocketLease, stream: ProtocolStream, deadline: Instant)
+        require none ensure none is
+        case stream is
+            when PlainStream
+            when SecureStream
+                _ = close_tls(lease, stream.session, deadline)
+        end case
+    end finish_stream
+
+private
+    function stream_problem(fallback: StreamProblem, deadline: Instant) return StreamProblem require none ensure none is
+        if Clock.remaining(deadline) == ZERO_DURATION
+            return StreamTimedOut
+        end if
+        return fallback
+    end stream_problem
+end NetProtocolStream

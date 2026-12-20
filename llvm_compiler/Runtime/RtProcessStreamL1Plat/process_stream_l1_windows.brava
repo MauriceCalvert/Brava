@@ -1,0 +1,330 @@
+-- runtime/process_stream_l1_windows.brava -- a layer of process_stream_windows.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessStreamL1Plat is
+    use Runtime.RtArgs
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtNetWaitPlat
+    use Runtime.RtOsL0Plat
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessDeadlineL1
+    use Runtime.RtProcessLinkStdio
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtSched
+    use Runtime.RtSchedL4
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    function process_hex(name: @Byte, start: Count, word: Count) is
+        remaining: Count = word
+        offset: Count = 15
+        while offset >= 0
+            digit: Count = raw_bit_and(remaining, 15)
+            if digit < 10
+                u16_store(name, raw_add(start, offset), raw_add(48, digit))
+            else
+                u16_store(name, raw_add(start, offset), raw_add(87, digit))
+            end if
+            offset = raw_sub(offset, 1)
+            remaining = raw_shift_right(remaining, 4)
+        end while
+    end process_hex
+
+    function process_win_pipe(name: @Byte, sa: @Byte, scratch: @Byte,
+                              writing: Boolean, linked: Boolean, child: @Byte) return @Byte is
+        process_id: Count = Kernel32.get_current_process_id()
+        serial: Count = atomic_add(ptr_add(static_block(), STATIC_PROCESS_PIPE), 1)
+        process_hex(name, 15, process_id)
+        process_hex(name, 32, serial)
+        access: Count = 1074266113  -- FILE_FLAG_OVERLAPPED | FIRST_PIPE_INSTANCE | PIPE_ACCESS_INBOUND
+        remote_access: Count = GENERIC_WRITE
+        if writing
+            access = raw_add(access, 1)  -- PIPE_ACCESS_OUTBOUND
+            remote_access = GENERIC_READ
+        end if
+        parent: @Byte = Kernel32.create_named_pipe_w(name, access, 8, 1, 65_536, 65_536, 0, NONE)
+        if not process_handle_valid(parent)
+            return NONE
+        end if
+        child_flags: Count = FILE_ATTRIBUTE_NORMAL
+        if linked
+            child_flags = raw_bit_or(child_flags, 0x4000_0000)  -- FILE_FLAG_OVERLAPPED
+        end if
+        which: @Byte = Kernel32.create_file_w(name, remote_access, 0, sa, OPEN_EXISTING, child_flags, NONE)
+        store_i64(scratch, 0)
+        if not process_handle_valid(which) or not Kernel32.get_named_pipe_client_process_id(parent, scratch)
+            process_close_win(which)
+            process_close_win(parent)
+            return NONE
+        end if
+        if load_i64(scratch) <> process_id
+            process_close_win(which)
+            process_close_win(parent)
+            return NONE
+        end if
+        store_ptr(child, which)
+        return parent
+    end process_win_pipe
+
+    function process_win_stdio(process: @Byte, handles: @Byte, index: Count, mode: Count,
+                               sa: @Byte, name: @Byte, null_path: @Byte, scratch: @Byte) return Boolean is
+        child: @Byte = ptr_add(handles, raw_mul(index, 8))
+        if index == 2 and mode == PW_MERGE_STDOUT
+            self: @Byte = int_to_ptr(-1)
+            return Kernel32.duplicate_handle(self, load_ptr(ptr_add(handles, 8)), self, child, 0, TRUE, 2)
+        end if
+        if mode == PW_PIPE or mode == PROCESS_LINK_STREAM
+            parent: @Byte = process_win_pipe(name, sa, scratch, index == 0, mode == PROCESS_LINK_STREAM, child)
+            if not parent?
+                return FALSE
+            end if
+            store_ptr(ptr_add(process, raw_add(PW_PIPES, raw_mul(index, 8))), parent)
+            return TRUE
+        end if
+        if mode == PW_INHERIT
+            standard: @Byte = Kernel32.get_std_handle(raw_sub(STD_INPUT_HANDLE, index))
+            if index < 2 and process_link_stdio()
+                standard = NONE
+                if index == 1
+                    standard = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+                end if
+            end if
+            if process_handle_valid(standard)
+                self: @Byte = int_to_ptr(-1)
+                return Kernel32.duplicate_handle(self, standard, self, child, 0, TRUE, 2)
+            end if
+        end if
+        access: Count = GENERIC_WRITE
+        if index == 0
+            access = GENERIC_READ
+        end if
+        handle: @Byte = Kernel32.create_file_w(null_path, access, 3, sa, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, NONE)
+        if not process_handle_valid(handle)
+            return FALSE
+        end if
+        store_ptr(child, handle)
+        return TRUE
+    end process_win_stdio
+
+    function process_win_admit(process: @Byte, thread: @Byte, suspended: Boolean,
+                               contain_process_tree: Boolean, start: Count, startup_budget: Count) return Count is
+        if contain_process_tree
+            job: @Byte = Kernel32.create_job_object_w(NONE, NONE)
+            if not job?
+                return PROCESS_RESTRICTION_UNAVAILABLE
+            end if
+            if not process_win_restrict_job(job) or not Kernel32.assign_process_to_job_object(job, load_ptr(process))
+                process_close_win(job)
+                return PROCESS_RESTRICTION_UNAVAILABLE
+            end if
+            store_ptr(ptr_add(process, PW_JOB), job)
+        end if
+        if process_budget_expired(start, startup_budget)
+            return PROCESS_TIMED_OUT
+        end if
+        if suspended and Kernel32.resume_thread(thread) == 4_294_967_295
+            return raw_sub(0, Kernel32.get_last_error())
+        end if
+        return ptr_to_int(process)
+    end process_win_admit
+
+    function process_tree_terminate(token: Count) return Boolean is
+        if not dos_stream_terminate(token)
+            return FALSE
+        end if
+        process: @Byte = int_to_ptr(token)
+        job: @Byte = load_ptr(ptr_add(process, PW_JOB))
+        if job?
+            process_win_reap_job(job, ptr_add(process, PW_JOB_ACCOUNTING))
+        end if
+        return TRUE
+    end process_tree_terminate
+
+    function dos_stream_release(token: Count, grace: Count) is
+        process: @Byte = int_to_ptr(token)
+        process_close_win(load_ptr(ptr_add(process, PW_PIPES)))
+        if grace > 0
+            process_grace_elapsed(token, grace)
+        end if
+        for index in 1..2
+            process_close_win(load_ptr(ptr_add(process, raw_add(PW_PIPES, raw_mul(index, 8)))))
+        end for
+        job: @Byte = load_ptr(ptr_add(process, PW_JOB))
+        handle: @Byte = load_ptr(process)
+        if handle?
+            if not dos_stream_terminate(token) or Kernel32.wait_for_single_object_ex(handle, 4_294_967_295, FALSE) <> 0
+                _ = fault_filter(NONE)
+            end if
+            process_close_win(handle)
+        end if
+        if job?
+            process_win_reap_job(job, ptr_add(process, PW_JOB_ACCOUNTING))
+            process_close_win(job)
+        end if
+        free(process)
+    end dos_stream_release
+
+    function process_win_transfer(handle: @Byte, raw: @Byte, size: Count, writing: Boolean,
+                                  start: Count, budget: Count) return Count is
+        if process_budget_expired(start, budget)
+            return PROCESS_TIMED_OUT
+        end if
+        record: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, 48)
+        if not record?
+            return -1
+        end if
+        event: @Byte = Kernel32.create_event_w(NONE, 1, 0, NONE)
+        if not event?
+            free(record)
+            return -1
+        end if
+        if process_budget_expired(start, budget)
+            process_close_win(event)
+            free(record)
+            return PROCESS_TIMED_OUT
+        end if
+        store_ptr(ptr_add(record, 24), event)
+        count_cell: @Byte = ptr_add(record, 32)
+        completion: @Byte = ptr_add(record, 40)
+        complete: Boolean = FALSE
+        if writing
+            complete = Kernel32.write_file(handle, raw, size, NONE, record)
+        else
+            complete = Kernel32.read_file(handle, raw, size, NONE, record)
+        end if
+        status: Count = 0
+        if not complete
+            status = Kernel32.get_last_error()
+        end if
+        if status == 0 or status == 997
+            complete = Kernel32.get_overlapped_result(handle, record, count_cell, FALSE)
+            if not complete
+                status = Kernel32.get_last_error()
+            else
+                status = 0
+            end if
+            -- A pending transfer's event signals its completion cell from
+            -- the thread pool (as net_wait_windows does a socket's), so the
+            -- task resumes when the transfer completes, not at the next
+            -- tick of the deadline it waits under.
+            registration: @Byte = NONE
+            if status == 996
+                registration = Kernel32.create_threadpool_wait(sched_external_callback_code(), completion, NONE)
+                if registration?
+                    Kernel32.set_threadpool_wait(registration, event, NONE)
+                end if
+            end if
+            while status == 996
+                if process_budget_expired(start, budget)
+                    process_win_unwait(registration)
+                    Kernel32.cancel_io_ex(handle, record)
+                    result: Count = PROCESS_TIMED_OUT
+                    if Kernel32.get_overlapped_result(handle, record, count_cell, TRUE)
+                        result = load_i64(count_cell)
+                    end if
+                    process_close_win(event)
+                    free(record)
+                    return result
+                end if
+                waited: Count = sched_external_wait(completion, PW_POLL_MS)
+                if waited == 2
+                    process_win_unwait(registration)
+                    Kernel32.cancel_io_ex(handle, record)
+                    Kernel32.get_overlapped_result(handle, record, count_cell, TRUE)
+                    process_close_win(event)
+                    free(record)
+                    return PW_CANCELLED
+                end if
+                if Kernel32.get_overlapped_result(handle, record, count_cell, FALSE)
+                    status = 0
+                else
+                    status = Kernel32.get_last_error()
+                end if
+            end while
+            process_win_unwait(registration)
+        end if
+        result: Count = -1
+        if status == 0
+            result = load_i64(count_cell)
+        elsif status == 109 or status == 232 or status == 233
+            if writing
+                result = -32
+            else
+                result = 0
+            end if
+        end if
+        process_close_win(event)
+        free(record)
+        return result
+    end process_win_transfer
+
+    function dos_stream_read(handle: Count, limit: Count, budget: Count) return @Byte is
+        start: Count = dos_stream_now()
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, limit, SEQ_TAG_BYTES)
+        got: Count = process_win_transfer(int_to_ptr(handle), load_ptr(ptr_add(bytes, 16)), limit, FALSE, start, budget)
+        if got < 0 or got > limit
+            seq_release(bytes)
+            if got == PW_CANCELLED
+                sched_raise_wait(1)
+            end if
+            if got == PROCESS_TIMED_OUT
+                return process_timeout_read(limit)
+            end if
+            return NONE
+        end if
+        store_i64(bytes, got)
+        return bytes
+    end dos_stream_read
+
+    function dos_stream_write(handle: Count, bytes: @Byte, budget: Count) return Count is
+        start: Count = dos_stream_now()
+        size: Count = seq_length(bytes)
+        raw: @Byte = heap_new(size)
+        index: Count = 0
+        while index < size
+            slot_store(raw, index, SEQ_TAG_BYTES, seq_slot(bytes, index))
+            index = raw_add(index, 1)
+        end while
+        got: Count = process_win_transfer(int_to_ptr(handle), raw, size, TRUE, start, budget)
+        free(raw)
+        if got == PW_CANCELLED
+            sched_raise_wait(1)
+            return -1
+        end if
+        return got
+    end dos_stream_write
+
+    function process_io_write(handle: Count, bytes: @Byte, offset: Count) return Count is
+        start: Count = dos_stream_now()
+        size: Count = raw_sub(seq_length(bytes), offset)
+        if size <= 0
+            return 0
+        end if
+        pointer: Count, owned: Boolean = process_io_source(bytes, offset)
+        data: @Byte = int_to_ptr(pointer)
+        got: Count = process_win_transfer(int_to_ptr(handle), data, size, TRUE, start, PW_POLL_MS)
+        if owned
+            free(data)
+        end if
+        if got == PW_CANCELLED
+            return -4096
+        end if
+        return got
+    end process_io_write
+
+    function dos_stream_pause() is
+        sched_wait_ms(PW_POLL_MS)
+    end dos_stream_pause
+
+end Runtime.RtProcessStreamL1Plat

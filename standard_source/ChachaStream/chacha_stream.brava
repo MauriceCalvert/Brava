@@ -1,0 +1,150 @@
+# IETF ChaCha20 stream and block functions for RFC 8439.
+package ChachaStream is
+    use Bits
+    use ChaChaCore
+    use Collections
+    use Memory
+
+public
+    CHACHA20_KEY_BYTES = 32
+    CHACHA20_NONCE_BYTES = 12
+
+    class Chacha20Key is
+    public
+        function chacha20_key(bytes: List(Byte)) return @Chacha20Key require none ensure none is
+            if count(bytes) <> CHACHA20_KEY_BYTES
+                return NONE
+            end if
+            return chacha20_key_fixed(bytes)
+        end chacha20_key
+
+        function chacha20_key_fixed(bytes: List(Byte)) return Chacha20Key
+            require count(bytes) == CHACHA20_KEY_BYTES ensure none is
+            return Chacha20Key(bytes)
+        end chacha20_key_fixed
+
+        function keystream_block(key: Chacha20Key, nonce: List(Byte), counter: Word32)
+            return @List(Byte) require none ensure none is
+            if count(nonce) <> CHACHA20_NONCE_BYTES
+                return NONE
+            end if
+            return keystream_block_fixed(key, nonce, counter)
+        end keystream_block
+
+        function keystream_block_fixed(key: Chacha20Key, nonce: List(Byte), counter: Word32)
+            return List(Byte) require count(nonce) == CHACHA20_NONCE_BYTES
+            ensure count(keystream_block_fixed'result) == CHACHA_BLOCK_BYTES is
+            material: List(Byte) = key.material
+            state: List(Word32) = List(CHACHA_CONST_0, CHACHA_CONST_1, CHACHA_CONST_2, CHACHA_CONST_3,
+                read_word_le(material, 0), read_word_le(material, CHACHA_WORD_BYTES),
+                read_word_le(material, CHACHA_WORD_BYTES * 2), read_word_le(material, CHACHA_WORD_BYTES * 3),
+                read_word_le(material, CHACHA_WORD_BYTES * 4), read_word_le(material, CHACHA_WORD_BYTES * 5),
+                read_word_le(material, CHACHA_WORD_BYTES * 6), read_word_le(material, CHACHA_WORD_BYTES * 7),
+                counter, read_word_le(nonce, 0), read_word_le(nonce, CHACHA_WORD_BYTES),
+                read_word_le(nonce, CHACHA_WORD_BYTES * 2))
+            words: List(Word32) = chacha_block(state, CHACHA20_DOUBLE_ROUNDS)
+            mutable output: List(Byte) = List()
+            while count(output) < CHACHA_BLOCK_BYTES invariant count(output) <= CHACHA_BLOCK_BYTES
+                offset: Byte = Byte(count(output))
+                index: ElementCount = ElementCount(shift_right(offset, 2) + 1)
+                shift: Byte = bit_and(offset, Byte(3)) * OCTET_BITS
+                output = append(output, Byte(bit_and(shift_right(words[index], shift), OCTET_MASK)))
+            end while
+            finished: List(Byte) = output
+            return finished
+        end keystream_block_fixed
+
+        function xor_payload(key: Chacha20Key, nonce: List(Byte), message: List(Byte))
+            return List(Byte) require count(nonce) == CHACHA20_NONCE_BYTES
+            ensure count(xor_payload'result) == count(message) is
+            mutable output: List(Byte) = List()
+            block: List(Byte) = List()
+            while count(output) < count(message)
+                invariant count(output) <= count(message)
+                offset: ElementCount = count(output)
+                position: Word64 = bit_and(Word64(offset), Word64(63))
+                if position == 0
+                    # A Brava list has at most 2^32 bytes, so its
+                    # 64-byte blocks use at most 2^26 counters.
+                    counter: Word32 = Word32(1 + shift_right(Word64(offset), 6))
+                    block = keystream_block_fixed(key, nonce, counter)
+                end if
+                output = append(output, bit_xor(message[offset + 1],
+                                                octet_at(block, ElementCount(position + 1))))
+            end while
+            finished: List(Byte) = output
+            return finished
+        end xor_payload
+
+        function xor_stream(key: Chacha20Key, nonce: List(Byte), initial_counter: Word32, message: List(Byte))
+            return @List(Byte) require none ensure none is
+            if count(nonce) <> CHACHA20_NONCE_BYTES
+                return NONE
+            end if
+            counter: Word32 = initial_counter
+            used: ElementCount = 0
+            mutable output: List(Byte) = List()
+            size: ElementCount = count(message)
+            while used < size invariant size == count(message) invariant used <= size
+                through: ElementCount = size
+                if through - used > CHACHA_BLOCK_BYTES
+                    through = ElementCount(used + CHACHA_BLOCK_BYTES)
+                end if
+                if through > size
+                    return NONE
+                end if
+                block: @List(Byte) = keystream_block(key, nonce, counter)
+                if not block? or count(block) < through - used
+                    return NONE
+                end if
+                mask_bytes: List(Byte) = block
+                for i in 1..through - used
+                    message_octet: @Byte = get(message, ElementCount(used + i))
+                    mask_octet: @Byte = get(mask_bytes, i)
+                    if not message_octet? or not mask_octet?
+                        return NONE
+                    end if
+                    output = append(output, bit_xor(message_octet, mask_octet))
+                end for
+                used = through
+                if used < size
+                    if counter == Word32'last
+                        return NONE
+                    end if
+                    counter = Word32(counter + 1)
+                end if
+            end while
+            frozen: List(Byte) = output
+            return frozen
+        end xor_stream
+
+    private
+        constructor Chacha20Key(bytes: List(Byte)) require none is
+            material = bytes
+        end Chacha20Key
+
+        material: List(Byte)
+    end Chacha20Key
+
+private
+    OCTET_BITS = 8
+    OCTET_MASK: Word32 = 255
+
+    type WordOffset is 0..CHACHA20_KEY_BYTES - CHACHA_WORD_BYTES
+
+    function octet_at(bytes: List(Byte), position: ElementCount) return Byte require none ensure none is
+        octet: @Byte = get(bytes, position)
+        if octet?
+            return octet
+        end if
+        return 0
+    end octet_at
+
+    function read_word_le(bytes: List(Byte), skip: WordOffset) return Word32 require none ensure none is
+        return bit_or(Word32(octet_at(bytes, skip + 1)),
+               bit_or(shift_left(Word32(octet_at(bytes, skip + 2)), OCTET_BITS),
+               bit_or(shift_left(Word32(octet_at(bytes, skip + 3)), OCTET_BITS * 2),
+                      shift_left(Word32(octet_at(bytes, skip + CHACHA_WORD_BYTES)), OCTET_BITS * 3))))
+    end read_word_le
+
+end ChachaStream

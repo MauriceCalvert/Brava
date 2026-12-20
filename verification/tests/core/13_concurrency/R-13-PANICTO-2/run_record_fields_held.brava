@@ -1,0 +1,81 @@
+#@test_id:           T-13-PANICTO-2-run_record_fields_held
+#@spec:              R-13-PANICTO-2, R-00-PERF-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     held 1 1
+#@expect-stdout:     held 1 1
+#@expect-stdout:     held 1 1
+#@expect-stdout:     still 1 1
+#@requires-backend:  llvm
+#@prove:             off
+
+# R-13-PANICTO-2, R-00-PERF-3: the received record's lists and annotations
+# live inside the one object Task.start reserved. A local that takes one of
+# them is a holder of its own: its drop gives back only the reference it
+# took, never the record's, so storage inside the record is never freed and
+# the record reads the same however often its fields are held and dropped.
+use Io
+use Panic
+use Collections
+use Channel
+use Concurrent
+use Task
+
+type Code is 0..9
+type Slot is 0..9
+
+class Shaky is Formattable
+public
+    function make() return Shaky require none ensure none is
+        return Shaky()
+    end make
+
+    function to_string(s: Shaky) return String require none ensure none is
+        xs: List(Slot) = List(Slot(1))
+        value_r: Slot = xs[3]
+        return "never"
+    end to_string
+private
+    constructor Shaky()
+        require none
+    is
+    end Shaky
+end Shaky
+
+class Adder is
+public
+    function deliver(s: Adder, r: PanicRecord) return SinkResult require none ensure none is
+        extra: Map(String, String) = Map("file" = "dump.bin")
+        return SinkResult(outcome = Continue, annotations = extra)
+    end deliver
+end Adder
+
+function raise_shaky() require none ensure none is
+    panic make()
+end raise_shaky
+
+function hold(r: PanicRecord) require none ensure none is
+    sup: BoundedList(PanicSuppressed, 8) = r.info.suppressed
+    notes: BoundedMap(PanicText, PanicText, 16) = r.annotations
+    Io.print_line(f"held {count(sup)} {count(notes)}")
+end hold
+
+function main() require none ensure none is
+    with errors_out: Sender(PanicRecord), errors: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+        got: List(PanicRecord) = List()
+        with a: SinkHandle = register(Adder())
+            with root: TaskScope = Task.scope()
+                Concurrent.detach(root, raise_shaky, panic_to = errors_out)
+                got = append(got, receive(errors))
+            end with
+        end with
+        rec: PanicRecord = got[1]
+        for i in 1..3
+            hold(rec)
+        end for
+        Io.print_line(f"still {count(rec.info.suppressed)} {count(rec.annotations)}")
+    end with
+end main

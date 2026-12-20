@@ -1,0 +1,1019 @@
+-- runtime/platform_l0_linux.brava -- a layer of linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPlatformL0Plat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtRegion
+    use Runtime.RtReleaseL0
+    use Runtime.RtSchedL0
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    function syscall0(n: Count) return Count
+        is intrinsic "brava.syscall"
+
+    function syscall1(n: Count, a: Count) return Count
+        is intrinsic "brava.syscall"
+
+    function syscall2(n: Count, a: Count, b: Count) return Count
+        is intrinsic "brava.syscall"
+
+    function syscall3(n: Count, a: Count, b: Count, c: Count) return Count
+        is intrinsic "brava.syscall"
+
+    function syscall4(n: Count, a: Count, b: Count, c: Count, d: Count) return Count
+        is intrinsic "brava.syscall"
+
+    function syscall6(n: Count, a: Count, b: Count, c: Count, d: Count, e: Count, f: Count) return Count
+        is intrinsic "brava.syscall"
+
+    -- Linux x86-64 system call numbers.
+    SYS_READ:       Count = 0
+
+    SYS_WRITE:      Count = 1
+
+    SYS_MMAP:       Count = 9
+
+    SYS_MUNMAP:     Count = 11
+
+    SYS_RT_SIGACTION_NO: Count = 13
+
+    SYS_SCHED_GETAFFINITY: Count = 204
+
+    SYS_GETTID:     Count = 186
+
+    SYS_EXIT_GROUP: Count = 231
+
+    SYS_ARCH_PRCTL: Count = 158
+
+    SYS_GETRLIMIT:  Count = 97
+
+    PROT_READ_WRITE:      Count = 3
+
+    MAP_PRIVATE_ANON:     Count = 34
+
+    PAGE_BYTES:           Count = 4096
+
+    ARCH_SET_FS:          Count = 4098
+
+    -- mmap of fresh zero pages: the block, or NONE when the kernel
+    -- refuses (a result in -4095 .. -1 is -errno). The runtime's own memory
+    -- is the program's region (R-16-REGION-1, region_linux.brava); the one
+    -- caller left is the fiber, whose stack the scheduler's stage of the
+    -- region project (docs/implement/hosted_memory_region_plan.md, R9, R10)
+    -- takes from the Store.
+    function linux_map(bytes: Count, protect: Count) return @Byte is
+        r: Count = syscall6(SYS_MMAP, 0, bytes, protect, MAP_PRIVATE_ANON, -1, 0)
+        if r < 0 and r > -4096
+            return NONE
+        end if
+        return int_to_ptr(r)
+    end linux_map
+
+    function linux_round_up(n: Count, unit: Count) return Count is
+        return raw_mul(raw_quotient(raw_add(n, raw_sub(unit, 1)), unit), unit)
+    end linux_round_up
+
+    -- store_u32: a DWORD out-parameter (the Windows calls' counts).
+    function store_u32(p: @Byte, v: Count) is
+        store_byte(p, raw_bit_and(v, 255))
+        store_byte(ptr_add(p, 1), raw_bit_and(raw_shift_right(v, 8), 255))
+        store_byte(ptr_add(p, 2), raw_bit_and(raw_shift_right(v, 16), 255))
+        store_byte(ptr_add(p, 3), raw_bit_and(raw_shift_right(v, 24), 255))
+    end store_u32
+
+    -- unsupported(id): a platform function this phase does not implement
+    -- was called. A message on standard error, then exit status 70
+    -- (EX_SOFTWARE); never a silent no-op. The id numbers the function in
+    -- the order of this file's stubs.
+    function unsupported(id: Count) is
+        buf: @Byte = region_alloc(PAGE_BYTES, TRUE)
+        if not buf?
+            _ = syscall1(SYS_EXIT_GROUP, 70)
+        end if
+        store_i64(ptr_add(buf, 0), 0x7572206176617262)
+        store_i64(ptr_add(buf, 8), 0x74203a656d69746e)
+        store_i64(ptr_add(buf, 16), 0x756e694c20736968)
+        store_i64(ptr_add(buf, 24), 0x6f6674616c702078)
+        store_i64(ptr_add(buf, 32), 0x74636e7566206d72)
+        store_i64(ptr_add(buf, 40), 0x6e207369206e6f69)
+        store_i64(ptr_add(buf, 48), 0x656c706d6920746f)
+        store_i64(ptr_add(buf, 56), 0x79206465746e656d)
+        store_i64(ptr_add(buf, 64), 0x20202023203a7465)
+        store_byte(ptr_add(buf, 72), Byte(raw_bit_and(raw_add(48, raw_quotient(id, 10)), 255)))
+        store_byte(ptr_add(buf, 73), Byte(raw_bit_and(raw_add(48, raw_remainder(id, 10)), 255)))
+        store_byte(ptr_add(buf, 74), 10)
+        _ = syscall3(SYS_WRITE, 2, ptr_to_int(buf), 75)
+        _ = syscall1(SYS_EXIT_GROUP, 70)
+    end unsupported
+
+    -- linux_region_refused: the kernel gave the program no memory region
+    -- (R-16-REGION-3): the message on standard error, then the exit code of
+    -- an unhandled AllocationFailure (134, R-15-EXIT-1). The message is
+    -- built in the static text buffer, which no one else uses before main.
+    function linux_region_refused() is
+        buf: @Byte = ptr_add(static_block(), STATIC_TEXT)
+        _ = syscall3(SYS_WRITE, 2, ptr_to_int(buf), region_refusal(buf))
+        _ = syscall1(SYS_EXIT_GROUP, 134)
+    end linux_region_refused
+
+    -- linux_start(sp): the runtime's start code, called by `_start`
+    -- (emitted into this module by the compiler, lower.emitLinuxStart)
+    -- with the initial stack pointer: argc, the argv pointers, NULL, the
+    -- envp pointers, NULL, the auxiliary vector. A static executable has
+    -- no loader to set up the thread control block, so this builds the
+    -- one the compiled code reads through `fs`:
+    --
+    --   fs:0     the block's own address (the System V thread pointer)
+    --   fs:16    the lowest usable stack address (the stack check,
+    --            lower/stack_check.go: the stack grows down from `sp`
+    --            by at most the soft limit of RLIMIT_STACK)
+    --
+    -- The thread-local variables (the Store's words, the preemption
+    -- budget) sit just below the thread pointer: the image's PT_TLS
+    -- segment (found through the auxiliary vector's program headers) is
+    -- copied there, zero beyond its file size (the pages are fresh).
+    -- Command-line arguments, the environment and the main thread's
+    -- stack bounds for other threads are not kept yet (TODO.md, "Linux
+    -- port").
+    AT_NULL:  Count = 0
+
+    AT_PHDR:  Count = 3
+
+    AT_PHENT: Count = 4
+
+    AT_PHNUM: Count = 5
+
+    PT_TLS:   Count = 7
+
+    TCB_BYTES: Count = 4096
+
+    RLIMIT_STACK: Count = 3
+
+    STACK_SLACK:  Count = 131072
+
+    STACK_CAP:    Count = 1073741824
+
+    function linux_start(sp: @Byte) is
+        -- the program's memory region, the image's one memory request
+        -- (R-16-REGION-1): before the first block, which is the main
+        -- thread's own control block below
+        if not region_init()
+            linux_region_refused()
+        end if
+        -- (sp[0] = argc, sp[1..argc] = argv, sp[argc+1] = NULL, then envp)
+        argc: Count = load_i64(sp)
+        envp: Count = raw_add(ptr_to_int(sp), raw_mul(raw_add(argc, 2), 8))
+        p: Count = envp
+        while load_i64(int_to_ptr(p)) <> 0
+            p = raw_add(p, 8)
+        end while
+        p = raw_add(p, 8)
+        phdr: Count = 0
+        phent: Count = 0
+        phnum: Count = 0
+        done: Boolean = FALSE
+        while not done
+            kind: Count = load_i64(int_to_ptr(p))
+            value: Count = load_i64(int_to_ptr(raw_add(p, 8)))
+            if kind == AT_NULL
+                done = TRUE
+            else
+                if kind == AT_PHDR
+                    phdr = value
+                end if
+                if kind == AT_PHENT
+                    phent = value
+                end if
+                if kind == AT_PHNUM
+                    phnum = value
+                end if
+                p = raw_add(p, 16)
+            end if
+        end while
+        tls_image: Count = 0
+        tls_file: Count = 0
+        tls_size: Count = 0
+        tls_align: Count = 16
+        i: Count = 0
+        while i < phnum
+            ph: @Byte = int_to_ptr(raw_add(phdr, raw_mul(i, phent)))
+            if raw_bit_and(load_i64(ph), 4294967295) == PT_TLS
+                tls_image = load_i64(ptr_add(ph, 16))
+                tls_file = load_i64(ptr_add(ph, 32))
+                tls_size = load_i64(ptr_add(ph, 40))
+                tls_align = load_i64(ptr_add(ph, 48))
+                if tls_align < 16
+                    tls_align = 16
+                end if
+            end if
+            i = raw_add(i, 1)
+        end while
+        below: Count = linux_round_up(tls_size, tls_align)
+        block: @Byte = region_alloc(raw_add(below, TCB_BYTES), TRUE)
+        if not block?
+            _ = syscall1(SYS_EXIT_GROUP, 71)
+        end if
+        tp: @Byte = ptr_add(block, below)
+        if tls_file > 0
+            Kernel32.rtl_move_memory(ptr_add(tp, raw_sub(0, below)), int_to_ptr(tls_image), tls_file)
+        end if
+        store_ptr(tp, tp)
+        scratch: @Byte = ptr_add(tp, 64)
+        _ = syscall2(SYS_GETRLIMIT, RLIMIT_STACK, ptr_to_int(scratch))
+        limit: Count = load_i64(scratch)
+        if limit < 0 or limit > STACK_CAP
+            limit = STACK_CAP
+        end if
+        low: Count = raw_add(raw_sub(ptr_to_int(sp), limit), STACK_SLACK)
+        store_i64(ptr_add(tp, 16), low)
+        _ = syscall2(SYS_ARCH_PRCTL, ARCH_SET_FS, ptr_to_int(tp))
+        statics: @Byte = static_block()
+        store_i64(ptr_add(statics, STATIC_LX_TLS_IMAGE), tls_image)
+        store_i64(ptr_add(statics, STATIC_LX_TLS_FILE), tls_file)
+        store_i64(ptr_add(statics, STATIC_LX_TLS_BELOW), below)
+        store_i64(ptr_add(statics, STATIC_LX_ARGC), argc)
+        store_i64(ptr_add(statics, STATIC_LX_ARGV), raw_add(ptr_to_int(sp), 8))
+        store_i64(ptr_add(statics, STATIC_LX_ENVP), envp)
+        store_i64(ptr_add(statics, STATIC_LX_TPOFF), raw_sub(ptr_to_int(tp), ptr_to_int(store_thread())))
+    end linux_start
+
+    SYS_NANOSLEEP:     Count = 35
+
+    SYS_CLOCK_GETTIME: Count = 228
+
+    CLOCK_REALTIME:    Count = 0
+
+    CLOCK_MONOTONIC:   Count = 1
+
+    -- The running thread's thread pointer (the control block linux_start
+    -- built): the Store's thread words sit a fixed distance below it in
+    -- every thread's TLS block, so the offset linux_start measured once
+    -- finds it from any thread.
+    function thread_pointer() return @Byte is
+        return ptr_add(store_thread(), load_i64(ptr_add(static_block(), STATIC_LX_TPOFF)))
+    end thread_pointer
+
+    -- The thread control block's words (4096 bytes at the thread pointer):
+    --   0    the thread pointer itself       16   the stack limit
+    --   64   scratch (16 bytes: a timespec or an rlimit)
+    --   128  the thread's TLS slots, one word each (TLS_SLOTS of them)
+    TCB_SCRATCH:  Count = 64
+
+    TCB_SLOTS:    Count = 128
+
+    TLS_SLOTS:    Count = 64
+
+    -- clock_gettime(clock) as nanoseconds in two words: seconds, nanoseconds.
+    function clock_read(clock: Count) return Count, Count is
+        ts: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        _ = syscall2(SYS_CLOCK_GETTIME, clock, ptr_to_int(ts))
+        return load_i64(ts), load_i64(ptr_add(ts, 8))
+    end clock_read
+
+    -- Milliseconds on the monotonic clock.
+    function monotonic_ms() return Count is
+        sec: Count = 0
+        nsec: Count = 0
+        sec, nsec = clock_read(CLOCK_MONOTONIC)
+        return raw_add(raw_mul(sec, 1000), raw_quotient(nsec, 1000000))
+    end monotonic_ms
+
+    -- ── Fibers, threads, waiting, timers ────────────────────────────────
+    -- The scheduler's platform calls (sched.brava, tasks.brava, deadline.brava)
+    -- over the three stack-and-thread intrinsics and the futex.
+
+    function stack_switch(save: @Byte, to: @Byte, arg: @Byte)
+        is intrinsic "brava.stack_switch"
+
+    function clone_thread(flags: Count, stack: @Byte, tls: @Byte, entry: @Byte, arg: @Byte) return Count
+        is intrinsic "brava.clone_thread"
+
+    function call_code(f: @Byte, a: @Byte, b: @Byte)
+        is intrinsic "brava.call_code"
+
+    function stack_capture(out: @Byte, max: Count) return Count
+        is intrinsic "brava.stack_capture"
+
+    function fiber_start_address() return @Byte
+        is intrinsic "brava.code_address" "fiber_start"
+
+    function thread_start_address() return @Byte
+        is intrinsic "brava.code_address" "linux_thread_entry"
+
+    function timer_service_address() return @Byte
+        is intrinsic "brava.code_address" "timer_service"
+
+    SYS_FUTEX:  Count = 202
+
+    FUTEX_WAIT: Count = 128    -- FUTEX_WAIT | FUTEX_PRIVATE_FLAG
+
+    FUTEX_WAKE: Count = 129
+
+    -- CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS
+    CLONE_THREAD_FLAGS: Count = 8195840
+
+    WAIT_TIMEOUT: Count = 258
+
+    INFINITE_MS:  Count = 4294967295
+
+    -- A fiber's record (FB_*, FIBER_BYTES: sched_l0.brava) and a thread's
+    -- start record. A thread's own stack (a worker's) is FIBER_STACK bytes.
+    FIBER_STACK: Count = 1048576
+
+    function tcb_limit_slot() return @Byte is
+        return ptr_add(thread_pointer(), 16)
+    end tcb_limit_slot
+
+    -- The futex wait: sleeps while *word (its low 32 bits) is still `seen`,
+    -- for at most `ms` milliseconds (INFINITE_MS: no limit). TRUE when it
+    -- timed out.
+    function futex_wait(word: @Byte, seen: Count, ms: Count) return Boolean is
+        if ms < 0 or ms >= INFINITE_MS
+            _ = syscall6(SYS_FUTEX, ptr_to_int(word), FUTEX_WAIT, raw_bit_and(seen, 4294967295), 0, 0, 0)
+            return FALSE
+        end if
+        ts: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        store_i64(ts, raw_quotient(ms, 1000))
+        store_i64(ptr_add(ts, 8), raw_mul(raw_remainder(ms, 1000), 1000000))
+        return syscall6(SYS_FUTEX, ptr_to_int(word), FUTEX_WAIT, raw_bit_and(seen, 4294967295), ptr_to_int(ts), 0, 0) == -110
+    end futex_wait
+
+    function futex_wake(word: @Byte, count: Count) is
+        _ = syscall3(SYS_FUTEX, ptr_to_int(word), FUTEX_WAKE, count)
+    end futex_wake
+
+    -- The first code of a fiber the first switch to it enters (its stack
+    -- holds this address, prepared by fiber_make); `f` is the fiber.
+    function fiber_start(f: @Byte) is
+        call_code(load_ptr(ptr_add(f, FB_ENTRY)), load_ptr(ptr_add(f, FB_PARAM)), NONE)
+        _ = syscall1(SYS_EXIT_GROUP, 0)
+    end fiber_start
+
+    -- A new thread's first code: `rec` holds the routine and its argument.
+    function linux_thread_entry(rec: @Byte) is
+        call_code(load_ptr(rec), load_ptr(ptr_add(rec, 8)), NONE)
+    end linux_thread_entry
+
+    -- A thread of this process: a fresh stack and thread-pointer block (the
+    -- start-up block's TLS image copied in), running start(param). The
+    -- thread's resources stay mapped for the life of the process.
+    function linux_spawn(start: @Byte, param: @Byte) return Boolean is
+        statics: @Byte = static_block()
+        below: Count = load_i64(ptr_add(statics, STATIC_LX_TLS_BELOW))
+        file: Count = load_i64(ptr_add(statics, STATIC_LX_TLS_FILE))
+        image: Count = load_i64(ptr_add(statics, STATIC_LX_TLS_IMAGE))
+        total: Count = raw_add(raw_add(FIBER_STACK, 4096), raw_add(below, TCB_BYTES))
+        base: @Byte = region_alloc(total, FALSE)
+        if not base?
+            return FALSE
+        end if
+        block: @Byte = ptr_add(base, FIBER_STACK)
+        region_zero(block, raw_add(ptr_to_int(base), total))
+        tp: @Byte = ptr_add(block, raw_add(4096, below))
+        if file > 0
+            Kernel32.rtl_move_memory(ptr_add(tp, raw_sub(0, below)), int_to_ptr(image), file)
+        end if
+        store_ptr(tp, tp)
+        store_i64(ptr_add(tp, 16), raw_add(ptr_to_int(base), STACK_SLACK))
+        rec: @Byte = ptr_add(block, 64)
+        store_ptr(rec, start)
+        store_ptr(ptr_add(rec, 8), param)
+        top: @Byte = ptr_add(base, FIBER_STACK)
+        return clone_thread(CLONE_THREAD_FLAGS, top, tp, thread_start_address(), rec) > 0
+    end linux_spawn
+
+    -- The timer service: one thread holding every pending timer (a list
+    -- under its lock), sleeping until the earliest is due.
+    TM_NEXT: Count = 0
+
+    TM_DUE: Count = 8
+
+    TM_ROUTINE: Count = 16
+
+    TM_PARAM: Count = 24
+
+    TM_STATE: Count = 32     -- 0 pending, 1 running, 2 finished or cancelled
+
+    TM_BYTES: Count = 40
+
+    -- A thread's record (the handle create_thread returns) and an event
+    -- (its state word, then its manual-reset flag): blocks of the region.
+    THREAD_RECORD_BYTES: Count = 16
+
+    EVENT_BYTES: Count = 16
+
+    function timer_lock() return @Byte is
+        return ptr_add(static_block(), STATIC_LX_TMR_LOCK)
+    end timer_lock
+
+    function timer_head() return @Byte is
+        return ptr_add(static_block(), STATIC_LX_TMR_HEAD)
+    end timer_head
+
+    function timer_wake() return @Byte is
+        return ptr_add(static_block(), STATIC_LX_TMR_WAKE)
+    end timer_wake
+
+    function timer_kick() is
+        _ = atomic_add(timer_wake(), 1)
+        futex_wake(timer_wake(), 1)
+    end timer_kick
+
+    -- The service thread's body: run the due timers, then sleep.
+    function timer_service(arg: @Byte) is
+        while TRUE
+            Kernel32.acquire_srw_lock_exclusive(timer_lock())
+            seen: Count = load_i64(timer_wake())
+            now: Count = monotonic_ms()
+            best: @Byte = NONE
+            t: @Byte = load_ptr(timer_head())
+            while t?
+                if load_i64(ptr_add(t, TM_STATE)) == 0
+                    if not best? or raw_ult(load_i64(ptr_add(t, TM_DUE)), load_i64(ptr_add(best, TM_DUE)))
+                        best = t
+                    end if
+                end if
+                t = load_ptr(ptr_add(t, TM_NEXT))
+            end while
+            if best? and not raw_ult(now, load_i64(ptr_add(best, TM_DUE)))
+                store_i64(ptr_add(best, TM_STATE), 1)
+                Kernel32.release_srw_lock_exclusive(timer_lock())
+                call_code(load_ptr(ptr_add(best, TM_ROUTINE)), load_ptr(ptr_add(best, TM_PARAM)), NONE)
+                Kernel32.acquire_srw_lock_exclusive(timer_lock())
+                store_i64(ptr_add(best, TM_STATE), 2)
+                futex_wake(ptr_add(best, TM_STATE), 2147483647)
+                Kernel32.release_srw_lock_exclusive(timer_lock())
+            else
+                wait: Count = INFINITE_MS
+                if best?
+                    wait = raw_sub(load_i64(ptr_add(best, TM_DUE)), now)
+                end if
+                Kernel32.release_srw_lock_exclusive(timer_lock())
+                _ = futex_wait(timer_wake(), seen, wait)
+            end if
+        end while
+    end timer_service
+
+    -- ── Faults ──────────────────────────────────────────────────────────
+    -- A fault the program did not raise (a bad address, a division by zero,
+    -- an illegal instruction) arrives as a signal; the handler turns it into
+    -- the record fault_filter reads (the Windows exception code and the
+    -- faulting address) and ends the process as a ForeignFault, on the
+    -- thread's alternate stack.
+
+    SYS_SIGALTSTACK: Count = 131
+
+    SA_FAULT_FLAGS:  Count = 201326596   -- SA_SIGINFO | SA_ONSTACK | SA_RESTORER
+
+    FAULT_ALT_BYTES: Count = 65536
+
+    function fault_handler_address() return @Byte
+        is intrinsic "brava.code_address" "linux_fault_handler"
+
+    -- Take the four fault signals. The restorer is never used: the handler
+    -- ends the process, so the kernel's return address into it is only
+    -- required to be present.
+    function install_fault_handlers() is
+        action: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        store_ptr(action, fault_handler_address())
+        store_i64(ptr_add(action, 8), SA_FAULT_FLAGS)
+        store_ptr(ptr_add(action, 16), fault_handler_address())
+        store_i64(ptr_add(action, 24), 0)
+        _ = syscall4(SYS_RT_SIGACTION_NO, 4, ptr_to_int(action), 0, 8)
+        _ = syscall4(SYS_RT_SIGACTION_NO, 7, ptr_to_int(action), 0, 8)
+        _ = syscall4(SYS_RT_SIGACTION_NO, 8, ptr_to_int(action), 0, 8)
+        _ = syscall4(SYS_RT_SIGACTION_NO, 11, ptr_to_int(action), 0, 8)
+    end install_fault_handlers
+
+    -- ── The clock and the entropy source, for the Linux providers ───────
+    -- ClockLinux and RandomLinux (standard_source) are gateways that name
+    -- these as `external ""` functions, the way ClockWindows names
+    -- kernel32's: the counter and the system time through an out-pointer,
+    -- the entropy through a buffer. Each is a platform entry that raises
+    -- nothing.
+
+    SYS_GETRANDOM: Count = 318
+
+    -- The monotonic counter in nanoseconds (its frequency is clock_frequency).
+    function clock_counter(out: @Byte) return Count is
+        sec: Count = 0
+        nsec: Count = 0
+        sec, nsec = clock_read(CLOCK_MONOTONIC)
+        store_i64(out, raw_add(raw_mul(sec, 1000000000), nsec))
+        return 1
+    end clock_counter
+
+    function clock_frequency(out: @Byte) return Count is
+        store_i64(out, 1000000000)
+        return 1
+    end clock_frequency
+
+    -- The system time in 100 ns units since 1601-01-01 UTC.
+    function clock_system_time(out: @Byte) is
+        Kernel32.get_system_time_precise(out)
+    end clock_system_time
+
+    -- Fill `length` bytes at buf from the kernel's entropy pool: 0, or the
+    -- negated errno.
+    function random_fill(buf: @Byte, length: Count, flags: Count) return Count is
+        done: Count = 0
+        while done < length
+            got: Count = syscall3(SYS_GETRANDOM, ptr_to_int(ptr_add(buf, done)), raw_sub(length, done), 0)
+            if got > 0
+                done = raw_add(done, got)
+            elsif got <> -4
+                return got
+            end if
+        end while
+        return 0
+    end random_fill
+
+    gateway Kernel32 is
+
+        -- Locks: a spin lock on the word (0 free, 1 held), the static
+        -- block's own pattern (store_lock).
+        -- The lock word: 0 free, 1 held, 2 held with sleepers. A short spin
+        -- first (a holder usually lets go within it), then a futex sleep, so
+        -- a holder descheduled by a busy machine is not spun against.
+        function acquire_srw_lock_exclusive(lock: @Byte) is
+            spins: Count = 0
+            taken: Count = 1
+            while TRUE
+                if compare_swap(lock, 0, taken) == 0
+                    return
+                end if
+                if spins < 200
+                    spins = raw_add(spins, 1)
+                    cpu_pause()
+                else
+                    -- (a word freed meanwhile makes the wait return at once)
+                    _ = compare_swap(lock, 1, 2)
+                    _ = futex_wait(lock, 2, INFINITE_MS)
+                    taken = 2    -- others may still sleep: keep the word at 2
+                end if
+            end while
+        end acquire_srw_lock_exclusive
+
+        function release_srw_lock_exclusive(lock: @Byte) is
+            old: Count = atomic_load(lock)
+            while compare_swap(lock, old, 0) <> old
+                old = atomic_load(lock)
+            end while
+            if old == 2
+                futex_wake(lock, 1)
+            end if
+        end release_srw_lock_exclusive
+
+        -- memmove: the regions may overlap.
+        function rtl_move_memory(dest: @Byte, src: @Byte, count: Count) is
+            d: Count = ptr_to_int(dest)
+            s: Count = ptr_to_int(src)
+            i: Count = 0
+            if raw_ult(s, d)
+                i = count
+                while i > 0
+                    i = raw_sub(i, 1)
+                    store_byte(ptr_add(dest, i), load_byte(ptr_add(src, i)))
+                end while
+                return
+            end if
+            while i < count
+                store_byte(ptr_add(dest, i), load_byte(ptr_add(src, i)))
+                i = raw_add(i, 1)
+            end while
+        end rtl_move_memory
+
+        -- Standard handles: the descriptor plus one.
+        function get_std_handle(n: Count) return @Byte is
+            return int_to_ptr(raw_sub(-9, n))
+        end get_std_handle
+
+        function write_file(handle: @Byte,
+                            buf:    @Byte,
+                            count:  Count,
+                            written: @Byte,
+                            overlapped: @Byte) return Boolean is
+            fd: Count = raw_sub(ptr_to_int(handle), 1)
+            done: Count = 0
+            while done < count
+                r: Count = syscall3(SYS_WRITE, fd, ptr_to_int(ptr_add(buf, done)), raw_sub(count, done))
+                if r < 0
+                    if r == -4
+                        r = 0
+                    else
+                        if written?
+                            store_u32(written, done)
+                        end if
+                        return FALSE
+                    end if
+                end if
+                done = raw_add(done, r)
+            end while
+            if written?
+                store_u32(written, done)
+            end if
+            return TRUE
+        end write_file
+
+        function read_file(handle:     @Byte,
+                           buf:        @Byte,
+                           count:      Count,
+                           read_count: @Byte,
+                           overlapped: @Byte) return Boolean is
+            fd: Count = raw_sub(ptr_to_int(handle), 1)
+            r: Count = syscall3(SYS_READ, fd, ptr_to_int(buf), count)
+            while r == -4
+                r = syscall3(SYS_READ, fd, ptr_to_int(buf), count)
+            end while
+            if r < 0
+                if read_count?
+                    store_u32(read_count, 0)
+                end if
+                return FALSE
+            end if
+            if read_count?
+                store_u32(read_count, r)
+            end if
+            return TRUE
+        end read_file
+
+        -- Use the same non-returning exit_group entry as the program's
+        -- normal exit. Its foreign no-return fact also applies to the
+        -- runtime's fatal and unhandled panic paths.
+        function exit_process(code: Count) is
+            exit_group(code)
+        end exit_process
+
+        function exit_group(code: Count)
+            is external "" "ExitProcess"
+
+        -- Signals for foreign faults are not handled yet: the filter is
+        -- accepted and never called (TODO.md, "Linux port").
+        function set_unhandled_exception_filter(filter: @Byte) return @Byte is
+            install_fault_handlers()
+            return NONE
+        end set_unhandled_exception_filter
+
+        function set_thread_stack_guarantee(size: @Byte) return Boolean is
+            -- the alternate stack the fault handler runs on: one per thread,
+            -- made by the first fiber or thread start that asks
+            desc: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+            _ = syscall2(SYS_SIGALTSTACK, 0, ptr_to_int(desc))
+            if raw_bit_and(load_i64(ptr_add(desc, 8)), 2) == 0
+                return TRUE
+            end if
+            alt: @Byte = region_alloc(FAULT_ALT_BYTES, TRUE)
+            if not alt?
+                return FALSE
+            end if
+            store_ptr(desc, alt)
+            store_i64(ptr_add(desc, 8), 0)
+            store_i64(ptr_add(desc, 16), FAULT_ALT_BYTES)
+            return syscall2(SYS_SIGALTSTACK, ptr_to_int(desc), 0) == 0
+        end set_thread_stack_guarantee
+
+        function get_current_thread_id() return Count is
+            return syscall0(SYS_GETTID)
+        end get_current_thread_id
+
+        function rtl_capture_stack_back_trace(skip: Count, count: Count, frames: @Byte, hash: @Byte) return Count is
+            return stack_capture(frames, count)
+        end rtl_capture_stack_back_trace
+
+        function rtl_lookup_function_entry(pc: Count, image_base: @Byte, history: @Byte) return @Byte is
+            -- the function whose entry is the greatest below pc (a return address:
+            -- a call that ends a function returns to the next one), from the
+            -- function table (the unwind data's role on Windows): the image
+            -- base word is 0 and the entry's first 32 bits are the start,
+            -- the addresses of a static executable fitting below 4 GiB
+            first: Count = raw_add(ptr_to_int(function_table_begin()), 16)
+            last: Count = ptr_to_int(function_table_end())
+            best: Count = 0
+            e: Count = first
+            while e <> last
+                start: Count = load_i64(int_to_ptr(e))
+                if start <> 0 and raw_ult(start, pc) and raw_ult(best, start)
+                    best = start
+                end if
+                e = raw_add(e, 16)
+            end while
+            if best == 0
+                return NONE
+            end if
+            store_i64(image_base, 0)
+            found: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+            store_i64(found, best)
+            return found
+        end rtl_lookup_function_entry
+
+        function get_system_time_precise(out: @Byte) is
+            -- 100 ns units since 1601-01-01 UTC (the Windows FILETIME)
+            sec: Count = 0
+            nsec: Count = 0
+            sec, nsec = clock_read(CLOCK_REALTIME)
+            store_i64(out, raw_add(raw_mul(raw_add(sec, 11644473600), 10000000), raw_quotient(nsec, 100)))
+        end get_system_time_precise
+
+        function get_last_error() return Count is
+            unsupported(7)
+            return 0
+        end get_last_error
+
+        function close_handle(handle: @Byte) return Boolean is
+            unsupported(13)
+            return FALSE
+        end close_handle
+
+        function create_pipe(read_end: @Byte, write_end: @Byte, attributes: @Byte, size: Count) return Boolean is
+            unsupported(14)
+            return FALSE
+        end create_pipe
+
+        function set_handle_information(handle: @Byte, mask: Count, flags: Count) return Boolean is
+            unsupported(15)
+            return FALSE
+        end set_handle_information
+
+        function create_process_w(application: @Byte, command_line: @Byte, process_attributes: @Byte, thread_attributes: @Byte, inherit_handles: Boolean, creation_flags: Count, environment: @Byte, current_directory: @Byte, startup_info: @Byte, process_information: @Byte) return Boolean is
+            unsupported(16)
+            return FALSE
+        end create_process_w
+
+        function wait_for_single_object_ex(handle: @Byte, ms: Count, alertable: Boolean) return Count is
+            unsupported(17)
+            return 0
+        end wait_for_single_object_ex
+
+        function terminate_process(handle: @Byte, code: Count) return Boolean is
+            unsupported(18)
+            return FALSE
+        end terminate_process
+
+        function get_exit_code_process(handle: @Byte, code: @Byte) return Boolean is
+            unsupported(19)
+            return FALSE
+        end get_exit_code_process
+
+        function peek_named_pipe(handle: @Byte, buf: @Byte, size: Count, read: @Byte, available: @Byte, left: @Byte) return Boolean is
+            unsupported(20)
+            return FALSE
+        end peek_named_pipe
+
+        function get_tick_count() return Count is
+            return raw_bit_and(monotonic_ms(), 4294967295)
+        end get_tick_count
+
+        function sleep(milliseconds: Count) is
+            ts: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+            store_i64(ts, raw_quotient(milliseconds, 1000))
+            store_i64(ptr_add(ts, 8), raw_mul(raw_remainder(milliseconds, 1000), 1000000))
+            _ = syscall2(SYS_NANOSLEEP, ptr_to_int(ts), 0)
+        end sleep
+
+        -- A fiber is Brava's own (R-13-FIBER-1): the scheduler gives a Store
+        -- block; the stack switch runs the task on it.
+
+        -- fiber_adopt(record): `record` (FIBER_RECORD_BYTES zero bytes of the
+        -- Store) stands for the running thread's own stack, whose limit it
+        -- keeps for the switch back.
+        function fiber_adopt(record: @Byte) return @Byte is
+            store_i64(ptr_add(record, FB_LIMIT), load_i64(tcb_limit_slot()))
+            return record
+        end fiber_adopt
+
+        -- fiber_make(block, bytes, start, param): the fiber of a task on the
+        -- Store block `block` of `bytes` bytes. Its record sits at the
+        -- block's high end, its stack grows down from under the record,
+        -- and the first switch to it enters fiber_start, which calls
+        -- start(param). The record's address, the fiber's handle.
+        function fiber_make(block: @Byte, bytes: Count, start: @Byte, param: @Byte) return @Byte is
+            high: Count = raw_add(ptr_to_int(block), bytes)
+            high = raw_sub(high, raw_bit_and(high, 15))
+            f: @Byte = int_to_ptr(raw_sub(high, FIBER_RECORD_BYTES))
+            sp: @Byte = int_to_ptr(raw_sub(ptr_to_int(f), 64))
+            i: Count = 0
+            while i < 48
+                store_i64(ptr_add(sp, i), 0)
+                i = raw_add(i, 8)
+            end while
+            store_ptr(ptr_add(sp, 48), fiber_start_address())
+            store_ptr(f, sp)
+            store_ptr(ptr_add(f, FB_STACK), block)
+            store_i64(ptr_add(f, FB_BYTES), bytes)
+            store_ptr(ptr_add(f, FB_ENTRY), start)
+            store_ptr(ptr_add(f, FB_PARAM), param)
+            store_i64(ptr_add(f, FB_LIMIT), raw_add(ptr_to_int(block), FIBER_SLACK))
+            return f
+        end fiber_make
+
+        -- switch_to_fiber(from, to): the running fiber `from` stops here and
+        -- `to` runs, on this thread; `from` runs on when some thread
+        -- switches to it.
+        function switch_to_fiber(from: @Byte, to: @Byte) is
+            store_i64(tcb_limit_slot(), load_i64(ptr_add(to, FB_LIMIT)))
+            stack_switch(from, load_ptr(to), to)
+        end switch_to_fiber
+
+        function create_thread(attributes: @Byte, stack: Count, start: @Byte, param: @Byte, flags: Count, id: @Byte) return @Byte is
+            rec: @Byte = region_alloc(THREAD_RECORD_BYTES, TRUE)
+            if not rec? or not linux_spawn(start, param)
+                return NONE
+            end if
+            return rec
+        end create_thread
+
+        function get_active_processor_count(group: Count) return Count is
+            mask: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+            store_i64(mask, 0)
+            n: Count = syscall3(SYS_SCHED_GETAFFINITY, 0, 8, ptr_to_int(mask))
+            if n <= 0
+                return 1
+            end if
+            bits: Count = 0
+            word: Count = load_i64(mask)
+            while word <> 0
+                bits = raw_add(bits, raw_bit_and(word, 1))
+                word = raw_shift_right(word, 1)
+            end while
+            if bits == 0
+                return 1
+            end if
+            return bits
+        end get_active_processor_count
+
+        function tls_alloc() return Count is
+            slot: Count = raw_add(atomic_add(ptr_add(static_block(), STATIC_LX_TLS_NEXT), 1), 1)
+            if slot >= TLS_SLOTS
+                return 4294967295
+            end if
+            return slot
+        end tls_alloc
+
+        function tls_get_value(index: Count) return @Byte is
+            return load_ptr(ptr_add(thread_pointer(), raw_add(TCB_SLOTS, raw_mul(index, 8))))
+        end tls_get_value
+
+        function tls_set_value(index: Count, value: @Byte) return Count is
+            store_ptr(ptr_add(thread_pointer(), raw_add(TCB_SLOTS, raw_mul(index, 8))), value)
+            return 1
+        end tls_set_value
+
+        function sleep_condition_variable_srw(cv: @Byte, lock: @Byte, milliseconds: Count, flags: Count) return Count is
+            seen: Count = load_i64(cv)
+            Kernel32.release_srw_lock_exclusive(lock)
+            timed_out: Boolean = futex_wait(cv, seen, milliseconds)
+            Kernel32.acquire_srw_lock_exclusive(lock)
+            if timed_out
+                return 0
+            end if
+            return 1
+        end sleep_condition_variable_srw
+
+        function wake_condition_variable(cv: @Byte) is
+            _ = atomic_add(cv, 1)
+            futex_wake(cv, 1)
+        end wake_condition_variable
+
+        function wake_all_condition_variable(cv: @Byte) is
+            _ = atomic_add(cv, 1)
+            futex_wake(cv, 2147483647)
+        end wake_all_condition_variable
+
+        function create_event_w(attributes: @Byte, manual: Count, initial: Count, name: @Byte) return @Byte is
+            e: @Byte = region_alloc(EVENT_BYTES, TRUE)
+            if not e?
+                return NONE
+            end if
+            store_i64(e, initial)
+            store_i64(ptr_add(e, 8), manual)
+            return e
+        end create_event_w
+
+        function set_event(event: @Byte) return Count is
+            atomic_store(event, 1)
+            futex_wake(event, 2147483647)
+            return 1
+        end set_event
+
+        function wait_for_single_object(handle: @Byte, milliseconds: Count) return Count is
+            -- an event: signalled (1) or not (0); auto-reset unless manual
+            deadline: Count = raw_add(monotonic_ms(), milliseconds)
+            while TRUE
+                if atomic_load(handle) <> 0
+                    if load_i64(ptr_add(handle, 8)) <> 0
+                        return 0
+                    end if
+                    if compare_swap(handle, 1, 0) == 1
+                        return 0
+                    end if
+                else
+                    left: Count = INFINITE_MS
+                    if milliseconds >= 0 and milliseconds < INFINITE_MS
+                        now: Count = monotonic_ms()
+                        if not raw_ult(now, deadline)
+                            return WAIT_TIMEOUT
+                        end if
+                        left = raw_sub(deadline, now)
+                    end if
+                    _ = futex_wait(handle, 0, left)
+                end if
+            end while
+            return WAIT_TIMEOUT
+        end wait_for_single_object
+
+        function get_tick_count_64() return Count is
+            return monotonic_ms()
+        end get_tick_count_64
+
+        function create_timer_queue_timer(timer: @Byte, queue: @Byte, routine: @Byte, parameter: @Byte, due: Count, period: Count, flags: Count) return Boolean is
+            t: @Byte = region_alloc(TM_BYTES, TRUE)
+            if not t?
+                return FALSE
+            end if
+            store_i64(ptr_add(t, TM_DUE), raw_add(monotonic_ms(), due))
+            store_ptr(ptr_add(t, TM_ROUTINE), routine)
+            store_ptr(ptr_add(t, TM_PARAM), parameter)
+            Kernel32.acquire_srw_lock_exclusive(timer_lock())
+            store_ptr(ptr_add(t, TM_NEXT), load_ptr(timer_head()))
+            store_ptr(timer_head(), t)
+            if atomic_load(ptr_add(static_block(), STATIC_LX_TMR_STARTED)) == 0
+                atomic_store(ptr_add(static_block(), STATIC_LX_TMR_STARTED), 1)
+                if not linux_spawn(timer_service_address(), NONE)
+                    Kernel32.release_srw_lock_exclusive(timer_lock())
+                    return FALSE
+                end if
+            end if
+            Kernel32.release_srw_lock_exclusive(timer_lock())
+            timer_kick()
+            store_ptr(timer, t)
+            return TRUE
+        end create_timer_queue_timer
+
+        function delete_timer_queue_timer(queue: @Byte, timer: @Byte, completion: @Byte) return Boolean is
+            -- cancel a pending timer; one already running is waited for
+            -- (completion = -1, the only use)
+            Kernel32.acquire_srw_lock_exclusive(timer_lock())
+            while load_i64(ptr_add(timer, TM_STATE)) == 1
+                Kernel32.release_srw_lock_exclusive(timer_lock())
+                _ = futex_wait(ptr_add(timer, TM_STATE), 1, INFINITE_MS)
+                Kernel32.acquire_srw_lock_exclusive(timer_lock())
+            end while
+            -- unlink
+            link: @Byte = timer_head()
+            cur: @Byte = load_ptr(link)
+            while cur? and ptr_to_int(cur) <> ptr_to_int(timer)
+                link = ptr_add(cur, TM_NEXT)
+                cur = load_ptr(link)
+            end while
+            if cur?
+                store_ptr(link, load_ptr(ptr_add(timer, TM_NEXT)))
+            end if
+            Kernel32.release_srw_lock_exclusive(timer_lock())
+            region_free(timer)
+            return TRUE
+        end delete_timer_queue_timer
+
+        function initialize_proc_thread_attribute_list(list: @Byte, count: Count, flags: Count, size: @Byte) return Boolean is
+            unsupported(41)
+            return FALSE
+        end initialize_proc_thread_attribute_list
+
+        function update_proc_thread_attribute(list: @Byte, flags: Count, attribute: Count, value: @Byte, size: Count, previous: @Byte, ret_size: @Byte) return Boolean is
+            unsupported(42)
+            return FALSE
+        end update_proc_thread_attribute
+
+        function delete_proc_thread_attribute_list(list: @Byte) is
+            unsupported(43)
+        end delete_proc_thread_attribute_list
+
+    end Kernel32
+
+    -- Win32 standard handle selector constants (the same names the rest
+    -- of the runtime reads; kernel32.brava declares them for Windows).
+    STD_INPUT_HANDLE:  Count = -10
+
+    STD_OUTPUT_HANDLE: Count = -11
+
+    STD_ERROR_HANDLE:  Count = -12
+
+    FILE_TYPE_MASK:    Count = 32767
+
+    FILE_TYPE_DISK:    Count = 1
+
+    FILE_TYPE_CHAR:    Count = 2
+
+    FILE_TYPE_PIPE:    Count = 3
+
+    FILE_CURRENT:      Count = 1
+
+    ENABLE_LINE_INPUT: Count = 2
+
+    KEY_EVENT:         Count = 1
+
+    INPUT_RECORD_SIZE: Count = 20
+
+end Runtime.RtPlatformL0Plat

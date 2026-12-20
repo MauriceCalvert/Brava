@@ -1,0 +1,68 @@
+"""NetP256 point arithmetic, affine, public key and ECDSA verification mutants
+for tools/mutate_tls_crypto.py (checker: check_p256_points.py, which writes
+NetCrypto/P256PointsSource.lean)."""
+P = "standard_source/NetP256/net_p256.brava"
+M = "standard_source/NetMontgomery/net_montgomery.brava"
+H = "standard_source/Hash/hash.brava"
+FILES = [P, M, H]
+K = "check_p256_points.py"
+MUTANTS = [
+    ("PT1", P, "four_xy: List(ModWord) = twice(ring, twice(ring, xy))", "four_xy: List(ModWord) = twice(ring, xy)",
+     "double_point 4xy -> 2xy", K),
+    ("PT2", P, "combined = choose_point(ring, combined, left, zero_mask(right.z_coordinate))",
+     "combined = choose_point(ring, combined, left, zero_mask(left.z_coordinate))",
+     "add_points tests the wrong infinity", K),
+    ("PT3", P, "shift_right(octet, OCTET_BITS - 1 - i)", "shift_right(octet, OCTET_BITS - 2 - i)",
+     "scalar_multiply bit order off by one", K),
+    ("PT4", P, "JacobianPoint(x_coordinate = one, y_coordinate = one, z_coordinate = zero)",
+     "JacobianPoint(x_coordinate = one, y_coordinate = one, z_coordinate = one)",
+     "scalar_multiply starts at (1, 1, 1), not infinity", K),
+    ("PT5", P, "multiply(ring, point.x_coordinate, squared)", "multiply(ring, point.x_coordinate, inverse)",
+     "affine x times z^-1, not z^-2", K),
+    ("PT6", P, "residue_power(ring, point.z_coordinate, PRIME_MINUS_TWO)",
+     "residue_power(ring, point.z_coordinate, ORDER_MINUS_TWO)", "affine inverts with n - 2", K),
+    ("PT7", P, "if zero_mask(point.z_coordinate) == 1", "if zero_mask(point.z_coordinate) == 0",
+     "affine infinity test inverted", K),
+    ("PT8", P, "y_coordinate = residue_select(ring, left.y_coordinate, right.y_coordinate, flag)",
+     "y_coordinate = residue_select(ring, left.y_coordinate, left.y_coordinate, flag)",
+     "choose_point never selects the right y", K),
+    ("PT9", P, "0xff, 0xff, 0xff, 0xfd)", "0xff, 0xff, 0xff, 0xfe)", "PRIME_MINUS_TWO last octet", K),
+    ("PT10", P, "0xf4, 0xa1, 0x39, 0x45", "0xf4, 0xa1, 0x39, 0x46", "BASE_X octet", K),
+    ("PT11", P, "multiply(domain.order, digest, inverse)", "multiply(domain.order, component_r, inverse)",
+     "u1 = r/s instead of e/s", K),
+    ("PT12", P, "tripled: List(ModWord) = residue_add(domain.field, twice(domain.field, coordinate_x), coordinate_x)",
+     "tripled: List(ModWord) = twice(domain.field, coordinate_x)", "curve check uses -2x", K),
+    ("PT13", P, "rise: List(ModWord) = twice(ring, residue_subtract(ring, right_y, left_y))",
+     "rise: List(ModWord) = residue_subtract(ring, right_y, left_y)", "add_points rise not doubled", K),
+    ("PT14", P, "z_coordinate = residue_one(field))", "z_coordinate = residue_zero(field))",
+     "base point at infinity", K),
+    ("PT15", P, "    P256_SCALAR_BYTES = 32\n", "    P256_SCALAR_BYTES = 31\n", "scalar size 31", K),
+    ("PT16", P, "return CarryBit(shift_right(inverted, WORD_BITS))", "return CarryBit(shift_right(inverted, WORD_BITS - 1))",
+     "zero_mask shift 32 -> 31", K),
+    ("PT17", P, "0x3b, 0xce, 0x3c, 0x3e", "0x3b, 0xce, 0x3c, 0x3f", "CURVE_B octet", K),
+    ("PT18", P, "return coordinate? and coordinate == component_r", "return coordinate? and coordinate == component_s",
+     "x(R) compared with s", K),
+    ("PT19", P, "right(peer, P256_SCALAR_BYTES)", "right(peer, P256_SCALAR_BYTES - 1)",
+     "public key y from 31 octets", K),
+    ("PT20", P, "u_second: @List(Byte) = to_bytes(domain.order,", "u_second: @List(Byte) = to_bytes(domain.field,",
+     "u2 encoded on the field ring", K),
+    ("PT21", P, "    WORD_BITS = 32\n", "    WORD_BITS = 31\n", "WORD_BITS 31", K),
+    ("PM1", M, "selected = append(selected, low_word(bit_xor(first, difference)))",
+     "selected = append(selected, low_word(bit_xor(second, difference)))", "select_words xors the right word", K),
+    ("PM2", M, "words: List(ModWord) = reduce(decode_words(value, ring.width), ring.modulus, 0, ring.width)",
+     "words: List(ModWord) = decode_words(value, ring.width)", "from_bytes_reduced without the reduction", K),
+    ("PM3", M, "return multiply_words(ring, words, ring.squared_radix, ring.width)\n        end from_bytes_reduced",
+     "return multiply_words(ring, words, ring.one, ring.width)\n        end from_bytes_reduced",
+     "from_bytes_reduced into Montgomery form by R, not R^2", K),
+    ("PM4", M, "return fit_words(ring.one, width)", "return fit_words(ring.squared_radix, width)",
+     "residue_one is R^2", K),
+    ("PM5", M, "return ZERO\n    end limb_at", "return 1\n    end limb_at", "limb_at pads with 1", K),
+    ("PM6", M, "return select_words(left, right, width, flag)", "return select_words(right, left, width, flag)",
+     "residue_select operands swapped", K),
+    ("PM7", M, "if count(value) > ring.width * LIMB_BYTES\n                return NONE\n            end if\n"
+     "            words: List(ModWord) = reduce(",
+     "if count(value) >= ring.width * LIMB_BYTES\n                return NONE\n            end if\n"
+     "            words: List(ModWord) = reduce(", "from_bytes_reduced rejects 32 octets", K),
+    ("PH1", H, "return Digest(bytes = sha_256_bytes(data))", "return Digest(bytes = sha_256_bytes(data & data))",
+     "sha_256 hashes the message twice", K),
+]

@@ -1,0 +1,52 @@
+#@test_id:           T-15-WITH-2-pos
+#@spec:              R-15-WITH-2
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-only
+#@expect:            compile-fail
+#@expect-diagnostic: E_UNPROVEN @ 45:9
+
+# §15.4 R-15-WITH-2: the optional `when panic(e)` handler runs
+# after a body panic and before the resource is released. The
+# release fires in both branches (normal exit and panic exit).
+# Finding #43 M2 (release-on-unwind dispatch + panic-site sink
+# snapshot) makes the panic-exit half observable end-to-end:
+#
+#   1. body prints "body" and panics DivisionByZero.
+#   2. The runtime snapshots the sink stack at the panic site,
+#      so the just-registered Sink is captured before any
+#      with-bound release runs.
+#   3. The setjmp frame around the with-body catches the
+#      longjmp; the `when panic(e)` handler runs ("handler").
+#   4. The release dispatch removes the live SinkHandle from
+#      the live sink stack, then brava_rt_panic_resume re-raises.
+#   5. No outer try → panic_walk reads the snapshot (still has
+#      our Sink) and runs deliver ("sink-fired"). Continue
+#      falls through to the floor sink, which writes
+#      "DivisionByZero" to stderr and exits 134.
+use Math
+use Io
+use Panic
+
+type Score is 0..1_000
+
+class Sink is
+public
+    function deliver(s: Sink, r: PanicRecord) return SinkOutcome require none ensure none is
+        Io.print_line("sink-fired")
+        return Continue
+    end deliver
+end Sink
+
+function main() require none ensure none is
+    with h: SinkHandle = register(Sink())
+        Io.print_line("body")
+        value_q: Score = Score(Math.quotient(Score(7), 0))
+        if value_q > Score(0)
+            Io.print_line("never")
+        end if
+    when panic(e)
+        Io.print_line("handler")
+    end with
+end main

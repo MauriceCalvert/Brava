@@ -1,0 +1,154 @@
+-- runtime/process_stream_l0_linux.brava -- a layer of process_stream_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessStreamL0Plat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    PS_PID: Count = 0
+
+    PS_STATUS: Count = 8
+
+    PS_PIPES: Count = 16
+
+    PS_PIDFD: Count = 40
+
+    PS_CGROUP: Count = 48
+
+    PS_BYTES: Count = 56
+
+    PS_INHERIT: Count = 0
+
+    PS_PIPE: Count = 1
+
+    PS_DISCARD: Count = 2
+
+    PS_MERGE_STDOUT: Count = 3
+
+    PS_PENDING: Count = -2
+
+    PS_BROKEN_PIPE: Count = -32
+
+    PS_POLL_MS: Count = 2
+
+    PS_SIGNAL_BASE: Count = 4294967296
+
+    PS_CANCELLED: Count = -4096
+
+    PS_PIDFD_SEND_SIGNAL: Count = 424
+
+    function process_close_slot(state: @Byte, offset: Count) is
+        descriptor: Count = load_i64(ptr_add(state, offset))
+        if descriptor >= 0
+            dos_close(descriptor)
+            store_i64(ptr_add(state, offset), -1)
+        end if
+    end process_close_slot
+
+    -- Leave inherited stdio alone. Ensure that every owned descriptor is
+    -- above 2, even when the caller's standard descriptors were closed.
+    function process_normalize(fd: Count) return Count is
+        if fd < 0 or fd > 2
+            return fd
+        end if
+        moved: Count = syscall3(SYS_FCNTL, fd, 1030, 3)  -- F_DUPFD_CLOEXEC
+        dos_close(fd)
+        return moved
+    end process_normalize
+
+    function process_pipe(cells: @Byte) return Boolean is
+        if not dos_pipe(cells, O_CLOEXEC)
+            return FALSE
+        end if
+        old_read: Count = dos_read_end(cells)
+        old_write: Count = dos_write_end(cells)
+        input: Count = process_normalize(old_read)
+        output: Count = process_normalize(old_write)
+        if input < 0 or output < 0
+            if input >= 0
+                dos_close(input)
+            end if
+            if output >= 0
+                dos_close(output)
+            end if
+            return FALSE
+        end if
+        store_i64(cells, raw_bit_or(input, raw_shift_left(output, 32)))
+        return TRUE
+    end process_pipe
+
+    function process_free_vector(values: @Byte, borrowed: @Byte) is
+        index: Count = 0
+        item: @Byte = load_ptr(values)
+        while item?
+            if ptr_to_int(item) <> ptr_to_int(borrowed)
+                free(item)
+            end if
+            index = raw_add(index, 1)
+            item = load_ptr(ptr_add(values, raw_mul(index, 8)))
+        end while
+        free(values)
+    end process_free_vector
+
+    function dos_stream_take(token: Count, index: Count) return Count is
+        slot: @Byte = ptr_add(int_to_ptr(token), raw_add(PS_PIPES, raw_mul(index, 8)))
+        result: Count = load_i64(slot)
+        store_i64(slot, -1)
+        return result
+    end dos_stream_take
+
+    function dos_stream_poll(token: Count) return Count is
+        process: @Byte = int_to_ptr(token)
+        status: @Byte = ptr_add(process, PS_STATUS)
+        cached: Count = load_i64(status)
+        if cached <> PS_PENDING
+            return cached
+        end if
+        pid: Count = load_i64(process)
+        result: Count = syscall4(SYS_WAIT4, pid, ptr_to_int(status), WNOHANG, 0)
+        if result <= 0
+            if result == 0 or result == EINTR_ERR
+                return PS_PENDING
+            end if
+            return -1
+        end if
+        store_i64(process, -1)
+        raw_status: Count = load_i64(status)
+        signal: Count = raw_bit_and(raw_status, 127)
+        code: Count = raw_bit_and(raw_shift_right(raw_status, 8), 255)
+        if signal <> 0
+            code = raw_add(PS_SIGNAL_BASE, signal)
+        end if
+        store_i64(status, code)
+        return code
+    end dos_stream_poll
+
+    function dos_stream_terminate(token: Count) return Boolean is
+        pid: Count = load_i64(int_to_ptr(token))
+        if pid < 0
+            return TRUE
+        end if
+        pidfd: Count = load_i64(ptr_add(int_to_ptr(token), PS_PIDFD))
+        status: Count = 0
+        if pidfd >= 0
+            status = syscall4(PS_PIDFD_SEND_SIGNAL, pidfd, SIGKILL, 0, 0)
+        end if
+        if pidfd < 0 or status == -38 or status == -1
+            status = syscall2(SYS_KILL, pid, SIGKILL)
+        end if
+        return status == 0 or status == -3
+    end dos_stream_terminate
+
+    function dos_stream_close_pipe(fd: Count) is
+        dos_close(fd)
+    end dos_stream_close_pipe
+
+    function dos_stream_now() return Count is
+        return monotonic_ms()
+    end dos_stream_now
+
+end Runtime.RtProcessStreamL0Plat

@@ -1,0 +1,65 @@
+#@test_id:           T-13-SLEEP-3-run_mock_multi_task
+#@spec:              R-13-SLEEP-1, R-13-SLEEP-2, R-13-SLEEP-3, R-13-SELECT-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     fast woke at 5000
+#@expect-stdout:     select got 7 at 5000
+#@expect-stdout:     slow woke at 9000
+#@expect-stdout:     select timeout at 65000
+#@expect-stdout:     main woke at 70000
+#@requires-backend:  llvm
+
+# Sec. 13.6 R-13-SLEEP-3 (finding #586): under ClockMocked, time advances
+# to the earliest pending wake-up once every task of the program is
+# blocked, so several sleeping tasks wake in deadline order at exact mock
+# times. A select whose channel receives a value before its timeout wakes
+# early, at the sender's time (an early wake-up never ends a plain sleep
+# early); its next timeout fires a minute after that second select's entry.
+use Io
+use Clock
+use Time
+use Task
+use Concurrent
+
+type Num is 0..100
+
+function fast(out: SharedSender(Num), start: Instant) require none ensure none is
+    sleep(seconds(5))
+    Io.print_line(f"fast woke at {whole_milliseconds(elapsed(start))}")
+    send(out, Num(7))
+end fast
+
+function slow(start: Instant) require none ensure none is
+    sleep(seconds(9))
+    Io.print_line(f"slow woke at {whole_milliseconds(elapsed(start))}")
+end slow
+
+function selector(input: SharedReceiver(Num), start: Instant) require none ensure none is
+    select
+        when v: Num = receive(input)
+            Io.print_line(f"select got {v} at {whole_milliseconds(elapsed(start))}")
+        when timeout(hours(1))
+            Io.print_line("select timeout too early")
+    end select
+    select
+        when v: Num = receive(input)
+            Io.print_line(f"select got {v} again")
+        when timeout(minutes(1))
+            Io.print_line(f"select timeout at {whole_milliseconds(elapsed(start))}")
+    end select
+end selector
+
+function main() require none ensure none is
+    start: Instant = mark()
+    ch_out: SharedSender(Num), ch: SharedReceiver(Num) = channel()
+    with root: TaskScope = Task.scope()
+        Task.detach(root, fast, ch_out, start)
+        Task.detach(root, slow, start)
+        Task.detach(root, selector, ch, start)
+        sleep(seconds(70))
+        Io.print_line(f"main woke at {whole_milliseconds(elapsed(start))}")
+    end with
+end main

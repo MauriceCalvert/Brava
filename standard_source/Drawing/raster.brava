@@ -1,0 +1,1315 @@
+# raster.brava
+#
+# §17.46 Drawing: coverage, paint and compositing
+# (docs/graphics/06_rasterizer.md §3, §5, §6).
+#
+# Coverage is counted exactly (R-17-RASTER-8, -9): for each of a pixel
+# row's n sample rows (n = 16, 8, 4 or 1 by the Quality), the active edges' crossings are found as the
+# first sample index at or right of the exact rational crossing, sorted,
+# and swept into spans of inside samples; the spans are accumulated into
+# per-pixel counts, whole pixels through a difference row. Every
+# product fits 63 bits (R-17-RASTER-2). Each row's coverage is kept with
+# its first and last covered column, so painting and compositing visit
+# only that span. A gradient's T is evaluated a span at a time and its
+# colour read from a table of the stops' colours (R-17-RASTER-12's
+# tolerance). Layers are flat row-major RGBA byte lists; the raster is
+# built once at the end.
+
+package Drawing is
+    use Bits
+    use Collections
+    use Image
+    use Math
+    use Memory
+internal
+
+    type SampleRow    is 0..16 * MAX_SIDE
+    type SampleY      is 0..256 * MAX_SIDE
+    type SampleSpan   is 0..16 * MAX_SIDE
+    type GridRise     is 1..2_048_000_000
+    type EdgeTally    is 0..MAX_LENGTH
+    type Winding      is -MAX_LENGTH..MAX_LENGTH
+    type Tally        is -65_536..65_536
+    type CellTotal    is 0..MAX_PIXELS
+    type ByteIndex    is 0..4 * MAX_PIXELS + 4
+    type TileCoordinate is -MAX_SIDE..2 * MAX_SIDE
+    type WideSum      is 0..2 ** 40
+    type StopPosition is 0..65_536
+    type SampleSide   is 1..16
+    type SamplePitch  is 16..256
+    type SampleHalf   is 8..128
+
+    # ---- Coverage (R-17-RASTER-8, -9) -----------------------------------------
+
+    # Samples per pixel side for a quality (R-17-RASTER-8).
+    function sample_side(quality: Quality) return SampleSide
+        require none
+        ensure  none
+    is
+        case quality is
+            when Exact
+                return 16
+            when High
+                return 8
+            when Fast
+                return 4
+            when Aliased
+                return 1
+        end case
+    end sample_side
+
+    # The coverage, 0..256, of every pixel of `box`, row-major, with each
+    # row's first and last covered column (both 0 for a row with none).
+    # `side` samples per pixel side, `pitch` = 256 / side grid units apart;
+    # a count of n inside samples is coverage n · 256 / side².
+    function coverage_map(shape: Polygons, rule: FillRule, box: PixelBox, side: SampleSide)
+        return List(Coverage), List(PixelSpan), List(PixelSpan)
+        require none
+        ensure  none
+    is
+        columns: PixelSpan = box.columns
+        rows: PixelSpan = box.rows
+        if columns == 0 or rows == 0
+            return List(), List(), List()
+        end if
+        pitch: SamplePitch = 16
+        half: SampleHalf = 8
+        scale: Coverage = 1
+        case side is
+            when 8
+                pitch = 32
+                half = 16
+                scale = 4
+            when 4
+                pitch = 64
+                half = 32
+                scale = 16
+            when 1
+                pitch = 256
+                half = 128
+                scale = 256
+            when others
+        end case
+        even_odd: Boolean = rule == FillRule.EvenOdd
+        q_low: SampleRow = (box.first_row - 1) * side
+        q_high: SampleRow = (box.first_row - 1 + rows) * side - 1
+        sample_base: SampleSpan = (box.first_column - 1) * side
+        samples: SampleSpan = columns * side
+
+        # 1. The edges crossing a sample row of the box.
+        mutable edge_x0: List(GridCoordinate) = List()
+        mutable edge_y0: List(GridCoordinate) = List()
+        mutable edge_x1: List(GridCoordinate) = List()
+        mutable edge_y1: List(GridCoordinate) = List()
+        mutable edge_first: List(SampleRow) = List()
+        mutable edge_last: List(SampleRow) = List()
+        mutable starting: List(EdgeTally) = repeat(List(EdgeTally(0)), rows + 1)
+        opening: CoordTotal = 0
+        for finish in shape.ends
+            point_count: CoordTotal = Math.quotient(finish - opening, 2)
+            for k in 1..point_count
+                following: CoordTotal = k + 1
+                if k == point_count
+                    following = 1
+                end if
+                ax: GridCoordinate = shape.coords[opening + 2 * k - 1]
+                ay: GridCoordinate = shape.coords[opening + 2 * k]
+                bx: GridCoordinate = shape.coords[opening + 2 * following - 1]
+                by: GridCoordinate = shape.coords[opening + 2 * following]
+                if ay <> by
+                    low_y: GridCoordinate = ay
+                    high_y: GridCoordinate = by
+                    if by < ay
+                        low_y = by
+                        high_y = ay
+                    end if
+                    # Sample rows q with low_y <= pitch·q + half < high_y.
+                    q_first: GridWide = 0 - Math.quotient(half - low_y, GridWide(pitch))
+                    q_last: GridWide = (0 - Math.quotient(half - high_y, GridWide(pitch))) - 1
+                    if q_first < q_low
+                        q_first = GridWide(q_low)
+                    end if
+                    if q_last > q_high
+                        q_last = GridWide(q_high)
+                    end if
+                    if q_first <= q_last
+                        edge_x0 = append(edge_x0, ax)
+                        edge_y0 = append(edge_y0, ay)
+                        edge_x1 = append(edge_x1, bx)
+                        edge_y1 = append(edge_y1, by)
+                        edge_first = append(edge_first, SampleRow(q_first))
+                        edge_last = append(edge_last, SampleRow(q_last))
+                        start_row: PixelSpan = Math.quotient(q_first - q_low, PixelSpan(side))
+                        starting[start_row + 1] = starting[start_row + 1] + 1
+                    end if
+                end if
+            end for
+            opening = finish
+        end for
+
+        # 2. The edges ordered by the pixel row they start in.
+        edge_count: EdgeTally = count(edge_first)
+        mutable cursor: List(EdgeTally) = repeat(List(EdgeTally(0)), rows + 1)
+        running_start: EdgeTally = 0
+        for row in 1..rows + 1
+            cursor[row] = running_start
+            running_start = running_start + starting[row]
+        end for
+        mutable order: List(EdgeTally) = repeat(List(EdgeTally(0)), edge_count)
+        for edge in 1..edge_count
+            start_row: PixelSpan = Math.quotient(edge_first[edge] - q_low, PixelSpan(side))
+            slot: EdgeTally = cursor[start_row + 1] + 1
+            cursor[start_row + 1] = slot
+            order[slot] = edge
+        end for
+
+        # 3. Row by row. Only the columns a row's spans touched are swept,
+        # stored and cleared.
+        mutable result: List(Coverage) = repeat(List(Coverage(0)), CellTotal(columns) * CellTotal(rows))
+        mutable firsts: List(PixelSpan) = repeat(List(PixelSpan(0)), rows)
+        mutable lasts: List(PixelSpan) = repeat(List(PixelSpan(0)), rows)
+        mutable active: List(EdgeTally) = List()
+        admitted: EdgeTally = 0
+        mutable cover: List(Tally) = repeat(List(Tally(0)), columns)
+        mutable change: List(Tally) = repeat(List(Tally(0)), columns + 1)
+        mutable cross_at: List(SampleSpan) = List()
+        mutable cross_dir: List(Winding) = List()
+        for row in 1..rows
+            row_q: SampleRow = q_low + (row - 1) * side
+            mutable kept: List(EdgeTally) = List()
+            for edge in active
+                if edge_last[edge] >= row_q
+                    kept = append(kept, edge)
+                end if
+            end for
+            while admitted < edge_count and edge_first[order[admitted + 1]] < row_q + side
+                admitted = admitted + 1
+                kept = append(kept, order[admitted])
+            end while
+            active = kept
+            touched_low: SampleSpan = columns + 1
+            touched_high: SampleSpan = 0
+            for j in 0..side - 1
+                sample_row: SampleRow = row_q + j
+                sample_y: SampleY = pitch * sample_row + half
+                crossings: EdgeTally = 0
+                for edge in active
+                    if edge_first[edge] <= sample_row and sample_row <= edge_last[edge]
+                        x0: GridCoordinate = edge_x0[edge]
+                        y0: GridCoordinate = edge_y0[edge]
+                        x1: GridCoordinate = edge_x1[edge]
+                        y1: GridCoordinate = edge_y1[edge]
+                        run: GridDelta = x1 - x0
+                        direction: Winding = 1
+                        rise: GridRise = 1
+                        if y1 > y0
+                            rise = y1 - y0
+                        else
+                            rise = y0 - y1
+                            run = x0 - x1
+                            direction = -1
+                        end if
+                        # Samples s with pitch·s + half < the crossing get `direction`:
+                        # s < A / (pitch · rise), A = run·(Y − y0) + (x0 − half)·rise.
+                        numerator: GridWide = run * (sample_y - y0) + (x0 - half) * rise
+                        crossing: GridWide = (0 - Math.quotient(0 - numerator, pitch * rise)) - sample_base
+                        if crossing < 0
+                            crossing = 0
+                        end if
+                        if crossing > samples
+                            crossing = GridWide(samples)
+                        end if
+                        crossings = crossings + 1
+                        if crossings <= count(cross_at)
+                            cross_at[crossings] = SampleSpan(crossing)
+                            cross_dir[crossings] = direction
+                        else
+                            cross_at = append(cross_at, SampleSpan(crossing))
+                            cross_dir = append(cross_dir, direction)
+                        end if
+                    end if
+                end for
+                # Insertion sort by crossing.
+                for k in 2..crossings
+                    key: SampleSpan = cross_at[k]
+                    key_dir: Winding = cross_dir[k]
+                    at: EdgeTally = k - 1
+                    while at >= 1 and cross_at[at] > key
+                        cross_at[at + 1] = cross_at[at]
+                        cross_dir[at + 1] = cross_dir[at]
+                        at = at - 1
+                    end while
+                    cross_at[at + 1] = key
+                    cross_dir[at + 1] = key_dir
+                end for
+                # Sweep: left of every crossing the winding is their sum.
+                winding: Winding = 0
+                for k in 1..crossings
+                    winding = winding + cross_dir[k]
+                end for
+                previous: SampleSpan = 0
+                for k in 1..crossings
+                    position: SampleSpan = cross_at[k]
+                    if position > previous
+                        inside: Boolean = winding <> 0
+                        if even_odd
+                            inside = Math.remainder(winding, 2) == 1
+                        end if
+                        if inside
+                            first_pixel: PixelSpan = PixelSpan(Math.quotient(previous, SampleSpan(side)))
+                            last_pixel: PixelSpan = PixelSpan(Math.quotient(position - 1, SampleSpan(side)))
+                            if first_pixel + 1 < touched_low
+                                touched_low = first_pixel + 1
+                            end if
+                            if last_pixel + 1 > touched_high
+                                touched_high = last_pixel + 1
+                            end if
+                            if first_pixel == last_pixel
+                                cover[first_pixel + 1] = cover[first_pixel + 1] + (position - previous)
+                            else
+                                cover[first_pixel + 1] = cover[first_pixel + 1] + (side * (first_pixel + 1) - previous)
+                                cover[last_pixel + 1] = cover[last_pixel + 1] + (position - side * last_pixel)
+                                if last_pixel > first_pixel + 1
+                                    change[first_pixel + 2] = change[first_pixel + 2] + side
+                                    change[last_pixel + 1] = change[last_pixel + 1] - side
+                                end if
+                            end if
+                        end if
+                        previous = position
+                    end if
+                    winding = winding - cross_dir[k]
+                end for
+            end for
+            if touched_low <= touched_high and touched_high <= columns
+                cell_row: CellTotal = (row - 1) * columns
+                running: Tally = 0
+                for p in touched_low..touched_high
+                    running = running + change[p]
+                    result[cell_row + p] = Coverage((cover[p] + running) * scale)
+                    cover[p] = 0
+                    change[p] = 0
+                end for
+                firsts[row] = PixelSpan(touched_low)
+                lasts[row] = PixelSpan(touched_high)
+            end if
+        end for
+        done: List(Coverage) = result
+        done_firsts: List(PixelSpan) = firsts
+        done_lasts: List(PixelSpan) = lasts
+        return done, done_firsts, done_lasts
+    end coverage_map
+
+    # ---- Paint (R-17-RASTER-11..14) ---------------------------------------------
+
+    type PaintKind is (SolidKind, LinearKind, RadialKind, TileKind)
+
+    group PaintPlan is
+        kind:        PaintKind
+        colour:      Pixel
+        inverse:     Affine             # device space to paint space
+        offsets:     List(StopPosition) # round(offset · 65 536) per stop
+        colours:     List(Pixel)
+        spread:      Spread
+        degenerate:  Boolean            # paints the last stop's colour
+        origin_x:    Real               # linear: start; radial: focus
+        origin_y:    Real
+        axis_x:      Real               # linear: finish − start; radial: focus − centre
+        axis_y:      Real
+        scale:       Real               # linear: |finish − start|²; radial: radius² − |focus − centre|²
+        tile:        List(Byte)
+        tile_width:  Side
+        tile_height: Side
+        sampling:    Sampling
+        clamped:     Boolean            # a picture clamps, a pattern wraps
+    end PaintPlan
+
+    function solid_plan(colour: Pixel) return PaintPlan
+        require none
+        ensure  none
+    is
+        return PaintPlan(kind = PaintKind.SolidKind, colour = colour, inverse = affine_of(IDENTITY),
+                         offsets = List(), colours = List(), spread = Spread.Pad, degenerate = FALSE,
+                         origin_x = 0.0, origin_y = 0.0, axis_x = 0.0, axis_y = 0.0, scale = 0.0,
+                         tile = List(), tile_width = 1, tile_height = 1,
+                         sampling = Sampling.NearestSample, clamped = FALSE)
+    end solid_plan
+
+    function plan_paint(paint: Paint, t: Affine) return PaintPlan
+        require none
+        ensure  none
+    is
+        case paint is
+            when Solid
+                return solid_plan(paint.colour)
+            when LinearGradient
+                start_x: Real = Real(paint.start.across / Pel)
+                start_y: Real = Real(paint.start.down / Pel)
+                axis_x: Real = Real(paint.finish.across / Pel) - start_x
+                axis_y: Real = Real(paint.finish.down / Pel) - start_y
+                length2: Real = axis_x * axis_x + axis_y * axis_y
+                offsets: List(StopPosition), colours: List(Pixel) = stop_tables(paint.stops)
+                return PaintPlan(from solid_plan(Image.TRANSPARENT), kind = PaintKind.LinearKind,
+                                 inverse = inverse_of(t), offsets = offsets, colours = colours,
+                                 spread = paint.spread, degenerate = length2 <= 0.0,
+                                 origin_x = start_x, origin_y = start_y, axis_x = axis_x, axis_y = axis_y,
+                                 scale = length2)
+            when RadialGradient
+                centre_x: Real = Real(paint.centre.across / Pel)
+                centre_y: Real = Real(paint.centre.down / Pel)
+                radius: Real = Real(paint.radius / Pel)
+                focus_x: Real = Real(paint.focus.across / Pel)
+                focus_y: Real = Real(paint.focus.down / Pel)
+                away_x: Real = focus_x - centre_x
+                away_y: Real = focus_y - centre_y
+                distance2: Real = away_x * away_x + away_y * away_y
+                # A focus not strictly inside moves to radius·(1 − 2^−10).
+                if distance2 >= radius * radius and radius > 0.0
+                    pull: Real = radius * 0.999_023_437_5 / Math.sqrt(distance2)
+                    away_x = away_x * pull
+                    away_y = away_y * pull
+                    focus_x = centre_x + away_x
+                    focus_y = centre_y + away_y
+                    distance2 = away_x * away_x + away_y * away_y
+                end if
+                offsets: List(StopPosition), colours: List(Pixel) = stop_tables(paint.stops)
+                return PaintPlan(from solid_plan(Image.TRANSPARENT), kind = PaintKind.RadialKind,
+                                 inverse = inverse_of(t), offsets = offsets, colours = colours,
+                                 spread = paint.spread, degenerate = radius <= 0.0,
+                                 origin_x = focus_x, origin_y = focus_y, axis_x = away_x, axis_y = away_y,
+                                 scale = radius * radius - distance2)
+            when Pattern
+                full: Result(Transform, DrawingError) = compose_affine(affine_of(paint.placement), t)
+                placed: Affine = t
+                case full is
+                    when Err
+                    when Ok
+                        placed = affine_of(full.value)
+                end case
+                return tile_plan(paint.tile, placed, paint.sampling, FALSE)
+        end case
+    end plan_paint
+
+    function tile_plan(tile: Raster, placed: Affine, sampling: Sampling, clamped: Boolean) return PaintPlan
+        require none
+        ensure  none
+    is
+        return PaintPlan(from solid_plan(Image.TRANSPARENT), kind = PaintKind.TileKind,
+                         inverse = inverse_of(placed), tile = to_rgba(tile),
+                         tile_width = width(tile), tile_height = height(tile),
+                         sampling = sampling, clamped = clamped)
+    end tile_plan
+
+    function stop_tables(stops: List(Stop)) return List(StopPosition), List(Pixel)
+        require none
+        ensure  none
+    is
+        mutable offsets: List(StopPosition) = List()
+        mutable colours: List(Pixel) = List()
+        for each_stop in stops
+            offsets = append(offsets, StopPosition(round(Real(each_stop.offset) * 65_536.0, HalfEven)))
+            colours = append(colours, each_stop.colour)
+        end for
+        done_offsets: List(StopPosition) = offsets
+        done_colours: List(Pixel) = colours
+        return done_offsets, done_colours
+    end stop_tables
+
+    # The paint's colour at the centre of pixel (column, row).
+    function paint_at(plan: PaintPlan, column: PixelIndex, row: PixelIndex) return Pixel
+        require none
+        ensure  none
+    is
+        device_x: Real = Real(column) - 0.5
+        device_y: Real = Real(row) - 0.5
+        ux: Real = map_x(plan.inverse, device_x, device_y)
+        uy: Real = map_y(plan.inverse, device_x, device_y)
+        case plan.kind is
+            when SolidKind
+                return plan.colour
+            when LinearKind | RadialKind
+                if plan.degenerate
+                    return last_colour(plan)
+                end if
+                return stop_colour(plan, gradient_place(plan, column, row))
+            when TileKind
+                return tile_sample(plan, ux, uy)
+        end case
+    end paint_at
+
+    # |t| at or beyond 2^53 is an even integer, so spreading it gives the
+    # value at 2^53.
+    BIG_PARAMETER: Real = 9_007_199_254_740_992.0
+
+    function last_colour(plan: PaintPlan) return Pixel
+        require none
+        ensure  none
+    is
+        if count(plan.colours) == 0
+            return Image.TRANSPARENT
+        end if
+        return plan.colours[count(plan.colours)]
+    end last_colour
+
+    # The gradient's T (R-17-RASTER-12) at the centre of pixel (column,
+    # row), for a linear or radial plan that is not degenerate.
+    function gradient_place(plan: PaintPlan, column: PixelIndex, row: PixelIndex) return StopPosition
+        require none
+        ensure  none
+    is
+        device_x: Real = Real(column) - 0.5
+        device_y: Real = Real(row) - 0.5
+        ux: Real = map_x(plan.inverse, device_x, device_y)
+        uy: Real = map_y(plan.inverse, device_x, device_y)
+        if plan.kind == PaintKind.LinearKind
+            along: Real = ((ux - plan.origin_x) * plan.axis_x + (uy - plan.origin_y) * plan.axis_y) / plan.scale
+            return gradient_position(plan, along)
+        end if
+        # SVG 1.1 §13.2.3: t = |p − f| / |q − f| for q on the circle
+        # along the ray from the focus f through p.
+        dx: Real = ux - plan.origin_x
+        dy: Real = uy - plan.origin_y
+        spread2: Real = dx * dx + dy * dy
+        if spread2 <= 0.0
+            return gradient_position(plan, 0.0)
+        end if
+        along: Real = plan.axis_x * dx + plan.axis_y * dy
+        discriminant: Real = along * along + spread2 * plan.scale
+        if discriminant < 0.0
+            discriminant = 0.0
+        end if
+        denominator: Real = Math.sqrt(discriminant) - along
+        if denominator <= 0.0
+            return gradient_position(plan, BIG_PARAMETER)
+        end if
+        return gradient_position(plan, spread2 / denominator)
+    end gradient_place
+
+    # T for the parameter `along`: spread, clamped to 0..1, scaled.
+    function gradient_position(plan: PaintPlan, along: Real) return StopPosition
+        require none
+        ensure  none
+    is
+        value: Real = along
+        if value > BIG_PARAMETER
+            value = BIG_PARAMETER
+        end if
+        if value < 0.0 - BIG_PARAMETER
+            value = 0.0 - BIG_PARAMETER
+        end if
+        case plan.spread is
+            when Pad
+                if value < 0.0
+                    value = 0.0
+                end if
+                if value > 1.0
+                    value = 1.0
+                end if
+            when Repeat
+                value = value - Math.floor(value)
+            when Reflect
+                folded: Real = value - 2.0 * Math.floor(value / 2.0)
+                value = 1.0 - Math.abs(1.0 - folded)
+        end case
+        if value < 0.0
+            value = 0.0
+        end if
+        if value > 1.0
+            value = 1.0
+        end if
+        return round(value * 65_536.0, HalfEven)
+    end gradient_position
+
+    # The colour of the stops at T = `position`: the last stop at or
+    # before it mixed with the next.
+    function stop_colour(plan: PaintPlan, position: StopPosition) return Pixel
+        require none
+        ensure  none
+    is
+        stops: EdgeTally = count(plan.offsets)
+        if stops == 0 or count(plan.colours) < stops
+            return Image.TRANSPARENT
+        end if
+        # The last stop at or before T.
+        below: EdgeTally = 0
+        for k in 1..stops
+            if plan.offsets[k] <= position
+                below = k
+            end if
+        end for
+        if below == 0
+            return plan.colours[1]
+        end if
+        if below == stops
+            return plan.colours[stops]
+        end if
+        low_offset: StopPosition = plan.offsets[below]
+        high_offset: StopPosition = plan.offsets[below + 1]
+        low: Pixel = plan.colours[below]
+        high: Pixel = plan.colours[below + 1]
+        gap: StopPosition = high_offset - low_offset
+        if gap == 0
+            return high
+        end if
+        return Pixel(red = mixed(low.red, high.red, low_offset, high_offset, position),
+                     green = mixed(low.green, high.green, low_offset, high_offset, position),
+                     blue = mixed(low.blue, high.blue, low_offset, high_offset, position),
+                     alpha = mixed(low.alpha, high.alpha, low_offset, high_offset, position))
+    end stop_colour
+
+    function mixed(low: Byte, high: Byte, low_offset: StopPosition, high_offset: StopPosition,
+                   position: StopPosition) return Byte
+        require none
+        ensure  none
+    is
+        return Byte(half_even(low * (high_offset - position) + high * (position - low_offset),
+                              high_offset - low_offset))
+    end mixed
+
+    # R-17-RASTER-13 (patterns, wrapping) and R-17-RASTER-14 (pictures,
+    # clamping).
+    function tile_sample(plan: PaintPlan, ux: Real, uy: Real) return Pixel
+        require none
+        ensure  none
+    is
+        across: Real = place_in_tile(ux, plan.tile_width, plan.clamped)
+        down: Real = place_in_tile(uy, plan.tile_height, plan.clamped)
+        case plan.sampling is
+            when NearestSample
+                column: PixelIndex = tile_index(round(Math.floor(across), TowardZero) + 1, plan.tile_width, plan.clamped)
+                row: PixelIndex = tile_index(round(Math.floor(down), TowardZero) + 1, plan.tile_height, plan.clamped)
+                return tile_pixel(plan, column, row)
+            when BilinearSample
+                shifted_x: Real = across - 0.5
+                shifted_y: Real = down - 0.5
+                base_x: TileCoordinate = round(Math.floor(shifted_x), TowardZero)
+                base_y: TileCoordinate = round(Math.floor(shifted_y), TowardZero)
+                fx: Coverage = round((shifted_x - Real(base_x)) * 256.0, HalfEven)
+                fy: Coverage = round((shifted_y - Real(base_y)) * 256.0, HalfEven)
+                if fx == 256
+                    base_x = base_x + 1
+                    fx = 0
+                end if
+                if fy == 256
+                    base_y = base_y + 1
+                    fy = 0
+                end if
+                column0: PixelIndex = tile_index(base_x + 1, plan.tile_width, plan.clamped)
+                column1: PixelIndex = tile_index(base_x + 2, plan.tile_width, plan.clamped)
+                row0: PixelIndex = tile_index(base_y + 1, plan.tile_height, plan.clamped)
+                row1: PixelIndex = tile_index(base_y + 2, plan.tile_height, plan.clamped)
+                p00: Pixel = tile_pixel(plan, column0, row0)
+                p10: Pixel = tile_pixel(plan, column1, row0)
+                p01: Pixel = tile_pixel(plan, column0, row1)
+                p11: Pixel = tile_pixel(plan, column1, row1)
+                w00: WideSum = (256 - fx) * (256 - fy) * p00.alpha
+                w10: WideSum = fx * (256 - fy) * p10.alpha
+                w01: WideSum = (256 - fx) * fy * p01.alpha
+                w11: WideSum = fx * fy * p11.alpha
+                alpha_sum: WideSum = w00 + w10 + w01 + w11
+                if alpha_sum == 0
+                    return Image.TRANSPARENT
+                end if
+                return Pixel(red = Byte(half_even(w00 * p00.red + w10 * p10.red + w01 * p01.red + w11 * p11.red, alpha_sum)),
+                             green = Byte(half_even(w00 * p00.green + w10 * p10.green + w01 * p01.green + w11 * p11.green, alpha_sum)),
+                             blue = Byte(half_even(w00 * p00.blue + w10 * p10.blue + w01 * p01.blue + w11 * p11.blue, alpha_sum)),
+                             alpha = Byte(half_even(alpha_sum, 65_536)))
+        end case
+    end tile_sample
+
+    # A pattern reduces the coordinate modulo the side (Euclidean); a
+    # picture limits it to [−1, side + 1], which does not change the
+    # clamped result.
+    function place_in_tile(value: Real, side: Side, clamped: Boolean) return Real
+        require none
+        ensure  none
+    is
+        extent_value: Real = Real(side)
+        if clamped
+            if value < -1.0
+                return -1.0
+            end if
+            if value > extent_value + 1.0
+                return extent_value + 1.0
+            end if
+            return value
+        end if
+        return value - extent_value * Math.floor(value / extent_value)
+    end place_in_tile
+
+    function tile_index(index: TileCoordinate, side: Side, clamped: Boolean) return PixelIndex
+        require none
+        ensure  none
+    is
+        if clamped
+            if index < 1
+                return 1
+            end if
+            if index > side
+                return PixelIndex(side)
+            end if
+            return PixelIndex(index)
+        end if
+        return PixelIndex(Math.remainder(index - 1, TileCoordinate(side)) + 1)
+    end tile_index
+
+    function tile_pixel(plan: PaintPlan, column: PixelIndex, row: PixelIndex) return Pixel
+        require none
+        ensure  none
+    is
+        first: ByteIndex = ((row - 1) * plan.tile_width + column - 1) * 4 + 1
+        if first + 3 > count(plan.tile)
+            return Image.TRANSPARENT
+        end if
+        return Pixel(red = plan.tile[first], green = plan.tile[first + 1],
+                     blue = plan.tile[first + 2], alpha = plan.tile[first + 3])
+    end tile_pixel
+
+    # round(numerator / denominator, HalfEven) for a non-negative
+    # numerator and a positive denominator.
+    function half_even(numerator: WideSum, denominator: WideSum) return WideSum
+        require none
+        ensure  none
+    is
+        if denominator == 0
+            return 0
+        end if
+        whole: WideSum = Math.quotient(numerator, denominator)
+        rest: WideSum = Math.remainder(numerator, denominator)
+        if 2 * rest > denominator
+            return whole + 1
+        end if
+        if 2 * rest == denominator and Math.remainder(whole, 2) == 1
+            return whole + 1
+        end if
+        return whole
+    end half_even
+
+    # SourceOver of the colour (red, green, blue, alpha) onto the layer
+    # pixel at byte `at` (R-17-RASTER-15), with no Pixel built.
+    function over_into(mutable layer: List(Byte), at: ByteIndex, red: Byte, green: Byte, blue: Byte, alpha: Byte)
+        require none
+        ensure  none
+    is
+        if at + 3 > count(layer)
+            return
+        end if
+        if alpha == 255
+            layer[at] = red
+            layer[at + 1] = green
+            layer[at + 2] = blue
+            layer[at + 3] = 255
+            return
+        end if
+        below_alpha: Byte = layer[at + 3]
+        if below_alpha == 255
+            # weight = 255², so each channel is round((c·α + below·(255 − α)) / 255):
+            # 255 is odd, so there is no tie and adding 127 rounds.
+            rest_alpha: WideSum = 255 - alpha
+            layer[at] = Byte(Math.quotient(red * alpha + layer[at] * rest_alpha + 127, 255))
+            layer[at + 1] = Byte(Math.quotient(green * alpha + layer[at + 1] * rest_alpha + 127, 255))
+            layer[at + 2] = Byte(Math.quotient(blue * alpha + layer[at + 2] * rest_alpha + 127, 255))
+            return
+        end if
+        weight: WideSum = alpha * 255 + below_alpha * (255 - alpha)
+        out_alpha: Byte = Byte(half_even(weight, 255))
+        if weight == 0 or out_alpha == 0
+            layer[at] = 0
+            layer[at + 1] = 0
+            layer[at + 2] = 0
+            layer[at + 3] = 0
+            return
+        end if
+        if alpha == 0
+            # (the result is the pixel below, exactly)
+            return
+        end if
+        keep: WideSum = below_alpha * (255 - alpha)
+        give: WideSum = alpha * 255
+        layer[at] = Byte(half_even(red * give + layer[at] * keep, weight))
+        layer[at + 1] = Byte(half_even(green * give + layer[at + 1] * keep, weight))
+        layer[at + 2] = Byte(half_even(blue * give + layer[at + 2] * keep, weight))
+        layer[at + 3] = out_alpha
+    end over_into
+
+    # ---- Compositing (R-17-RASTER-15..17) -------------------------------------
+
+    # A gradient's colours as a table (R-17-RASTER-12 and its tolerance):
+    # entry g, from 0, is the reference colour at T = g · stride
+    # (stop_colour), its four bytes at 4g + 1..4g + 4. The stride is the
+    # largest power of two up to 1024 over which no channel of any stop
+    # segment changes by 1 or more (table_stride_fits), so a T read as the
+    # entry at or below it is within 1 of the reference in each channel
+    # while both lie in one segment. A bucket g·stride..(g + 1)·stride − 1
+    # with a stop strictly inside it has its own entries at stride 1
+    # (exact), appended to the bytes: fine[g + 1] is the place of the
+    # first, 0 for a bucket without one.
+    group ColourTable is
+        bytes:  List(Byte)
+        stride: StopPosition
+        shift:  StopPosition    # stride = 2 ** shift
+        fine:   List(ByteIndex)
+    end ColourTable
+
+    function colour_table(plan: PaintPlan) return ColourTable
+        require none
+        ensure  none
+    is
+        stride: StopPosition = 1024
+        shift: StopPosition = 10
+        while stride > 1 and not table_stride_fits(plan, stride)
+            stride = Math.quotient(stride, 2)
+            shift = shift - 1
+        end while
+        entries: EdgeTally = Math.quotient(65_536, stride) + 1
+        mutable bytes: List(Byte) = repeat(List(Byte(0)), 4 * CellTotal(entries))
+        mutable fine: List(ByteIndex) = repeat(List(ByteIndex(0)), CellTotal(entries))
+        for g in 1..entries
+            colour: Pixel = stop_colour(plan, StopPosition((g - 1) * stride))
+            at: ByteIndex = 4 * g - 3
+            bytes[at] = colour.red
+            bytes[at + 1] = colour.green
+            bytes[at + 2] = colour.blue
+            bytes[at + 3] = colour.alpha
+        end for
+        if stride > 1
+            for k in 1..count(plan.offsets)
+                offset: StopPosition = plan.offsets[k]
+                bucket: EdgeTally = Math.quotient(offset, stride) + 1
+                if Math.remainder(offset, stride) <> 0 and fine[bucket] == 0
+                    fine[bucket] = count(bytes) + 1
+                    for step in 0..stride - 1
+                        exact: Pixel = stop_colour(plan, StopPosition((bucket - 1) * stride + step))
+                        bytes = append(bytes, exact.red)
+                        bytes = append(bytes, exact.green)
+                        bytes = append(bytes, exact.blue)
+                        bytes = append(bytes, exact.alpha)
+                    end for
+                end if
+            end for
+        end if
+        done_bytes: List(Byte) = bytes
+        done_fine: List(ByteIndex) = fine
+        return ColourTable(bytes = done_bytes, stride = stride, shift = shift, fine = done_fine)
+    end colour_table
+
+    # Whether a table of this stride is within the tolerance: every
+    # segment's change in each channel over stride − 1 steps of T less
+    # than 1.
+    function table_stride_fits(plan: PaintPlan, stride: StopPosition) return Boolean
+        require none
+        ensure  none
+    is
+        stops: EdgeTally = count(plan.offsets)
+        if count(plan.colours) < stops
+            return TRUE
+        end if
+        for k in 2..stops
+            gap: WideSum = plan.offsets[k] - plan.offsets[k - 1]
+            if gap > 0
+                low: Pixel = plan.colours[k - 1]
+                high: Pixel = plan.colours[k]
+                widest: WideSum = channel_change(low.red, high.red)
+                widest = Math.max(widest, channel_change(low.green, high.green))
+                widest = Math.max(widest, channel_change(low.blue, high.blue))
+                widest = Math.max(widest, channel_change(low.alpha, high.alpha))
+                if widest * (stride - 1) >= gap
+                    return FALSE
+                end if
+            end if
+        end for
+        return TRUE
+    end table_stride_fits
+
+    function channel_change(low: Byte, high: Byte) return WideSum
+        require none
+        ensure  none
+    is
+        if high >= low
+            return high - low
+        end if
+        return low - high
+    end channel_change
+
+    # The place in the colour table (colour_table) of the gradient's
+    # colour at the centre of the pixels first..last of one row of the box,
+    # into places[k] for pixel k: the first of its four bytes (red, green,
+    # blue, alpha). Column k of the box is device column
+    # first_column + k − 1, and device_y is the row's centre. The mapping
+    # to paint space is affine along the row, so a pixel's t costs a few
+    # multiplications (and, radial, one square root), and T one rounding,
+    # all without a call. R-17-RASTER-12's tolerance covers the rearranged
+    # arithmetic and the table.
+    function gradient_row(plan: PaintPlan, table: ColourTable, mutable along: List(Real), mutable places: List(ByteIndex),
+                          device_y: Real, first_column: PixelIndex, first: PixelSpan, last: PixelSpan)
+        require none
+        ensure  none
+    is
+        stops: EdgeTally = count(plan.offsets)
+        if last > count(along) or last > count(places) or stops == 0 or table.stride == 0
+            return
+        end if
+        fine: List(ByteIndex) = table.fine
+        stride: StopPosition = table.stride
+        shift: StopPosition = table.shift
+        inverse: Affine = plan.inverse
+        # Paint-space offset from the origin at device x = 0, and its change
+        # per device pixel.
+        row_x: Real = inverse.xy * device_y + inverse.dx - plan.origin_x
+        row_y: Real = inverse.yy * device_y + inverse.dy - plan.origin_y
+        step_x: Real = inverse.xx
+        step_y: Real = inverse.yx
+        # Device x of box column k is base_x + k.
+        base_x: Real = Real(first_column) - 1.5
+        # 1. t at each pixel.
+        if plan.kind == PaintKind.LinearKind
+            along_row: Real = (row_x * plan.axis_x + row_y * plan.axis_y) / plan.scale
+            along_step: Real = (step_x * plan.axis_x + step_y * plan.axis_y) / plan.scale
+            for k in first..last
+                along[k] = along_row + (base_x + Real(k)) * along_step
+            end for
+        elsif not (plan.axis_x < 0.0 or plan.axis_x > 0.0 or plan.axis_y < 0.0 or plan.axis_y > 0.0) and plan.scale > 0.0
+            # Concentric (focus at the centre): t = |d| / radius, the
+            # general form below with its axis term zero.
+            per_root: Real = 1.0 / Math.sqrt(plan.scale)
+            for k in first..last
+                device_x: Real = base_x + Real(k)
+                dx: Real = row_x + step_x * device_x
+                dy: Real = row_y + step_y * device_x
+                along[k] = Math.sqrt(dx * dx + dy * dy) * per_root
+            end for
+        else
+            for k in first..last
+                device_x: Real = base_x + Real(k)
+                dx: Real = row_x + step_x * device_x
+                dy: Real = row_y + step_y * device_x
+                spread2: Real = dx * dx + dy * dy
+                axial: Real = plan.axis_x * dx + plan.axis_y * dy
+                discriminant: Real = axial * axial + spread2 * plan.scale
+                if discriminant < 0.0
+                    discriminant = 0.0
+                end if
+                denominator: Real = Math.sqrt(discriminant) - axial
+                parameter: Real = BIG_PARAMETER
+                if spread2 <= 0.0
+                    parameter = 0.0
+                elsif denominator > 0.0
+                    parameter = spread2 / denominator
+                else
+                    # (a point the focus's ray never reaches: t is BIG_PARAMETER)
+                end if
+                along[k] = parameter
+            end for
+        end if
+        # 2. T, and the place of its colour in the table: the entry at or
+        # below T, or T's own where a stop lies inside its bucket
+        # (colour_table).
+        for k in first..last
+            value: Real = along[k]
+            if value > BIG_PARAMETER
+                value = BIG_PARAMETER
+            elsif value < 0.0 - BIG_PARAMETER
+                value = 0.0 - BIG_PARAMETER
+            else
+                # (within ±2^53)
+            end if
+            case plan.spread is
+                when Pad
+                    # (clamped below)
+                when Repeat
+                    value = value - Math.floor(value)
+                when Reflect
+                    folded: Real = value - 2.0 * Math.floor(value / 2.0)
+                    value = 1.0 - Math.abs(1.0 - folded)
+            end case
+            position: StopPosition = 0
+            if value >= 1.0
+                position = 65_536
+            elsif value > 0.0
+                position = round(value * 65_536.0, HalfEven)
+            else
+                # (T = 0)
+            end if
+            bucket: EdgeTally = Bits.shift_right(position, shift) + 1
+            first_fine: ByteIndex = fine[bucket]
+            if first_fine == 0
+                places[k] = 4 * bucket - 3
+            else
+                places[k] = first_fine + 4 * (position - (bucket - 1) * stride)
+            end if
+        end for
+    end gradient_row
+
+    # Whether `shape` is one closed polygon of four corners on whole pixels,
+    # its edges alternately across and down: an axis-aligned rectangle whose
+    # every covered pixel is covered whole.
+    function aligned_rectangle(shape: Polygons) return Boolean
+        require none
+        ensure  none
+    is
+        if count(shape.ends) <> 1 or count(shape.coords) <> 8 or shape.ends[1] <> 8
+            return FALSE
+        end if
+        for k in 1..8
+            if Math.remainder(shape.coords[k], 256) <> 0
+                return FALSE
+            end if
+        end for
+        x1: GridCoordinate = shape.coords[1]
+        y1: GridCoordinate = shape.coords[2]
+        x2: GridCoordinate = shape.coords[3]
+        y2: GridCoordinate = shape.coords[4]
+        x3: GridCoordinate = shape.coords[5]
+        y3: GridCoordinate = shape.coords[6]
+        x4: GridCoordinate = shape.coords[7]
+        y4: GridCoordinate = shape.coords[8]
+        across_first: Boolean = y1 == y2 and x2 == x3 and y3 == y4 and x4 == x1
+        down_first: Boolean = x1 == x2 and y2 == y3 and x3 == x4 and y4 == y1
+        return across_first or down_first
+    end aligned_rectangle
+
+    # Draws one shape: each pixel of the layer with coverage c > 0 gets
+    # the paint with alpha round(alpha · c / 256), blended SourceOver.
+    # Only each row's covered span is visited.
+    function draw_shape(mutable layer: List(Byte), area: PixelBox, shape: Polygons, rule: FillRule, plan: PaintPlan,
+                        side: SampleSide)
+        require none
+        ensure  none
+    is
+        box: PixelBox = pixel_box(polygons_box(shape), area)
+        columns: PixelSpan = box.columns
+        rows: PixelSpan = box.rows
+        if columns == 0 or rows == 0
+            # (wholly outside the area: no coverage, no paint table)
+            return
+        end if
+        # A pixel-aligned rectangle covers each pixel of its box whole (all
+        # 256 samples, either fill rule): no coverage map is made for it.
+        full: Boolean = aligned_rectangle(shape)
+        mutable cover: List(Coverage) = List()
+        mutable firsts: List(PixelSpan) = List()
+        mutable lasts: List(PixelSpan) = List()
+        if full
+            firsts = repeat(List(PixelSpan(1)), rows)
+            lasts = repeat(List(columns), rows)
+        else
+            mapped: List(Coverage), mapped_firsts: List(PixelSpan), mapped_lasts: List(PixelSpan) =
+                coverage_map(shape, rule, box, side)
+            cover = mapped
+            firsts = mapped_firsts
+            lasts = mapped_lasts
+        end if
+        if count(firsts) < rows or count(lasts) < rows
+            return
+        end if
+        gradient: Boolean = plan.kind == PaintKind.LinearKind or plan.kind == PaintKind.RadialKind
+        # The paint's colour as four bytes: a Pixel built per pixel is an
+        # allocation in the hottest loop. A degenerate gradient, or one
+        # without stops, is its last colour throughout.
+        fixed: Pixel = plan.colour
+        stops: EdgeTally = count(plan.offsets)
+        if gradient and (plan.degenerate or stops == 0 or count(plan.colours) < stops)
+            fixed = last_colour(plan)
+            gradient = FALSE
+        end if
+        solid: Boolean = (not gradient) and plan.kind <> PaintKind.TileKind
+        mutable red: Byte = fixed.red
+        mutable green: Byte = fixed.green
+        mutable blue: Byte = fixed.blue
+        mutable alpha: Byte = fixed.alpha
+        mutable along: List(Real) = List()
+        mutable places: List(ByteIndex) = List()
+        table: ColourTable = ColourTable(bytes = List(), stride = 1, shift = 0, fine = List())
+        if gradient
+            along = repeat(List(Real(0.0)), columns)
+            places = repeat(List(ByteIndex(1)), CellTotal(columns))
+            table = colour_table(plan)
+        end if
+        colours: List(Byte) = table.bytes
+        for row in 1..rows
+            first: PixelSpan = firsts[row]
+            last: PixelSpan = lasts[row]
+            if first >= 1 and first <= last and last <= columns
+                if gradient
+                    gradient_row(plan, table, mutable along, mutable places, Real(box.first_row + row - 1) - 0.5,
+                                 box.first_column, first, last)
+                end if
+                layer_row: ByteIndex = (box.first_row + row - 1 - area.first_row) * area.columns
+                cell_row: CellTotal = (row - 1) * columns
+                for column in first..last
+                    mutable covered: Coverage = 256
+                    if not full
+                        covered = cover[cell_row + column]
+                    end if
+                    if covered > 0
+                        if gradient
+                            place: ByteIndex = places[column]
+                            red = colours[place]
+                            green = colours[place + 1]
+                            blue = colours[place + 2]
+                            alpha = colours[place + 3]
+                        elsif not solid
+                            painted: Pixel = paint_at(plan, PixelIndex(box.first_column + column - 1),
+                                                      PixelIndex(box.first_row + row - 1))
+                            red = painted.red
+                            green = painted.green
+                            blue = painted.blue
+                            alpha = painted.alpha
+                        else
+                            # (solid: the colour, set once)
+                        end if
+                        at: ByteIndex = (layer_row + box.first_column + column - 1 - area.first_column) * 4 + 1
+                        # round(alpha · c / 256, HalfEven), by shifts; alpha
+                        # itself for a pixel covered whole.
+                        mutable source_alpha: WideSum = WideSum(alpha)
+                        if covered < 256
+                            product: WideSum = alpha * covered
+                            source_alpha = Math.quotient(product, 256)
+                            fraction: WideSum = product - 256 * source_alpha
+                            if fraction > 128 or (fraction == 128 and Math.remainder(source_alpha, 2) == 1)
+                                source_alpha = source_alpha + 1
+                            end if
+                        end if
+                        if source_alpha >= 255 and at + 3 <= count(layer)
+                            layer[at] = red
+                            layer[at + 1] = green
+                            layer[at + 2] = blue
+                            layer[at + 3] = 255
+                        elsif at + 3 <= count(layer) and layer[at + 3] == 255 and source_alpha > 0
+                            # onto an opaque pixel: no tie, one constant division each
+                            keep: WideSum = 255 - source_alpha
+                            layer[at] = Byte(Math.quotient(red * source_alpha + layer[at] * keep + 127, 255))
+                            layer[at + 1] = Byte(Math.quotient(green * source_alpha + layer[at + 1] * keep + 127, 255))
+                            layer[at + 2] = Byte(Math.quotient(blue * source_alpha + layer[at + 2] * keep + 127, 255))
+                        else
+                            over_into(mutable layer, at, red, green, blue, Byte(source_alpha))
+                        end if
+                    end if
+                end for
+            end if
+        end for
+    end draw_shape
+
+    function draw_items(mutable layer: List(Byte), area: PixelBox, items: List(Item), t: Affine, side: SampleSide)
+        require none
+        ensure  none
+    is
+        for item in items
+            case item is
+                when FillItem
+                    if not collapsed(t)
+                        shape: Result(Polygons, DrawingError) = fill_polygons(item.shape, t)
+                        case shape is
+                            when Err
+                            when Ok
+                                draw_shape(mutable layer, area, shape.value, item.rule, plan_paint(item.paint, t), side)
+                        end case
+                    end if
+                when StrokeItem
+                    if not collapsed(t)
+                        shape: Result(Polygons, DrawingError) = stroke_polygons(item.shape, item.style, t)
+                        case shape is
+                            when Err
+                            when Ok
+                                draw_shape(mutable layer, area, shape.value, FillRule.NonZero, plan_paint(item.paint, t), side)
+                        end case
+                    end if
+                when PictureItem
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                        when Ok
+                            placed: Affine = affine_of(full.value)
+                            if not collapsed(placed)
+                                shape: Result(Polygons, DrawingError) = picture_polygons(item.picture, placed)
+                                case shape is
+                                    when Err
+                                    when Ok
+                                        draw_shape(mutable layer, area, shape.value, FillRule.NonZero,
+                                                   tile_plan(item.picture, placed, item.sampling, TRUE), side)
+                                end case
+                            end if
+                    end case
+                when TextItem
+                    if not collapsed(t)
+                        text_shape: Result(Path, DrawingError) = outline(item.run)
+                        case text_shape is
+                            when Err
+                            when Ok
+                                shape: Result(Polygons, DrawingError) = fill_polygons(text_shape.value, t)
+                                case shape is
+                                    when Err
+                                    when Ok
+                                        draw_shape(mutable layer, area, shape.value, FillRule.NonZero, plan_paint(item.paint, t), side)
+                                end case
+                        end case
+                    end if
+                when GroupItem
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                        when Ok
+                            placed: Affine = affine_of(full.value)
+                            if plain_group(item.opacity, item.clip, item.blend)
+                                draw_items(mutable layer, area, item.items, placed, side)
+                            else
+                                draw_group(mutable layer, area, item.items, placed, item.opacity,
+                                           item.clip, item.clip_rule, item.blend, side)
+                            end if
+                    end case
+            end case
+        end for
+    end draw_items
+
+    # R-17-RASTER-16: the items onto a transparent layer over the group's
+    # box, clipped, faded by the opacity, then blended onto the whole
+    # enclosing layer (TRANSPARENT outside the box).
+    function draw_group(mutable layer: List(Byte), area: PixelBox, items: List(Item), t: Affine,
+                        opacity: Opacity, clip: @Path, clip_rule: FillRule, mode: Image.BlendMode, side: SampleSide)
+        require none
+        ensure  none
+    is
+        sub: PixelBox = pixel_box(group_box(items, t), area)
+        cells: CellTotal = sub.columns * sub.rows
+        mutable own: List(Byte) = repeat(List(Byte(0)), 4 * cells)
+        if cells > 0
+            draw_items(mutable own, sub, items, t, side)
+            if clip?
+                clip_shape: Result(Polygons, DrawingError) = fill_polygons(clip, t)
+                case clip_shape is
+                    when Err
+                    when Ok
+                        clip_cover: List(Coverage), clip_firsts: List(PixelSpan), clip_lasts: List(PixelSpan) =
+                            coverage_map(clip_shape.value, clip_rule, sub, side)
+                        for cell in 1..cells
+                            at: ByteIndex = 4 * cell - 3
+                            clipped: Byte = Byte(half_even(own[at + 3] * clip_cover[cell], 256))
+                            fade_to(mutable own, at, clipped)
+                        end for
+                end case
+            end if
+            if opacity < 255
+                for cell in 1..cells
+                    at: ByteIndex = 4 * cell - 3
+                    faded: Byte = Byte(half_even(own[at + 3] * opacity, 255))
+                    fade_to(mutable own, at, faded)
+                end for
+            end if
+        end if
+        if not clears_outside(mode)
+            # SourceOver, DestinationOut and Multiply leave a pixel below
+            # a TRANSPARENT one as it is: only the box is blended.
+            for row in 1..sub.rows
+                for column in 1..sub.columns
+                    own_at: ByteIndex = ((row - 1) * sub.columns + column - 1) * 4 + 1
+                    at: ByteIndex = ((sub.first_row + row - 1 - area.first_row) * area.columns +
+                                     sub.first_column + column - 1 - area.first_column) * 4 + 1
+                    if mode == Image.BlendMode.SourceOver
+                        over_into(mutable layer, at, own[own_at], own[own_at + 1], own[own_at + 2], own[own_at + 3])
+                    else
+                        below: Pixel = Pixel(red = layer[at], green = layer[at + 1], blue = layer[at + 2], alpha = layer[at + 3])
+                        above: Pixel = Pixel(red = own[own_at], green = own[own_at + 1], blue = own[own_at + 2], alpha = own[own_at + 3])
+                        mixed_pixel: Pixel = blend(below, above, mode)
+                        layer[at] = mixed_pixel.red
+                        layer[at + 1] = mixed_pixel.green
+                        layer[at + 2] = mixed_pixel.blue
+                        layer[at + 3] = mixed_pixel.alpha
+                    end if
+                end for
+            end for
+            return
+        end if
+        last_column: PixelSpan = sub.first_column + sub.columns - 1
+        last_row: PixelSpan = sub.first_row + sub.rows - 1
+        for row in 1..area.rows
+            absolute_row: PixelSpan = area.first_row + row - 1
+            for column in 1..area.columns
+                absolute_column: PixelSpan = area.first_column + column - 1
+                at: ByteIndex = ((row - 1) * area.columns + column - 1) * 4 + 1
+                below: Pixel = Pixel(red = layer[at], green = layer[at + 1], blue = layer[at + 2], alpha = layer[at + 3])
+                above: Pixel = Image.TRANSPARENT
+                if cells > 0 and absolute_column >= sub.first_column and absolute_column <= last_column and
+                   absolute_row >= sub.first_row and absolute_row <= last_row
+                    own_at: ByteIndex = ((absolute_row - sub.first_row) * sub.columns + absolute_column - sub.first_column) * 4 + 1
+                    above = Pixel(red = own[own_at], green = own[own_at + 1], blue = own[own_at + 2], alpha = own[own_at + 3])
+                end if
+                mixed_pixel: Pixel = blend(below, above, mode)
+                layer[at] = mixed_pixel.red
+                layer[at + 1] = mixed_pixel.green
+                layer[at + 2] = mixed_pixel.blue
+                layer[at + 3] = mixed_pixel.alpha
+            end for
+        end for
+    end draw_group
+
+    # Sets a layer pixel's alpha; an alpha of 0 makes it TRANSPARENT.
+    function fade_to(mutable own: List(Byte), at: ByteIndex, alpha: Byte)
+        require none
+        ensure  none
+    is
+        if alpha == 0
+            own[at] = 0
+            own[at + 1] = 0
+            own[at + 2] = 0
+        end if
+        own[at + 3] = alpha
+    end fade_to
+
+    # The box of all grid points the items produce, under t.
+    function group_box(items: List(Item), t: Affine) return GridBox
+        require none
+        ensure  none
+    is
+        mutable box: GridBox = empty_box()
+        for item in items
+            case item is
+                when FillItem
+                    shape: Result(Polygons, DrawingError) = fill_polygons(item.shape, t)
+                    case shape is
+                        when Err
+                        when Ok
+                            box_merge(mutable box, polygons_box(shape.value))
+                    end case
+                when StrokeItem
+                    shape: Result(Polygons, DrawingError) = stroke_polygons(item.shape, item.style, t)
+                    case shape is
+                        when Err
+                        when Ok
+                            box_merge(mutable box, polygons_box(shape.value))
+                    end case
+                when PictureItem
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                        when Ok
+                            shape: Result(Polygons, DrawingError) = picture_polygons(item.picture, affine_of(full.value))
+                            case shape is
+                                when Err
+                                when Ok
+                                    box_merge(mutable box, polygons_box(shape.value))
+                            end case
+                    end case
+                when TextItem
+                    text_shape: Result(Path, DrawingError) = outline(item.run)
+                    case text_shape is
+                        when Err
+                        when Ok
+                            shape: Result(Polygons, DrawingError) = fill_polygons(text_shape.value, t)
+                            case shape is
+                                when Err
+                                when Ok
+                                    box_merge(mutable box, polygons_box(shape.value))
+                            end case
+                    end case
+                when GroupItem
+                    full: Result(Transform, DrawingError) = compose_affine(affine_of(item.placement), t)
+                    case full is
+                        when Err
+                        when Ok
+                            box_merge(mutable box, group_box(item.items, affine_of(full.value)))
+                    end case
+            end case
+        end for
+        done: GridBox = box
+        return done
+    end group_box
+end Drawing

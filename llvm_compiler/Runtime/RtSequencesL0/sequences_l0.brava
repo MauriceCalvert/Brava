@@ -1,0 +1,140 @@
+-- runtime/sequences_l0.brava -- a layer of sequences.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSequencesL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    SEQ_HEADER: Count = 24  -- bytes of a seq's own header { length, capacity, data }
+
+    SEQ_CAP_MASK: Count = 1099511627775      -- the capacity bits of the capacity word (2 ** 40 - 1)
+
+    COLL_ORD_FN: Count = 31                  -- the Map key kind that orders by the key type's `<` held in its descriptor (+136)
+
+    COLL_DENSE_SLOTS: Count = 2048           -- slots (1024 pairs) up to which a Map is one ascending array with no tail (DENSE_THRESHOLD, compiler_notes_18)
+
+    COLL_BUF_SHIFT: Count = 5                -- log2 of COLL_BUF
+
+    COLL_BUF_MASK: Count = 31                -- COLL_BUF - 1
+
+    COLL_BUF: Count = 32                     -- pairs of a Map tail's insertion buffer and smallest run
+
+    SEQ_TAIL_SHIFT: Count = 40               -- a Map's pending-run pair count: bits 40..55 of the capacity word
+
+    TREE_DIRTY_BITS: Count = 72055395014672384  -- TREE_DIRTY (65534) in the tail field's place
+
+    SEQ_TAIL_MASK: Count = 72056494526300160 -- those bits (2 ** 56 - 2 ** 40); zero for every seq but a Map
+
+    SEQ_TAG_SHIFT: Count = 56                -- the slot tag's place in the capacity word
+
+    SEQ_DESC_TAG: Count = 120                -- the slot tag in a collection's descriptor record
+
+    -- The slot tags of the seqs the runtime makes for text and bytes (the
+    -- tags check.SlotTag gives CodePoint and Byte).
+    SEQ_TAG_TEXT:  Count = 1
+
+    SEQ_TAG_UNITS: Count = 2   -- File.CodeUnit (0..65535): an OsName's UTF-16 units
+
+    SEQ_TAG_BYTES: Count = 3
+
+public
+
+    -- seq_tag(s): the slot tag of s: the top byte of its capacity word.
+    function seq_tag(s: @Byte) return Count is
+        return raw_shift_right(load_i64(ptr_add(s, 8)), SEQ_TAG_SHIFT)
+    end seq_tag
+
+public
+
+    -- seq_capacity(s): the capacity of s in slots.
+    function seq_capacity(s: @Byte) return Count is
+        return raw_bit_and(load_i64(ptr_add(s, 8)), SEQ_CAP_MASK)
+    end seq_capacity
+
+public
+
+    -- seq_slot_shift(tag): the log2 of the slot width of the tag: 3 for the
+    -- word (tag 0), 2, 1, 0 for tags 1, 2, 3 (and 5, 6, 7).
+    function seq_slot_shift(tag: Count) return Count is
+        return raw_sub(3, raw_bit_and(tag, 3))
+    end seq_slot_shift
+
+public
+
+    -- seq_slot_align(tag): the alignment the slots of the tag need: a
+    -- scalar slot its width; an aggregate slot (tag 0x80 | size,
+    -- value-representation design 5, plan step 8) the largest power of two
+    -- dividing its size, at most L (64). A layout's size is a multiple of
+    -- its alignment, so this is never below the element type's alignment;
+    -- for a type that holds one reference, aligned to the power of two at
+    -- or above its size (design 3.2), it is that alignment exactly.
+    function seq_slot_align(tag: Count) return Count is
+        if tag < 128
+            return raw_shift_left(1, seq_slot_shift(tag))
+        end if
+        size: Count = raw_bit_and(tag, 127)
+        a: Count = raw_bit_and(size, raw_sub(0, size))
+        if a == 0 or a > 64
+            return 64
+        end if
+        return a
+    end seq_slot_align
+
+    -- seq_room_offset(tag): where, in the block of a seq made with a known
+    -- capacity (seq_new_cap), its room starts: just past the 24-byte header
+    -- for slots that need at most 8, else at the first boundary of their
+    -- alignment past it (32 for 16 and 32, 64 for 64); the block is then
+    -- acquired on that boundary (sequences.brava seq_acquire).
+    function seq_room_offset(tag: Count) return Count is
+        a: Count = seq_slot_align(tag)
+        if a <= 8
+            return SEQ_HEADER
+        end if
+        return raw_bit_and(raw_add(SEQ_HEADER, raw_sub(a, 1)), raw_sub(0, a))
+    end seq_room_offset
+
+public
+
+    -- seq_desc_tag(desc): the slot tag of the seqs described by desc: the
+    -- one its record carries (lower/store.go collDescriptorOf); a kind code
+    -- describes seqs of word slots.
+    function seq_desc_tag(desc: Count) return Count is
+        if raw_ult(desc, STORE_KINDS)
+            return 0
+        end if
+        return load_i64(ptr_add(int_to_ptr(desc), SEQ_DESC_TAG))
+    end seq_desc_tag
+
+public
+
+    function seq_length(s: @Byte) return Count is
+        return load_i64(s)
+    end seq_length
+
+public
+
+    -- seq_data_inline(s): whether s's slots live in s's own block (made by
+    -- seq_new_cap, not yet grown past its room), so that freeing s frees
+    -- them and no block of theirs is freed on its own. Every free of a
+    -- seq's data pointer asks it first (seq_reserve, release.brava,
+    -- RuntimeCollections' seq_free_typed / seq_reserve_typed).
+    function seq_data_inline(s: @Byte) return Boolean is
+        return ptr_to_int(load_ptr(ptr_add(s, 16))) == ptr_to_int(ptr_add(s, seq_room_offset(seq_tag(s))))
+    end seq_data_inline
+
+public
+
+    -- Timsort minrun: top 6 bits of n, +1 if any lower bit set, in [32,64].
+    function seq_minrun(n0: Count) return Count is
+        n: Count = n0
+        r: Count = 0
+        while n >= 64
+            r = raw_bit_or(r, raw_bit_and(n, 1))
+            n = raw_shift_right(n, 1)
+        end while
+        return raw_add(n, r)
+    end seq_minrun
+
+end Runtime.RtSequencesL0

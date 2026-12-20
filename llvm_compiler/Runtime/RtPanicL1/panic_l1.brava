@@ -1,0 +1,74 @@
+-- runtime/panic_l1.brava -- a layer of panic.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicL1 is
+    use Runtime.RtChannelsL1
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicFloor
+    use Runtime.RtPanicFloorL0
+    use Runtime.RtPanicFloorPlat
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+public
+
+    function sink_slot(k: Count) return @Byte is
+        return ptr_add(wp(PS_SINK_STACK), raw_shift_left(k, 6))
+    end sink_slot
+
+public
+
+    -- panic_record_suppressed(saved): the panic raised while a `with`
+    -- released its binding during an unwind (the current state) is
+    -- recorded in the unwinding panic's info.suppressed (the saved state's
+    -- info; finding #43 M6b, R-15-WITH-14), and its payload is released
+    -- (#1066): only its PanicInfo is kept. It raises nothing: a landing
+    -- calls it while it drops. The List is grown without raising; an
+    -- allocation failure here, inside an unwind, ends the process (the
+    -- defined fatal end, R-15-CAT-6).
+    function panic_record_suppressed(saved: @Byte) is
+        info: @Byte = load_ptr(ptr_add(saved, SB_INFO))
+        if info?
+            sup: @Byte = ptr_add(info, PB_SUPPRESSED)
+            if not load_ptr(sup)?
+                fresh: @Byte = acquire_or_none(STORE_RAW_SEQ, SEQ_HEADER, TRUE)
+                if not fresh?
+                    fatal(0, "AllocationFailure while a panic was recorded as suppressed")
+                end if
+                store_ptr(sup, fresh)
+            end if
+            if not chan_q_append(load_ptr(sup), ptr_to_int(load_ptr(wp(PS_INFO))))
+                fatal(0, "AllocationFailure while a panic was recorded as suppressed")
+            end if
+        end if
+        panic_release_current()
+    end panic_record_suppressed
+
+public
+
+    -- Console writes to the error handle, including when it is redirected.
+    -- A detached program uses the platform event log instead.
+    function console_floor_deliver(value: @Byte, kind: Count, scratch: @Byte, fatal_path: Boolean) is
+        stderr: @Byte = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+        if not floor_has_stderr(stderr)
+            event_log_floor_deliver(value, kind, scratch, fatal_path)
+            return
+        end if
+        image: @Byte = floor_image(value, kind)
+        if image?
+            text_write_via(stderr, image, ptr_add(scratch, FLOOR_IO_OFFSET), 1024)
+        end if
+        _ = Kernel32.write_file(stderr, floor_newline(), 1, NONE, NONE)
+    end console_floor_deliver
+
+end Runtime.RtPanicL1

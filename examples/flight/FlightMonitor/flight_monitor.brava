@@ -1,0 +1,155 @@
+# FlightMonitor package — pure state machine (see ../flight.brava,
+# section 4).
+#
+# Every function here is pure. No I/O. No gateway calls.
+#
+# The state machine takes a current FlightState and a new
+# FlightParams, and returns the next FlightState. The 'case'
+# on FlightPhase is exhaustive — the compiler guarantees every
+# phase is handled.
+#
+# This is the core of the flight data recorder's logic, and it
+# is fully testable without hardware. Construct a list of
+# FlightParams snapshots, feed them through the state machine,
+# and check the phase transitions. No mock bus. No simulated
+# hardware. Just pure function calls.
+
+package FlightMonitor is
+
+    use FlightTypes
+    use Discrete   # image()
+
+public
+
+    # Initial state: on the ground, all zeros.
+    function initial_state() return FlightState
+        require none ensure none
+    is
+        initial_params: FlightParams = FlightParams(
+            altitude = Altitude(0),
+            airspeed = Airspeed(0),
+            heading = Heading(0),
+            vertical_speed = VerticalSpeed(0),
+            gear = Down,
+            flaps = FlapAngle(0))
+        return FlightState(phase = OnGround,
+                           params = initial_params,
+                           transition_count = 0)
+    end initial_state
+
+    # Advance the state machine by one step.
+    #
+    # This function is the heart of the flight recorder. It
+    # takes the current state and the latest parameters, and
+    # returns the next state. If the phase changes, the
+    # transition count increments.
+    #
+    # Every phase is handled. Every branch returns a valid
+    # FlightState. The compiler verifies exhaustiveness.
+    # This function is verifiable: no execution path produces
+    # an undefined result.
+    function advance(state: FlightState,
+                     params: FlightParams) return FlightState
+        require none ensure none
+    is
+        next_phase: FlightPhase = next_phase_for(state.phase, params)
+        new_count: TransitionCount = state.transition_count
+        # The count saturates at its last value: a recorder that has
+        # seen a million transitions keeps that figure.
+        if next_phase <> state.phase and new_count < TransitionCount'last
+            new_count = new_count + 1
+        end if
+        return FlightState(phase = next_phase,
+                           params = params,
+                           transition_count = new_count)
+    end advance
+
+    # Determine the next phase given the current phase and
+    # latest parameters.
+    #
+    # The 'case' is exhaustive. Adding a new FlightPhase value
+    # without adding a branch here is a compile error.
+    function next_phase_for(current: FlightPhase,
+                            p: FlightParams) return FlightPhase
+        require none ensure none
+    is
+        case current is
+            when OnGround
+                if p.airspeed >= LIFTOFF_SPEED
+                    return TakeoffRoll
+                end if
+                return OnGround
+
+            when TakeoffRoll
+                if p.altitude >= CLIMB_ALTITUDE and p.gear == Up
+                    return Climb
+                end if
+                if p.airspeed < GROUND_SPEED
+                    # Rejected takeoff.
+                    return OnGround
+                end if
+                return TakeoffRoll
+
+            when Climb
+                if p.altitude >= CRUISE_ALTITUDE and
+                   p.vertical_speed > VerticalSpeed(-200) and
+                   p.vertical_speed < VerticalSpeed(200)
+                    return Cruise
+                end if
+                return Climb
+
+            when Cruise
+                if p.vertical_speed <= DESCENT_THRESHOLD
+                    return Descent
+                end if
+                return Cruise
+
+            when Descent
+                if p.altitude <= APPROACH_ALTITUDE and
+                   p.gear == Down
+                    return Approach
+                end if
+                if p.vertical_speed > VerticalSpeed(-200) and
+                   p.vertical_speed < VerticalSpeed(200) and
+                   p.altitude >= CRUISE_ALTITUDE
+                    # Levelled off — back to cruise (step climb
+                    # or ATC hold).
+                    return Cruise
+                end if
+                return Descent
+
+            when Approach
+                if p.altitude <= LANDING_ALTITUDE
+                    return Landing
+                end if
+                if p.vertical_speed > VerticalSpeed(500)
+                    # Go-around: climbing away from the runway.
+                    return Climb
+                end if
+                return Approach
+
+            when Landing
+                if p.airspeed < GROUND_SPEED
+                    return OnGround
+                end if
+                if p.vertical_speed > VerticalSpeed(500) and
+                   p.altitude > LANDING_ALTITUDE
+                    # Touch-and-go or late go-around.
+                    return Climb
+                end if
+                return Landing
+        end case
+    end next_phase_for
+
+    # Format a phase transition for the flight log.
+    function describe_transition(old_phase: FlightPhase,
+                                 new_phase: FlightPhase,
+                                 p: FlightParams) return String
+        require none ensure none
+    is
+        return f"{image(old_phase)} -> {image(new_phase)}" &
+               f"  alt={p.altitude} spd={p.airspeed}" &
+               f" vs={p.vertical_speed} gear={image(p.gear)}"
+    end describe_transition
+
+end FlightMonitor

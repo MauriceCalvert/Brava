@@ -1,0 +1,224 @@
+#@test_id:           T-17-HTTPD-5-pool_processes
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-6, R-17-HTTPD-9
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@prove:             off
+#@expect-stdout:     6 replies, each to its own request
+#@expect-stdout:     panic: 500 handler_panic
+#@expect-stdout:     stall: 504 reply_deadline
+#@expect-stdout:     after the stall: 200 after
+#@expect-stdout:     feed: 200 , data: event 1 data: event 2 data: event 3 closed
+#@expect-stdout:     forever: 200 , data: event data: event cut closed
+#@expect-stdout:     after the cut: 200 again
+#@expect-stdout:     crash: 502 worker_ended
+#@expect-stdout:     next: 503 degraded
+# R-17-HTTPD-5, -6, -9 over real processes: the fixture starts itself as
+# the workers of two pools. The first pool's workers run
+# serve_event_worker. Six requests with interleaved delays on two workers
+# and a queue each get their own reply; a handler that panics is answered
+# 500; a worker that stalls past the reply deadline is answered 504 and
+# replaced, and the next request is served; an event stream delivers its
+# events and closes; a stream that never ends is cut and its worker
+# replaced. The second pool's worker ends its process in the middle of
+# a request: 502, and with one failure and no success the service is
+# degraded, so the next request is refused 503.
+use Args
+use Clock
+use Collections
+use Concurrent
+use File
+use HttpServer
+use HttpServerConfiguration
+use HttpServerPool
+use Io
+use Memory
+use Process
+use Si
+use Streams
+use Task
+use Time
+use Utf8
+
+function bytes_of(text: String) return Content require none ensure none is
+    content: Content = List()
+    for octet in Utf8.encode(text)
+        content = append(content, octet)
+    end for
+    return content
+end bytes_of
+
+function text_of(content: Content) return String require none ensure none is
+    octets: List(Byte) = List()
+    for octet in content
+        octets = append(octets, octet)
+    end for
+    return Utf8.decode_replacing(octets)
+end text_of
+
+type Delay is 0..1_000_000
+
+function delay_of(query: QueryText) return Delay require none ensure none is
+    total: Delay = 0
+    for letter in to_string(query)
+        digit: Delay = 0
+        for candidate in "0123456789"
+            if candidate == letter
+                total = Delay(total * 10 + digit)
+            end if
+            digit = Delay(digit + 1)
+        end for
+    end for
+    return total
+end delay_of
+
+function handle(request: ServiceRequest) return ServiceReply require none ensure none is
+    route: String = to_string(request.route)
+    if route == "/panic"
+        panic "the handler gives up"
+    elsif route == "/stall"
+        sleep(seconds(4))
+    else
+        sleep(milliseconds(delay_of(request.query)))
+    end if
+    return ServiceReply(status = 200, fields = List(), content = request.content)
+end handle
+
+function events(request: ServiceRequest, number: EventNumber) return Event require none ensure none is
+    route: String = to_string(request.route)
+    if route == "/feed" and number <= 3
+        event: Event = List()
+        for octet in Utf8.encode(f"data: event {number}")
+            event = append(event, octet)
+        end for
+        return event
+    elsif route == "/forever"
+        sleep(milliseconds(50))
+        event: Event = List()
+        for octet in Utf8.encode("data: event")
+            event = append(event, octet)
+        end for
+        return event
+    else
+        return List()
+    end if
+end events
+
+# The crashing worker: it takes one request and ends its process
+# without a reply.
+function crash() require none ensure none is
+    deadline: Instant = mark() + seconds(20)
+    with link: Link(WorkerMessage, WorkerRequest) = parent_link(deadline)
+        with incoming: RemoteReceiver(WorkerRequest) = take_receiver(link)
+            _ = Concurrent.receive(incoming, deadline)
+        when Err(failure)
+        end with
+    when Err(failure)
+    end with
+end crash
+
+function query_of(text: String) return QueryText require none ensure none is
+    query: QueryText = ""
+    for letter in text
+        query = append(query, letter)
+    end for
+    return query
+end query_of
+
+function request(route: RouteText, query: String, content: String) return ServiceRequest
+    require none ensure none is
+    return ServiceRequest(method = Get, route = route, parameters = List(), query = query_of(query), fields = List(),
+                          identity = Anonymous, client = "test", request_id = "r", trace = NONE,
+                          idempotency = NONE, deadline = mark() + seconds(5), content = bytes_of(content))
+end request
+
+function shown(answer: PoolAnswer) return String require none ensure none is
+    case answer is
+        when Answered
+            return f"{answer.reply.status} " & text_of(answer.reply.content)
+        when Unanswered
+            return f"{failure_status(answer.cause)} " & cause_name(answer.cause)
+        when EventArrived
+            octets: List(Byte) = List()
+            for octet in answer.event
+                octets = append(octets, octet)
+            end for
+            return Utf8.decode_replacing(octets)
+        when Ticketed
+            return "ticket"
+        when StreamClosed
+            return "closed"
+    end case
+end shown
+
+function main() require none ensure none is
+    if arg_count() == 1
+        mode: @String = to_string(arg(1))
+        if mode? and mode == "crash"
+            crash()
+        else
+            _ = serve_event_worker(handle, events, mark() + seconds(20))
+        end if
+        return
+    end if
+    self: @String = to_string(program_name())
+    if not self?
+        panic "the program's name is not text"
+    end if
+    with root: TaskScope = Task.scope()
+        pool: SharedSender(PoolInput) = start_worker_pool(root, PoolSetting(program = self,
+            arguments = List("worker"), workers = 2, queue = 8, queue_milliseconds = 10_000,
+            reply_milliseconds = 1_500))
+        delays: List(String) = List("400", "20", "250", "60", "120", "10")
+        calls: List(PoolCall) = List()
+        for delay in delays
+            calls = append(calls, submit(pool, request("/echo", delay, "request " & delay), NONE))
+        end for
+        position: Delay = 0
+        for call in calls
+            position = Delay(position + 1)
+            answer: PoolAnswer = next_answer(call)
+            delay: @String = get(delays, position)
+            if not delay?
+                panic "no delay"
+            end if
+            if shown(answer) <> "200 request " & delay
+                panic f"call {position} got " & shown(answer)
+            end if
+        end for
+        print_line(f"{count(calls)} replies, each to its own request")
+
+        print_line("panic: " & shown(next_answer(submit(pool, request("/panic", "", ""), NONE))))
+        print_line("stall: " & shown(next_answer(submit(pool, request("/stall", "", ""), NONE))))
+        print_line("after the stall: " & shown(next_answer(submit(pool, request("/echo", "0", "after"), NONE))))
+
+        feed: PoolCall = submit(pool, request("/feed", "", ""), 60 * Second)
+        line: String = "feed: " & shown(next_answer(feed)) & ","
+        for _ in 1..4
+            line = line & " " & shown(next_answer(feed))
+        end for
+        print_line(line)
+
+        forever: PoolCall = submit(pool, request("/forever", "", ""), 60 * Second)
+        line = "forever: " & shown(next_answer(forever)) & ","
+        for _ in 1..2
+            line = line & " " & shown(next_answer(forever))
+        end for
+        cut(pool, forever)
+        line = line & " cut"
+        answer: PoolAnswer = next_answer(forever)
+        while shown(answer) == "data: event"
+            answer = next_answer(forever)
+        end while
+        print_line(line & " " & shown(answer))
+        print_line("after the cut: " & shown(next_answer(submit(pool, request("/echo", "0", "again"), NONE))))
+
+        crashing: SharedSender(PoolInput) = start_worker_pool(root, PoolSetting(program = self,
+            arguments = List("crash"), workers = 1, queue = 1, queue_milliseconds = 10_000,
+            reply_milliseconds = 1_500))
+        print_line("crash: " & shown(next_answer(submit(crashing, request("/echo", "0", ""), NONE))))
+        print_line("next: " & shown(next_answer(submit(crashing, request("/echo", "0", ""), NONE))))
+    end with
+end main

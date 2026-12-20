@@ -1,0 +1,317 @@
+-- runtime/layout.brava — bit access for layouts (§16.11, §17.32;
+-- finding #570). The lowerer emits a decoder and an encoder per laid-out
+-- type (lower/layout_codec.go); these helpers move the bits.
+--
+-- A message is a List(Byte) seq (one byte per i64 slot). Bits are
+-- numbered from the start of the message: bit p lives in byte p / 8, at
+-- position 7 - p mod 8 (msb_first, the default) or p mod 8 (lsb_first).
+-- A field's value is read most significant bit first under msb_first
+-- and least significant bit first under lsb_first.
+--
+-- The codec state is a block of six i64 slots:
+--   [0]  pos       next bit to read or write
+--   [8]  nbits     the message length in bits (decoding)
+--   [16] err       0, or the LayoutFailure ordinal + 1 of the first failure
+--   [24] err_pos   the bit offset of the first failure
+--   [32] path      the first failure's field path (raw UTF-8 bytes)
+--   [40] path_len  its length in bytes
+-- The first failure wins; once it is set every read returns 0, and the
+-- caller builds the LayoutDecodeError / LayoutEncodeError from the block.
+
+package Runtime.RtLayout is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Runtime.RtUtf8
+    use Memory
+
+public
+
+    -- Records a failure (reason = LayoutFailure ordinal + 1) found at
+    -- bit `at` unless one is already recorded.
+    function layout_fail(st: @Byte, reason: Count, path: @Byte, plen: Count, at: Count) is
+        if load_i64(ptr_add(st, 16)) == 0
+            store_i64(ptr_add(st, 16), reason)
+            store_i64(ptr_add(st, 24), at)
+            store_ptr(ptr_add(st, 32), path)
+            store_i64(ptr_add(st, 40), plen)
+        end if
+    end layout_fail
+
+    function layout_bit_at(s: @Byte, p: Count, lsb: Count) return Count is
+        byte: Count = seq_at(s, raw_shift_right(p, 3))
+        k: Count = raw_bit_and(p, 7)
+        if lsb == 1
+            return raw_bit_and(raw_shift_right(byte, k), 1)
+        end if
+        return raw_bit_and(raw_shift_right(byte, 7 - k), 1)
+    end layout_bit_at
+
+    -- Reads `width` (0..64) bits as an unsigned value; Truncated when the
+    -- message ends first.
+    function layout_read(s: @Byte, st: @Byte, width: Count, lsb: Count, path: @Byte, plen: Count) return Count is
+        if load_i64(ptr_add(st, 16)) <> 0
+            return 0
+        end if
+        pos: Count = load_i64(st)
+        nbits: Count = load_i64(ptr_add(st, 8))
+        if width > nbits - pos
+            layout_fail(st, 7, path, plen, load_i64(st))
+            return 0
+        end if
+        result: Count = 0
+        i: Count = 0
+        while i < width
+            if lsb == 1
+                result = raw_bit_or(result, raw_shift_left(layout_bit_at(s, pos + i, 1), i))
+            else
+                result = raw_bit_or(raw_shift_left(result, 1), layout_bit_at(s, pos + i, 0))
+            end if
+            i = i + 1
+        end while
+        store_i64(st, pos + width)
+        return result
+    end layout_read
+
+    -- Sets bit p of the message being written, growing it a byte at a
+    -- time so its length is always the bytes the bits so far occupy.
+    function layout_put_bit(s: @Byte, p: Count, bit: Count, lsb: Count) is
+        idx: Count = raw_shift_right(p, 3)
+        while seq_length(s) <= idx
+            seq_append(s, 0)
+        end while
+        if bit == 1
+            k: Count = raw_bit_and(p, 7)
+            shift: Count = 7 - k
+            if lsb == 1
+                shift = k
+            end if
+            seq_set(s, idx, raw_bit_or(seq_at(s, idx), raw_shift_left(1, shift)))
+        end if
+    end layout_put_bit
+
+    -- Writes the low `width` (0..64) bits of v.
+    function layout_write(s: @Byte, st: @Byte, width: Count, v: Count, lsb: Count) is
+        pos: Count = load_i64(st)
+        i: Count = 0
+        while i < width
+            bit: Count = 0
+            if lsb == 1
+                bit = raw_bit_and(raw_shift_right(v, i), 1)
+            else
+                bit = raw_bit_and(raw_shift_right(v, width - 1 - i), 1)
+            end if
+            layout_put_bit(s, pos + i, bit, lsb)
+            i = i + 1
+        end while
+        store_i64(st, pos + width)
+    end layout_write
+
+    -- A minimal variable-length integer: 8-bit units, 7 data bits each,
+    -- least significant group first, the top bit set on every unit but
+    -- the last. A last unit of zero after the first is NonMinimalVarint.
+    function layout_read_varint(s: @Byte, st: @Byte, lsb: Count, path: @Byte, plen: Count) return Count is
+        result: Count = 0
+        shift: Count = 0
+        going: Boolean = TRUE
+        while going
+            b: Count = layout_read(s, st, 8, lsb, path, plen)
+            if load_i64(ptr_add(st, 16)) <> 0
+                return 0
+            end if
+            if shift > 56
+                layout_fail(st, 9, path, plen, load_i64(st))
+                return 0
+            end if
+            result = raw_bit_or(result, raw_shift_left(raw_bit_and(b, 127), shift))
+            if raw_bit_and(b, 128) == 0
+                if b == 0 and shift > 0
+                    layout_fail(st, 8, path, plen, load_i64(st))
+                    return 0
+                end if
+                going = FALSE
+            else
+                shift = shift + 7
+            end if
+        end while
+        return result
+    end layout_read_varint
+
+    function layout_write_varint(s: @Byte, st: @Byte, v: Count, lsb: Count) is
+        rest: Count = v
+        going: Boolean = TRUE
+        while going
+            low: Count = raw_bit_and(rest, 127)
+            rest = raw_shift_right(rest, 7)
+            if rest == 0
+                layout_write(s, st, 8, low, lsb)
+                going = FALSE
+            else
+                layout_write(s, st, 8, raw_bit_or(low, 128), lsb)
+            end if
+        end while
+    end layout_write_varint
+
+    -- `align n`: zero bits up to the next multiple of n.
+    function layout_align_read(s: @Byte, st: @Byte, n: Count, lsb: Count, path: @Byte, plen: Count) is
+        pos: Count = load_i64(st)
+        gap: Count = raw_remainder(n - raw_remainder(pos, n), n)
+        if layout_read(s, st, gap, lsb, path, plen) <> 0
+            layout_fail(st, 2, path, plen, pos)
+        end if
+    end layout_align_read
+
+    function layout_align_write(s: @Byte, st: @Byte, n: Count, lsb: Count) is
+        pos: Count = load_i64(st)
+        gap: Count = raw_remainder(n - raw_remainder(pos, n), n)
+        layout_write(s, st, gap, 0, lsb)
+    end layout_align_write
+
+    -- The byte form (R-16-LAYOUT-11): the padding up to a whole byte is
+    -- zero (ReservedNotZero) and no byte follows the message (SizeMismatch).
+    function layout_finish(s: @Byte, st: @Byte, lsb: Count, path: @Byte, plen: Count) is
+        if load_i64(ptr_add(st, 16)) <> 0
+            return
+        end if
+        pos: Count = load_i64(st)
+        gap: Count = raw_bit_and(8 - raw_bit_and(pos, 7), 7)
+        if layout_read(s, st, gap, lsb, path, plen) <> 0
+            layout_fail(st, 2, path, plen, pos)
+            return
+        end if
+        if load_i64(st) < load_i64(ptr_add(st, 8))
+            layout_fail(st, 6, path, plen, load_i64(st))
+        end if
+    end layout_finish
+
+    -- A String's default layout (R-16-LAYOUT-7): its UTF-8 byte count
+    -- (a varint, or `n` when a count line gave it), then the bytes.
+    -- Bytes that are not UTF-8 are OutOfRange.
+    function layout_read_string(s: @Byte, st: @Byte, given: Count, n_in: Count, lsb: Count, path: @Byte, plen: Count) return @Byte is
+        n: Count = n_in
+        if given == 0
+            n = layout_read_varint(s, st, lsb, path, plen)
+        end if
+        if load_i64(ptr_add(st, 16)) <> 0
+            return seq_new_raw_tag(SEQ_TAG_TEXT)
+        end if
+        if n > raw_quotient(load_i64(ptr_add(st, 8)) - load_i64(st), 8)
+            layout_fail(st, 7, path, plen, load_i64(st))
+            return seq_new_raw_tag(SEQ_TAG_TEXT)
+        end if
+        bytes: @Byte = seq_new_raw_tag(SEQ_TAG_BYTES)
+        i: Count = 0
+        while i < n
+            seq_append(bytes, layout_read(s, st, 8, lsb, path, plen))
+            i = i + 1
+        end while
+        if not utf8_validate(bytes)
+            seq_release(bytes)
+            layout_fail(st, 3, path, plen, load_i64(st))
+            return seq_new_raw_tag(SEQ_TAG_TEXT)
+        end if
+        text: @Byte = string_from_bytes_unchecked(bytes)
+        seq_release(bytes)
+        return text
+    end layout_read_string
+
+    -- BoundedString(N) decoding (finding #1317): more than `cap` code
+    -- points is OutOfRange (recorded by the caller); the value becomes the
+    -- empty string so it stays within the bounded type.
+    function layout_clamp_string(text: @Byte, cap: Count) return @Byte is
+        if seq_length(text) > cap
+            seq_release(text)
+            return seq_new_raw_tag(SEQ_TAG_TEXT)
+        end if
+        return text
+    end layout_clamp_string
+
+    function layout_string_bytes(text: @Byte) return Count is
+        return utf8_byte_length(text)
+    end layout_string_bytes
+
+    function layout_write_string(s: @Byte, st: @Byte, text: @Byte, given: Count, lsb: Count) is
+        bytes: @Byte = string_to_bytes(text)
+        n: Count = seq_length(bytes)
+        if given == 0
+            layout_write_varint(s, st, n, lsb)
+        end if
+        i: Count = 0
+        while i < n
+            layout_write(s, st, 8, seq_at(bytes, i), lsb)
+            i = i + 1
+        end while
+        seq_release(bytes)
+    end layout_write_string
+
+    -- Hardware.Raw (R-17-HW-14, finding #572): a seq whose slot 0 is the
+    -- bit length and whose later slots are the bytes carrying the bits.
+    -- bits < 0 takes every bit of `bytes`; more bits than the bytes hold
+    -- is IndexOutOfRange. Only the bytes the bits occupy are kept.
+    function layout_raw_new(bytes: @Byte, bits: Count) return @Byte is
+        n: Count = seq_length(bytes)
+        b: Count = bits
+        if b < 0
+            b = n * 8
+        end if
+        if b > n * 8
+            panic_index_out_of_range()
+        end if
+        raw: @Byte = seq_new_raw()
+        seq_append(raw, b)
+        keep: Count = raw_shift_right(b + 7, 3)
+        i: Count = 0
+        while i < keep
+            seq_append(raw, seq_at(bytes, i))
+            i = i + 1
+        end while
+        return raw
+    end layout_raw_new
+
+    -- Raw(address, length): `length` bytes copied from foreign memory.
+    function layout_raw_from_memory(addr: @Byte, length: Count) return @Byte is
+        if length < 0
+            panic_index_out_of_range()
+        end if
+        raw: @Byte = seq_new_raw()
+        seq_append(raw, length * 8)
+        i: Count = 0
+        while i < length
+            seq_append(raw, Count(load_byte(ptr_add(addr, i))))
+            i = i + 1
+        end while
+        return raw
+    end layout_raw_from_memory
+
+    function layout_raw_bits(raw: @Byte) return Count is
+        return seq_at(raw, 0)
+    end layout_raw_bits
+
+    -- The bytes carrying a Raw's bits, as a fresh List(Byte).
+    function layout_raw_bytes(raw: @Byte) return @Byte is
+        out: @Byte = seq_new_raw_tag(SEQ_TAG_BYTES)
+        n: Count = seq_length(raw)
+        i: Count = 1
+        while i < n
+            seq_append(out, seq_at(raw, i))
+            i = i + 1
+        end while
+        return out
+    end layout_raw_bytes
+
+    -- The Raw form ends exactly at the message's last bit: any bit left
+    -- over is SizeMismatch (R-16-LAYOUT-6, no whole-byte padding).
+    function layout_raw_finish(st: @Byte, path: @Byte, plen: Count) is
+        if load_i64(ptr_add(st, 16)) <> 0
+            return
+        end if
+        if load_i64(st) < load_i64(ptr_add(st, 8))
+            layout_fail(st, 6, path, plen, load_i64(st))
+        end if
+    end layout_raw_finish
+
+end Runtime.RtLayout

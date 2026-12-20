@@ -1,0 +1,119 @@
+-- runtime/io_windows.brava -- standard input's readiness on Windows
+-- (R-17-IO-5): the handle's kind decides how to ask (PeekNamedPipe,
+-- GetFileSizeEx and SetFilePointerEx, the console's input events).
+-- io_linux.brava answers the same question with one system call.
+
+package Runtime.RtIoPlat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessLinkStdio
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    -- has_input (R-17-IO-5): TRUE when a read of standard input returns
+    -- input without blocking; nothing is consumed (read_line and
+    -- read_char read the handle byte by byte, so no runtime buffer holds
+    -- input but the pushed-back byte, which is input). By what the
+    -- handle is:
+    --   a pipe     bytes waiting in it (PeekNamedPipe);
+    --   a file     bytes past the current position;
+    --   a console  a pending key press that a read returns: one with a
+    --              character, and in line-input mode the Enter that
+    --              completes the line;
+    --   anything else (the NUL device, no handle): FALSE.
+    -- End of input is not input: a closed empty pipe or a file read to
+    -- its end gives FALSE.
+    function has_input() return Boolean is
+        if process_link_stdio()
+            return FALSE
+        end if
+        if atomic_load(ptr_add(static_block(), STATIC_IO_PUSHBACK)) <> 0
+            return TRUE -- the pushed-back byte is input a read returns
+        end if
+        stdin: @Byte = Kernel32.get_std_handle(STD_INPUT_HANDLE)
+        if not stdin?
+            return FALSE
+        end if
+        if ptr_to_int(stdin) == -1
+            return FALSE
+        end if
+        kind: Count = raw_bit_and(Kernel32.get_file_type(stdin), FILE_TYPE_MASK)
+        cell: @Byte = heap_new(8)
+        store_i64(cell, 0)
+        result: Boolean = FALSE
+        if kind == FILE_TYPE_PIPE
+            if Kernel32.peek_named_pipe(stdin, NONE, 0, NONE, cell, NONE)
+                result = raw_bit_and(load_i64(cell), 4294967295) > 0
+            end if
+        elsif kind == FILE_TYPE_DISK
+            position: @Byte = heap_new(8)
+            store_i64(position, 0)
+            if Kernel32.get_file_size_ex(stdin, cell)
+                if Kernel32.set_file_pointer_ex(stdin, 0, position, FILE_CURRENT)
+                    result = load_i64(position) < load_i64(cell)
+                end if
+            end if
+            free(position)
+        elsif kind == FILE_TYPE_CHAR
+            if Kernel32.get_console_mode(stdin, cell)
+                line_mode: Boolean = raw_bit_and(load_i64(cell), ENABLE_LINE_INPUT) <> 0
+                result = console_has_input(stdin, line_mode)
+            end if
+        end if
+        free(cell)
+        return result
+    end has_input
+
+    -- A console's pending input events hold a key press a read returns:
+    -- a key-down event with a character (INPUT_RECORD: 20 bytes, the
+    -- event type a WORD at 0, KEY_EVENT_RECORD at 4 with bKeyDown at 4
+    -- and the UTF-16 character at 14); in line-input mode, the Enter
+    -- (carriage return) that ends the line.
+    function console_has_input(h: @Byte, line_mode: Boolean) return Boolean is
+        cell: @Byte = heap_new(8)
+        store_i64(cell, 0)
+        if not Kernel32.get_number_of_console_input_events(h, cell)
+            free(cell)
+            return FALSE
+        end if
+        pending: Count = raw_bit_and(load_i64(cell), 4294967295)
+        if pending == 0
+            free(cell)
+            return FALSE
+        end if
+        records: @Byte = heap_new(pending * INPUT_RECORD_SIZE)
+        store_i64(cell, 0)
+        found: Boolean = FALSE
+        if Kernel32.peek_console_input_w(h, records, pending, cell)
+            got: Count = raw_bit_and(load_i64(cell), 4294967295)
+            i: Count = 0
+            while i < got
+                exit when found
+                rec: @Byte = ptr_add(records, i * INPUT_RECORD_SIZE)
+                event_lo: Count = load_byte(rec)
+                event_hi: Count = load_byte(ptr_add(rec, 1))
+                down: Count = load_byte(ptr_add(rec, 4))
+                if event_lo + event_hi * 256 == KEY_EVENT and down <> 0
+                    ch_lo: Count = load_byte(ptr_add(rec, 14))
+                    ch_hi: Count = load_byte(ptr_add(rec, 15))
+                    ch: Count = ch_lo + ch_hi * 256
+                    if line_mode
+                        found = ch == 13
+                    else
+                        found = ch <> 0
+                    end if
+                end if
+                i = i + 1
+            end while
+        end if
+        free(records)
+        free(cell)
+        return found
+    end console_has_input
+
+end Runtime.RtIoPlat

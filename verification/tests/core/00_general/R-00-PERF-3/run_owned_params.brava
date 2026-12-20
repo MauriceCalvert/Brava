@@ -1,0 +1,153 @@
+#@test_id:           T-00-PERF-3-run-owned-params
+#@spec:              R-00-PERF-3, R-00-MUTABLE-22
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     10
+#@expect-stdout:     keep 300
+#@expect-stdout:     both 600
+#@expect-stdout:     same 200
+#@expect-stdout:     chain 100
+#@expect-stdout:     method 100
+#@expect-stdout:     value 100
+#@expect-stdout:     raised 50 survived 50
+#@expect-stdout:     done
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 0 R-00-PERF-3 (finding #1277): a parameter the body takes by move
+# (returns it, stores it in a group or class, passes it on to a parameter
+# that is itself taken by move) is an owned parameter: the caller gives up a
+# reference it has no further use for (a temporary, a value it does not read
+# again) and the body moves it on, so the dup and the drop around the call
+# are one move; a caller that still reads its value afterwards duplicates it
+# first. Every form is run 100 times: a temporary, a live variable, one
+# variable given to two owned parameters, a chain of owned calls, a method
+# style receiver, a function value (the borrowed entry of the same function)
+# and a callee that raises after taking its argument. The debug runtime
+# reports no live block at the exit: no reference leaks and none is dropped
+# twice.
+use Io
+
+type Digit is 0..9
+type Tally is 0..2_000_000
+
+class Box
+public
+    constructor Box(a: Digit) require none is
+        field_x = a
+    end Box
+    function get(b: Box) return Digit require none ensure none is
+        return b.field_x
+    end get
+private
+    field_x: Digit
+end Box
+
+class Holder
+public
+    constructor Holder(a: Box, b: Box) require none is
+        field_l = a
+        field_r = b
+    end Holder
+    function total(h: Holder) return Tally require none ensure none is
+        return Tally(get(h.field_l)) + Tally(get(h.field_r))
+    end total
+private
+    field_l: Box
+    field_r: Box
+end Holder
+
+function make(a: Digit) return Box require none ensure none is
+    return Box(a)
+end make
+
+function pass(b: Box) return Box require none ensure none is
+    return b
+end pass
+
+function twice(b: Box) return Holder require none ensure none is
+    return Holder(b, b)
+end twice
+
+function pair_of(a: Box, b: Box) return Holder require none ensure none is
+    return Holder(a, b)
+end pair_of
+
+function chain(b: Box) return Box require none ensure none is
+    return pass(pass(b))
+end chain
+
+function reading(b: Box) return Tally require none ensure none is
+    return Tally(get(b))
+end reading
+
+function fail_keep(b: Box, k: Digit) return Box require none ensure none is
+    if k > 4
+        panic Digit(k)
+    end if
+    return b
+end fail_keep
+
+function apply(f: function(Box) return Box, b: Box) return Box require none ensure none is
+    return f(b)
+end apply
+
+function main() require none ensure none is
+    value_n: Tally = 0
+    for i in 1..100
+        value_b: Box = make(Digit(1))
+        value_h: Holder = pair_of(value_b, value_b)
+        value_n = value_n + total(value_h) + reading(value_b)
+        value_n = value_n + total(pair_of(make(Digit(0)), make(Digit(0))))
+    end for
+    Io.print_line(f"keep {value_n}")
+    value_n = 0
+    for i in 1..100
+        value_h: Holder = pair_of(make(Digit(1)), make(Digit(2)))
+        value_n = value_n + total(value_h) + total(value_h)
+    end for
+    Io.print_line(f"both {value_n}")
+    value_n = 0
+    for i in 1..100
+        value_h: Holder = twice(make(Digit(1)))
+        value_n = value_n + total(value_h)
+    end for
+    Io.print_line(f"same {value_n}")
+    value_n = 0
+    for i in 1..100
+        value_c: Box = chain(make(Digit(1)))
+        value_n = value_n + reading(value_c)
+    end for
+    Io.print_line(f"chain {value_n}")
+    value_n = 0
+    for i in 1..100
+        value_m: Box = make(Digit(1)).pass()
+        value_n = value_n + reading(value_m)
+    end for
+    Io.print_line(f"method {value_n}")
+    value_n = 0
+    for i in 1..100
+        value_v: Box = apply(pass, make(Digit(1)))
+        value_n = value_n + reading(value_v)
+    end for
+    Io.print_line(f"value {value_n}")
+    value_r: Tally = 0
+    value_s: Tally = 0
+    for i in 1..100
+        try
+            value_k: Digit = 0
+            if i > 50
+                value_k = 9
+            end if
+            value_x: Box = fail_keep(make(Digit(1)), value_k)
+            value_s = value_s + reading(value_x)
+        when panic(e, info: PanicInfo)
+            value_r = value_r + 1
+        end try
+    end for
+    Io.print_line(f"raised {value_r} survived {value_s}")
+    Io.print_line("done")
+end main

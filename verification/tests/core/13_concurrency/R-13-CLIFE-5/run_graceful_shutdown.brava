@@ -1,0 +1,65 @@
+#@test_id:           T-13-CLIFE-5-run_graceful_shutdown
+#@spec:              R-13-CLIFE-2, R-13-CLIFE-3, R-13-CLIFE-4, R-13-CLIFE-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     consumed 1
+#@expect-stdout:     consumed 2
+#@expect-stdout:     consumed 3
+#@expect-stdout:     main: deadlock
+#@requires-backend:  llvm
+
+# Sec. 13.8.3 (finding #586), §13.0 R-13-DET-7: the consumer stops reading
+# and waits for the producer. The producer's send on its full channel can
+# then never complete, and the consumer's join waits for the producer: every
+# task is blocked in send or join with nothing Concurrent pending, so each
+# blocked call raises Deadlock. The producer catches it to exit cleanly (it prints nothing: the order of
+# two tasks' output is not fixed), the consumer's join raises it too. Sends into remaining capacity succeeded
+# first (R-13-CLIFE-3).
+use Io
+use Panic
+use Task
+use Concurrent
+
+type Item is 0..100
+
+function produce(out: SharedSender(Item)) return Item require none ensure none is
+    value_n: Item = 0
+    try
+        while value_n < 100
+            send(out, Item(value_n + 1))
+            value_n = value_n + 1
+        end while
+    when panic(e)
+        case e is
+            when Deadlock
+                value_n = 0
+            when others
+                value_n = 1
+        end case
+    end try
+    return value_n
+end produce
+
+function main() require none ensure none is
+    items_out: SharedSender(Item), items: SharedReceiver(Item) = channel(capacity = 2)
+    with root: TaskScope = Task.scope()
+        value_p: Task(Item) = Task.start(root, produce, items_out)
+        for k in 1..3
+            value_v: Item = receive(items)
+            Io.print_line(f"consumed {value_v}")
+        end for
+        try
+            Io.print_line(f"producer made {Task.join(value_p)}")
+        when panic(e)
+            case e is
+                when Deadlock
+                    Io.print_line("main: deadlock")
+                when others
+                    Io.print_line("main: other panic")
+            end case
+        end try
+    end with
+end main

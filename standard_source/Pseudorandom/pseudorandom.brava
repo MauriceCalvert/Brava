@@ -1,0 +1,540 @@
+# pseudorandom.brava
+#
+# ChaCha8Rand pseudorandom number generation (§17.16): the pure half of
+# random numbers. Reading the platform's entropy is the package Random's.
+#
+# Brava implements the c2sp.org/chacha8rand specification: a fast
+# key-erasure CSPRNG built on ChaCha8. Sequences are reproducible
+# from a given seed and bit-identical with any conforming
+# implementation (notably Go's math/rand/v2).
+#
+# Each call to next_* returns both a value and a new generator —
+# immutable value semantics; the state lives in the value, not in
+# global or thread-local storage.
+#
+# Forward secrecy: every 992 bytes of output (124 Word64 draws),
+# the generator automatically derives a fresh 32-byte key from the
+# previous iteration's tail and discards the old one. Past output
+# cannot be recovered from future state.
+#
+# Seeds:
+#   generator(seed: Count)      # Count → 32 bytes: little-endian
+#                               # in bytes 0..7, zero in 8..31
+#   generator(seed: List(Byte)) # 32 raw bytes (canonical form;
+#                               # required to match c2sp ChaCha8Rand
+#                               # reference vectors)
+#   Random.entropy_generator()  # system entropy (impure: the package
+#                               # Random's system_entropy slot)
+#
+# Spec: https://c2sp.org/chacha8rand
+# Test vectors: verification/tests/core/17_library/R-17-RANDOM-9/pos.brava
+
+package Pseudorandom is
+
+    # Pure Brava: the 32-bit ChaCha words are the named range Word32,
+    # the 64-bit output words Bits.Word64 (R-17-BITS-3). A package
+    # cannot `use Hardware` (R-12-PRELUDE-5), and Pseudorandom stays pure
+    # (R-17-RANDOM-3): modular 32-bit add / rotate are written with the
+    # Bits operations over the wider range Wide (finding #497).
+    use Bits                          # Word64, bit_* / shift_* on ranges
+    use Math                          # remainder
+    use Collections                   # List type + ops. NOT `Collections.List`:
+                                      # that binds a package symbol named `List`
+                                      # that shadows the universe List *type*, so
+                                      # `List(Uint32)` resolves to BadType and
+                                      # every Hardware op over a List subscript
+                                      # folds to 0 (#264).
+
+public
+
+    # Uniform real in [0.0, 1.0), returned by next_real.
+    type UnitReal is digits 15 0.0 .. 1.0
+
+    # Fixed-seed value for the deterministic generator(seed) entry. Count is
+    # not user-storable, so the seed surface is a named 63-bit range.
+    type Seed is 0 .. 9_223_372_036_854_775_807
+
+    # Exclusive upper bound (and result domain) of next_count.
+    type Bound is 0 .. 9_223_372_036_854_775_807
+
+    class Generator is
+    public
+        constructor Generator(seed_value: List(Byte), buffer_value: List(Word64), pos_value: Idx)
+            require none
+        is
+            seed = seed_value
+            buffer = buffer_value
+            pos = pos_value
+        end Generator
+
+
+        # Fixed-seed, fully deterministic.
+        function generator(seed: Seed) return Generator require none ensure none is
+            return generator_from_bytes(count_to_seed_bytes(seed))
+        end generator
+
+        # 32-byte seed, canonical form. Matches c2sp ChaCha8Rand vectors.
+        function generator(seed: List(Byte)) return Generator
+            require length(seed) == 32
+        is
+            return generator_from_bytes(seed)
+        end generator
+
+        # Raw 64-bit output. Useful for verification against canonical
+        # ChaCha8Rand vectors and for downstream consumers (UUIDs,
+        # hash seeds, sampling) that want the unbiased output word.
+        # `buffer` holds 124 user-visible Word64s at 1-based indices
+        # 1..124; `pos` is the 1-based index of the next unread element.
+        # A `pos` past the last element (> 124) forces a refill; the
+        # initial generator sets pos = 125 to trigger the first one.
+        function next_u64(g: Generator) return Word64, Generator require none ensure none is
+            at: Idx = g.pos
+            if at > 124
+                new_buffer: List(Word64), new_seed: List(Byte) = refill(g.seed)
+                return u64_at(new_buffer, 1), Generator(new_seed, new_buffer, 2)
+            end if
+            return u64_at(g.buffer, at), Generator(g.seed, g.buffer, at + 1)
+        end next_u64
+
+        # Uniform integer in 0..max-1.
+        # Bias is at most max / 2^63 (negligible for any reasonable max).
+        function next_count(g: Generator, max: Integral) return Integral, Generator
+            require max > 0
+            ensure  next_count'result(1) >= 0 and next_count'result(1) < max
+        is
+            raw_word: Word64, g2: Generator = next_u64(g)
+            # Mask off the top bit so the result fits in Bound, then take
+            # the modulo into 0..max-1.
+            v_low63: Word64 = bit_and(raw_word, Word64(0x7FFFFFFFFFFFFFFF))
+            low: Bound = 0
+            # The mask leaves 63 bits.
+            if v_low63 <= 9_223_372_036_854_775_807
+                low = Bound(v_low63)
+            end if
+            # Math.remainder types both operands by its T (§17.4): a max past
+            # Bound leaves every low as its own remainder.
+            if max > 9_223_372_036_854_775_807
+                return low, g2
+            end if
+            # The remainder lies in 0..max-1 (Math.remainder's ensure, below
+            # abs(b)); the test states it for the proof, which does not relate
+            # abs(Bound(max)) to max, so the last return is never taken.
+            drawn: Bound = Math.remainder(low, Bound(max))
+            if drawn < max
+                return drawn, g2
+            end if
+            return 0, g2
+        end next_count
+
+        # Uniform real in [0.0, 1.0). Uses the top 53 bits of one u64,
+        # divided by 2^53.
+        function next_real(g: Generator) return UnitReal, Generator require none ensure none is
+            raw_word: Word64, g2: Generator = next_u64(g)
+            shifted: Word64 = shift_right(raw_word, 11)
+            mantissa: Mantissa = 0
+            # The shift leaves 53 bits.
+            if shifted <= 9_007_199_254_740_991
+                mantissa = Mantissa(shifted)
+            end if
+            # The 53-bit mantissa (0..2^53-1) scales by 2^-53 into
+            # [0.0, 1.0). The product is computed in the wide
+            # `MantissaScale` type (which can hold the unscaled
+            # mantissa) and narrowed to the [0,1) return type.
+            scaled: MantissaScale = MantissaScale(mantissa) * MANTISSA_2_POW_NEG_53
+            return UnitReal(scaled), g2
+        end next_real
+
+        # Fair Boolean. Uses the low bit of one u64 — bias below any
+        # measurable threshold for ChaCha8Rand.
+        function next_boolean(g: Generator) return Boolean, Generator require none ensure none is
+            raw_word: Word64, g2: Generator = next_u64(g)
+            return bit_and(raw_word, Word64(1)) == Word64(1), g2
+        end next_boolean
+
+    private
+
+        # 32-byte seed: the ChaCha8 key for the *next* refill
+        # iteration. After each refill, the last 32 bytes of the
+        # iteration's 1024-byte stream replace this field (fast
+        # key erasure).
+        seed:   List(Byte)            # length 32
+        # Cached output: the 124 little-endian 64-bit words of the
+        # current iteration's user-visible 992 bytes.
+        buffer: List(Word64)          # length 124 (or 0 before
+                                      # first refill)
+        # Index of the next unread element of `buffer`. Equal to
+        # 124 forces a refill on the next draw.
+        pos:    Idx
+
+    end Generator
+
+private
+
+    # ===================================================================
+    # Constants
+    # ===================================================================
+
+    # Wide real used as the scaling intermediate in next_real: it must
+    # hold the unscaled 53-bit mantissa (0..2^53-1) before the 2^-53
+    # multiply brings the value into [0.0, 1.0). 2^53 = 9_007_199_254_740_992.
+    type MantissaScale is digits 15 0.0 .. 9_007_199_254_740_992.0
+
+    # The 53-bit mantissa itself, a bounded integer so its conversion to
+    # MantissaScale is exact (R-02-FLOAT-CONV-2: an unbounded Count could
+    # exceed 2^53).
+    type Mantissa is 0 .. 9_007_199_254_740_991
+
+    # Bounded index/offset type for the ChaCha state words, block
+    # offsets, and buffer positions (Count is not user-storable). The
+    # widest stored index is the 4-block-group offset b3 = 240, plus a
+    # word index 0..15; 1023 leaves ample headroom.
+    type Idx is 0 .. 1023
+
+    # A 1-based ChaCha state-word index.
+    type Word16 is 1 .. 16
+
+    # One 32-bit ChaCha state word.
+    type Word32 is 0 .. 4_294_967_295
+
+    # Working range for the modular 32-bit operations: holds a sum of
+    # two words and a word shifted left by up to 31 bits.
+    type Wide is 0 .. 9_223_372_036_854_775_807
+
+    MASK32: Wide = 4_294_967_295
+    TWO_32: Wide = 4_294_967_296
+
+    # 2^-53. Used to scale a 53-bit mantissa into [0.0, 1.0).
+    # The decimal value 1.1102230246251565e-16 is exactly
+    # representable in IEEE 754 binary64.
+    MANTISSA_2_POW_NEG_53: MantissaScale = 1.1102230246251565e-16
+
+    # ChaCha "expand 32-byte k" sigma constants.
+    CHACHA_CONST_0: Word32 = 0x61707865     # "expa"
+    CHACHA_CONST_1: Word32 = 0x3320646E     # "nd 3"
+    CHACHA_CONST_2: Word32 = 0x79622D32     # "2-by"
+    CHACHA_CONST_3: Word32 = 0x6B206574     # "te k"
+
+    # ===================================================================
+    # Modular 32-bit word operations (pure Brava over Wide)
+    # ===================================================================
+
+    # (a + b) mod 2^32
+    function add32(a: Word32, b: Word32) return Word32 require none ensure none is
+        wide_sum: Wide = Wide(a) + Wide(b)
+        if wide_sum > 4_294_967_295
+            return Word32(wide_sum - TWO_32)
+        end if
+        return Word32(wide_sum)
+    end add32
+
+    # (a - b) mod 2^32
+    function sub32(a: Word32, b: Word32) return Word32 require none ensure none is
+        if a >= b
+            return a - b
+        end if
+        return Word32(TWO_32 - Wide(b - a))
+    end sub32
+
+    # a xor b
+    function xor32(a: Word32, b: Word32) return Word32 require none ensure none is
+        wide_xor: Wide = bit_xor(Wide(a), Wide(b))
+        # The xor of two 32-bit words lies within 32 bits.
+        if wide_xor <= 4_294_967_295
+            return Word32(wide_xor)
+        end if
+        return 0
+    end xor32
+
+    # Rotate a 32-bit word left by 16, 12, 8 or 7 bits (the ChaCha
+    # rotations, RFC 8439 2.1): the high bits moved down, the low bits
+    # masked off before they move up, since shift_left is exact (a set
+    # bit shifted out of Word32 panics, R-17-BITS-5). The amounts are
+    # literal, so each shift is proven to fit.
+    function rotl32_16(x: Word32) return Word32 require none ensure none is
+        return bit_or(shift_left(bit_and(x, 0xFFFF), 16), shift_right(x, 16))
+    end rotl32_16
+
+    function rotl32_12(x: Word32) return Word32 require none ensure none is
+        return bit_or(shift_left(bit_and(x, 0xF_FFFF), 12), shift_right(x, 20))
+    end rotl32_12
+
+    function rotl32_8(x: Word32) return Word32 require none ensure none is
+        return bit_or(shift_left(bit_and(x, 0xFF_FFFF), 8), shift_right(x, 24))
+    end rotl32_8
+
+    function rotl32_7(x: Word32) return Word32 require none ensure none is
+        return bit_or(shift_left(bit_and(x, 0x1FF_FFFF), 7), shift_right(x, 25))
+    end rotl32_7
+
+    # ===================================================================
+    # Seed handling
+    # ===================================================================
+
+    # Map a Count seed to 32 bytes: little-endian in bytes 0..7,
+    # zero in bytes 8..31. Documented mapping — stable across
+    # language versions.
+    function count_to_seed_bytes(seed: Seed) return List(Byte) require none ensure none is
+        mutable result: List(Byte) = List()
+        for i in 0..7
+            # Shift the seed right by i bytes and mask to a byte. The
+            # transient is consumed directly by Byte(...) rather than
+            # stored (Count is not user-storable).
+            seed_byte: Seed = Bits.bit_and(Bits.shift_right(seed, i * 8), 0xFF)
+            result = result & List(byte_of(seed_byte))
+        end for
+        for i in 0..23
+            result = result & List(Byte(0))
+        end for
+        out: List(Byte) = result
+        return out
+    end count_to_seed_bytes
+
+    # A masked byte as a Byte (the mask leaves 8 bits).
+    function byte_of(b: Seed) return Byte require none ensure none is
+        if b <= 255
+            return Byte(b)
+        end if
+        return 0
+    end byte_of
+
+    function byte_of_word(b: Word64) return Byte require none ensure none is
+        # Core uses Integral for Word64, so check both conversion bounds.
+        if b >= 0 and b <= 255
+            return Byte(b)
+        end if
+        return 0
+    end byte_of_word
+
+    # Element k of a list whose length the construction fixes; the
+    # fallback 0 is never read. The word holds one byte, so a caller
+    # shifts it within Word32 (R-17-BITS-5).
+    function byte_at(xs: List(Byte), k: Integral) return Word32
+        require none
+        ensure  byte_at'result <= 255
+    is
+        if k >= 1 and k <= count(xs)
+            return Word32(xs[k])
+        end if
+        return 0
+    end byte_at
+
+    function word_at(xs: List(Word32), k: Integral) return Word32 require none ensure none is
+        if k >= 1 and k <= count(xs)
+            return xs[k]
+        end if
+        return 0
+    end word_at
+
+    function u64_at(xs: List(Word64), k: Integral) return Word64 require none ensure none is
+        if k >= 1 and k <= count(xs)
+            return xs[k]
+        end if
+        return 0
+    end u64_at
+
+    function generator_from_bytes(seed_bytes: List(Byte)) return Generator require none ensure none is
+        # Buffer empty, pos = 125 (one past the 124-element buffer) →
+        # first draw triggers a refill.
+        return Generator(seed_bytes, List(), 125)
+    end generator_from_bytes
+
+    # ===================================================================
+    # Byte / word conversion
+    # ===================================================================
+
+    # `offset` is a 0-based byte offset (c2sp convention); Brava lists are
+    # 1-based, so each subscript adds 1.
+    function read_u32_le(bytes: List(Byte), offset: Idx) return Word32 require none ensure none is
+        b0: Word32 = byte_at(bytes, offset + 1)
+        b1: Word32 = byte_at(bytes, offset + 2)
+        b2: Word32 = byte_at(bytes, offset + 3)
+        b3: Word32 = byte_at(bytes, offset + 4)
+        return bit_or(b0,
+               bit_or(shift_left(b1, 8),
+               bit_or(shift_left(b2, 16),
+                      shift_left(b3, 24))))
+    end read_u32_le
+
+    # The seed field always holds 32 bytes.
+    function bytes_to_key(bytes: List(Byte)) return List(Word32)
+        require none ensure none is
+        mutable result: List(Word32) = List()
+        for i in 0..7
+            result = result & List(read_u32_le(bytes, i * 4))
+        end for
+        out: List(Word32) = result    # 8 words
+        return out
+    end bytes_to_key
+
+    # What refill subtracts from state word w of block ctr: the sigma
+    # constant from words 1..4, the counter from word 13, 0 elsewhere.
+    function adjustment(w: Word16, ctr: Word32) return Word32 require none ensure none is
+        case w is
+            when 1
+                return CHACHA_CONST_0
+            when 2
+                return CHACHA_CONST_1
+            when 3
+                return CHACHA_CONST_2
+            when 4
+                return CHACHA_CONST_3
+            when 13
+                return ctr
+            when 5..12 | 14..16
+                return 0
+        end case
+    end adjustment
+
+    # ===================================================================
+    # ChaCha8 block function
+    # ===================================================================
+
+    # ChaCha8Rand uses a 32-bit counter and a zero nonce.
+    function build_initial_state(key: List(Word32), counter: Word32)
+        return List(Word32) require none ensure none is
+        return List(
+            CHACHA_CONST_0, CHACHA_CONST_1, CHACHA_CONST_2, CHACHA_CONST_3,
+            word_at(key, 1), word_at(key, 2), word_at(key, 3), word_at(key, 4),
+            word_at(key, 5), word_at(key, 6), word_at(key, 7), word_at(key, 8),
+            counter,        Word32(0),      Word32(0),      Word32(0))
+    end build_initial_state
+
+    # ChaCha quarter round, in-place on a mutable 16-word state.
+    function quarter_round(mutable s: List(Word32),
+                           ia: Word16, ib: Word16, ic: Word16, id: Word16)
+        require none ensure none is
+        # The state always holds 16 words.
+        if count(s) < 16
+            return
+        end if
+        s[ia] = add32(s[ia], s[ib])
+        s[id] = rotl32_16(xor32(s[id], s[ia]))
+        s[ic] = add32(s[ic], s[id])
+        s[ib] = rotl32_12(xor32(s[ib], s[ic]))
+        s[ia] = add32(s[ia], s[ib])
+        s[id] = rotl32_8(xor32(s[id], s[ia]))
+        s[ic] = add32(s[ic], s[id])
+        s[ib] = rotl32_7(xor32(s[ib], s[ic]))
+    end quarter_round
+
+    # 8 rounds = 4 double-rounds. Standard ChaCha finalization:
+    # add the initial state back. The c2sp constant/counter
+    # subtractions happen in `refill`, not here.
+    function chacha8_block(initial: List(Word32)) return List(Word32) require none ensure none is
+        # quarter_round mutates its `mutable` list in place, so the working
+        # state `s` must be an independent copy — otherwise the final
+        # "add the initial state back" step would add the *mutated* state to
+        # itself. Build a fresh list from `initial` rather than aliasing it.
+        mutable state_words: List(Word32) = List()
+        for i in 1..16
+            state_words = state_words & List(word_at(initial, i))
+        end for
+        # State-word indices are the c2sp 0-based positions shifted to
+        # Brava's 1-based List indexing (each + 1); quarter_round then
+        # subscribes `s[ia]` directly.
+        for r in 0..3
+            quarter_round(mutable state_words, 1, 5,  9, 13)
+            quarter_round(mutable state_words, 2, 6, 10, 14)
+            quarter_round(mutable state_words, 3, 7, 11, 15)
+            quarter_round(mutable state_words, 4, 8, 12, 16)
+            quarter_round(mutable state_words, 1, 6, 11, 16)
+            quarter_round(mutable state_words, 2, 7, 12, 13)
+            quarter_round(mutable state_words, 3, 8,  9, 14)
+            quarter_round(mutable state_words, 4, 5, 10, 15)
+        end for
+        mutable out: List(Word32) = List()
+        for i in 1..16
+            out = out & List(add32(word_at(state_words, i), word_at(initial, i)))
+        end for
+        result: List(Word32) = out
+        return result
+    end chacha8_block
+
+    # ===================================================================
+    # ChaCha8Rand refill — c2sp.org/chacha8rand "Description"
+    # ===================================================================
+    #
+    # One iteration:
+    #   1. Run 16 ChaCha8 blocks with counter = 0..15, zero nonce.
+    #   2. Post-modify each block: subtract the four sigma constants
+    #      from words 0..3 and subtract the counter from word 12.
+    #      This is equivalent to "skip the final-state addition for
+    #      the constant, nonce, and counter terms."
+    #   3. Permute: for each group of 4 consecutive blocks, output
+    #      the four word-w values across the group (w = 0..15).
+    #   4. Pack the 256 Word32 result into 128 little-endian Word64.
+    #   5. The last 32 bytes (4 Word64) become the next iteration's
+    #      seed (fast key erasure); the first 124 Word64 are the
+    #      user-visible output for this iteration.
+
+    # The seed field always holds 32 bytes.
+    function refill(seed: List(Byte)) return List(Word64), List(Byte)
+        require none ensure none is
+        key: List(Word32) = bytes_to_key(seed)
+
+        # Step 1 + 2: produce 16 blocks, applying the c2sp subtractions.
+        # `raw` holds 256 Word32 = blocks 0..15 concatenated. Block-word
+        # indices are c2sp's 0-based words shifted to Brava's 1-based List.
+        mutable raw: List(Word32) = List()
+        for ctr in 0..15
+            initial: List(Word32) = build_initial_state(key, Word32(ctr))
+            block: List(Word32) = chacha8_block(initial)
+            for w in 1..16
+                word_value: Word32 = sub32(word_at(block, w), adjustment(w, Word32(ctr)))
+                raw = raw & List(word_value)
+            end for
+        end for
+
+        # Step 3: 4-block-group interleave.
+        # Within each group of 4 blocks, output (b0[w], b1[w], b2[w], b3[w])
+        # for w = 0..15. b*_off are 0-based offsets into `raw`; the 1-based
+        # subscript adds (w + 1).
+        mutable permuted: List(Word32) = List()
+        for group in 0..3
+            b0_off: Idx = (group * 4 + 0) * 16
+            b1_off: Idx = (group * 4 + 1) * 16
+            b2_off: Idx = (group * 4 + 2) * 16
+            b3_off: Idx = (group * 4 + 3) * 16
+            for w in 0..15
+                permuted = permuted &
+                    List(word_at(raw, b0_off + w + 1)) &
+                    List(word_at(raw, b1_off + w + 1)) &
+                    List(word_at(raw, b2_off + w + 1)) &
+                    List(word_at(raw, b3_off + w + 1))
+            end for
+        end for
+
+        # Step 4: pack pairs of Word32 into little-endian Word64.
+        # permuted index for u64 i (0-based) is the 1-based pair
+        # (i*2 + 1, i*2 + 2).
+        mutable all_u64: List(Word64) = List()
+        for i in 0..127
+            lo: Word64 = word_at(permuted, i * 2 + 1)
+            hi: Word64 = word_at(permuted, i * 2 + 2)
+            all_u64 = all_u64 & List(bit_or(lo, shift_left(hi, 32)))
+        end for
+
+        # Step 5: split (1-based).
+        #   all_u64[1..124]     = user-visible buffer
+        #   all_u64[125..128]   = 32 bytes that seed the next iteration
+        mutable output: List(Word64) = List()
+        for i in 1..124
+            output = output & List(u64_at(all_u64, i))
+        end for
+
+        # Pack the 4 trailing Word64 into 32 little-endian bytes.
+        mutable next_seed: List(Byte) = List()
+        for i in 125..128
+            word_value: Word64 = u64_at(all_u64, i)
+            for j in 0..7
+                next_seed = next_seed &
+                    List(byte_of_word(bit_and(shift_right(word_value, j * 8), Word64(0xFF))))
+            end for
+        end for
+
+        output_result: List(Word64) = output
+        next_seed_result: List(Byte) = next_seed
+        return output_result, next_seed_result
+    end refill
+
+end Pseudorandom

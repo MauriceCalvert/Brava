@@ -1,0 +1,161 @@
+#@test_id:           T-17-NET-17-accept-tls
+#@spec:              R-17-NET-16, R-17-NET-17
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     no identity: invalid argument
+#@expect-stdout:     session: name a.brava.test, protocol http/1.1
+#@expect-stdout:     received: hello
+#@expect-stdout:     after the output closed: PeerFinished
+#@expect-stdout:     client: connected, got echo:hello
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-16: accept_tls on a loopback TcpListener with settings built
+# from a ServerIdentity loaded from files. Settings with no identity are an
+# invalid argument. The Brava client of R-17-NET-4 (a started task)
+# connects to a.brava.test; the program reads the session, receives the
+# client's message as Received, sends the echo through the output channel
+# and closes the output: the client reads the echo, the server sends
+# close_notify, and the client's own close then ends the input.
+use Channel
+use Clock
+use Collections
+use File
+use Io
+use IoChannels
+use Memory
+use Net
+use NetSystem
+use Task
+use Time
+use TlsLab
+use TlsLabMaterial
+use Utf8
+
+PORT = 47_517
+CHAIN_PATH: String = "r17net17_chain.pem"
+KEY_PATH: String = "r17net17_key.pem"
+
+function run_client(port: SocketPort) return String require none ensure none is
+    return brava_client(port, "a.brava.test", Utf8.encode("hello"))
+end run_client
+
+function event_text(event: ConnectionEvent) return String require none ensure none is
+    case event is
+        when Received
+            return "Received"
+        when Accepted
+            return "Accepted"
+        when PeerFinished
+            return "PeerFinished"
+        when Lost
+            return "Lost " & to_string(event.error.reason)
+        when Finished
+            return "Finished"
+    end case
+end event_text
+
+# The events up to the first Received (its bytes), or the event that ends
+# the input.
+function next_bytes(events: Receiver(ConnectionEvent)) return Result(List(Byte), String) require none ensure none is
+    for _ in 1..100
+        event: ConnectionEvent = receive(events)
+        case event is
+            when Received
+                return Result.Ok(value = to_list(event.bytes))
+            when Accepted
+            when PeerFinished | Lost | Finished
+                return Result.Err(error = event_text(event))
+        end case
+    end for
+    return Result.Err(error = "no event")
+end next_bytes
+
+function serve(listener: TcpListener, settings: TlsServerSettings) require none ensure none is
+    with connection: TcpConnection = accept_tls(listener, settings, Clock.mark() + Time.seconds(20))
+        session: @TlsSession = tls_session(connection)
+        if not session?
+            panic "a TLS connection without a session"
+        end if
+        name: String = "none"
+        host: @ServerName = session.server_name
+        if host?
+            name = to_string(host)
+        end if
+        protocol: String = "none"
+        agreed: @AlpnName = session.protocol
+        if agreed?
+            protocol = to_string(agreed)
+        end if
+        Io.print_line("session: name " & name & ", protocol " & protocol)
+        with events: Receiver(ConnectionEvent) = take_events(connection)
+            first: Result(List(Byte), String) = next_bytes(events)
+            case first is
+                when Err
+                    Io.print_line("no data: " & first.error)
+                when Ok
+                    Io.print_line("received: " & Utf8.decode_replacing(first.value))
+                    with output: Sender(ByteChunk) = take_output(connection)
+                        reply: @ByteChunk = bounded_chunk(Utf8.encode("echo:") & first.value)
+                        if reply?
+                            send(output, reply)
+                        end if
+                    when Err(failure)
+                        Io.print_line("no output: " & failure.reason)
+                    end with
+                    rest: Result(List(Byte), String) = next_bytes(events)
+                    case rest is
+                        when Err
+                            Io.print_line("after the output closed: " & rest.error)
+                        when Ok
+                            Io.print_line("more data")
+                    end case
+            end case
+        when Err(failure)
+            Io.print_line("no events: " & failure.reason)
+        end with
+    when Err(failure)
+        Io.print_line("accept_tls: " & failure.reason)
+    end with
+end serve
+
+function main() require none ensure none is
+    _ = File.write_bytes(CHAIN_PATH, Utf8.encode(P256_LEAF_PEM & ("" & LineFeed) & CA_PEM))
+    _ = File.write_bytes(KEY_PATH, Utf8.encode(P256_KEY_PEM))
+    no_protocols: List(AlpnName) = List()
+    h2: AlpnName = "h2"
+    web: AlpnName = "http/1.1"
+    offered: List(AlpnName) = List(h2, web)
+    with listener: TcpListener = listen_loopback(PORT)
+        with nobody: List(ServerIdentity) = List()
+            with empty: TlsServerSettings = TlsServerSettings(nobody, no_protocols)
+                with refused: TcpConnection = accept_tls(listener, empty, Clock.mark() + Time.seconds(1))
+                    Io.print_line("no identity: accepted")
+                when Err(failure)
+                    Io.print_line("no identity: " & failure.reason)
+                end with
+            end with
+        end with
+        with identity: ServerIdentity = load(CHAIN_PATH, KEY_PATH, now())
+            with settings: TlsServerSettings = TlsServerSettings(identity, offered)
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_client, SocketPort(PORT))
+                    serve(listener, settings)
+                    Io.print_line(Task.join(client))
+                end with
+            end with
+        when Err(failure)
+            Io.print_line("identity: " & failure.reason)
+        end with
+    when Err(failure)
+        Io.print_line("listen: " & failure.reason)
+    end with
+    _ = File.delete_file(CHAIN_PATH)
+    _ = File.delete_file(KEY_PATH)
+end main

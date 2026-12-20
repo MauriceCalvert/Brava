@@ -1,0 +1,109 @@
+-- runtime/freeze.brava -- the memory freeze of the fixed mode (R-14-NOALLOC-10).
+--
+-- A program whose manifest selects memory_discipline = Static(...) has one
+-- memory region, and the compile-time proof of §14.5 says its steady-state
+-- code takes no memory from it. The freeze is the run-time check under that
+-- proof: while a thread runs steady-state code, a request that would take
+-- memory from the region (a Store slab refill, a block too large for the
+-- pool, an arena request) is fatal, with the exit code of an unhandled
+-- AllocationFailure (134) and a message that names the freeze.
+--
+-- The flag is per thread: one word of the thread's Store words
+-- (brava.store_thread, offset STORE_FROZEN), installed by the scheduler
+-- whenever the thread resumes a task (sched_set_cur) and set directly by
+-- freeze_enter / freeze_leave, which the compiler inserts around each call
+-- of the steady-state function in `main`. A task body is steady-state code
+-- from its first instruction (R-14-NOALLOC-2), so a task runs frozen; the
+-- program's own task runs frozen between freeze_enter and freeze_leave; the
+-- stand-in record of a worker with no task never does.
+--
+-- Only the cold paths of the Store look at the flag (freeze_check). A block
+-- served from a slab the pool already holds does not: the freeze is
+-- defence in depth, the proof is the guarantee. In a program of the
+-- elastic mode the flag is never set.
+
+package Runtime.RtFreeze is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRegion
+    use Runtime.RtReleaseL0
+    use Runtime.RtSchedL0
+    use Memory
+
+public
+
+    -- The thread's Store word that holds the flag: the release queue's
+    -- fourth word, after the head, the drain mode and the secret depth.
+    STORE_FROZEN: Count = 24
+
+    -- freeze_for(task): the flag a thread running `task` carries.
+    function freeze_for(task: @Byte) return Count is
+        if not region_is_fixed()
+            return 0
+        end if
+        if not task?
+            return 0
+        end if
+        if rd(task, T_THUNK) <> 0
+            return 1
+        end if
+        if rd(task, T_IS_WORKER) == 0
+            return region_main_frozen()
+        end if
+        return 0
+    end freeze_for
+
+    -- freeze_select_task(task): installs the flag when the running thread
+    -- resumes `task` (NONE: no task).
+    function freeze_select_task(task: @Byte) is
+        store_i64(ptr_add(store_thread(), STORE_FROZEN), freeze_for(task))
+    end freeze_select_task
+
+    -- freeze_enter(): the program's own task starts a call of the
+    -- steady-state function.
+    function freeze_enter() is
+        if region_is_fixed()
+            region_set_main_frozen(1)
+            store_i64(ptr_add(store_thread(), STORE_FROZEN), 1)
+        end if
+    end freeze_enter
+
+    -- freeze_leave(): the call has returned.
+    function freeze_leave() is
+        if region_is_fixed()
+            region_set_main_frozen(0)
+            store_i64(ptr_add(store_thread(), STORE_FROZEN), 0)
+        end if
+    end freeze_leave
+
+    -- freeze_check(): called by a cold path of the Store that is about to
+    -- take memory from the region. Returns when the thread is not frozen;
+    -- a frozen thread ends the process.
+    function freeze_check() is
+        if load_i64(ptr_add(store_thread(), STORE_FROZEN)) <> 0
+            freeze_fatal()
+        end if
+    end freeze_check
+
+    -- freeze_fatal(): the message on standard error, then the exit code of
+    -- an unhandled AllocationFailure, 134 (R-15-EXIT-1). The message is
+    -- built in the region state's spare words, as raw words: nothing here
+    -- allocates.
+    function freeze_fatal() is
+        buf: @Byte = ptr_add(region_state(), 256)
+        written: @Byte = ptr_add(buf, 128)
+        store_i64(ptr_add(buf, 0), 0x74203a6176617262)
+        store_i64(ptr_add(buf, 8), 0x726f6d656d206568)
+        store_i64(ptr_add(buf, 16), 0x657a656572662079)
+        store_i64(ptr_add(buf, 24), 0x796461657473203a)
+        store_i64(ptr_add(buf, 32), 0x632065746174732d)
+        store_i64(ptr_add(buf, 40), 0x656b73612065646f)
+        store_i64(ptr_add(buf, 48), 0x656d20726f662064)
+        store_i64(ptr_add(buf, 56), 0x2d52282079726f6d)
+        store_i64(ptr_add(buf, 64), 0x4c4c414f4e2d3431)
+        store_i64(ptr_add(buf, 72), 0x0a2e2930312d434f)
+        _ = Kernel32.write_file(Kernel32.get_std_handle(STD_ERROR_HANDLE), buf, 80, written, NONE)
+        Kernel32.exit_process(134)
+    end freeze_fatal
+
+end Runtime.RtFreeze

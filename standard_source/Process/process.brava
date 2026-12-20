@@ -1,0 +1,133 @@
+# Portable command descriptions and output decoding.
+package Process is
+    use Collections
+    use Concurrent
+    use Environment
+    use File
+    use Memory
+    use Streams
+    use Time
+    use Utf8
+
+public
+    type EnvironmentPlan is
+        (Inherit,
+         Extend(entries: List(Environment.EnvEntry)),
+         Replace(entries: List(Environment.EnvEntry)))
+
+    type CaptureLimit is 1..MAX_LENGTH
+    type EventCapacity is 1..65_536
+    type ByteChunk is BoundedList(Byte, 65_536)
+    type FailureMessage is BoundedString(256)
+    type StreamName is (StandardInput, StandardOutput, StandardError)
+
+    type Input is (NoInput, InheritInput, FromChannel, Feed(bytes: List(Byte)), LinkInput)
+    type Output is (Discard, InheritOutput, ToChannel,
+                    Capture(limit: CaptureLimit), ToStandardOutput, LinkOutput)
+    type Containment is (Contained, Uncontained)
+
+    group Command is
+        program: File.OsName
+        arguments: List(File.OsName) = List()
+        directory: @File.OsName = NONE
+        environment: EnvironmentPlan = EnvironmentPlan.Inherit
+        stdin: Input = Input.NoInput
+        stdout: Output = Output.Discard
+        stderr: Output = Output.Discard
+        containment: Containment = Contained
+        grace: @Duration = NONE
+        events: EventCapacity = 64
+    end Command
+
+    type ExitCode is 0..4_294_967_295
+    type SignalNumber is 1..127
+    type ExitStatus is (Exited(code: Process.ExitCode), Signalled(signal: SignalNumber))
+    type ByteTotal is 0..MAX_LENGTH
+    type ArgumentPosition is 0..MAX_LENGTH
+
+    type ProcessErrorKind is
+        (InvalidCommand, InvalidName, NotFound, NotExecutable,
+         PermissionDenied, Unrepresentable, ContainmentUnavailable,
+         EndUnavailable, NotLinked, TimedOut, OutputLimit,
+         ResourceExhausted, HostFailure)
+
+    group Completed is Equatable, Formattable
+        status: ExitStatus
+        stdout: List(Byte)
+        stderr: List(Byte)
+    end Completed
+
+    group ProcessError is Equatable, Formattable
+        kind: ProcessErrorKind
+        message: String = ""
+        position: @ArgumentPosition = NONE
+        stream: @StreamName = NONE
+        partial: @Completed = NONE
+        link: @Concurrent.LinkError = NONE
+        native_code: @NativeErrorCode = NONE
+    end ProcessError
+
+    group ChildFailure is Equatable, Formattable
+        kind: ProcessErrorKind
+        message: FailureMessage
+        native_code: @NativeErrorCode = NONE
+    end ChildFailure
+
+    type ChildEvent is
+        (OutputChunk(stream: StreamName, bytes: ByteChunk),
+         OutputEnded(stream: StreamName),
+         InputTaken(total: ByteTotal),
+         InputClosed(accepted: ByteTotal),
+         Ended(status: ExitStatus),
+         Failed(error: ChildFailure),
+         Finished)
+
+    function command(program: String, arguments: List(String)) return Result(Command, ProcessError)
+        require none
+        ensure none
+    is
+        program_name: @File.OsName = from_string(program)
+        if not program_name?
+            return Result.Err(error = ProcessError(kind = InvalidName, position = 0))
+        end if
+
+        mutable names: List(File.OsName) = List()
+        for argument in arguments
+            name: @File.OsName = from_string(argument)
+            if not name?
+                return Result.Err(error = ProcessError(kind = InvalidName,
+                    position = ArgumentPosition'try(count(names) + 1)))
+            end if
+            names = append(names, name)
+        end for
+        return Result.Ok(value = Command(program = program_name, arguments = names))
+    end command
+
+    function linked(program: File.OsName, arguments: List(File.OsName)) return Command
+        require none
+        ensure none
+    is
+        return Command(program = program, arguments = arguments,
+                       stdin = Input.LinkInput, stdout = Output.LinkOutput, stderr = Output.InheritOutput)
+    end linked
+
+    function text(bytes: List(Byte)) return @String
+        require none
+        ensure none
+    is
+        decoded: Result(String, Utf8.DecodeError) = Utf8.decode(bytes)
+        case decoded is
+            when Ok
+                return decoded.value
+            when Err
+                return NONE
+        end case
+    end text
+
+    function text_replacing(bytes: List(Byte)) return String
+        require none
+        ensure none
+    is
+        return Utf8.decode_replacing(bytes)
+    end text_replacing
+end Process

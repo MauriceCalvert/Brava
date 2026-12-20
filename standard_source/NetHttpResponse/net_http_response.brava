@@ -1,0 +1,335 @@
+# Incremental HTTP response head and framing validation (RFC 9112).
+package NetHttpResponse is
+    use Collections
+    use Discrete
+    use Memory
+    use NetHttpLimits
+    use NetHttpRequest
+
+public
+    type HttpBodyCount is 0..MAX_HTTP_BODY_BYTES
+    type WireHttpStatus is 100..599
+    type HttpFraming is (NoBody, FixedLength(size: HttpBodyCount), Chunked, UntilClose)
+
+    group HttpResponseHead is
+        status: WireHttpStatus
+        headers: Map(String, String)
+        framing: HttpFraming
+    end HttpResponseHead
+
+    type HeadStep is (HeadPending(state: HeadReader),
+                      HeadReady(head: HttpResponseHead, remainder: List(Byte)),
+                      HeadMalformed, HeadLimitExceeded)
+
+    class HeadReader is
+    public
+        function new_head() return HeadReader require none ensure none is
+            return HeadReader(List(), List(), FALSE, 0)
+        end new_head
+
+        function read_head(reader: HeadReader, bytes: List(Byte)) return HeadStep
+            require none ensure none is
+            rows: List(List(Byte)) = reader.rows
+            current: List(Byte) = reader.line
+            cr_pending: Boolean = reader.cr_pending
+            total: HeaderBytes = reader.used
+            consumed: ElementCount = 0
+            for octet in bytes
+                if total == HeaderBytes'last
+                    return HeadLimitExceeded
+                end if
+                total = HeaderBytes(total + 1)
+                if consumed < ElementCount'last
+                    consumed = ElementCount(consumed + 1)
+                end if
+                if cr_pending
+                    if octet <> LF
+                        return HeadMalformed
+                    end if
+                    if count(current) == 0
+                        remainder: List(Byte) = right(bytes, count(bytes) - consumed)
+                        return parse_head(rows, remainder)
+                    end if
+                    rows = append(rows, current)
+                    current = List()
+                    cr_pending = FALSE
+                elsif octet == CR
+                    cr_pending = TRUE
+                else
+                    if count(rows) > MAX_HTTP_FIELDS or
+                       (count(rows) == 0 and count(current) == MAX_HTTP_START_LINE_BYTES) or
+                       count(current) == MAX_HTTP_FIELD_LINE_BYTES
+                        return HeadLimitExceeded
+                    end if
+                    if not field_octet(octet)
+                        return HeadMalformed
+                    end if
+                    current = append(current, octet)
+                end if
+            end for
+            return HeadPending(state = HeadReader(rows, current, cr_pending, total))
+        end read_head
+
+    private
+        constructor HeadReader(lines: List(List(Byte)), partial: List(Byte), saw_cr: Boolean,
+                               total: HeaderBytes) require none is
+            rows = lines
+            line = partial
+            cr_pending = saw_cr
+            used = total
+        end HeadReader
+        rows: List(List(Byte))
+        line: List(Byte)
+        cr_pending: Boolean
+        used: HeaderBytes
+    end HeadReader
+
+    group HttpField is
+        name: String
+        value: String
+    end HttpField
+
+    # A field line has no whitespace before the colon. OWS around the value is removed.
+    function parse_field(line: List(Byte)) return @HttpField require none ensure none is
+        name: String = ""
+        value: List(Byte) = List()
+        have_colon: Boolean = FALSE
+        for octet in line
+            if have_colon
+                if not field_octet(octet)
+                    return NONE
+                end if
+                value = append(value, octet)
+            elsif octet == COLON
+                have_colon = TRUE
+            else
+                name = name & character(octet)
+            end if
+        end for
+        if not have_colon
+            return NONE
+        end if
+        key: @String = canonical_field_name(name)
+        if not key?
+            return NONE
+        end if
+        return HttpField(name = key, value = trim_ows(latin_text(value)))
+    end parse_field
+
+private
+    type HeaderBytes is 0..MAX_HTTP_HEAD_BYTES
+    HTAB: Byte = 0x09
+    LF: Byte = 0x0A
+    CR: Byte = 0x0D
+    SPACE: Byte = 0x20
+    COLON: Byte = 0x3A
+    DEL: Byte = 0x7F
+    DIGITS: String = "0123456789"
+    ZERO: Byte = 48
+    NINE: Byte = 57
+    DECIMAL_RADIX: Byte = 10
+    NO_CONTENT: WireHttpStatus = 204
+    NOT_MODIFIED: WireHttpStatus = 304
+    SWITCH_PROTOCOLS: WireHttpStatus = 101
+    FIRST_FINAL_STATUS: WireHttpStatus = 200
+
+    type FrameChoice is (ValidFrame(framing: HttpFraming), InvalidFrame, ExcessiveBody)
+    group StatusLine is
+        status: WireHttpStatus
+        current_version: Boolean
+    end StatusLine
+
+    function parse_head(rows: List(List(Byte)), remainder: List(Byte)) return HeadStep require none ensure none is
+        if count(rows) == 0
+            return HeadMalformed
+        end if
+        start: @StatusLine = parse_status(rows[1])
+        if not start? or start.status == SWITCH_PROTOCOLS
+            return HeadMalformed
+        end if
+        fields: List(HttpField) = List()
+        if count(rows) > 1
+            for row in slice(rows, 2..count(rows))
+                field: @HttpField = parse_field(row)
+                if not field?
+                    return HeadMalformed
+                end if
+                fields = append(fields, field)
+            end for
+        end if
+        frame: FrameChoice = choose_frame(start, fields)
+        case frame is
+            when InvalidFrame
+                return HeadMalformed
+            when ExcessiveBody
+                return HeadLimitExceeded
+            when ValidFrame
+                return HeadReady(head = HttpResponseHead(status = start.status, headers = project(fields),
+                                                        framing = frame.framing), remainder = remainder)
+        end case
+    end parse_head
+
+    function parse_status(row: List(Byte)) return @StatusLine require none ensure none is
+        STATUS_PREFIX_WIDTH: ElementCount = 9
+        THREE_DIGITS: ElementCount = 3
+        STATUS_END: ElementCount = STATUS_PREFIX_WIDTH + THREE_DIGITS
+        if count(row) < STATUS_END
+            return NONE
+        end if
+        prefix: String = latin_text(left(row, STATUS_PREFIX_WIDTH))
+        modern: Boolean = prefix == "HTTP/1.1 "
+        if (not modern) and prefix <> "HTTP/1.0 "
+            return NONE
+        end if
+        if count(row) > STATUS_END and row[STATUS_END + 1] <> SPACE
+            return NONE
+        end if
+        digits: List(Byte) = slice(row, STATUS_PREFIX_WIDTH + 1..STATUS_END)
+        if count(digits) <> THREE_DIGITS
+            return NONE
+        end if
+        for octet in digits
+            if octet < ZERO or octet > NINE
+                return NONE
+            end if
+        end for
+        status: @WireHttpStatus = WireHttpStatus'try((digits[1] - ZERO) * DECIMAL_RADIX * DECIMAL_RADIX +
+                                                     (digits[2] - ZERO) * DECIMAL_RADIX + digits[3] - ZERO)
+        if status?
+            return StatusLine(status = status, current_version = modern)
+        end if
+        return NONE
+    end parse_status
+
+    function choose_frame(start: StatusLine, fields: List(HttpField)) return FrameChoice
+        require none ensure none is
+        content_length: @String = NONE
+        transfer: Boolean = FALSE
+        for field in fields
+            if field.name == "content-length"
+                for part in split(field.value, ",")
+                    decimal: @String = length_digits(trim_ows(part))
+                    if not decimal? or (content_length? and content_length <> decimal)
+                        return InvalidFrame
+                    end if
+                    content_length = decimal
+                end for
+            elsif field.name == "transfer-encoding"
+                coding: @String = canonical_field_name(field.value)
+                if transfer or not start.current_version or not coding? or coding <> "chunked"
+                    return InvalidFrame
+                end if
+                transfer = TRUE
+            else
+                if field.name == "upgrade"
+                    return InvalidFrame
+                end if
+            end if
+        end for
+        if transfer and content_length?
+            return InvalidFrame
+        end if
+        if start.status < FIRST_FINAL_STATUS or start.status == NO_CONTENT
+            if transfer or content_length?
+                return InvalidFrame
+            end if
+            return ValidFrame(framing = NoBody)
+        end if
+        if start.status == NOT_MODIFIED
+            return ValidFrame(framing = NoBody)
+        end if
+        if transfer
+            return ValidFrame(framing = Chunked)
+        end if
+        if content_length?
+            size: HttpBodyCount = 0
+            for digit in content_length
+                next: @HttpBodyCount = HttpBodyCount'try(size * DECIMAL_RADIX + Discrete.code(digit) - ZERO)
+                if not next?
+                    return ExcessiveBody
+                end if
+                size = next
+            end for
+            return ValidFrame(framing = FixedLength(size = size))
+        end if
+        return ValidFrame(framing = UntilClose)
+    end choose_frame
+
+    function length_digits(value: String) return @String require none ensure none is
+        if count(value) == 0
+            return NONE
+        end if
+        normalized: String = ""
+        for glyph in value
+            char: String = "" & glyph
+            if not includes(DIGITS, char)
+                return NONE
+            end if
+            if char <> "0" or count(normalized) <> 0
+                normalized = normalized & char
+            end if
+        end for
+        if count(normalized) == 0
+            return "0"
+        end if
+        return normalized
+    end length_digits
+
+    function project(fields: List(HttpField)) return Map(String, String) require none ensure none is
+        headers: Map(String, String) = Map()
+        for field in fields
+            previous: @String = get(headers, field.name)
+            if previous?
+                joiner: String = ", "
+                if field.name == "set-cookie"
+                    joiner = "" & LineFeed
+                end if
+                headers = put(headers, field.name, previous & joiner & field.value)
+            else
+                headers = put(headers, field.name, field.value)
+            end if
+        end for
+        return headers
+    end project
+
+    function field_octet(value: Byte) return Boolean require none ensure none is
+        return value == HTAB or (value >= SPACE and value <> DEL)
+    end field_octet
+
+    function character(value: Byte) return CodePoint require none ensure none is
+        point: @CodePoint = CodePoint'code(value)
+        if point?
+            return point
+        end if
+        return Replacement
+    end character
+
+    function latin_text(bytes: List(Byte)) return String require none ensure none is
+        text: String = ""
+        for byte in bytes
+            text = text & character(byte)
+        end for
+        return text
+    end latin_text
+
+    function trim_ows(text: String) return String require none ensure none is
+        before: ElementCount = 0
+        through: ElementCount = 0
+        visited: ElementCount = 0
+        for glyph in text
+            if visited < ElementCount'last
+                visited = ElementCount(visited + 1)
+            end if
+            if glyph <> Tab and Discrete.code(glyph) <> SPACE
+                if before == 0
+                    before = visited
+                end if
+                through = visited
+            end if
+        end for
+        if before == 0
+            return ""
+        end if
+        return right(left(text, through), through - before + 1)
+    end trim_ows
+end NetHttpResponse

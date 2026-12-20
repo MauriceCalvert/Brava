@@ -1,0 +1,689 @@
+# query.brava
+#
+# LINQ-style operations on any Iterable type.
+#
+# Query provides functional operations over sequences: filtering,
+# projection, ordering, aggregation, testing, extraction, grouping,
+# joining, and conversion. Chain syntax is described in section 9.6
+# of the language specification. The functions below are the
+# underlying signatures; the compiler transforms chain expressions
+# like '.where(score >= 90)' into calls with implicit element access.
+#
+# All operations are lazy except aggregations (count, sum, average,
+# min, max, reduce) and conversions (to_set, to_collection), which
+# consume the entire sequence. Lazy operations build a pipeline that
+# executes only when a terminal operation forces evaluation.
+#
+# Usage:
+#   use Collections
+#   use Query
+#
+#   high_scores = students
+#       .where(score >= 90)
+#       .order_by(surname)
+#       .select(f"{surname}, {first_name}")
+
+package Query is
+
+    use Memory
+    use Collections
+    use Panic                         # Panic.EmptyCollection
+    # Finding #251: List / Set / Map are universe builtins (always
+    # resolvable as TkSequence / TkSet / TkMap), so they need no import
+    # here. The former `use Collections.List` / `.Set` / `.Map` selective
+    # imports each bound a SymPackage named "List" / "Set" / "Map" (the
+    # `package Collections.List` etc. units), which Query then re-exported
+    # in its .bravai. In a consumer those package symbols *shadowed* the
+    # universe collection types, so `List(<group>)` resolved to a package
+    # → TkBad: the for-loop element layout was lost and reading a field
+    # off a loop variable fell to the segfaulting reflective field_get.
+    # Dropping the redundant re-exports lets a consumer's `List`/`Set`/
+    # `Map` resolve to the universe types as they do everywhere else.
+public
+
+    # Element counts and iteration indices use Collections.List's
+    # ElementCount (imported through `use Collections`). Query declared
+    # its own copy until R-12-COLL-2 made the duplicate an ambiguity.
+
+    # ===================================================================
+    # 1. Filtering
+    # ===================================================================
+
+    # Return elements for which predicate returns TRUE.
+    # Lazy: evaluation is deferred until a terminal operation.
+    function where(s: List(T),
+                   predicate: function(T) return Boolean panics any)
+        yield T require none ensure none is
+        for element in s
+            if predicate(element)
+                yield element
+            end if
+        end for
+    end where
+
+    # Return elements with duplicates removed. First occurrence wins.
+    # Requires Element: Equatable for equality comparison.
+    function distinct(s: List(T: Equatable))
+        yield T require none ensure none is
+        seen: Set(T) = Set()
+        for element in s
+            if not contains(seen, element)
+                yield element
+                seen = add(seen, element)
+            end if
+        end for
+    end distinct
+
+    # Return elements with duplicates removed, using a key function
+    # to determine uniqueness. First occurrence wins.
+    # Requires the key type to satisfy Equatable.
+    function distinct_by(s: List(T),
+                         key: function(T) return K: Equatable panics any)
+        yield T require none ensure none is
+        seen: Set(K) = Set()
+        for element in s
+            key_value: K = key(element)
+            if not contains(seen, key_value)
+                yield element
+                seen = add(seen, key_value)
+            end if
+        end for
+    end distinct_by
+
+    # ===================================================================
+    # 1b. Set operations (on sequences)
+    # ===================================================================
+
+    # Return elements present in either sequence, duplicates removed.
+    # First occurrence wins. Requires Element: Equatable.
+    function union(a: List(T: Equatable),
+                   b: List(T))
+        yield T require none ensure none is
+        seen: Set(T) = Set()
+        for element in a
+            if not contains(seen, element)
+                yield element
+                seen = add(seen, element)
+            end if
+        end for
+        for element in b
+            if not contains(seen, element)
+                yield element
+                seen = add(seen, element)
+            end if
+        end for
+    end union
+
+    # Return elements present in both sequences, duplicates removed.
+    # Requires Element: Equatable.
+    function intersect(a: List(T: Equatable),
+                       b: List(T))
+        yield T require none ensure none is
+        B_SET: Set(T) = to_set(b)
+        seen: Set(T) = Set()
+        for element in a
+            if contains(B_SET, element) and not contains(seen, element)
+                yield element
+                seen = add(seen, element)
+            end if
+        end for
+    end intersect
+
+    # Return elements in a that are not in b, duplicates removed.
+    # Requires Element: Equatable.
+    function difference(a: List(T: Equatable),
+                        b: List(T))
+        yield T require none ensure none is
+        B_SET: Set(T) = to_set(b)
+        for element in a
+            if not contains(B_SET, element)
+                yield element
+            end if
+        end for
+    end difference
+
+    # ===================================================================
+    # 2. Projection
+    # ===================================================================
+
+    # Apply projection to each element and return the results.
+    function select(s: List(T),
+                    projection: function(T) return R panics any)
+        yield R require none ensure none is
+        for element in s
+            yield projection(element)
+        end for
+    end select
+
+    # Apply projection to each element (producing a sequence per
+    # element) and concatenate all results into a single sequence.
+    function flat_map(s: List(T),
+                      projection: function(T) return List(R) panics any)
+        yield R require none ensure none is
+        for element in s
+            yield from projection(element)
+        end for
+    end flat_map
+
+    # ===================================================================
+    # 3. Ordering
+    # ===================================================================
+
+    # Sort elements by the key extracted by the key function.
+    # Stable: equal elements preserve their original order.
+    # Requires the key type to satisfy Comparable.
+    function order_by(s: List(T),
+                      key: function(T) return K: Comparable panics any)
+        return List(T) require none ensure count(order_by'result) == count(s)
+
+    # Sort elements by the extracted key in descending order. Stable:
+    # equal elements preserve their original order (the comparison is
+    # inverted, not the output, so ties keep source order). Requires the
+    # key type to satisfy Comparable.
+    function order_by_descending(s: List(T),
+                                 key: function(T) return K: Comparable panics any)
+        return List(T) require none ensure count(order_by_descending'result) == count(s)
+
+    # Refine an existing sort with a secondary key. Only meaningful
+    # after order_by or another then_by. The compiler may fuse
+    # order_by and then_by into a single sort with a composite key.
+    # Stable: equal elements under this key preserve their order
+    # from the preceding sort.
+    function then_by(s: List(T),
+                     key: function(T) return K: Comparable panics any)
+        return List(T) require none ensure count(then_by'result) == count(s)
+
+    # Reverse the element order.
+    function reverse(s: List(T))
+        yield T require none ensure none is
+        reversed: List(T) = List()
+        for element in s
+            reversed = prepend(reversed, element)
+        end for
+        for element in reversed
+            yield element
+        end for
+    end reverse
+
+    # ===================================================================
+    # 4. Aggregation
+    # ===================================================================
+
+    # Return the number of elements. Terminal operation.
+    function count(s: List(T)) return Integral require none ensure none is
+        total_count: ElementCount = 0
+        for element in s
+            total_count = total_count + 1
+        end for
+        return total_count
+    end count
+
+    # Return the exact sum of integer values extracted by field; the
+    # empty sum is 0 (R-17-QUERY-33). The courier is Integral: the
+    # accumulator is the 128-bit SumTotal, wide enough for any 64-bit
+    # projection over MAX_LENGTH elements, and the consumer commits the
+    # result to a named range (R-02-COUNT-5). R-17-QUERY-32 gives its range.
+    # The projection is held to plain numbers (`unit 1`, R-11-TYPEPARAM-5):
+    # the result is a plain Integral, so a sum of quantities would drop
+    # their unit.
+    function sum(s: List(T),
+                 field: function(T) return N: Discrete unit 1 panics any)
+        return Integral require none ensure none is
+        total: SumTotal = 0
+        for element in s
+            total = total + field(element)
+        end for
+        return total
+    end sum
+
+    # Return the sum of real values extracted by field (digits types);
+    # the empty sum is 0.0 (R-17-QUERY-33).
+    function sum(s: List(T),
+                 field: function(T) return N: Approximate panics any)
+        return N require none ensure none is
+        total: N = N(0)
+        for element in s
+            total = total + field(element)
+        end for
+        return total
+    end sum
+
+    # Return the sum of real values extracted by field (delta types).
+    function sum(s: List(T),
+                 field: function(T) return N: Exact panics any)
+        return N require none ensure none is
+        total: N = N(0)
+        for element in s
+            total = total + field(element)
+        end for
+        return total
+    end sum
+
+    # Return the arithmetic mean of real values extracted by field.
+    # The sequence is non-empty (R-17-QUERY-5). Integer `/` is
+    # E_NEQ_OPERATOR (R-02-ARITH), so `average` exists for real N only.
+    # The projection is held to plain numbers (`unit 1`,
+    # R-11-TYPEPARAM-5): `N(count(s))` gives the count N's unit, which is
+    # right only for the unit one.
+    function average(s: List(T),
+                     field: function(T) return N: Approximate unit 1 panics any)
+        return N require count(s) >= 1 ensure none is
+        total: N = N(0)
+        for element in s
+            total = total + field(element)
+        end for
+        return total / N(count(s))
+    end average
+
+    function average(s: List(T),
+                     field: function(T) return N: Exact unit 1 panics any)
+        return N require count(s) >= 1 ensure none is
+        total: N = N(0)
+        for element in s
+            total = total + field(element)
+        end for
+        return total / N(count(s))
+    end average
+
+    # Return the minimum element of a non-empty sequence
+    # (R-17-QUERY-6). Requires Element: Comparable.
+    function min(s: List(T: Comparable)) return T require count(s) >= 1 ensure none is
+        mutable best: T = s[1]
+        for element in s
+            if element < best
+                best = element
+            end if
+        end for
+        return best
+    end min
+
+    # Return the maximum element of a non-empty sequence
+    # (R-17-QUERY-6). Requires Element: Comparable.
+    function max(s: List(T: Comparable)) return T require count(s) >= 1 ensure none is
+        mutable best: T = s[1]
+        for element in s
+            if element > best
+                best = element
+            end if
+        end for
+        return best
+    end max
+
+    # Return the element with the minimum key value of a non-empty
+    # sequence (R-17-QUERY-6). Requires the key type to satisfy Comparable.
+    function min_by(s: List(T),
+                    key: function(T) return K: Comparable panics any)
+        return T require count(s) >= 1 ensure none is
+        by: function(T) return K panics any = key
+        mutable best: T = s[1]
+        mutable best_key: K = by(s[1])
+        for element in s
+            key_value: K = by(element)
+            if key_value < best_key
+                best = element
+                best_key = key_value
+            end if
+        end for
+        return best
+    end min_by
+
+    # Return the element with the maximum key value of a non-empty
+    # sequence (R-17-QUERY-6). Requires the key type to satisfy Comparable.
+    function max_by(s: List(T),
+                    key: function(T) return K: Comparable panics any)
+        return T require count(s) >= 1 ensure none is
+        by: function(T) return K panics any = key
+        mutable best: T = s[1]
+        mutable best_key: K = by(s[1])
+        for element in s
+            key_value: K = by(element)
+            if key_value > best_key
+                best = element
+                best_key = key_value
+            end if
+        end for
+        return best
+    end max_by
+
+    # Left-to-right fold. Applies accumulator to each element,
+    # threading the result through. Returns initial if the sequence
+    # is empty.
+    function reduce(s: List(T),
+                    initial: R,
+                    accumulator: function(R, T) return R panics any)
+        return R require none ensure none is
+        result: R = initial
+        for element in s
+            result = accumulator(result, element)
+        end for
+        return result
+    end reduce
+
+    # ===================================================================
+    # 5. Testing
+    # ===================================================================
+
+    # Return TRUE if predicate returns TRUE for at least one element.
+    # Returns FALSE for an empty sequence.
+    function any(s: List(T),
+                 predicate: function(T) return Boolean panics any)
+        return Boolean require none ensure none is
+        for element in s
+            if predicate(element)
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end any
+
+    # Return TRUE if predicate returns TRUE for every element.
+    # Returns TRUE for an empty sequence (vacuous truth).
+    function all(s: List(T),
+                 predicate: function(T) return Boolean panics any)
+        return Boolean require none ensure none is
+        for element in s
+            if not predicate(element)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end all
+
+    # Return TRUE if the sequence contains an element equal to value.
+    # Requires Element: Equatable.
+    function contains(s: List(T: Equatable), value: T)
+        return Boolean require none ensure none is
+        for element in s
+            if element == value
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end contains
+
+    # ===================================================================
+    # 6. Extraction
+    # ===================================================================
+
+    # Return the first element of a non-empty sequence (R-17-QUERY-3).
+    function first(s: List(T)) return T require count(s) >= 1 ensure none is
+        return s[1]
+    end first
+
+    # Return the first element, or NONE for an empty sequence.
+    function first_or(s: List(T)) return @T require none ensure none is
+        for element in s
+            return element
+        end for
+        return NONE
+    end first_or
+
+    # Return the first element, or default for an empty sequence.
+    function first_or(s: List(T), default: T) return T require none ensure none is
+        for element in s
+            return element
+        end for
+        return default
+    end first_or
+
+    # Return the first element matching predicate, or NONE if no
+    # element matches.
+    function first_or(s: List(T),
+                      predicate: function(T) return Boolean panics any)
+        return @T require none ensure none is
+        for element in s
+            if predicate(element)
+                return element
+            end if
+        end for
+        return NONE
+    end first_or
+
+    # Return the last element of a non-empty sequence (R-17-QUERY-3).
+    function last(s: List(T)) return T require count(s) >= 1 ensure none is
+        return s[count(s)]
+    end last
+
+    # Skip the first n elements and return the rest.
+    # If n >= count, returns an empty sequence.
+    function skip(s: List(T), n: ElementCount)
+        yield T require none ensure none is
+        skipped: ElementCount = 0
+        for element in s
+            if skipped >= n
+                yield element
+            end if
+            skipped = skipped + 1
+        end for
+    end skip
+
+    # Return the first n elements.
+    # If n >= count, returns the entire sequence.
+    function take(s: List(T), n: ElementCount)
+        yield T require none ensure none is
+        taken: ElementCount = 0
+        for element in s
+            exit when taken >= n
+            yield element
+            taken = taken + 1
+        end for
+    end take
+
+    # Return the last element, or NONE for an empty sequence
+    # (R-17-QUERY-3).
+    function last_or(s: List(T)) return @T require none ensure none is
+        if count(s) >= 1
+            return s[count(s)]
+        end if
+        return NONE
+    end last_or
+
+    # Return the last element, or default for an empty sequence
+    # (R-17-QUERY-3).
+    function last_or(s: List(T), default: T) return T require none ensure none is
+        if count(s) >= 1
+            return s[count(s)]
+        end if
+        return default
+    end last_or
+
+    # Return the single element of a one-element sequence
+    # (R-17-QUERY-4).
+    function single(s: List(T)) return T require count(s) == 1 ensure none is
+        return s[1]
+    end single
+
+    # Return the single element of a sequence of at most one element,
+    # or NONE when it is empty (R-17-QUERY-4).
+    function single_or(s: List(T)) return @T require count(s) <= 1 ensure none is
+        if count(s) == 1
+            return s[1]
+        end if
+        return NONE
+    end single_or
+
+    # Return leading elements while predicate holds. Stops at the
+    # first element for which predicate returns FALSE.
+    function take_while(s: List(T),
+                        predicate: function(T) return Boolean panics any)
+        yield T require none ensure none is
+        for element in s
+            exit when not predicate(element)
+            yield element
+        end for
+    end take_while
+
+    # Skip leading elements while predicate holds, then return the
+    # rest of the sequence.
+    function skip_while(s: List(T),
+                        predicate: function(T) return Boolean panics any)
+        yield T require none ensure none is
+        mutable skipping: Boolean = TRUE
+        for element in s
+            if skipping
+                if not predicate(element)
+                    skipping = FALSE
+                    yield element
+                end if
+            else
+                yield element
+            end if
+        end for
+    end skip_while
+
+    # Divide a sequence into chunks of the given size.
+    # The last chunk may have fewer elements. The size is positive.
+    function chunk(s: List(T), size: ElementCount)
+        yield List(T) require size >= 1 ensure none is
+        current: List(T) = List()
+        filled: UniversalInteger = 0
+        for element in s
+            current = append(current, element)
+            filled = filled + 1
+            if filled == size
+                PIECE: List(T) = current
+                yield PIECE
+                current = List()
+                filled = 0
+            end if
+        end for
+        if filled > 0
+            LAST_PIECE: List(T) = current
+            yield LAST_PIECE
+        end if
+    end chunk
+
+    # Each run of `size` consecutive elements, from the run starting at
+    # position 1 to the one ending at count(s); a list shorter than size
+    # yields nothing (R-17-QUERY-36).
+    function windows(s: List(T), size: ElementCount)
+        yield List(T)
+        require size >= 1
+        ensure none
+    is
+        # The window slides along s: each element joins at the end and,
+        # past size elements, the oldest leaves from the front.
+        window: List(T) = List()
+        for element in s
+            window = append(window, element)
+            if count(window) > size
+                window = remove(window, 1)
+            end if
+            if count(window) == size
+                yield window
+            end if
+        end for
+    end windows
+
+    # ===================================================================
+    # 7. Grouping
+    # ===================================================================
+
+    # Group elements by the key extracted by the key function.
+    # Returns a Map mapping each key to the sequence of
+    # elements that produced that key.
+    # Requires the key type to satisfy Equatable.
+    function group_by(s: List(T),
+                      key: function(T) return K: Equatable panics any)
+        return Map(K, List(T)) require none ensure none is
+        result: Map(K, List(T)) = Map()
+        for element in s
+            key_value: K = key(element)
+            existing: @List(T) = get(result, key_value)
+            if existing?
+                result = put(result, key_value, append(existing, element))
+            else
+                result = put(result, key_value, List(element))
+            end if
+        end for
+        return result
+    end group_by
+
+    # ===================================================================
+    # 8. Joining
+    # ===================================================================
+
+    # Combine two sequences element-wise, stopping at the shorter one
+    # (R-17-QUERY-12). A multi-value yield (R-11-YIELD-2), consumed by
+    # destructuring: `for name, rank in zip(names, ranks)`.
+    function zip(a: List(T), b: List(R)) yield T, R require none ensure none is
+        taken: ElementCount = 0
+        for element in a
+            exit when taken >= count(b)
+            taken = taken + 1
+            yield element, b[taken]
+        end for
+    end zip
+
+    # Adjacent pairs in source order (R-17-QUERY-35).
+    function pairs(s: List(T)) yield T, T require none ensure none is
+        if count(s) > 0
+            previous: T = s[1]
+            for i in s'range
+                if i > 1
+                    current: T = s[i]
+                    yield previous, current
+                    previous = current
+                end if
+            end for
+        end if
+    end pairs
+
+    # Each position of s with its element, in order (R-17-QUERY-34,
+    # R-11-YIELD-2): `for i, item in indexed(names)`.
+    function indexed(s: List(T)) yield Integral, T require none ensure none is
+        for i in s'range
+            yield i, s[i]
+        end for
+    end indexed
+
+    # ===================================================================
+    # 9. Conversion
+    # ===================================================================
+
+    # Convert a sequence to a set, removing duplicates.
+    # Requires Element: Equatable. Terminal operation.
+    function to_set(s: List(T: Equatable)) return Set(T) require none ensure none is
+        result: Set(T) = Set()
+        for element in s
+            result = add(result, element)
+        end for
+        return result
+    end to_set
+
+    # Convert a sequence to a Map by projecting key and value
+    # from each element. Requires the key type to satisfy Equatable.
+    # If duplicate keys exist, the last value wins.
+    # Terminal operation.
+    function to_collection(s: List(T),
+                           key: function(T) return K: Equatable panics any,
+                           value: function(T) return V panics any)
+        return Map(K, V) require none ensure none is
+        result: Map(K, V) = Map()
+        for element in s
+            result = put(result, key(element), value(element))
+        end for
+        FINAL: Map(K, V) = result
+        return FINAL
+    end to_collection
+
+    # Materialise a lazy pipeline into a concrete List backed by
+    # an array. The result may be iterated, indexed, and queried any
+    # number of times. On a concrete sequence, returns a copy.
+    # Terminal operation.
+    function to_sequence(s: List(T)) return List(T) require none ensure none is
+        result: List(T) = List()
+        for element in s
+            result = append(result, element)
+        end for
+        FINAL: List(T) = result
+        return FINAL
+    end to_sequence
+
+private
+
+    # The exact total of an integer sum: 128 bits cover MAX_LENGTH
+    # (2 ** 32) elements of any 64-bit projection.
+    type SumTotal is -170_141_183_460_469_231_731_687_303_715_884_105_728..170_141_183_460_469_231_731_687_303_715_884_105_727
+
+end Query

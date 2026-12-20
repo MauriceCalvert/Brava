@@ -1,0 +1,668 @@
+# vision.brava
+#
+# RealSense D435 depth camera system — a worked example.
+#
+# This example demonstrates how brava handles a real-world system
+# where most of the heavy lifting happens inside a vendor SDK.
+# Unlike the GPS example (where parsing is pure arithmetic), the
+# depth camera's processing pipeline lives entirely inside Intel's
+# RealSense library. The purity boundary is thinner here, and
+# the comments are honest about that.
+#
+# What brava gives you in this scenario:
+#
+#   1. CLEAN CONCURRENCY. The frame loop uses three mechanisms:
+#      Task.detach, a channel, and a CancelToken. No threads,
+#      no locks, no semaphores, no mutable flags, no callbacks.
+#      Back-pressure is structural: a bounded channel blocks
+#      the producer when the consumer is slow. No races
+#      possible because there is no shared mutable state.
+#
+#   2. EXPLICIT CONFIGURATION. Hardware queries return immutable
+#      groups. Format selection is a pure function on that data.
+#      The impure query and the pure decision are separate,
+#      testable steps.
+#
+#   3. TESTABILITY AT THE CONTRACT BOUNDARY. The Camera contract
+#      lets you substitute a DummyCamera that replays canned
+#      frames from a file. Everything downstream — geometry,
+#      obstacle detection, path planning — is tested without
+#      hardware. The purity win isn't inside the vision pipeline;
+#      it's in everything that CONSUMES it.
+#
+#   4. RESOURCE SAFETY. 'with' guarantees deterministic release
+#      of SDK handles on all exit paths — normal return, panic,
+#      or cancellation. One mechanism for all cleanup.
+#
+# What brava does NOT pretend to improve:
+#
+#   The filter pipeline (decimation, spatial, temporal, hole-fill)
+#   runs inside the SDK. Each filter call is a gateway invocation
+#   on an opaque handle. Reimplementing image processing filters
+#   in brava would be pointless — Intel's code is hand-optimised
+#   for their hardware. The gateway is fat. That's honest.
+
+
+
+# ===============================================================
+# LAYOUT
+# ===============================================================
+#
+# The namespace is the source tree (§12.6): each package lives in
+# its own directory beside this program file.
+#
+#   VisionTypes/     2. Domain types — pure vocabulary
+#   CameraContract/  3. The Camera contract
+#   TestCamera/      6. DummyCamera — the test double
+#   DepthAccess/     7. Depth access — pure functions on depth maps
+#
+# The Realsense gateway (section 1) and the code that drives it —
+# configuration (section 4) and the D435 driver (section 5) — are
+# declared in this program file, below.
+
+use Query
+use Math
+use Memory
+use Format
+use Collections
+use Concurrent
+use Task
+use Io
+use VisionTypes
+use CameraContract
+use TestCamera
+use DepthAccess
+use Realsense
+
+
+# ===============================================================
+# 1. REALSENSE — the SDK boundary (Realsense/)
+# ===============================================================
+#
+# A thin, mechanical mirror of the RealSense C API: one `is separate`
+# slot per SDK function (§12.14). No logic. No cleverness. This is the
+# trust boundary — keep it stupid and auditable. The number of slots
+# is a direct measure of how much you trust Intel's library.
+#
+# The build manifest binds the slots' provider: RealsenseMocked/ here
+# (a host with no camera attached), a provider gateway over
+# realsense2.dll for the D435. Every signature uses Brava types —
+# named ranges, approximate reals, String, List(Byte) and groups of
+# them — never Hardware types (R-16-HWTYPE-2).
+#
+# Every SDK object (Context, Device, Pipeline, Frame, Filter) is
+# represented as an opaque Handle number. The code above wraps these
+# in typed classes and names the package's members qualified:
+# Realsense.Handle, Realsense.create_context.
+
+
+# ===============================================================
+# 4. CONFIGURATION — pure decisions on immutable data
+# ===============================================================
+#
+# Configuration follows a three-step pattern:
+#   1. Query the gateway for available formats (impure).
+#   2. Choose a format (pure — select_colour, select_depth).
+#   3. Pass the choice back to start streaming (impure).
+#
+# Step 2 is fully testable. Hand it a list of formats and a
+# set of requirements; get back a CameraConfig or a panic
+# if no suitable format exists.
+
+# Discover all connected cameras. Returns their serial
+# numbers and names. This is impure (queries hardware)
+# but returns immutable data.
+group CameraId is
+    name: String
+    serial: String
+end CameraId
+
+function discover_cameras() return List(CameraId) is
+    ctx: Realsense.Handle = Realsense.create_context()
+    devices: Realsense.Handle = Realsense.query_devices(ctx)
+    value_n: Realsense.SdkIndex = Realsense.device_count(devices)
+    mutable ids: List(CameraId) = List()
+    for i in 1..value_n
+        dev: Realsense.Handle = Realsense.get_device(devices,
+            Realsense.SdkIndex(i - 1))
+        ids = append(ids, CameraId(
+            name = Realsense.get_device_info(dev, INFO_NAME),
+            serial = Realsense.get_device_info(dev, INFO_SERIAL)))
+    end for
+    Realsense.destroy_device_list(devices)
+    Realsense.destroy_context(ctx)
+    found: List(CameraId) = ids
+    return found
+end discover_cameras
+
+# The sensor positions on a D435: 0 = stereo depth, 1 = RGB.
+DEPTH_SENSOR: Realsense.SdkIndex = 0
+COLOUR_SENSOR: Realsense.SdkIndex = 1
+
+# Query the available depth formats for a device.
+function depth_formats(serial: String) return List(StreamFormat) is
+    return sensor_formats(serial, DEPTH_SENSOR, STREAM_DEPTH)
+end depth_formats
+
+# Query the available colour formats for a device.
+function colour_formats(serial: String) return List(StreamFormat) is
+    return sensor_formats(serial, COLOUR_SENSOR, STREAM_COLOUR)
+end colour_formats
+
+# Query the sensor options for depth/colour.
+function depth_options(serial: String) return List(SensorOption) is
+    return sensor_options(serial, DEPTH_SENSOR)
+end depth_options
+
+function colour_options(serial: String) return List(SensorOption) is
+    return sensor_options(serial, COLOUR_SENSOR)
+end colour_options
+
+# Find the device with the given serial number in a device list.
+function find_device(devices: Realsense.Handle,
+                     serial: String) return Realsense.Handle is
+    value_n: Realsense.SdkIndex = Realsense.device_count(devices)
+    for i in 1..value_n
+        dev: Realsense.Handle = Realsense.get_device(devices,
+            Realsense.SdkIndex(i - 1))
+        if Realsense.get_device_info(dev, INFO_SERIAL) == serial
+            return dev
+        end if
+    end for
+    panic f"no camera with serial {serial}"
+end find_device
+
+# The stream formats one sensor of a device offers.
+function sensor_formats(serial: String,
+                        sensor_index: Realsense.SdkIndex,
+                        kind: StreamKind) return List(StreamFormat) is
+    ctx: Realsense.Handle = Realsense.create_context()
+    devices: Realsense.Handle = Realsense.query_devices(ctx)
+    sensor: Realsense.Handle = Realsense.get_sensor(
+        find_device(devices, serial), sensor_index)
+    profiles: Realsense.Handle = Realsense.get_stream_profiles(sensor)
+    mutable formats: List(StreamFormat) = List()
+    profile_total: Realsense.SdkIndex = Realsense.profile_count(profiles)
+    for i in 1..profile_total
+        profile: Realsense.Handle = Realsense.get_profile(profiles,
+            Realsense.SdkIndex(i - 1))
+        if Realsense.profile_stream(profile) == kind
+            formats = append(formats, StreamFormat(
+                format = Realsense.profile_format(profile),
+                width = Realsense.profile_width(profile),
+                height = Realsense.profile_height(profile)))
+        end if
+    end for
+    Realsense.destroy_profiles(profiles)
+    Realsense.destroy_device_list(devices)
+    Realsense.destroy_context(ctx)
+    result: List(StreamFormat) = formats
+    return result
+end sensor_formats
+
+# The options one sensor of a device supports, with their
+# current values and legal ranges.
+function sensor_options(serial: String,
+                        sensor_index: Realsense.SdkIndex)
+    return List(SensorOption) is
+    ctx: Realsense.Handle = Realsense.create_context()
+    devices: Realsense.Handle = Realsense.query_devices(ctx)
+    sensor: Realsense.Handle = Realsense.get_sensor(
+        find_device(devices, serial), sensor_index)
+    mutable options: List(SensorOption) = List()
+    for id in OptionId'range
+        if Realsense.option_supported(sensor, id)
+            limits: OptionRange = Realsense.get_option_range(sensor, id)
+            options = append(options, SensorOption(
+                id = id,
+                value = Realsense.get_option(sensor, id),
+                description = Realsense.get_option_description(sensor, id),
+                min = limits.min,
+                max = limits.max,
+                default_value = limits.default_value))
+        end if
+    end for
+    Realsense.destroy_device_list(devices)
+    Realsense.destroy_context(ctx)
+    result: List(SensorOption) = options
+    return result
+end sensor_options
+
+# #-------------------------------------------------------------
+# Pure format selection. No gateway calls below this line.
+# #-------------------------------------------------------------
+
+# Find a BGR8 colour format at the given resolution.
+# Returns the matching format, or panics if none exists.
+# Pure: operates on the List returned by colour_formats.
+function select_colour(formats: List(StreamFormat),
+                       want_width: Dimension,
+                       want_height: Dimension) return StreamFormat is
+    matches: List(StreamFormat) = formats.from(candidate)
+        .where(candidate.format == FORMAT_BGR8 and
+               candidate.width == want_width and
+               candidate.height == want_height)
+    if count(matches) == 0
+        panic "no BGR8 format at " & f"{want_width}x{want_height}"
+    end if
+    return matches[1]
+end select_colour
+
+# Find a Z16 depth format at the given resolution.
+function select_depth(formats: List(StreamFormat),
+                      want_width: Dimension,
+                      want_height: Dimension) return StreamFormat is
+    matches: List(StreamFormat) = formats.from(candidate)
+        .where(candidate.format == FORMAT_Z16 and
+               candidate.width == want_width and
+               candidate.height == want_height)
+    if count(matches) == 0
+        panic "no Z16 format at " & f"{want_width}x{want_height}"
+    end if
+    return matches[1]
+end select_depth
+
+# Build a complete CameraConfig from a serial number,
+# desired resolution, framerate, and filter selection.
+# Queries hardware for available formats and options,
+# then makes pure selections.
+function configure(serial: String,
+                   width: Dimension,
+                   height: Dimension,
+                   rate: FrameRate,
+                   filters: Set(FilterKind))
+    return CameraConfig is
+    # Query hardware (impure)
+    df: List(StreamFormat) = depth_formats(serial)
+    cf: List(StreamFormat) = colour_formats(serial)
+    dopts: List(SensorOption) = depth_options(serial)
+    copts: List(SensorOption) = colour_options(serial)
+    # Select formats (pure)
+    ds: StreamFormat = select_depth(df, width, height)
+    cs: StreamFormat = select_colour(cf, width, height)
+    return CameraConfig(
+        serial = serial,
+        depth_format = ds,
+        colour_format = cs,
+        framerate = rate,
+        filters = filters,
+        depth_options = dopts,
+        colour_options = copts)
+end configure
+
+
+# ===============================================================
+# 5. D435 — the real camera
+# ===============================================================
+#
+# This is the impure core. It owns SDK handles, runs the frame
+# loop in a detached task, applies filters, and delivers frame
+# pairs through a channel.
+#
+# Concurrency uses three mechanisms:
+#   Task.detach   — runs the frame loop as a lightweight task
+#   channel       — delivers frame pairs to the consumer
+#   CancelToken   — cooperative shutdown
+#
+# Back-pressure via bounded channel replaces manual rate limiting.
+# 'with' guarantees cleanup on all exit paths.
+# No shared mutable state. No races.
+
+FRAME_TIMEOUT_MS: TimeoutMs = 1_000
+
+# The per-camera frame loop run as a detached task.
+function frame_loop(token: CancelToken,
+                    pipeline: Realsense.Handle,
+                    align: Realsense.Handle,
+                    filter_handles: List(Realsense.Handle),
+                    ctx: Realsense.Handle,
+                    output: SharedSender(FramePair))
+    require none ensure none
+is
+    while TRUE
+        exit when is_cancelled(token)
+
+        raw: Realsense.Handle = Realsense.wait_for_frames(pipeline,
+            FRAME_TIMEOUT_MS)
+        next when raw == Realsense.INVALID   # timeout, try again
+
+        # Filter the depth frame. The disparity transform
+        # wraps the spatial, temporal, and hole-filling
+        # filters — they work better in the disparity domain.
+        filtered: Realsense.Handle = apply_filter_pipeline(
+            raw, filter_handles)
+
+        # Align depth to colour.
+        aligned: Realsense.Handle = Realsense.align_frames(align, filtered)
+
+        # Extract the pixel data into brava values. This is
+        # the moment opaque SDK handles become immutable
+        # brava data — everything downstream is pure.
+        pair: FramePair = extract_frame_pair(aligned)
+
+        # Release SDK frame memory.
+        Realsense.release_frames(aligned)
+        Realsense.release_frames(filtered)
+        Realsense.release_frames(raw)
+
+        # Send to the consumer. If the channel is full
+        # (consumer is slow), this blocks. Automatic
+        # back-pressure.
+        send(output, pair)
+    end while
+
+    # Task is ending. Clean up SDK resources. Returning drops this
+    # task's end of the channel, so the consumer sees it closed
+    # (§13.8).
+    Realsense.pipeline_stop(pipeline)
+    Realsense.destroy_align(align)
+    destroy_filters(filter_handles)
+    Realsense.destroy_pipeline(pipeline)
+    Realsense.destroy_context(ctx)
+end frame_loop
+
+class D435Camera is Camera, Releasable
+public
+
+    # Create a camera bound to a specific device.
+    constructor D435Camera(serial_number: String)
+        require none
+    is
+        serial = serial_number
+        token = cancel_token()
+        current_fps = 0
+        d_intrinsics = UNCALIBRATED
+        c_intrinsics = UNCALIBRATED
+    end D435Camera
+
+    # #-----------------------------------------------------
+    # Camera contract implementation.
+    # #-----------------------------------------------------
+
+    # Start streaming.
+    #
+    # The concurrency pattern is straightforward:
+    #
+    #   1. Create SDK objects (pipeline, config, filters).
+    #   2. Start the pipeline.
+    #   3. Detach a task that loops reading frames.
+    #   4. Return a channel.
+    #
+    # The caller receives FramePairs from the channel.
+    # Back-pressure is automatic: if the caller is slow, the
+    # bounded channel blocks the producer. No manual rate
+    # limiting needed.
+    #
+    # Cancellation is cooperative: the detached task checks
+    # the CancelToken each iteration. No semaphore needed
+    # to synchronise shutdown — when the task exits, its end of
+    # the channel is dropped. The consumer sees a closed channel.
+
+    function start(c: D435Camera,
+                   parent: TaskScope,
+                   config: CameraConfig)
+        return SharedReceiver(FramePair)
+        require none ensure none
+    is
+        # Create the SDK pipeline and configure it.
+        ctx: Realsense.Handle = Realsense.create_context()
+        pipeline: Realsense.Handle = Realsense.create_pipeline(ctx)
+        cfg: Realsense.Handle = Realsense.create_config()
+
+        # Bounded channel: 2 frames of buffer.
+        # If the consumer can't keep up, the producer blocks.
+        # Back-pressure is structural, not a tuning parameter.
+        frames_out: SharedSender(FramePair), output: SharedReceiver(FramePair) = channel(capacity = 2)
+
+        # Configure streams.
+        Realsense.config_enable_device(cfg, config.serial)
+        Realsense.config_enable_stream(cfg,
+            STREAM_DEPTH,
+            config.depth_format.width,
+            config.depth_format.height,
+            config.depth_format.format,
+            config.framerate)
+        Realsense.config_enable_stream(cfg,
+            STREAM_COLOUR,
+            config.colour_format.width,
+            config.colour_format.height,
+            config.colour_format.format,
+            config.framerate)
+
+        # Apply sensor options.
+        apply_options(cfg, config.depth_options)
+        apply_options(cfg, config.colour_options)
+
+        # Create depth filters.
+        # The SDK filter objects are stateful (especially
+        # temporal). Their state is opaque — we cannot
+        # inspect or serialise it. That's the trade-off of
+        # using the SDK: Intel owns the filter internals.
+        filter_handles: List(Realsense.Handle) = create_filters(
+            config.filters)
+
+        # Create alignment processor.
+        align: Realsense.Handle = Realsense.create_align(STREAM_DEPTH)
+
+        # Start the pipeline. The returned active profile carries
+        # the intrinsics (extraction omitted for brevity).
+        profile: Realsense.Handle = Realsense.pipeline_start(pipeline, cfg)
+        Realsense.destroy_config(cfg)
+
+        # ===================================================
+        # THE FRAME LOOP
+        # ===================================================
+        #
+        # The entire streaming loop lives in `frame_loop` (a
+        # detached top-level function — see above). No
+        # callbacks, no event handlers, no mutable flags —
+        # just a loop and a channel.
+        Task.detach(parent, frame_loop, c.token, pipeline,
+            align, filter_handles, ctx, frames_out)
+
+        return output
+    end start
+
+    function stop(c: D435Camera) require none ensure none is
+        cancel(c.token)
+    end stop
+
+    function fps(c: D435Camera) return FrameRate
+        require none ensure none
+    is
+        return c.current_fps
+    end fps
+
+    function depth_intrinsics(c: D435Camera) return Intrinsics
+        require none ensure none
+    is
+        return c.d_intrinsics
+    end depth_intrinsics
+
+    function colour_intrinsics(c: D435Camera) return Intrinsics
+        require none ensure none
+    is
+        return c.c_intrinsics
+    end colour_intrinsics
+
+    function release(c: D435Camera) require none ensure none is
+        stop(c)
+    end release
+
+private
+    serial: String
+    token: CancelToken
+    current_fps: FrameRate
+    d_intrinsics: Intrinsics
+    c_intrinsics: Intrinsics
+end D435Camera
+
+# Placeholder intrinsics until the active profile is read.
+UNCALIBRATED: Intrinsics = Intrinsics(
+    width = 0, height = 0,
+    ppx = 0.0, ppy = 0.0, fx = 1.0, fy = 1.0)
+
+# Apply sensor options that are supported and writable.
+# Options are immutable groups; this just loops through
+# them and passes each to the SDK.
+function apply_options(cfg: Realsense.Handle,
+                       options: List(SensorOption)) is
+    for opt in options
+        if Realsense.option_supported(cfg, opt.id) and
+           not Realsense.option_read_only(cfg, opt.id)
+            Realsense.set_option(cfg, opt.id, opt.value)
+        end if
+    end for
+end apply_options
+
+# Create SDK filter handles for the requested filter set.
+function create_filters(kinds: Set(FilterKind))
+    return List(Realsense.Handle) is
+    disparity: Boolean = contains(kinds, FilterKind.Spatial) or
+        contains(kinds, FilterKind.Temporal) or
+        contains(kinds, FilterKind.HoleFilling)
+    mutable handles: List(Realsense.Handle) = List()
+    if contains(kinds, FilterKind.Decimation)
+        handles = append(handles, Realsense.create_decimation_filter())
+    end if
+    if disparity
+        handles = append(handles,
+            Realsense.create_disparity_transform(TRUE))
+    end if
+    if contains(kinds, FilterKind.Spatial)
+        handles = append(handles, Realsense.create_spatial_filter())
+    end if
+    if contains(kinds, FilterKind.Temporal)
+        handles = append(handles, Realsense.create_temporal_filter())
+    end if
+    if contains(kinds, FilterKind.HoleFilling)
+        handles = append(handles, Realsense.create_hole_filling_filter())
+    end if
+    if disparity
+        handles = append(handles,
+            Realsense.create_disparity_transform(FALSE))
+    end if
+    result: List(Realsense.Handle) = handles
+    return result
+end create_filters
+
+# Run a depth frame through all active filters.
+# Each call is a gateway invocation. The SDK does the real
+# work. We just thread the handle through.
+function apply_filter_pipeline(frames: Realsense.Handle,
+                               filter_handles: List(Realsense.Handle))
+    return Realsense.Handle is
+    depth: Realsense.Handle = Realsense.extract_depth_frame(frames)
+    for fh in filter_handles
+        depth = Realsense.apply_filter(fh, depth)
+    end for
+    return depth
+end apply_filter_pipeline
+
+# Release SDK filter handles.
+function destroy_filters(handles: List(Realsense.Handle)) is
+    for h in handles
+        Realsense.destroy_filter(h)
+    end for
+end destroy_filters
+
+# Extract depth and colour data from aligned SDK frames
+# into immutable brava groups.
+function extract_frame_pair(frames: Realsense.Handle)
+    return FramePair is
+    df: Realsense.Handle = Realsense.extract_depth_frame(frames)
+    cf: Realsense.Handle = Realsense.extract_colour_frame(frames)
+    return FramePair(
+        depth = DepthMap(
+            width = Realsense.frame_width(df),
+            height = Realsense.frame_height(df),
+            data = depth_bytes(Realsense.copy_frame_data(df))),
+        colour = ColourFrame(
+            width = Realsense.frame_width(cf),
+            height = Realsense.frame_height(cf),
+            data = colour_bytes(Realsense.copy_frame_data(cf))))
+end extract_frame_pair
+
+
+# ===============================================================
+# 8. MAIN — putting it all together
+# ===============================================================
+#
+# The consumer of the vision pipeline. Receives frame pairs
+# from a channel, processes depth data, prints results.
+# Identical code works with a real D435 or a DummyCamera.
+
+WIDTH: Dimension = 640
+HEIGHT: Dimension = 480
+FRAMERATE: FrameRate = 30
+MIN_RANGE: DepthMm = 500        # 0.5 metres
+MAX_RANGE: DepthMm = 4_500      # 4.5 metres
+CENTRE_COL: Dimension = 320     # WIDTH / 2
+CENTRE_ROW: Dimension = 240     # HEIGHT / 2
+
+function main() is
+    # Discover cameras.
+    ids: List(CameraId) = discover_cameras()
+    if count(ids) == 0
+        Io.print_line("No cameras detected")
+        return
+    end if
+    Io.print_line(f"Found {count(ids)} camera(s)")
+
+    # Configure the first camera.
+    config: CameraConfig = configure(
+        serial = ids[1].serial,
+        width = WIDTH,
+        height = HEIGHT,
+        rate = FRAMERATE,
+        filters = Set(FilterKind.Decimation, FilterKind.Spatial,
+            FilterKind.Temporal))
+
+    # Start streaming.
+    # cam could be D435Camera or DummyCamera — consume() below
+    # takes any Camera and doesn't know or care.
+    with root: TaskScope = Task.scope()
+        with cam: D435Camera = D435Camera(ids[1].serial)
+            consume(cam, root, config)
+        end with
+    end with
+end main
+
+# Receive and process frame pairs until the camera stops.
+# The contract calls are qualified with the contract's package:
+# the bare names start / depth_intrinsics are declared both here
+# (D435Camera) and in imported packages (DummyCamera, Task.start),
+# so a bare use would be ambiguous (R-12-COLL-2).
+function consume(cam: T: Camera, root: TaskScope, config: CameraConfig) is
+    output: SharedReceiver(FramePair) = CameraContract.start(cam, root, config)
+    try
+        while TRUE
+            # Receive a frame pair from the channel.
+            # Blocks until the camera delivers one.
+            pair: FramePair = receive(output)
+
+            # Read the centre pixel depth. Pure.
+            centre_depth: DepthMm = depth_at(pair.depth,
+                CENTRE_ROW, CENTRE_COL)
+
+            if is_valid_depth(centre_depth, MIN_RANGE, MAX_RANGE)
+                pos: Point3d = unproject(
+                    CameraContract.depth_intrinsics(cam),
+                    CENTRE_ROW,
+                    CENTRE_COL,
+                    centre_depth)
+                Io.print_line(f"Centre: {centre_depth}mm " &
+                    f"({fixed(pos.field_x, 0, HalfEven)}, " &
+                    f"{fixed(pos.field_y, 0, HalfEven)}, " &
+                    f"{fixed(pos.field_z, 0, HalfEven)})")
+            else
+                Io.print_line("Centre: no valid depth")
+            end if
+        end while
+    when panic(e)
+        # receive panics ChannelClosed once the camera stopped
+        # and its frame task dropped the channel (§13.8):
+        # streaming is over.
+        Io.print_line("Camera stopped")
+    end try
+end consume

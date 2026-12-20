@@ -1,0 +1,117 @@
+-- runtime/os_tree_l1_windows.brava -- a layer of os_tree_windows.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsTreeL1Plat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtOsL2
+    use Runtime.RtOsRenamePlat
+    use Runtime.RtOsTreeL0
+    use Runtime.RtOsTreeL0Plat
+    use Runtime.RtOsTreeL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    function tree_os_name(name: @Byte, units: Count) return @Byte is
+        return os_name_of_wide(name, units)
+    end tree_os_name
+
+    function tree_read_directory(state: @Byte, row: @Byte) return Count is
+        handle: @Byte = load_ptr(ptr_add(row, TREE_HANDLE))
+        buffer: @Byte = ptr_add(state, TREE_IO)
+        info: Count = RENAME_RESTART_DIR_INFO
+        while TRUE
+            if not Kernel32.get_file_information_by_handle_ex(handle, info, buffer, TREE_IO_BYTES)
+                if Kernel32.get_last_error() == RENAME_NO_MORE_FILES
+                    return 0
+                end if
+                return plat_error()
+            end if
+            info = RENAME_FULL_DIR_INFO
+            at: Count = 0
+            while at >= 0
+                if at > TREE_IO_BYTES - RENAME_DIR_NAME_OFFSET
+                    return ERR_IO
+                end if
+                entry: @Byte = ptr_add(buffer, at)
+                width: Count = raw_bit_and(load_i64(entry), 4_294_967_295)
+                bytes: Count = raw_bit_and(load_i64(ptr_add(entry, 60)), 4_294_967_295)
+                if bytes < 2 or raw_bit_and(bytes, 1) <> 0 or bytes > TREE_IO_BYTES - at - RENAME_DIR_NAME_OFFSET
+                    return ERR_IO
+                end if
+                status: Count = tree_add_entry(state, row, ptr_add(entry, RENAME_DIR_NAME_OFFSET), raw_quotient(bytes, 2))
+                if status <> 0
+                    return status
+                end if
+                if width == 0
+                    at = -1
+                elsif width < RENAME_DIR_NAME_OFFSET + bytes or width > TREE_IO_BYTES - at
+                    return ERR_IO
+                else
+                    at = at + width
+                end if
+            end while
+        end while
+    end tree_read_directory
+
+    function tree_open_root(state: @Byte, row: @Byte, name: @Byte) return Count is
+        path: @Byte = ptr_add(state, TREE_WORK)
+        input: @Byte = os_name_wide(name)
+        capacity: Count = raw_quotient(TREE_PATH_BYTES, 2)
+        size: Count = Kernel32.get_full_path_name_w(input, capacity, path, NONE)
+        if size == 0
+            status: Count = plat_error()
+            free(input)
+            return status
+        end if
+        free(input)
+        if size >= capacity
+            return TREE_TOO_LARGE
+        end if
+        if size < 4 or u16_at(path, 1) <> 58 or u16_at(path, 2) <> 92
+            return TREE_PROTECTED
+        end if
+        while size > 3 and u16_at(path, size - 1) == 92
+            size = size - 1
+        end while
+        leaf: Count = 3
+        i: Count = 3
+        while i < size
+            if u16_at(path, i) == 92 and i > 3
+                leaf = i + 1
+            end if
+            i = i + 1
+        end while
+        if leaf == 3 or leaf == size
+            return TREE_PROTECTED
+        end if
+        if (size - leaf) * 2 >= TREE_NAME_BYTES
+            return TREE_TOO_LARGE
+        end if
+        i = leaf
+        while i < size
+            u16_store(ptr_add(row, TREE_NAME), i - leaf, u16_at(path, i))
+            i = i + 1
+        end while
+        store_i64(ptr_add(row, TREE_NAME_LENGTH), size - leaf)
+        code: Count = tree_win_open_parent(state, path, leaf)
+        if code <> 0
+            return code
+        end if
+        code = tree_open_entry(state, load_i64(ptr_add(state, TREE_ROOT_PARENT)), row)
+        if code <> 0
+            return code
+        end if
+        if load_i64(ptr_add(row, TREE_KIND)) <> KIND_DIRECTORY
+            return ERR_NOT_DIR
+        end if
+        return tree_win_check_protected(state, load_ptr(ptr_add(row, TREE_HANDLE)))
+    end tree_open_root
+
+end Runtime.RtOsTreeL1Plat

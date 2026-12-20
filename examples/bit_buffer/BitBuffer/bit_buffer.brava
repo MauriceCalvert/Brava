@@ -1,0 +1,418 @@
+# BitBuffer package — bit-granularity reads and writes on a byte
+# buffer, at arbitrary offsets and widths. Pure functions over
+# List(Byte), built on named ranges and the Bits package.
+# See ../bit_buffer.brava for the overview and a worked message.
+
+package BitBuffer is
+
+    use Bits
+    use Math
+    use Discrete
+    use Memory     # @CodePoint from CodePoint'code(n)
+
+public
+
+    # Field value types. A field is at most 64 bits wide; these are
+    # ordinary named ranges covering every 64-bit pattern.
+
+    # An unsigned field value (zero-extended), 0 .. 2**64 - 1.
+    type UnsignedField is 0..18_446_744_073_709_551_615
+
+    # A signed field value (two's complement, sign-extended),
+    # -2**63 .. 2**63 - 1.
+    type SignedField is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+
+    # A bit offset or a bit count within a buffer. Bit 0 is the most
+    # significant bit of the first byte. A List holds at most
+    # MAX_LENGTH bytes, so a buffer holds at most MAX_LENGTH * 8 bits.
+    type BitOffset is 0..MAX_LENGTH * 8
+
+    # Width of an integer field: 1 to 64 bits. A zero-width field is
+    # not a value of this type, so it cannot be asked for.
+    type FieldWidth is 1..64
+
+    # Width of one character: 6 (ITU-R M.1371 / AIS), 7 (ASCII),
+    # 8 (ISO 8859-1), up to 21 (any Unicode scalar value).
+    type CharWidth is 6..21
+
+    # Number of characters in a packed string.
+    type CharCount is 0..MAX_LENGTH
+
+    # #-------------------------------------------------------------
+    # Reading: extract values from a byte buffer
+    # #-------------------------------------------------------------
+    #
+    # Every read requires the field to lie inside the buffer
+    # (offset + width <= bit_length(data)). The requirement is a
+    # precondition, proven at each call site: a read past the end
+    # is a programming error, not a recoverable condition.
+
+    # Read an unsigned integer of 'width' bits starting at 'offset'.
+    # The value is zero-extended into an UnsignedField.
+    #
+    # Example: read a 6-bit satellite ID at bit offset 3
+    #   sat_id: SatelliteId = SatelliteId(read_unsigned(raw, 3, 6))
+    function read_unsigned(data: List(Byte),
+                           offset: BitOffset,
+                           width: FieldWidth) return UnsignedField
+        require offset + width <= count(data) * 8
+        ensure read_unsigned'result < 2 ** width
+    is
+        value: UnsignedField = 0
+        for k in 0..width - 1
+            # `value` holds k bits, at most 63 before the last one:
+            # doubling it stays an UnsignedField
+            if value >= 9_223_372_036_854_775_808
+                panic "bit_buffer: a field of more than 64 bits"
+            end if
+            value = value * 2 + bit_at(data, offset + k)
+        end for
+        # `width` bits read: the value is below 2 ** width
+        if value >= 2 ** width
+            panic "bit_buffer: a field of more bits than its width"
+        end if
+        return value
+    end read_unsigned
+
+    # Read a signed integer of 'width' bits starting at 'offset'.
+    # Two's complement. The high bit is the sign bit, extended
+    # into a full SignedField.
+    #
+    # Example: read a 25-bit signed latitude at bit offset 11
+    #   lat: Latitude = Latitude(read_signed(raw, 11, 25))
+    function read_signed(data: List(Byte),
+                         offset: BitOffset,
+                         width: FieldWidth) return SignedField
+        require offset + width <= count(data) * 8
+    is
+        # the high bit weighs -2 ** (width - 1), the others as unsigned
+        if width == 1
+            if bit_at(data, offset) == 1
+                return -1
+            end if
+            return 0
+        end if
+        rest_width: FieldWidth = width - 1
+        rest: UnsignedField = read_unsigned(data, offset + 1, rest_width)
+        if bit_at(data, offset) == 1
+            return SignedField(rest) - 2 ** rest_width
+        end if
+        return SignedField(rest)
+    end read_signed
+
+    # Read a single bit as a Boolean. 1 = TRUE, 0 = FALSE.
+    function read_flag(data: List(Byte),
+                       offset: BitOffset) return Boolean
+        require offset < count(data) * 8
+    is
+        return bit_at(data, offset) == 1
+    end read_flag
+
+    # Read a character of 'width' bits at 'offset'.
+    # The value is interpreted as a code point.
+    # For 6-bit fields, this is the ITU-R M.1371 encoding used
+    # by AIS: 0 = "@", 1 = "A", ..., 31 = "_", 32 = " ", ..., 63 = "?".
+    # For 7-bit fields, this is standard ASCII.
+    # For 8-bit fields, this is ISO 8859-1 / Latin-1.
+    # Panics if the value is not a Unicode scalar value (a surrogate).
+    function read_char(data: List(Byte),
+                       offset: BitOffset,
+                       width: CharWidth) return CodePoint
+        require offset + width <= count(data) * 8
+    is
+        field_width: FieldWidth = FieldWidth(width)
+        raw: UnsignedField = read_unsigned(data, offset, field_width)
+        number: UnsignedField = raw
+        if width == 6 and raw < 32
+            number = raw + 64              # "@" .. "_"
+        end if
+        cp: @CodePoint = CodePoint'code(number)
+        if cp?
+            return cp
+        end if
+        panic f"bit_buffer: {number} is not a Unicode scalar value"
+    end read_char
+
+    # Read a fixed-length string of 'char_count' characters, each
+    # 'char_width' bits wide, starting at 'offset'.
+    # Total bits consumed: char_width * char_count.
+    #
+    # Example: read a 20-character AIS vessel name (6-bit chars)
+    #   name: String = read_string(raw, 40, 6, 20)
+    function read_string(data: List(Byte),
+                         offset: BitOffset,
+                         char_width: CharWidth,
+                         char_count: CharCount) return String
+        require offset + char_width * char_count <= count(data) * 8
+    is
+        result: String = ""
+        stop: BitOffset = offset + char_width * char_count
+        at: BitOffset = offset
+        while at + char_width <= stop
+            result = result & read_char(data, at, char_width)
+            at = at + char_width
+        end while
+        return result
+    end read_string
+
+    # Read a run of raw bytes without interpretation.
+    # 'offset' and 'width' are in bits; the run need not be byte
+    # aligned, but its width is a whole number of bytes. Useful for
+    # extracting embedded binary payloads.
+    function read_bytes(data: List(Byte),
+                        offset: BitOffset,
+                        width: BitOffset) return List(Byte)
+        require Math.remainder(width, 8) == 0 and
+                offset + width <= count(data) * 8
+    is
+        result: List(Byte) = List()
+        stop: BitOffset = offset + width
+        at: BitOffset = offset
+        byte_width: FieldWidth = 8
+        while at + byte_width <= stop
+            result = append(result, Byte(read_unsigned(data, at, byte_width)))
+            at = at + 8
+        end while
+        return result
+    end read_bytes
+
+    # #-------------------------------------------------------------
+    # Writing: insert values into a byte buffer
+    # #-------------------------------------------------------------
+    #
+    # All write functions return a new List(Byte). The compiler
+    # optimises to in-place mutation when the previous value is
+    # dead — the same guarantee required for mutable pixel buffers
+    # and string builders.
+    #
+    # Typical pattern for building a packed message:
+    #   msg: List(Byte) = make_buffer(96)
+    #   msg = write_unsigned(msg, 0, 3, UnsignedField(msg_type))
+    #   msg = write_unsigned(msg, 3, 6, UnsignedField(sat_id))
+    #   msg = write_signed(msg, 11, 25, SignedField(latitude))
+    #
+    # The compiler sees that 'msg' is reassigned each time and
+    # the old value is never used, so it mutates in place.
+
+    # Write an unsigned integer of 'width' bits at 'offset'.
+    # Only the lowest 'width' bits of 'value' are written.
+    function write_unsigned(data: List(Byte),
+                            offset: BitOffset,
+                            width: FieldWidth,
+                            value: UnsignedField) return List(Byte)
+        require offset + width <= count(data) * 8
+        ensure count(write_unsigned'result) == count(data)
+    is
+        result: List(Byte) = data
+        # the field's bits, `at` from `offset` up to `stop`, most significant first
+        at: BitOffset = offset
+        stop: BitOffset = offset + width
+        while at < stop
+            invariant offset <= at
+            invariant stop <= count(result) * 8
+            bit: Bit = Bit(bit_and(shift_right(value, stop - 1 - at),
+                                   UnsignedField(1)))
+            # the bit at `at`, set in place (as `with_bit`)
+            position: ByteCount = ByteCount(Math.quotient(at, 8))
+            mask: Byte = shift_left(Byte(1), 7 - Math.remainder(at, 8))
+            if bit == 1
+                result[position + 1] = bit_or(result[position + 1], mask)
+            else
+                result[position + 1] = bit_and(result[position + 1], bit_not(mask))
+            end if
+            at = at + 1
+        end while
+        return result
+    end write_unsigned
+
+    # Write a signed integer of 'width' bits at 'offset'.
+    # Two's complement encoding. The value must be representable
+    # in 'width' bits.
+    function write_signed(data: List(Byte),
+                          offset: BitOffset,
+                          width: FieldWidth,
+                          value: SignedField) return List(Byte)
+        require offset + width <= count(data) * 8 and
+                2 * value >= -(2 ** width) and
+                2 * value < 2 ** width
+        ensure count(write_signed'result) == count(data)
+    is
+        result: List(Byte) = data
+        if value < 0
+            result = write_unsigned(data, offset, width,
+                                    UnsignedField(value + 2 ** width))
+        else
+            result = write_unsigned(data, offset, width, UnsignedField(value))
+        end if
+        return result
+    end write_signed
+
+    # Write a single bit. TRUE = 1, FALSE = 0.
+    function write_flag(data: List(Byte),
+                        offset: BitOffset,
+                        value: Boolean) return List(Byte)
+        require offset < count(data) * 8
+        ensure count(write_flag'result) == count(data)
+    is
+        bit: Bit = 0
+        if value
+            bit = 1
+        end if
+        result: List(Byte) = with_bit(data, offset, bit)
+        return result
+    end write_flag
+
+    # Write a character of 'width' bits at 'offset'.
+    # For 6-bit fields the character is encoded in the AIS alphabet
+    # (see read_char). Panics if the character cannot be represented
+    # in 'width' bits.
+    function write_char(data: List(Byte),
+                        offset: BitOffset,
+                        width: CharWidth,
+                        value: CodePoint) return List(Byte)
+        require offset + width <= count(data) * 8
+        ensure count(write_char'result) == count(data)
+    is
+        # a code point's scalar value is a natural number
+        scalar: @Scalar = Scalar'try(Discrete.code(value))
+        if not scalar?
+            panic f"bit_buffer: {value} has no scalar value"
+        end if
+        number: UnsignedField = UnsignedField(scalar)
+        if width == 6 and number >= 64 and number <= 95
+            number = number - 64           # "@" .. "_"
+        end if
+        if number >= 2 ** width
+            panic f"bit_buffer: {value} does not fit in {width} bits"
+        end if
+        field_width: FieldWidth = FieldWidth(width)
+        result: List(Byte) = write_unsigned(data, offset, field_width, number)
+        return result
+    end write_char
+
+    # Write a string of characters, each 'char_width' bits wide.
+    # Characters beyond the buffer are silently truncated.
+    # If the string is shorter than the available space, the
+    # remaining character slots are filled with zero.
+    function write_string(data: List(Byte),
+                          offset: BitOffset,
+                          char_width: CharWidth,
+                          value: String) return List(Byte)
+        require offset <= count(data) * 8
+        ensure count(write_string'result) == count(data)
+    is
+        # one character slot after the other while a whole slot fits
+        result: List(Byte) = data
+        at: BitOffset = offset
+        written: CharCount = 0
+        field_width: FieldWidth = FieldWidth(char_width)
+        while at + char_width <= count(result) * 8
+            invariant count(result) == count(data)
+            next: List(Byte) = data
+            if written < count(value)
+                next = write_char(result, at, char_width, value[written + 1])
+                written = written + 1
+            else
+                next = write_unsigned(result, at, field_width, UnsignedField(0))
+            end if
+            result = next
+            at = at + char_width
+        end while
+        return result
+    end write_string
+
+    # Write raw bytes at a byte-aligned offset.
+    # 'offset' must be a multiple of 8. 'width' must equal
+    # bit_length(value).
+    function write_bytes(data: List(Byte),
+                         offset: BitOffset,
+                         width: BitOffset,
+                         value: List(Byte)) return List(Byte)
+        require Math.remainder(offset, 8) == 0 and
+                width == count(value) * 8 and
+                offset + width <= count(data) * 8
+        ensure count(write_bytes'result) == count(data)
+    is
+        result: List(Byte) = data
+        first: ByteCount = ByteCount(Math.quotient(offset, 8))
+        copied: ByteCount = 0
+        while copied < count(value)
+            result[first + copied + 1] = value[copied + 1]
+            copied = copied + 1
+        end while
+        return result
+    end write_bytes
+
+    # #-------------------------------------------------------------
+    # Queries
+    # #-------------------------------------------------------------
+
+    # Total number of bits in a byte list (length * 8).
+    function bit_length(data: List(Byte)) return BitOffset is
+        bytes: ByteCount = count(data)
+        return bytes * 8
+    end bit_length
+
+    # Create a zero-filled byte buffer large enough to hold
+    # 'bits' bits. The buffer size is rounded up to the next
+    # whole byte.
+    function make_buffer(bits: BitOffset) return List(Byte)
+        ensure count(make_buffer'result) * 8 >= bits
+        ensure count(make_buffer'result) * 8 < bits + 8
+    is
+        result: List(Byte) = List()
+        while count(result) * 8 < bits
+            invariant count(result) * 8 < bits + 8
+            result = append(result, Byte(0))
+        end while
+        return result
+    end make_buffer
+
+private
+
+    # A number of bytes in a buffer.
+    type ByteCount is 0..MAX_LENGTH
+
+    # One bit's value.
+    type Bit is 0..1
+
+    # A Unicode scalar value.
+    type Scalar is 0..1_114_111
+
+    # The index of a bit inside a field: 0 .. 64.
+    type BitIndex is 0..64
+
+    # Position of a bit inside its byte, 0 = most significant.
+    type BitInByte is 0..7
+
+    # The bit at 'offset' (bit 0 = MSB of the first byte).
+    function bit_at(data: List(Byte), offset: BitOffset) return Bit
+        require offset < count(data) * 8
+    is
+        position: ByteCount = ByteCount(Math.quotient(offset, 8))
+        byte: Byte = data[position + 1]
+        inner: BitInByte = BitInByte(Math.remainder(offset, 8))
+        return Bit(bit_and(shift_right(byte, 7 - inner), Byte(1)))
+    end bit_at
+
+    # 'data' with the bit at 'offset' set to 'value'.
+    function with_bit(data: List(Byte),
+                      offset: BitOffset,
+                      value: Bit) return List(Byte)
+        require offset < count(data) * 8
+        ensure count(with_bit'result) == count(data)
+    is
+        result: List(Byte) = data
+        position: ByteCount = ByteCount(Math.quotient(offset, 8))
+        index: BitOffset = position + 1
+        inner: BitInByte = BitInByte(Math.remainder(offset, 8))
+        mask: Byte = shift_left(Byte(1), 7 - inner)
+        if value == 1
+            result[index] = bit_or(result[index], mask)
+        else
+            result[index] = bit_and(result[index], bit_not(mask))
+        end if
+        return result
+    end with_bit
+
+end BitBuffer

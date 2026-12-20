@@ -1,0 +1,720 @@
+# TLS server certificate path construction over explicit trust anchors.
+package NetPkix is
+    use Bits
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use Math
+    use NetCertificateIdentity
+    use NetCertificateLimits
+    use NetCertificatePolicy
+    use NetCertificateSignatures
+    use NetDer
+    use NetDistinguishedName
+    use NetP256
+    use NetX509
+
+public
+    # ValidationTimedOut: the caller's deadline passed during validation.
+    type CertificateDecision is (CertificateAccepted, MalformedCertificate, RejectedIdentity,
+                                 RejectedCertificate, UntrustedCertificate, PathLimitReached,
+                                 ValidationTimedOut)
+
+    function verify_server_chain(peer: List(List(Byte)), trusted: List(List(Byte)), distrusted: List(List(Byte)),
+                                 hostname: String, utc: Timestamp) return CertificateDecision require none ensure none is
+        return verify_chain(peer, trusted, distrusted, hostname, TRUE, OID_SERVER_AUTH, utc, NONE)
+    end verify_server_chain
+
+    # The same validation bounded by the caller's deadline (R-17-NET-5: the
+    # deadline of a call bounds its whole operation, the work of path
+    # validation included). The deadline is checked before every signature
+    # check, after every key is decoded and between candidate paths, so a
+    # validation ends within one signature check of the deadline with
+    # ValidationTimedOut.
+    function verify_server_chain_until(peer: List(List(Byte)), trusted: List(List(Byte)),
+                                       distrusted: List(List(Byte)), hostname: String, utc: Timestamp,
+                                       deadline: Instant) return CertificateDecision require none ensure none is
+        return verify_chain(peer, trusted, distrusted, hostname, TRUE, OID_SERVER_AUTH, utc, deadline)
+    end verify_server_chain_until
+
+    # A TLS client's chain, as a mutual-TLS server checks it (R-17-NET-11,
+    # R-17-NET-19): the same path validation over the server's own anchors,
+    # with clientAuth in place of serverAuth (the leaf and every issuer must
+    # allow clientAuth when they carry an extendedKeyUsage extension) and no
+    # reference identity: the server reads the name the anchors vouched for.
+    function verify_client_chain_until(peer: List(List(Byte)), trusted: List(List(Byte)), utc: Timestamp,
+                                       deadline: Instant) return CertificateDecision require none ensure none is
+        nobody: List(List(Byte)) = List()
+        return verify_chain(peer, trusted, nobody, "", FALSE, OID_CLIENT_AUTH, utc, deadline)
+    end verify_client_chain_until
+
+    # The same TLS server-authentication path validation without the RFC 9525
+    # reference-identity check: for callers that check the identity themselves,
+    # and for path-validation corpora (NIST PKITS) whose end-entity certificates
+    # carry no DNS or IP identity. A TLS client calls verify_server_chain.
+    function verify_server_path_without_identity(peer: List(List(Byte)), trusted: List(List(Byte)),
+                                                 distrusted: List(List(Byte)), utc: Timestamp)
+        return CertificateDecision require none ensure none is
+        return verify_chain(peer, trusted, distrusted, "", FALSE, OID_SERVER_AUTH, utc, NONE)
+    end verify_server_path_without_identity
+
+    DIGITAL_SIGNATURE: Byte = 0x80
+
+    function allows_key_usage(cert: Certificate, flag: Byte) return Boolean require none ensure none is
+        extension: @CertificateExtension = get_extension(cert, OID_KEY_USAGE)
+        if not extension?
+            return TRUE
+        end if
+        value: @DerItem = read_der(extension.value)
+        if not value?
+            return FALSE
+        end if
+        bits: @DerBits = bit_string(extension.value, value)
+        if not bits?
+            return FALSE
+        end if
+        first: @Byte = get(bits.octets, 1)
+        return first? and bit_and(first, flag) <> 0
+    end allows_key_usage
+
+    # A server identity's leaf (R-17-NET-15): TRUE when the certificate has
+    # no extendedKeyUsage extension or one that lists serverAuth itself;
+    # anyExtendedKeyUsage alone does not count. FALSE for a malformed one.
+    function lists_server_auth(cert: Certificate) return Boolean require none ensure none is
+        extension: @CertificateExtension = get_extension(cert, OID_EXTENDED_KEY_USAGE)
+        if not extension?
+            return TRUE
+        end if
+        value: @DerItem = read_der(extension.value)
+        if not value? or not universal(value, TAG_SEQUENCE, TRUE)
+            return FALSE
+        end if
+        entries: @List(DerItem) = children(extension.value, value)
+        if not entries? or count(entries) == 0
+            return FALSE
+        end if
+        listed: Boolean = FALSE
+        for entry in entries
+            oid: @List(Byte) = object_identifier(extension.value, entry)
+            if not oid?
+                return FALSE
+            end if
+            if oid == OID_SERVER_AUTH
+                listed = TRUE
+            end if
+        end for
+        return listed
+    end lists_server_auth
+
+    function get_extension(cert: Certificate, oid: List(Byte)) return @CertificateExtension require none ensure none is
+        for extension in cert.extensions
+            if extension.oid == oid
+                return extension
+            end if
+        end for
+        return NONE
+    end get_extension
+
+private
+    function verify_chain(peer: List(List(Byte)), trusted: List(List(Byte)), distrusted: List(List(Byte)),
+                          hostname: String, check_identity: Boolean, purpose: List(Byte), utc: Timestamp,
+                          deadline: @Instant)
+        return CertificateDecision require none ensure none is
+        if count(peer) == 0
+            return MalformedCertificate
+        end if
+        if not within_chain_limits(peer) or not within_store_limits(trusted) or not within_store_limits(distrusted)
+            return PathLimitReached
+        end if
+        if count(trusted) == 0
+            return UntrustedCertificate
+        end if
+
+        first: @Certificate = read_certificate(peer[1])
+        if not first?
+            return MalformedCertificate
+        end if
+        if check_identity and not matches_identity(first, hostname)
+            return RejectedIdentity
+        end if
+        if not current_at(first, utc) or not supported_extensions(first) or
+           not allows_key_usage(first, DIGITAL_SIGNATURE) or not allows_usage(first, purpose) or
+           not usable_handshake_key(first.public_key)
+            # R-17-NET-4 / RFC 8446 4.4.2.2: the leaf key must be one the
+            # handshake can verify CertificateVerify with; fail before any
+            # path is searched.
+            return RejectedCertificate
+        end if
+
+        name_constraints: @CertificateExtension = get_extension(first, OID_NAME_CONSTRAINTS)
+        if name_constraints? and not is_ca_certificate(first)
+            return RejectedCertificate
+        end if
+
+        if expired(deadline)
+            return ValidationTimedOut
+        end if
+        denied: DistrustList = distrust_list(distrusted)
+        if is_distrusted(denied, peer[1])
+            return RejectedCertificate
+        end if
+        leaf: PathNode = node(peer[1], first)
+        intermediates: List(PathNode) = parse_intermediates(right(peer, count(peer) - 1), denied, utc, purpose)
+        anchors: List(PathNode) = parse_anchors(trusted, denied, utc)
+        if expired(deadline)
+            return ValidationTimedOut
+        end if
+        return search(leaf, intermediates, anchors, purpose, deadline)
+    end verify_chain
+
+    function expired(deadline: @Instant) return Boolean require none ensure none is
+        if deadline?
+            return Clock.remaining(deadline) == Time.ZERO_DURATION
+        end if
+        return FALSE
+    end expired
+
+    # The signature checks one path search may spend. The most any case of
+    # x509-limbo, BetterTLS and NIST PKITS needs is 10 (measured 2026-12-17,
+    # docs/implement/net_qualification/review_fixes.md); 32 keeps three times that margin
+    # for cross-signed paths while bounding what a server's chain can cost
+    # (#2227). The caller's deadline bounds the search as well.
+    MAX_SIGNATURE_CHECKS = 32
+    MAX_BASIC_CONSTRAINT_FIELDS = 2
+    type Depth is 0..MAX_CERTIFICATE_COUNT
+    type Attempts is 0..MAX_SIGNATURE_CHECKS
+
+    OID_BASIC_CONSTRAINTS: List(Byte) = List(0x55, 0x1D, 0x13)
+    OID_KEY_USAGE: List(Byte) = List(0x55, 0x1D, 0x0F)
+    OID_EXTENDED_KEY_USAGE: List(Byte) = List(0x55, 0x1D, 0x25)
+    OID_NAME_CONSTRAINTS: List(Byte) = List(0x55, 0x1D, 0x1E)
+    OID_ANY_EXTENDED_USAGE: List(Byte) = List(0x55, 0x1D, 0x25, 0x00)
+    OID_SERVER_AUTH: List(Byte) = List(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01)
+    OID_CLIENT_AUTH: List(Byte) = List(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02)
+    SIGN_CERTIFICATES: Byte = 0x04
+    OCTET_RADIX = 256
+
+    group PathNode is
+        der: List(Byte)
+        cert: Certificate
+        issuer_name: @List(List(String))
+        subject_name: @List(List(String))
+        # The node's nameConstraints, decoded once per validation; NONE
+        # when it has none.
+        constraints: @NameConstraints
+    end PathNode
+
+    # A distrust entry names a subject public key: the certificate is
+    # distrusted, and so is every certificate that binds the same key
+    # (R-17-NET-4). `keys` holds the SubjectPublicKeyInfo DER of every
+    # entry, sorted; `encodings` the entries themselves, sorted, so that an
+    # entry whose key cannot be read still excludes its own encoding.
+    group DistrustList is
+        keys: List(List(Byte))
+        encodings: List(List(Byte))
+    end DistrustList
+
+    # Lazily decoded issuer keys of one path search, in the order of the
+    # nodes they belong to.
+    group KeyCache is
+        keys: List(PreparedKey)
+        ready: List(Boolean)
+    end KeyCache
+
+    group SearchPath is
+        current: PathNode
+        visited: List(List(Byte))
+        subordinates: List(Certificate)
+        policy_chain: List(PolicyCertificate)
+        intermediates_below: Depth
+        nodes: Depth
+    end SearchPath
+
+    group CaConstraints is
+        ca: Boolean
+        path_length: @Depth
+    end CaConstraints
+
+    function within_chain_limits(peer: List(List(Byte))) return Boolean require none ensure none is
+        if count(peer) > MAX_CERTIFICATE_COUNT
+            return FALSE
+        end if
+        total: ElementCount = 0
+        for certificate in peer
+            size: ElementCount = count(certificate)
+            if size > MAX_CERTIFICATE_BYTES or size > MAX_CERTIFICATE_CHAIN_BYTES - total
+                return FALSE
+            end if
+            checked: @ElementCount = ElementCount'try(total + size)
+            if not checked?
+                return FALSE
+            end if
+            total = checked
+        end for
+        return TRUE
+    end within_chain_limits
+
+    function within_store_limits(input: List(List(Byte))) return Boolean require none ensure none is
+        if count(input) > MAX_TRUST_STORE_CERTIFICATES
+            return FALSE
+        end if
+        available: TrustStoreBytes = MAX_TRUST_BUNDLE_BYTES
+        for der in input
+            size: ElementCount = count(der)
+            if size < TrustCertificateBytes'first or size > TrustCertificateBytes'last or size > available
+                return FALSE
+            end if
+            available = TrustStoreBytes(available - size)
+        end for
+        return TRUE
+    end within_store_limits
+
+    MAX_TBS_FIELDS = 10
+    CERTIFICATE_PARTS = 3
+    VERSION_FIELD_TAG: DerTagNumber = 0
+    SUBJECT_KEY_FIELD = 6
+
+    # The SubjectPublicKeyInfo DER of a certificate, read with only the
+    # structure needed to reach it, so that a distrust entry the full
+    # profile reader refuses still names its key. In the profile every key
+    # has one DER encoding (minimal lengths and integers, named curve,
+    # uncompressed point, NULL RSA parameters), so equal keys are equal
+    # bytes.
+    function subject_key_info(der: List(Byte)) return @List(Byte) require none ensure none is
+        root: @DerItem = read_der(der)
+        if not root? or not universal(root, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        parts: @List(DerItem) = bounded_children(der, root, CERTIFICATE_PARTS)
+        if not parts?
+            return NONE
+        end if
+        certificate_parts: List(DerItem) = parts
+        if count(certificate_parts) <> CERTIFICATE_PARTS
+            return NONE
+        end if
+        tbs: DerItem = certificate_parts[1]
+        if not universal(tbs, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(der, tbs, MAX_TBS_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) == 0
+            return NONE
+        end if
+        position: ElementCount = SUBJECT_KEY_FIELD
+        if fields[1].kind == ContextTag and fields[1].tag == VERSION_FIELD_TAG
+            position = SUBJECT_KEY_FIELD + 1
+        end if
+        if count(fields) < position
+            return NONE
+        end if
+        key: DerItem = fields[position]
+        if not universal(key, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        return encoded_bytes(der, key)
+    end subject_key_info
+
+    function distrust_list(distrusted: List(List(Byte))) return DistrustList require none ensure none is
+        mutable keys: List(List(Byte)) = List()
+        for der in distrusted
+            key: @List(Byte) = subject_key_info(der)
+            if key?
+                keys = append(keys, key)
+            end if
+        end for
+        frozen: List(List(Byte)) = keys
+        return DistrustList(keys = sort(frozen), encodings = sort(distrusted))
+    end distrust_list
+
+    # A certificate is distrusted when its encoding is a distrust entry or
+    # its subject public key is the key of one. A certificate whose key
+    # cannot be read is treated as distrusted (fails closed).
+    function is_distrusted(denied: DistrustList, der: List(Byte)) return Boolean require none ensure none is
+        if listed(denied.encodings, der)
+            return TRUE
+        end if
+        key: @List(Byte) = subject_key_info(der)
+        if not key?
+            return TRUE
+        end if
+        return listed(denied.keys, key)
+    end is_distrusted
+
+    # Binary search of a sorted list; a sorted store avoids a full distrust
+    # scan for every trust anchor or peer certificate.
+    function listed(ordered: List(List(Byte)), der: List(Byte)) return Boolean require none ensure none is
+        lower: ElementCount = 0
+        upper: ElementCount = count(ordered)
+        while lower < upper
+            position: @ElementCount = ElementCount'try(Math.quotient(lower + upper + 1, 2))
+            if not position?
+                return TRUE
+            end if
+            middle: ElementCount = position
+            if middle == 0
+                return TRUE
+            end if
+            candidate: @List(Byte) = get(ordered, middle)
+            if not candidate?
+                return TRUE
+            end if
+            value: List(Byte) = candidate
+            if value == der
+                return TRUE
+            end if
+            if value < der
+                lower = middle
+            else
+                upper = middle - 1
+            end if
+        end while
+        return FALSE
+    end listed
+
+    function node(der: List(Byte), cert: Certificate) return PathNode require none ensure none is
+        return PathNode(der = der, cert = cert, issuer_name = prepared_name(cert.issuer),
+                        subject_name = prepared_name(cert.subject), constraints = read_name_constraints(cert))
+    end node
+
+    function matching_names(issuer: @List(List(String)), subject: @List(List(String))) return Boolean
+        require none ensure none is
+        if not issuer? or not subject?
+            return FALSE
+        end if
+        expected: List(List(String)) = issuer
+        actual: List(List(String)) = subject
+        return expected == actual
+    end matching_names
+
+    function parse_intermediates(input: List(List(Byte)), denied: DistrustList, utc: Timestamp, purpose: List(Byte))
+        return List(PathNode) require none ensure none is
+        mutable nodes: List(PathNode) = List()
+        for der in input
+            if not is_distrusted(denied, der)
+                cert: @Certificate = read_certificate(der)
+                if cert? and current_at(cert, utc) and can_issue(cert, FALSE, 0, purpose)
+                    nodes = append(nodes, node(der, cert))
+                end if
+            end if
+        end for
+        frozen: List(PathNode) = nodes
+        return frozen
+    end parse_intermediates
+
+    function parse_anchors(input: List(List(Byte)), denied: DistrustList, utc: Timestamp)
+        return List(PathNode) require none ensure none is
+        mutable nodes: List(PathNode) = List()
+        for der in input
+            if not is_distrusted(denied, der)
+                cert: @Certificate = read_certificate(der)
+                if cert? and current_at(cert, utc)
+                    nodes = append(nodes, node(der, cert))
+                end if
+            end if
+        end for
+        frozen: List(PathNode) = nodes
+        return frozen
+    end parse_anchors
+
+    function key_cache(nodes: List(PathNode)) return KeyCache require none ensure none is
+        mutable keys: List(PreparedKey) = List()
+        mutable ready: List(Boolean) = List()
+        for item in nodes
+            keys = append(keys, unprepared_key(item.cert.public_key))
+            ready = append(ready, FALSE)
+        end for
+        frozen_keys: List(PreparedKey) = keys
+        frozen_ready: List(Boolean) = ready
+        return KeyCache(keys = frozen_keys, ready = frozen_ready)
+    end key_cache
+
+    # Each issuer key is decoded the first time a signature is checked
+    # with it and reused for every later check of the same search.
+    function cached_key(cache: KeyCache, position: ElementCount, nodes: List(PathNode), curve: @P256Domain)
+        return @KeyCache require none ensure none is
+        mutable keys: List(PreparedKey) = cache.keys
+        mutable ready: List(Boolean) = cache.ready
+        if position < 1 or position > count(keys) or position > count(ready) or position > count(nodes)
+            return NONE
+        end if
+        if ready[position]
+            return cache
+        end if
+        keys[position] = prepare_key(nodes[position].cert.public_key, curve)
+        ready[position] = TRUE
+        frozen_keys: List(PreparedKey) = keys
+        frozen_ready: List(Boolean) = ready
+        return KeyCache(keys = frozen_keys, ready = frozen_ready)
+    end cached_key
+
+    function search(leaf: PathNode, intermediates: List(PathNode), anchors: List(PathNode), purpose: List(Byte),
+                    deadline: @Instant)
+        return CertificateDecision require none ensure none is
+        visited: List(List(Byte)) = List(leaf.der)
+        subjects: List(Certificate) = List(leaf.cert)
+        policy_chain: List(PolicyCertificate) = List(PolicyCertificate(certificate = leaf.cert,
+            self_issued = matching_names(leaf.subject_name, leaf.issuer_name)))
+        open: List(SearchPath) = List(SearchPath(current = leaf, visited = visited, subordinates = subjects,
+                                                policy_chain = policy_chain, intermediates_below = 0, nodes = 1))
+        curve: @P256Domain = p256_domain()
+        anchor_keys: KeyCache = key_cache(anchors)
+        issuer_keys: KeyCache = key_cache(intermediates)
+        attempts: Attempts = 0
+        clipped: Boolean = FALSE
+        rejected_policy: Boolean = FALSE
+        while count(open) > 0
+            if expired(deadline)
+                return ValidationTimedOut
+            end if
+            top: @SearchPath = get(open, count(open))
+            if not top?
+                return MalformedCertificate
+            end if
+            path: SearchPath = top
+            open = left(open, count(open) - 1)
+            current: PathNode = path.current
+            for position in 1..count(anchors)
+                index: @ElementCount = ElementCount'try(position)
+                item: @PathNode = get(anchors, position)
+                if not index? or not item?
+                    return MalformedCertificate
+                end if
+                anchor: PathNode = item
+                if current.der == anchor.der
+                    candidate: List(PolicyCertificate) = path.policy_chain
+                    if count(candidate) > 1
+                        candidate = right(candidate, count(candidate) - 1)
+                    end if
+                    if count(candidate) > 0 and permits_policy_path(candidate)
+                        return CertificateAccepted
+                    end if
+                    rejected_policy = TRUE
+                    next
+                end if
+                if matching_names(current.issuer_name, anchor.subject_name) and
+                   can_issue(anchor.cert, TRUE, path.intermediates_below, purpose)
+                    if expired(deadline)
+                        return ValidationTimedOut
+                    end if
+                    if permits_path(anchor, path.subordinates)
+                        if attempts == Attempts'last
+                            return PathLimitReached
+                        end if
+                        attempts = Attempts(attempts + 1)
+                        updated: @KeyCache = cached_key(anchor_keys, index, anchors, curve)
+                        if not updated?
+                            return MalformedCertificate
+                        end if
+                        anchor_keys = updated
+                        if expired(deadline)
+                            return ValidationTimedOut
+                        end if
+                        key: @PreparedKey = get(anchor_keys.keys, index)
+                        if key? and verify_prepared_certificate_signature(current.cert, key)
+                            if permits_policy_path(path.policy_chain)
+                                return CertificateAccepted
+                            end if
+                            rejected_policy = TRUE
+                        end if
+                    end if
+                end if
+            end for
+            depth: Depth = path.nodes
+            if depth == Depth'last
+                clipped = TRUE
+            else
+                for position in 1..count(intermediates)
+                    index: @ElementCount = ElementCount'try(position)
+                    item: @PathNode = get(intermediates, position)
+                    if not index? or not item?
+                        return MalformedCertificate
+                    end if
+                    issuer: PathNode = item
+                    if matching_names(current.issuer_name, issuer.subject_name) and
+                       not contains_der(path.visited, issuer.der) and
+                       can_issue(issuer.cert, FALSE, path.intermediates_below, purpose)
+                        if expired(deadline)
+                            return ValidationTimedOut
+                        end if
+                        if permits_path(issuer, path.subordinates)
+                            if attempts == Attempts'last
+                                return PathLimitReached
+                            end if
+                            attempts = Attempts(attempts + 1)
+                            updated: @KeyCache = cached_key(issuer_keys, index, intermediates, curve)
+                            if not updated?
+                                return MalformedCertificate
+                            end if
+                            issuer_keys = updated
+                            if expired(deadline)
+                                return ValidationTimedOut
+                            end if
+                            key: @PreparedKey = get(issuer_keys.keys, index)
+                            if key? and verify_prepared_certificate_signature(current.cert, key)
+                                count_below: Depth = path.intermediates_below
+                                covered: List(Certificate) = path.subordinates
+                                self_issued: Boolean = matching_names(issuer.subject_name, issuer.issuer_name)
+                                if not self_issued
+                                    if count_below == Depth'last
+                                        return PathLimitReached
+                                    end if
+                                    count_below = Depth(count_below + 1)
+                                    covered = append(covered, issuer.cert)
+                                end if
+                                policy_entry: PolicyCertificate = PolicyCertificate(certificate = issuer.cert,
+                                                                                    self_issued = self_issued)
+                                policy_path: List(PolicyCertificate) = prepend(path.policy_chain, policy_entry)
+                                next: SearchPath = SearchPath(current = issuer, visited = append(path.visited, issuer.der),
+                                                              subordinates = covered, intermediates_below = count_below,
+                                                              policy_chain = policy_path, nodes = Depth(depth + 1))
+                                open = append(open, next)
+                            end if
+                        end if
+                    end if
+                end for
+            end if
+        end while
+        if clipped
+            return PathLimitReached
+        end if
+        if rejected_policy
+            return RejectedCertificate
+        end if
+        return UntrustedCertificate
+    end search
+
+    function permits_path(issuer: PathNode, covered: List(Certificate)) return Boolean require none ensure none is
+        constraints: @NameConstraints = issuer.constraints
+        if not constraints?
+            return TRUE
+        end if
+        for subordinate in covered
+            if not permits_constrained_names(constraints, subordinate)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end permits_path
+
+    function can_issue(cert: Certificate, trust_anchor: Boolean, below: Depth, purpose: List(Byte)) return Boolean
+        require none ensure none is
+        if (not supported_extensions(cert)) or (not allows_key_usage(cert, SIGN_CERTIFICATES)) or
+           (not allows_usage(cert, purpose))
+            return FALSE
+        end if
+        extension: @CertificateExtension = get_extension(cert, OID_BASIC_CONSTRAINTS)
+        if not extension?
+            return trust_anchor
+        end if
+        constraints: @CaConstraints = basic_constraints(extension.value)
+        if not constraints? or not constraints.ca
+            return FALSE
+        end if
+        limit: @Depth = constraints.path_length
+        return (not limit?) or below <= limit
+    end can_issue
+
+    function is_ca_certificate(cert: Certificate) return Boolean require none ensure none is
+        extension: @CertificateExtension = get_extension(cert, OID_BASIC_CONSTRAINTS)
+        if not extension?
+            return FALSE
+        end if
+        constraints: @CaConstraints = basic_constraints(extension.value)
+        return constraints? and constraints.ca
+    end is_ca_certificate
+
+    function supported_extensions(cert: Certificate) return Boolean require none ensure none is
+        for extension in cert.extensions
+            oid: List(Byte) = extension.oid
+            if extension.critical and oid <> OID_BASIC_CONSTRAINTS and oid <> OID_KEY_USAGE and
+               oid <> OID_EXTENDED_KEY_USAGE and oid <> OID_SUBJECT_ALT_NAME and oid <> OID_NAME_CONSTRAINTS and
+               not policy_extension(oid)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end supported_extensions
+
+    # TRUE when the certificate has no extendedKeyUsage extension or one that
+    # lists `purpose` (serverAuth or clientAuth) or anyExtendedKeyUsage.
+    function allows_usage(cert: Certificate, purpose: List(Byte)) return Boolean require none ensure none is
+        extension: @CertificateExtension = get_extension(cert, OID_EXTENDED_KEY_USAGE)
+        if not extension?
+            return TRUE
+        end if
+        value: @DerItem = read_der(extension.value)
+        if not value? or not universal(value, TAG_SEQUENCE, TRUE)
+            return FALSE
+        end if
+        entries: @List(DerItem) = children(extension.value, value)
+        if not entries?
+            return FALSE
+        end if
+        allowed: Boolean = FALSE
+        for entry in entries
+            oid: @List(Byte) = object_identifier(extension.value, entry)
+            if not oid?
+                return FALSE
+            end if
+            if oid == purpose or oid == OID_ANY_EXTENDED_USAGE
+                allowed = TRUE
+            end if
+        end for
+        return allowed
+    end allows_usage
+
+    function basic_constraints(bytes: List(Byte)) return @CaConstraints require none ensure none is
+        top: @DerItem = read_der(bytes)
+        if not top? or not universal(top, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        parsed: @List(DerItem) = bounded_children(bytes, top, MAX_BASIC_CONSTRAINT_FIELDS)
+        if not parsed?
+            return NONE
+        end if
+        fields: List(DerItem) = parsed
+        if count(fields) == 0
+            return CaConstraints(ca = FALSE, path_length = NONE)
+        end if
+        flag: @Boolean = boolean_value(bytes, fields[1])
+        if not flag? or not flag
+            return NONE
+        end if
+        limit: @Depth = NONE
+        if count(fields) == MAX_BASIC_CONSTRAINT_FIELDS
+            magnitude: @List(Byte) = unsigned_integer(bytes, fields[2])
+            if not magnitude?
+                return NONE
+            end if
+            limit = bounded_path_length(magnitude)
+        end if
+        return CaConstraints(ca = TRUE, path_length = limit)
+    end basic_constraints
+
+    function bounded_path_length(magnitude: List(Byte)) return Depth require none ensure none is
+        value: Depth = 0
+        for octet in magnitude
+            next: @Depth = Depth'try(value * OCTET_RADIX + octet)
+            if not next?
+                return Depth'last
+            end if
+            value = next
+        end for
+        return value
+    end bounded_path_length
+
+    function contains_der(source: List(List(Byte)), needle: List(Byte)) return Boolean require none ensure none is
+        for candidate in source
+            if candidate == needle
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end contains_der
+end NetPkix

@@ -1,0 +1,81 @@
+package Runtime.RtPanicFloorPlat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicFloorL0
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    function floor_has_stderr(handle: @Byte) return Boolean is
+        return handle? and (ptr_to_int(handle) <> -1)
+    end floor_has_stderr
+
+    gateway WindowsEventLog is
+        use Hardware
+        function register_source(server: @Byte, source: @Byte) return @Byte
+            is external "advapi32.dll" "RegisterEventSourceW"
+        function win32_report(handle: @Byte, event_type: Count, category: Count, event_id: Count,
+                        sid: @Byte, strings: Count, bytes: Count, entries: @Byte,
+                        data: @Byte) return Hardware.Int32
+            is external "advapi32.dll" "ReportEventW"
+
+        function report(handle: @Byte, event_type: Count, category: Count, event_id: Count,
+                        sid: @Byte, strings: Count, bytes: Count, entries: @Byte,
+                        data: @Byte) return Boolean is
+            return win32_report(handle, event_type, category, event_id, sid, strings, bytes, entries, data) <> 0
+        end report
+        function win32_deregister(handle: @Byte) return Hardware.Int32
+            is external "advapi32.dll" "DeregisterEventSource"
+
+        function deregister(handle: @Byte) return Boolean is
+            return win32_deregister(handle) <> 0
+        end deregister
+    end WindowsEventLog
+
+    function floor_event_log(scratch: @Byte, image: @Byte) return Boolean is
+        -- UTF-16 NUL-terminated source name "Brava".
+        store_i64(scratch, 0x0076006100720042)
+        store_i64(ptr_add(scratch, 8), 97)
+        source: @Byte = WindowsEventLog.register_source(NONE, scratch)
+        if not source?
+            return FALSE
+        end if
+        utf8: @Byte = ptr_add(scratch, 32)
+        end_text: @Byte = floor_copy_text(utf8, image)
+        wide: @Byte = ptr_add(scratch, 2048)
+        length: Count = raw_sub(ptr_to_int(end_text), ptr_to_int(utf8))
+        units: Count = 0
+        if length > 0
+            units = Kernel32.multi_byte_to_wide_char(CP_UTF8, 0, utf8, length, wide, 1024)
+        end if
+        store_i64(ptr_add(wide, raw_mul(units, 2)), 0)
+        store_ptr(scratch, wide)
+        ok: Boolean = WindowsEventLog.report(source, 1, 0, 1, NONE, 1, 0, scratch, NONE)
+        _ = WindowsEventLog.deregister(source)
+        return ok
+    end floor_event_log
+
+    function floor_write_dump(scratch: @Byte, path_bytes: Count, data: @Byte, bytes: Count) return Boolean is
+        wide: @Byte = ptr_add(scratch, 4096)
+        units: Count = Kernel32.multi_byte_to_wide_char(CP_UTF8, 0, scratch, path_bytes, wide, 4095)
+        if units == 0
+            return FALSE
+        end if
+        store_i64(ptr_add(wide, raw_mul(units, 2)), 0)
+        -- GENERIC_WRITE, exclusive sharing, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+        handle: @Byte = Kernel32.create_file_w(wide, 1073741824, 0, NONE, 1, 128, NONE)
+        if ptr_to_int(handle) == -1
+            return FALSE
+        end if
+        store_i64(scratch, 0)
+        ok: Boolean = Kernel32.write_file(handle, data, bytes, scratch, NONE)
+        ok = ok and (load_i64(scratch) == bytes)
+        _ = Kernel32.close_handle(handle)
+        if not ok
+            _ = Kernel32.delete_file_w(wide)
+        end if
+        return ok
+    end floor_write_dump
+
+end Runtime.RtPanicFloorPlat

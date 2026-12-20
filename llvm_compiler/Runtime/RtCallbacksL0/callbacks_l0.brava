@@ -1,0 +1,246 @@
+-- runtime/callbacks_l0.brava -- a layer of callbacks.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtCallbacksL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL3
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    CB_CAP:      Count = 8
+
+    CB_LOCK:     Count = 16
+
+    CB_RING:     Count = 32
+
+    CB_SIZE:     Count = 40
+
+    CB_HEAD:     Count = 48
+
+    CB_COUNT:    Count = 56
+
+    CB_POLICY:   Count = 64
+
+    CB_KIND:     Count = 72
+
+    CB_NPARAMS:  Count = 80
+
+    CB_PUT:      Count = 88
+
+    CB_TAKEN:    Count = 96
+
+    CB_LAST_OUT: Count = 120
+
+    CB_RELEASE:  Count = 128
+
+    CB_NEXT:     Count = 136
+
+    CB_KIND_PULL:    Count = 1
+
+    CB_KIND_REQUEST: Count = 2
+
+    CB_CV:      Count = 24
+
+    CB_CURRENT: Count = 104
+
+    CB_THUNK:   Count = 112
+
+    CB_BYTES:   Count = 144
+
+    -- The table of callback entry points (R-16-CB-18). The program's link
+    -- fragment defines it and names it by four words: the declared number
+    -- of callback values (0 when the build declares none) and the
+    -- addresses of the table of entries and of the two arrays an entry
+    -- loads from, the record and the trampoline of each callback value
+    -- (cmd/bravac callback_table.go). An entry is CB_ENTRY_BYTES long, so
+    -- the callback value at table + i * CB_ENTRY_BYTES is the entry i.
+    CB_ENTRY_BYTES: Count = 32
+
+    CB_ENTRY_SHIFT: Count = 5
+
+    function cb_table_count() return Count
+        is intrinsic "brava.link_word" "brava_cb_values"
+
+    function cb_table_base() return Count
+        is intrinsic "brava.link_word" "brava_cb_table_base"
+
+    function cb_records_base() return Count
+        is intrinsic "brava.link_word" "brava_cb_records_base"
+
+    function cb_targets_base() return Count
+        is intrinsic "brava.link_word" "brava_cb_targets_base"
+
+    -- cb_obj(th): the record of the callback value th, an entry of the
+    -- table: the slot of the entry's index in the array of records.
+    function cb_obj(th: @Byte) return @Byte is
+        index: Count = raw_shift_right(raw_sub(ptr_to_int(th), cb_table_base()), CB_ENTRY_SHIFT)
+        return load_ptr(int_to_ptr(raw_add(cb_records_base(), raw_shift_left(index, 3))))
+    end cb_obj
+
+    -- The lock is held: sleep on the record's condition variable.
+    function cb_sleep(cb: @Byte) is
+        _ = Kernel32.sleep_condition_variable_srw(ptr_add(cb, CB_CV), ptr_add(cb, CB_LOCK), -1, 0)
+    end cb_sleep
+
+    -- Is the running thread one of the scheduler's workers (a library
+    -- calling back synchronously from inside an `is external` call)?
+    function cb_at_home() return Boolean is
+        return rd(sched_w(), WB_WORKER) <> 0
+    end cb_at_home
+
+    -- The slot of the trampoline's argument array: the one parameter, or a
+    -- heap copy of several (0 when out of memory).
+    function cb_pack(cb: @Byte, args: @Byte) return Count is
+        np: Count = rd(cb, CB_NPARAMS)
+        if np == 1
+            return load_i64(args)
+        end if
+        if np <= 1
+            return 0
+        end if
+        bytes: Count = raw_shift_left(np, 3)
+        a: @Byte = try_acquire_zeroed(STORE_CALLBACK_ARGS, bytes)
+        if not a?
+            return 0
+        end if
+        Kernel32.rtl_move_memory(a, args, bytes)
+        return ptr_to_int(a)
+    end cb_pack
+
+    -- The value v the ring gave up (a pull callback's element): its
+    -- reference given back through the element's release walk.
+    function cb_release_value(cb: @Byte, v: Count) is
+        f: @Byte = load_ptr(ptr_add(cb, CB_RELEASE))
+        if f? and v <> 0
+            call_part(f, v)
+        end if
+    end cb_release_value
+
+public
+
+    -- The number of entries in the ring (atomic: the scheduler reads it
+    -- without the record's lock).
+    function cb_count(cb: @Byte) return Count is
+        return atomic_load(ptr_add(cb, CB_COUNT))
+    end cb_count
+
+public
+
+    function cb_full(cb: @Byte) return Boolean is
+        return cb_count(cb) >= load_i64(ptr_add(cb, CB_SIZE))
+    end cb_full
+
+public
+
+    function cb_lock(cb: @Byte) is
+        Kernel32.acquire_srw_lock_exclusive(ptr_add(cb, CB_LOCK))
+    end cb_lock
+
+public
+
+    function cb_unlock(cb: @Byte) is
+        Kernel32.release_srw_lock_exclusive(ptr_add(cb, CB_LOCK))
+    end cb_unlock
+
+public
+
+    -- Put v at the ring's tail; the lock is held. Returns the entry's
+    -- ticket (the entries put so far).
+    function cb_ring_put(cb: @Byte, v: Count) return Count is
+        size: Count = load_i64(ptr_add(cb, CB_SIZE))
+        n: Count = cb_count(cb)
+        at: Count = raw_remainder(raw_add(load_i64(ptr_add(cb, CB_HEAD)), n), size)
+        store_i64(ptr_add(load_ptr(ptr_add(cb, CB_RING)), raw_mul(at, 8)), v)
+        atomic_store(ptr_add(cb, CB_COUNT), raw_add(n, 1))
+        ticket: Count = raw_add(load_i64(ptr_add(cb, CB_PUT)), 1)
+        store_i64(ptr_add(cb, CB_PUT), ticket)
+        return ticket
+    end cb_ring_put
+
+public
+
+    -- Take the ring's oldest entry; the lock is held and the ring is not
+    -- empty.
+    function cb_ring_take(cb: @Byte) return Count is
+        size: Count = load_i64(ptr_add(cb, CB_SIZE))
+        head: Count = load_i64(ptr_add(cb, CB_HEAD))
+        v: Count = load_i64(ptr_add(load_ptr(ptr_add(cb, CB_RING)), raw_mul(head, 8)))
+        store_i64(ptr_add(cb, CB_HEAD), raw_remainder(raw_add(head, 1), size))
+        atomic_store(ptr_add(cb, CB_COUNT), raw_sub(cb_count(cb), 1))
+        atomic_store(ptr_add(cb, CB_TAKEN), raw_add(load_i64(ptr_add(cb, CB_TAKEN)), 1))
+        return v
+    end cb_ring_take
+
+public
+
+    -- A callback of several parameters carries them in a heap array.
+    function cb_free_args(cb: @Byte, slot: Count) is
+        if load_i64(ptr_add(cb, CB_NPARAMS)) > 1
+            free(int_to_ptr(slot))
+        end if
+    end cb_free_args
+
+public
+
+    -- An entry that never reaches its reader (overwritten, or dropped by
+    -- the policy): a request is answered with zero, a pull callback's
+    -- value given back. The lock is held.
+    function cb_discard(cb: @Byte, v: Count) is
+        kind: Count = load_i64(ptr_add(cb, CB_KIND))
+        if kind == CB_KIND_REQUEST
+            rec: @Byte = int_to_ptr(v)
+            cb_free_args(cb, load_i64(rec))
+            store_i64(ptr_add(rec, 8), 0)
+            atomic_store(ptr_add(rec, 16), 1)
+            return
+        end if
+        if kind == CB_KIND_PULL
+            cb_release_value(cb, v)
+            return
+        end if
+        cb_free_args(cb, v)
+    end cb_discard
+
+public
+
+    -- cb_own(cb, release): the callback's ring owns the counted values it
+    -- holds, release being the element's release walk; the record joins
+    -- the list cb_teardown walks. On the program's thread, once, right
+    -- after brava_rt_cb_new.
+    function cb_own(cb: @Byte, release: @Byte) is
+        store_ptr(ptr_add(cb, CB_RELEASE), release)
+        list: @Byte = ptr_add(static_block(), STATIC_CB_RINGS)
+        first: Count = atomic_load(list)
+        store_i64(ptr_add(cb, CB_NEXT), first)
+        while compare_swap(list, first, ptr_to_int(cb)) <> first
+            first = atomic_load(list)
+            store_i64(ptr_add(cb, CB_NEXT), first)
+        end while
+    end cb_own
+
+public
+
+    -- cb_teardown(): the program ends; every owning ring gives back the
+    -- values it still holds (queued, and the one handed out last).
+    function cb_teardown() is
+        at: Count = atomic_load(ptr_add(static_block(), STATIC_CB_RINGS))
+        while at <> 0
+            cb: @Byte = int_to_ptr(at)
+            cb_lock(cb)
+            while cb_count(cb) <> 0
+                cb_release_value(cb, cb_ring_take(cb))
+            end while
+            last: Count = load_i64(ptr_add(cb, CB_LAST_OUT))
+            store_i64(ptr_add(cb, CB_LAST_OUT), 0)
+            cb_unlock(cb)
+            cb_release_value(cb, last)
+            at = load_i64(ptr_add(cb, CB_NEXT))
+        end while
+    end cb_teardown
+
+end Runtime.RtCallbacksL0

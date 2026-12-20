@@ -1,0 +1,114 @@
+# The sockaddr_in and sockaddr_in6 layouts shared by x86-64 Winsock and
+# Linux. Gateways supply the native family numbers and the received length.
+package NetSocketLayout is
+    use Collections
+    use Math
+    use Memory
+    use NetAddress
+    use NetSystem
+
+public
+    type NativeIpFamily is 0..65_535
+    SOCKET_ADDRESS_STORAGE_BYTES = 32
+    type NativeAddressSize is 0..SOCKET_ADDRESS_STORAGE_BYTES
+
+    # A zero-byte logical receive still passes a valid one-byte buffer.
+    function datagram_buffer_capacity(limit: SocketTransferCount) return SocketTransferCount
+        require none ensure none is
+        MIN_DATAGRAM_BUFFER_BYTES: SocketTransferCount = 1
+        if limit < MIN_DATAGRAM_BUFFER_BYTES
+            return MIN_DATAGRAM_BUFFER_BYTES
+        end if
+        return limit
+    end datagram_buffer_capacity
+
+    function encode_address(endpoint: SocketEndpoint, ipv4: NativeIpFamily, ipv6: NativeIpFamily)
+        return List(Byte)
+        require none ensure none is
+        ip: SocketIp = endpoint.address
+        case ip is
+            when Ipv4
+                header: List(Byte) = address_header(ipv4, endpoint.port)
+                return header & word_octets(ip.address) & ZERO_WORD & ZERO_WORD
+            when Ipv6
+                header: List(Byte) = address_header(ipv6, endpoint.port)
+                high: List(Byte) = word_octets(ip.high) & word_octets(ip.upper_middle)
+                low: List(Byte) = word_octets(ip.lower_middle) & word_octets(ip.low)
+                return header & ZERO_WORD & high & low & scope_octets(ip.scope)
+        end case
+    end encode_address
+
+    function decode_address(bytes: List(Byte), ipv4: NativeIpFamily, ipv6: NativeIpFamily)
+        return @SocketEndpoint
+        require none ensure none is
+        if count(bytes) <> IPV4_ADDRESS_BYTES and count(bytes) <> IPV6_ADDRESS_BYTES
+            return NONE
+        end if
+        family: NativeIpFamily = NativeIpFamily(bytes[FAMILY_HIGH] * IP_OCTET_BASE + bytes[FAMILY_LOW])
+        port: SocketPort = SocketPort(bytes[PORT_HIGH] * IP_OCTET_BASE + bytes[PORT_LOW])
+        if count(bytes) == IPV4_ADDRESS_BYTES and family == ipv4
+            return SocketEndpoint(address = Ipv4(address = read_word(bytes, IPV4_ADDRESS_START)), port = port)
+        end if
+        if count(bytes) == IPV6_ADDRESS_BYTES and family == ipv6
+            scope: IpScope = read_scope(bytes)
+            address: SocketIp = Ipv6(high = read_word(bytes, IPV6_ADDRESS_START),
+                                     upper_middle = read_word(bytes, IPV6_ADDRESS_START + WORD_BYTES),
+                                     lower_middle = read_word(bytes, IPV6_ADDRESS_START + WORD_BYTES * 2),
+                                     low = read_word(bytes, IPV6_ADDRESS_START + WORD_BYTES * 3),
+                                     scope = scope)
+            return SocketEndpoint(address = normalise_sender(address), port = port)
+        end if
+        return NONE
+    end decode_address
+
+private
+    WORD_BYTES = 4
+    IPV4_ADDRESS_BYTES = 16
+    IPV6_ADDRESS_BYTES = 28
+    FAMILY_LOW = 1
+    FAMILY_HIGH = 2
+    PORT_HIGH = 3
+    PORT_LOW = 4
+    IPV4_ADDRESS_START = 5
+    IPV6_ADDRESS_START = 9
+    IPV6_SCOPE_START = 25
+
+    ZERO_WORD: List(Byte) = List(IP_ZERO_OCTET, IP_ZERO_OCTET, IP_ZERO_OCTET, IP_ZERO_OCTET)
+
+    function address_header(family: NativeIpFamily, port: SocketPort) return List(Byte)
+        require none ensure none is
+        family_radix: NativeIpFamily = NativeIpFamily(IP_OCTET_BASE)
+        port_radix: SocketPort = SocketPort(IP_OCTET_BASE)
+        return List(Byte(Math.remainder(family, family_radix)), Byte(Math.quotient(family, family_radix)),
+                    Byte(Math.quotient(port, port_radix)), Byte(Math.remainder(port, port_radix)))
+    end address_header
+
+    function word_octets(word: IpWord) return List(Byte) require none ensure none is
+        return List(word.first, word.second, word.third, word.fourth)
+    end word_octets
+
+    function read_word(bytes: List(Byte), start: Integral) return IpWord
+        require start >= 1 and start + WORD_BYTES - 1 <= count(bytes)
+        ensure none is
+        return IpWord(first = bytes[start], second = bytes[start + 1],
+                      third = bytes[start + 2], fourth = bytes[start + 3])
+    end read_word
+
+    function scope_octets(scope: IpScope) return List(Byte) require none ensure none is
+        low: Byte = Byte(Math.remainder(scope, IP_OCTET_BASE))
+        rest: IpScope = Math.quotient(scope, IP_OCTET_BASE)
+        second: Byte = Byte(Math.remainder(rest, IP_OCTET_BASE))
+        rest = Math.quotient(rest, IP_OCTET_BASE)
+        third: Byte = Byte(Math.remainder(rest, IP_OCTET_BASE))
+        fourth: Byte = Byte(Math.quotient(rest, IP_OCTET_BASE))
+        return List(low, second, third, fourth)
+    end scope_octets
+
+    function read_scope(bytes: List(Byte)) return IpScope
+        require count(bytes) == IPV6_ADDRESS_BYTES
+        ensure none is
+        scope: IpWord = read_word(bytes, IPV6_SCOPE_START)
+        return IpScope(((scope.fourth * IP_OCTET_BASE + scope.third) * IP_OCTET_BASE + scope.second) *
+                       IP_OCTET_BASE + scope.first)
+    end read_scope
+end NetSocketLayout

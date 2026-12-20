@@ -1,0 +1,148 @@
+# Size-delimited Protobuf messages over Streams. Callers supply and parse
+# the encoded message bytes using their schema.
+package Protobuf is
+    use Bits
+    use Collections
+    use Information
+    use Memory
+    use Streams
+
+public
+    # The most a frame prefix takes (R-00-INPUT-3) and the maximum a caller
+    # that has no reason for another uses: 64 MiB, as Net's body limit.
+    MAX_PREFIX_BYTES = 5
+    MAX_FRAME_DEFAULT = 67_108_864
+
+    type FrameSize is 0..2_147_483_647
+    type FrameStep is (Message(bytes: List(Byte)), EndOfFrames)
+    type FrameErrorKind is (InvalidLength, TooLarge, TruncatedFrame, TransferFailed)
+
+    group FrameError is
+        kind: FrameErrorKind
+        transferred: Streams.ByteOffset = 0
+        cause: @StreamError = NONE
+    end FrameError
+
+    function read_delimited(mutable source: T: ByteReader, maximum: FrameSize)
+        return Result(FrameStep, FrameError)
+        require none
+        ensure none
+    is
+        length: FrameSize = 0
+        for index in 1..5
+            incoming: Result(List(Byte), ReadFailure) = read_exact(mutable source, 1 * Octet)
+            case incoming is
+                when Err
+                    if incoming.error.error.kind == UnexpectedEnd
+                        if index == 1
+                            return Ok(value = EndOfFrames)
+                        end if
+                        return Err(error = FrameError(kind = TruncatedFrame, transferred = (index - 1) * Octet))
+                    end if
+                    return Err(error = FrameError(kind = TransferFailed, transferred = (index - 1) * Octet,
+                        cause = incoming.error.error))
+                when Ok
+                    bytes: List(Byte) = incoming.value
+                    if count(bytes) <> 1
+                        return Err(error = FrameError(kind = TransferFailed, transferred = (index - 1) * Octet,
+                            cause = StreamError(kind = InvalidProgress)))
+                    end if
+                    digit: Byte = bytes[1]
+                    part: Byte = bit_and(digit, Byte(127))
+                    expanded: PrefixWork = PrefixWork(length + part * prefix_factor(index))
+                    if expanded > FrameSize'last
+                        return Err(error = FrameError(kind = InvalidLength, transferred = index * Octet))
+                    end if
+                    length = FrameSize(expanded)
+                    if digit < 128
+                        # A prefix has one spelling (R-00-INPUT-5): a final
+                        # byte of zero after other bytes is non-minimal.
+                        if index > 1 and digit == 0
+                            return Err(error = FrameError(kind = InvalidLength, transferred = index * Octet))
+                        end if
+                        if length > maximum
+                            return Err(error = FrameError(kind = TooLarge, transferred = index * Octet))
+                        end if
+                        payload: Result(List(Byte), ReadFailure) = read_exact(mutable source, MemoryCapacity(length * Octet))
+                        case payload is
+                            when Ok
+                                return Ok(value = Message(bytes = payload.value))
+                            when Err
+                                received: Streams.ByteOffset = Streams.ByteOffset((index + count(payload.error.received)) * Octet)
+                                if payload.error.error.kind == UnexpectedEnd
+                                    return Err(error = FrameError(kind = TruncatedFrame, transferred = received))
+                                end if
+                                return Err(error = FrameError(kind = TransferFailed, transferred = received,
+                                    cause = payload.error.error))
+                        end case
+                    end if
+            end case
+        end for
+        return Err(error = FrameError(kind = InvalidLength, transferred = 5 * Octet))
+    end read_delimited
+
+    function write_delimited(mutable target: T: ByteWriter, message: List(Byte), maximum: FrameSize)
+        return Result(Streams.ByteOffset, FrameError)
+        require none
+        ensure none
+    is
+        if count(message) > maximum
+            return Err(error = FrameError(kind = TooLarge))
+        end if
+        prefix: List(Byte) = length_prefix(FrameSize(count(message)))
+        head: Result(Streams.ByteOffset, WriteFailure) = write_all(mutable target, prefix)
+        case head is
+            when Err
+                return Err(error = FrameError(kind = TransferFailed, transferred = head.error.accepted,
+                    cause = head.error.error))
+            when Ok
+                payload: Result(Streams.ByteOffset, WriteFailure) = write_all(mutable target, message)
+                case payload is
+                    when Err
+                        return Err(error = FrameError(kind = TransferFailed,
+                            transferred = combined_count(head.value, payload.error.accepted),
+                            cause = payload.error.error))
+                    when Ok
+                        return Ok(value = combined_count(head.value, payload.value))
+                end case
+        end case
+    end write_delimited
+
+private
+    type PrefixFactor is 1..268_435_456
+    type PrefixWork is 0..36_507_222_015
+
+    function prefix_factor(index: Integral) return PrefixFactor require none ensure none is
+        case index is
+            when 1
+                return 1
+            when 2
+                return 128
+            when 3
+                return 16_384
+            when 4
+                return 2_097_152
+            when others
+                return 268_435_456
+        end case
+    end prefix_factor
+
+    function length_prefix(length: FrameSize) return List(Byte) require none ensure none is
+        pending: FrameSize = length
+        bytes: List(Byte) = List()
+        while pending >= 128
+            digit: Byte = Byte(bit_and(pending, FrameSize(127)))
+            bytes = append(bytes, bit_or(digit, Byte(128)))
+            pending = shift_right(pending, 7)
+        end while
+        return append(bytes, Byte(pending))
+    end length_prefix
+
+    function combined_count(head: Streams.ByteOffset, body: Streams.ByteOffset) return Streams.ByteOffset require none ensure none is
+        limit: Streams.ByteOffset = 9_223_372_036_854_775_807 * Octet
+        if head > limit - body
+            return limit
+        end if
+        return Streams.ByteOffset(head + body)
+    end combined_count
+end Protobuf

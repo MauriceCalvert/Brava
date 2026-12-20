@@ -1,0 +1,220 @@
+# PKCS#8 private keys in strict DER (R-17-NET-15): an RFC 5208
+# PrivateKeyInfo (RFC 5958 version v1) holding an ECDSA P-256 key (RFC 5915
+# ECPrivateKey on the RFC 5480 named curve secp256r1) or an Ed25519 key
+# (RFC 8410).
+package NetPkcs8 is
+    use Collections
+    use Memory
+    use NetDer
+
+public
+    PRIVATE_KEY_OCTETS = 32
+    P256_POINT_OCTETS = 65
+
+    OID_EC_PUBLIC_KEY: List(Byte) = List(0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01)
+    OID_SECP256R1: List(Byte) = List(0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07)
+    OID_ED25519: List(Byte) = List(0x2B, 0x65, 0x70)
+
+    type PrivateKeyKind is (P256PrivateKey, Ed25519PrivateKey)
+
+    # MalformedPrivateKey: not the strict DER of a PrivateKeyInfo of the
+    # profile. UnsupportedPrivateKey: a well-formed key of another
+    # algorithm, another curve or explicit curve parameters, or one that
+    # carries attributes.
+    type Pkcs8Failure is (MalformedPrivateKey, UnsupportedPrivateKey)
+
+    # `secret` is the 32-octet big-endian P-256 scalar or the 32-octet
+    # Ed25519 seed. `public_key` is the public key a P-256 ECPrivateKey
+    # carries, when it carries one: the uncompressed SEC 1 point (65 octets).
+    group PrivateKeyMaterial is
+        kind: PrivateKeyKind
+        secret: List(Byte)
+        public_key: @List(Byte)
+    end PrivateKeyMaterial
+
+    # PrivateKeyInfo ::= SEQUENCE { version INTEGER (0),
+    # privateKeyAlgorithm AlgorithmIdentifier, privateKey OCTET STRING }
+    # (RFC 5208 section 5, RFC 5958 version v1): every element in DER
+    # (NetDer: minimal lengths and integers, no indefinite form) and nothing
+    # after the key. Attributes [0] are UnsupportedPrivateKey; a version 2
+    # OneAsymmetricKey (RFC 5958 publicKey [1]) is MalformedPrivateKey.
+    function read_pkcs8(der: List(Byte)) return Result(PrivateKeyMaterial, Pkcs8Failure)
+        require none ensure none is
+        root: @DerItem = read_der(der)
+        if not root? or not universal(root, TAG_SEQUENCE, TRUE)
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        decoded: @List(DerItem) = bounded_children(der, root, MAX_KEY_FIELDS)
+        if not decoded?
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        fields: List(DerItem) = decoded
+        if count(fields) < KEY_FIELDS
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        if count(fields) > KEY_FIELDS
+            extra: DerItem = fields[KEY_FIELDS + 1]
+            if extra.kind == ContextTag and extra.tag == ATTRIBUTES_TAG and extra.constructed
+                return Result.Err(error = UnsupportedPrivateKey)
+            end if
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        version: @List(Byte) = integer_octets(der, fields[1])
+        algorithm: @KeyAlgorithm = key_algorithm(der, fields[2])
+        private_octets: @List(Byte) = NONE
+        if universal(fields[KEY_FIELDS], TAG_OCTET_STRING, FALSE)
+            private_octets = value_bytes(der, fields[KEY_FIELDS])
+        end if
+        if not version? or version <> VERSION_ZERO or not algorithm? or not private_octets?
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        case algorithm is
+            when P256Algorithm
+                return p256_key(private_octets)
+            when Ed25519Algorithm
+                return ed25519_key(private_octets)
+            when OtherAlgorithm
+                return Result.Err(error = UnsupportedPrivateKey)
+        end case
+    end read_pkcs8
+
+private
+    KEY_FIELDS = 3
+    MAX_KEY_FIELDS = 4
+    ALGORITHM_FIELDS = 2
+    EC_KEY_FIELDS = 2
+    MAX_EC_KEY_FIELDS = 4
+    ATTRIBUTES_TAG: DerTagNumber = 0
+    EC_PARAMETERS_TAG: DerTagNumber = 0
+    VERSION_ZERO: List(Byte) = List(0x00)
+    EC_KEY_VERSION: List(Byte) = List(0x01)
+    UNCOMPRESSED: Byte = 0x04
+
+    type KeyAlgorithm is (P256Algorithm, Ed25519Algorithm, OtherAlgorithm)
+
+    # AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY
+    # OPTIONAL }. id-ecPublicKey takes the namedCurve OID (RFC 5480 section
+    # 2.1.1; explicit parameters and other curves are OtherAlgorithm), and
+    # id-Ed25519 takes no parameters (RFC 8410 section 3). NONE when it is
+    # malformed.
+    function key_algorithm(source: List(Byte), item: DerItem) return @KeyAlgorithm require none ensure none is
+        if not universal(item, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        decoded: @List(DerItem) = bounded_children(source, item, ALGORITHM_FIELDS)
+        if not decoded?
+            return NONE
+        end if
+        parts: List(DerItem) = decoded
+        if count(parts) == 0
+            return NONE
+        end if
+        oid: @List(Byte) = object_identifier(source, parts[1])
+        if not oid?
+            return NONE
+        end if
+        if oid == OID_ED25519
+            if count(parts) <> 1
+                return NONE
+            end if
+            return Ed25519Algorithm
+        end if
+        if oid == OID_EC_PUBLIC_KEY
+            if count(parts) <> ALGORITHM_FIELDS
+                return NONE
+            end if
+            curve: @List(Byte) = named_curve(source, parts[ALGORITHM_FIELDS])
+            if curve? and curve == OID_SECP256R1
+                return P256Algorithm
+            end if
+        end if
+        return OtherAlgorithm
+    end key_algorithm
+
+    function named_curve(source: List(Byte), item: DerItem) return @List(Byte) require none ensure none is
+        if not universal(item, TAG_OID, FALSE)
+            return NONE
+        end if
+        return object_identifier(source, item)
+    end named_curve
+
+    # CurvePrivateKey ::= OCTET STRING, the 32-octet seed (RFC 8410 section 7).
+    function ed25519_key(private_octets: List(Byte))
+        return Result(PrivateKeyMaterial, Pkcs8Failure) require none ensure none is
+        inner: @DerItem = read_der(private_octets)
+        if not inner? or not universal(inner, TAG_OCTET_STRING, FALSE)
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        seed: @List(Byte) = value_bytes(private_octets, inner)
+        if not seed? or count(seed) <> PRIVATE_KEY_OCTETS
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        return Result.Ok(value = PrivateKeyMaterial(kind = Ed25519PrivateKey, secret = seed, public_key = NONE))
+    end ed25519_key
+
+    # ECPrivateKey ::= SEQUENCE { version INTEGER (1), privateKey OCTET
+    # STRING of 32 octets, parameters [0] OPTIONAL, publicKey [1] OPTIONAL }
+    # (RFC 5915 section 3), [0] before [1]. Parameters, when present, are the namedCurve
+    # secp256r1; the public key, when present, is the uncompressed point.
+    function p256_key(private_octets: List(Byte))
+        return Result(PrivateKeyMaterial, Pkcs8Failure) require none ensure none is
+        inner: @DerItem = read_der(private_octets)
+        if not inner? or not universal(inner, TAG_SEQUENCE, TRUE)
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        decoded: @List(DerItem) = bounded_children(private_octets, inner, MAX_EC_KEY_FIELDS)
+        if not decoded?
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        parts: List(DerItem) = decoded
+        if count(parts) < EC_KEY_FIELDS
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        version: @List(Byte) = integer_octets(private_octets, parts[1])
+        scalar: @List(Byte) = NONE
+        if universal(parts[EC_KEY_FIELDS], TAG_OCTET_STRING, FALSE)
+            scalar = value_bytes(private_octets, parts[EC_KEY_FIELDS])
+        end if
+        if not version? or version <> EC_KEY_VERSION or not scalar? or count(scalar) <> PRIVATE_KEY_OCTETS
+            return Result.Err(error = MalformedPrivateKey)
+        end if
+        mutable public_key: @List(Byte) = NONE
+        next_tag: DerTagNumber = EC_PARAMETERS_TAG
+        for position in EC_KEY_FIELDS + 1..count(parts)
+            part: DerItem = parts[position]
+            if part.kind <> ContextTag or not part.constructed or part.tag < next_tag
+                return Result.Err(error = MalformedPrivateKey)
+            end if
+            wrapped: @List(DerItem) = bounded_children(private_octets, part, 1)
+            if not wrapped? or count(wrapped) <> 1
+                return Result.Err(error = MalformedPrivateKey)
+            end if
+            content: DerItem = wrapped[1]
+            case part.tag is
+                when 0
+                    curve: @List(Byte) = named_curve(private_octets, content)
+                    if not curve?
+                        return Result.Err(error = MalformedPrivateKey)
+                    end if
+                    if curve <> OID_SECP256R1
+                        return Result.Err(error = UnsupportedPrivateKey)
+                    end if
+                when 1
+                    bits: @DerBits = bit_string(private_octets, content)
+                    if not bits? or bits.unused <> 0 or count(bits.octets) <> P256_POINT_OCTETS
+                        return Result.Err(error = MalformedPrivateKey)
+                    end if
+                    head: @Byte = get(bits.octets, 1)
+                    if not head? or head <> UNCOMPRESSED
+                        return Result.Err(error = MalformedPrivateKey)
+                    end if
+                    public_key = bits.octets
+                when others
+                    return Result.Err(error = MalformedPrivateKey)
+            end case
+            next_tag = DerTagNumber(part.tag + 1)
+        end for
+        found: @List(Byte) = public_key
+        return Result.Ok(value = PrivateKeyMaterial(kind = P256PrivateKey, secret = scalar, public_key = found))
+    end p256_key
+end NetPkcs8

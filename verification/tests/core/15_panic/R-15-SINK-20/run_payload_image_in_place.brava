@@ -1,0 +1,103 @@
+#@test_id:           T-15-SINK-20-run_payload_image_in_place
+#@spec:              R-15-SINK-20, R-14-NOALLOC-7, R-03-FSTR-2
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     report same
+#@expect-stdout:     length 256
+#@expect-stdout:     cut before the character
+#@requires-backend:  llvm
+#@prove:             off
+#@string-live-max:   1 #1136
+
+# R-15-SINK-20, R-14-NOALLOC-7: the image of a payload whose form is derived
+# all the way down is written straight into the task's reserved block: every
+# scalar kind (a negative integer, an unsigned 64-bit word, a boolean, a
+# binary64 and a binary32 real, a delta value, a code point, an enumeration),
+# a String and a nested group. It is the text an f-string of the payload
+# gives. The image is a String (a List(CodePoint), R-03-STRING-4) of at
+# most 256 code points: with `Long(note = ` (12 code points) and 244 `a`s,
+# the image is full before the `é`, which is left out whole.
+use Io
+use Panic
+use Channel
+use Concurrent
+use Task
+
+type Offset is -1000..1000
+type Pattern is 0..2 ** 64 - 1
+type Ratio is digits 15 -1e300..1e300
+type Coord is digits 6 -1e38..1e38
+type Money is delta 0.01 -1000.0..1000.0
+type Level is (Low, High)
+
+group Inner is Formattable
+    level: Level
+    glyph: CodePoint
+    flag: Boolean
+end Inner
+
+group Report is Formattable
+    offset: Offset
+    pattern: Pattern
+    ratio: Ratio
+    coord: Coord
+    money: Money
+    label: String
+    inner: Inner
+end Report
+
+group Long is Formattable
+    note: String
+end Long
+
+function report() return Report require none ensure none is
+    return Report(offset = -42, pattern = 2 ** 64 - 1, ratio = 1.5e-7, coord = 0.1,
+                  money = -0.05, label = "café",
+                  inner = Inner(level = High, glyph = CodePoint'code(0x1F600), flag = TRUE))
+end report
+
+function a_run() return String require none ensure none is
+    text: String = ""
+    for i in 1..244
+        text = text & "a"
+    end for
+    return text
+end a_run
+
+function long_note() return String require none ensure none is
+    return a_run() & "é" & "tail"
+end long_note
+
+function raise_report() require none ensure none is
+    panic report()
+end raise_report
+
+function raise_long() require none ensure none is
+    panic Long(note = long_note())
+end raise_long
+
+function main() require none ensure none is
+    with errors_out: Sender(PanicRecord), errors: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+        with errors_out_b: Sender(PanicRecord), errors_b: Receiver(PanicRecord) = Channel.channel(capacity = 1)
+            with root: TaskScope = Task.scope()
+                Concurrent.detach(root, raise_report, panic_to = errors_out)
+                rec: PanicRecord = receive(errors)
+                if rec.payload_image == f"{report()}"
+                    Io.print_line("report same")
+                else
+                    Io.print_line(f"report image {rec.payload_image}")
+                    Io.print_line(f"report text  {report()}")
+                end if
+                Concurrent.detach(root, raise_long, panic_to = errors_out_b)
+                cut: PanicRecord = receive(errors_b)
+                Io.print_line(f"length {count(cut.payload_image)}")
+                if cut.payload_image == "Long(note = " & a_run()
+                    Io.print_line("cut before the character")
+                end if
+            end with
+        end with
+    end with
+end main

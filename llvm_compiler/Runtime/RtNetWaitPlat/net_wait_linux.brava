@@ -1,0 +1,209 @@
+-- Linux readiness runs on one epoll thread. Events carry registration
+-- numbers, never addresses of task or Store objects.
+package Runtime.RtNetWaitPlat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtNetPlat
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL4
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+    SYS_EPOLL_WAIT: Count = 232
+    SYS_EPOLL_CTL: Count = 233
+    SYS_EPOLL_CREATE1: Count = 291
+
+    NET_REACTOR_LOCK: Count = 0
+    NET_REACTOR_FD: Count = 8
+    NET_REACTOR_SERIAL: Count = 16
+    NET_REACTOR_BUCKETS: Count = 24
+    NET_REACTOR_BUCKET_COUNT: Count = 64
+    NET_REACTOR_BUCKET_MASK: Count = NET_REACTOR_BUCKET_COUNT - 1
+    NET_REACTOR_POINTER_BYTES: Count = 8
+    NET_REACTOR_DISABLED: Count = -1
+
+    -- Byte zero is the scheduler completion cell.
+    NET_REGISTRATION_TOKEN: Count = 8
+    NET_REGISTRATION_NEXT: Count = 16
+    NET_REGISTRATION_BYTES: Count = 24
+
+    NET_EPOLL_WORD_BYTES: Count = 4
+    NET_EPOLL_EVENT_TOKEN_OFFSET: Count = NET_EPOLL_WORD_BYTES
+    NET_EPOLL_OCTET_BITS: Count = 8
+    NET_EPOLL_EVENT_TOKEN_BYTES: Count = 8
+    NET_EPOLL_CTL_ADD: Count = 1
+    NET_EPOLL_CTL_DEL: Count = 2
+    NET_WAIT_FAILED: Count = 3
+
+    function net_reactor() return @Byte is
+        return ptr_add(static_block(), STATIC_NET_REACTOR)
+    end net_reactor
+
+    function net_epoll_service_address() return @Byte
+        is intrinsic "brava.code_address" "net_epoll_service"
+
+    function net_registration_bucket(reactor: @Byte, token: Count) return @Byte is
+        bucket: Count = raw_bit_and(token, NET_REACTOR_BUCKET_MASK)
+        return ptr_add(reactor, raw_add(NET_REACTOR_BUCKETS, raw_mul(bucket, NET_REACTOR_POINTER_BYTES)))
+    end net_registration_bucket
+
+    -- The lock protects both lookup and signalling. Removal cannot free
+    -- a cell while the reactor is signalling it.
+    function net_registration_link(reactor: @Byte, token: Count) return @Byte is
+        link: @Byte = net_registration_bucket(reactor, token)
+        entry: @Byte = load_ptr(link)
+        while entry?
+            if rd(entry, NET_REGISTRATION_TOKEN) == token
+                return link
+            end if
+            link = ptr_add(entry, NET_REGISTRATION_NEXT)
+            entry = load_ptr(link)
+        end while
+        return link
+    end net_registration_link
+
+    function net_epoll_token(event: @Byte) return Count is
+        data: @Byte = ptr_add(event, NET_EPOLL_EVENT_TOKEN_OFFSET)
+        token: Count = 0
+        index: Count = 0
+        while index < NET_EPOLL_EVENT_TOKEN_BYTES
+            octet: Count = Count(load_byte(ptr_add(data, index)))
+            token = raw_bit_or(token, raw_shift_left(octet, raw_mul(index, NET_EPOLL_OCTET_BITS)))
+            index = raw_add(index, 1)
+        end while
+        return token
+    end net_epoll_token
+
+    function net_epoll_service(descriptor: @Byte) is
+        EINTR: Count = -4
+        WAIT_FOR_EVENT: Count = -1
+        EVENT_COUNT: Count = 1
+        epoll: Count = raw_sub(ptr_to_int(descriptor), 1)
+        reactor: @Byte = net_reactor()
+        event: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        while TRUE
+            count: Count = syscall4(SYS_EPOLL_WAIT, epoll, ptr_to_int(event), EVENT_COUNT, WAIT_FOR_EVENT)
+            if count == EVENT_COUNT
+                token: Count = net_epoll_token(event)
+                store_lock(ptr_add(reactor, NET_REACTOR_LOCK))
+                registration: @Byte = load_ptr(net_registration_link(reactor, token))
+                if registration?
+                    sched_external_signal(registration)
+                end if
+                store_unlock(ptr_add(reactor, NET_REACTOR_LOCK))
+            end if
+            if count < 0 and count <> EINTR
+                -- A failed reactor wakes its clients once. Its descriptor
+                -- cannot be reused by another reactor in this process.
+                store_lock(ptr_add(reactor, NET_REACTOR_LOCK))
+                wr(reactor, NET_REACTOR_FD, NET_REACTOR_DISABLED)
+                net_linux_close(epoll)
+                index: Count = 0
+                while index < NET_REACTOR_BUCKET_COUNT
+                    entry: @Byte = load_ptr(net_registration_bucket(reactor, index))
+                    while entry?
+                        sched_external_signal(entry)
+                        entry = rdp(entry, NET_REGISTRATION_NEXT)
+                    end while
+                    index = raw_add(index, 1)
+                end while
+                store_unlock(ptr_add(reactor, NET_REACTOR_LOCK))
+                return
+            end if
+        end while
+    end net_epoll_service
+
+    -- Called under the reactor lock. Store fd + 1 so zero remains the
+    -- uninitialised sentinel even when epoll returns descriptor zero.
+    function net_start_reactor(reactor: @Byte) return Count is
+        descriptor: Count = rd(reactor, NET_REACTOR_FD)
+        if descriptor <> 0
+            return descriptor
+        end if
+        epoll: Count = syscall1(SYS_EPOLL_CREATE1, O_CLOEXEC)
+        if epoll < 0
+            return NET_REACTOR_DISABLED
+        end if
+        descriptor = raw_add(epoll, 1)
+        if not linux_spawn(net_epoll_service_address(), int_to_ptr(descriptor))
+            net_linux_close(epoll)
+            return NET_REACTOR_DISABLED
+        end if
+        wr(reactor, NET_REACTOR_FD, descriptor)
+        return descriptor
+    end net_start_reactor
+
+    function net_epoll_store_word(buffer: @Byte, word: Count) is
+        OCTET_MASK: Count = 0xFF
+        index: Count = 0
+        while index < NET_EPOLL_WORD_BYTES
+            shift: Count = raw_mul(index, NET_EPOLL_OCTET_BITS)
+            octet: Count = raw_bit_and(raw_shift_right(word, shift), OCTET_MASK)
+            store_byte(ptr_add(buffer, index), Byte(octet))
+            index = raw_add(index, 1)
+        end while
+    end net_epoll_store_word
+
+    function net_epoll_register(epoll: Count, endpoint: Count, write_ready: Boolean, token: Count)
+        return Boolean is
+        EPOLLIN: Count = 1
+        EPOLLOUT: Count = 4
+        EPOLLONESHOT: Count = 0x4000_0000
+        TOKEN_HALF_BITS: Count = 32
+        TOKEN_HALF_MASK: Count = 0xFFFF_FFFF
+        flags: Count = EPOLLIN
+        if write_ready
+            flags = EPOLLOUT
+        end if
+        event: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        net_epoll_store_word(event, raw_bit_or(flags, EPOLLONESHOT))
+        data: @Byte = ptr_add(event, NET_EPOLL_EVENT_TOKEN_OFFSET)
+        net_epoll_store_word(data, raw_bit_and(token, TOKEN_HALF_MASK))
+        net_epoll_store_word(ptr_add(data, NET_EPOLL_WORD_BYTES), raw_shift_right(token, TOKEN_HALF_BITS))
+        return syscall4(SYS_EPOLL_CTL, epoll, NET_EPOLL_CTL_ADD, endpoint, ptr_to_int(event)) == 0
+    end net_epoll_register
+
+    function net_linux_wait(endpoint: Count, write_ready: Boolean, timeout_ms: Count) return Count is
+        registration: @Byte = acquire_zeroed(STORE_UNDESCRIBED, NET_REGISTRATION_BYTES)
+        reactor: @Byte = net_reactor()
+        lock: @Byte = ptr_add(reactor, NET_REACTOR_LOCK)
+        store_lock(lock)
+        descriptor: Count = net_start_reactor(reactor)
+        token: Count = raw_add(rd(reactor, NET_REACTOR_SERIAL), 1)
+        epoll: Count = raw_sub(descriptor, 1)
+        if descriptor <= 0 or token <= 0 or not net_epoll_register(epoll, endpoint, write_ready, token)
+            store_unlock(lock)
+            free(registration)
+            return NET_WAIT_FAILED
+        end if
+        wr(reactor, NET_REACTOR_SERIAL, token)
+        wr(registration, NET_REGISTRATION_TOKEN, token)
+        bucket: @Byte = net_registration_bucket(reactor, token)
+        wrp(registration, NET_REGISTRATION_NEXT, load_ptr(bucket))
+        store_ptr(bucket, registration)
+        store_unlock(lock)
+
+        outcome: Count = sched_external_wait(registration, timeout_ms)
+
+        store_lock(lock)
+        failed: Boolean = rd(reactor, NET_REACTOR_FD) == NET_REACTOR_DISABLED
+        if not failed
+            failed = syscall4(SYS_EPOLL_CTL, epoll, NET_EPOLL_CTL_DEL, endpoint, 0) <> 0
+        end if
+        link: @Byte = net_registration_link(reactor, token)
+        store_ptr(link, rdp(registration, NET_REGISTRATION_NEXT))
+        store_unlock(lock)
+        free(registration)
+
+        if failed and outcome <> EXTERNAL_WAIT_CANCELLED
+            return NET_WAIT_FAILED
+        end if
+        return outcome
+    end net_linux_wait
+end Runtime.RtNetWaitPlat

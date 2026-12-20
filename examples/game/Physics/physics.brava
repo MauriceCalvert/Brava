@@ -1,0 +1,180 @@
+# Physics package — mutable local state, pure computation
+# (see ../game.brava).
+#
+# Physics owns the entity state. It is the only writer. The
+# entity list is a mutable local — updated in place with
+# no copies per entity, no copies per collision, no copies per
+# force application.
+#
+# At the end of each frame, physics copies the state into an
+# immutable WorldSnapshot and publishes it through a channel.
+# That one copy per frame is the only data transfer cost.
+#
+# The physics functions (apply_velocity, resolve_collisions,
+# apply_commands) are pure — they take the entities on loan
+# (`mutable` parameter: copy-in/copy-out in meaning, in place in
+# implementation) and update them by rebinding.
+
+package Physics is
+
+    use EntityTypes
+    use Collections
+    use Math
+
+public
+
+    # Fixed time step in milliseconds. Physics runs at a fixed
+    # rate regardless of rendering speed.
+    type TickMs is 1..1000
+    TICK_MS: TickMs = 16   # ~60 Hz
+
+    # Apply one physics tick to all entities.
+    # Pure: the entities are on loan and updated in place.
+    function tick(mutable entities: List(Entity),
+                  dt: Scalar,
+                  commands: List(Command)) is
+        apply_commands(mutable entities, commands)
+        apply_velocity(mutable entities, dt)
+        resolve_collisions(mutable entities)
+    end tick
+
+    # Build an immutable snapshot from the current state.
+    # This is the frame boundary copy: a mutable binding is never
+    # shared (R-00-MUTABLE-4), so the snapshot gets a new bounded list
+    # built from it (a world larger than MAX_ENTITIES keeps its first
+    # MAX_ENTITIES entities).
+    function snapshot(entities: List(Entity),
+                      frame: FrameNumber,
+                      elapsed: ElapsedMs,
+                      last: Boolean) return WorldSnapshot is
+        mutable copy: EntityBatch = BoundedList()
+        for e in entities
+            if count(copy) < MAX_ENTITIES
+                copy = append(copy, e)
+            end if
+        end for
+        result_batch: EntityBatch = copy     # move out of the mutable local
+        return WorldSnapshot(
+            entities = result_batch,
+            frame_number = frame,
+            elapsed_ms = elapsed,
+            last = last)
+    end snapshot
+
+private
+
+    # Apply velocity to position for all active entities.
+    function apply_velocity(mutable entities: List(Entity),
+                            dt: Scalar) is
+        for i in 1..count(entities)
+            value_e: Entity = entities[i]
+            if value_e.active
+                new_pos: Vec2 = Vec2(
+                    field_x = to_scalar(Wide(value_e.position.field_x) +
+                                        Wide(value_e.velocity.field_x) * Wide(dt)),
+                    field_y = to_scalar(Wide(value_e.position.field_y) +
+                                        Wide(value_e.velocity.field_y) * Wide(dt)))
+                entities[i] = Entity(from value_e, position = new_pos)
+            end if
+        end for
+    end apply_velocity
+
+    # Simple circle-circle collision detection and response.
+    # Entities that overlap are pushed apart.
+    function resolve_collisions(mutable entities: List(Entity)) is
+        for i in 1..count(entities)
+            for j in i + 1..count(entities)
+                # (the inner loop writes the list, so i's bound is restated)
+                if i <= count(entities)
+                    ei: Entity = entities[i]
+                    ej: Entity = entities[j]
+                    if ei.active and ej.active and overlapping(ei, ej)
+                        entities[i] = moved_away(ei, ej)
+                        entities[j] = moved_away(ej, ei)
+                    end if
+                end if
+            end for
+        end for
+    end resolve_collisions
+
+    # The collision radius of every entity.
+    RADIUS: Wide = 10.0
+
+    # Do two entities overlap (and are not at one point)?
+    function overlapping(a: Entity, b: Entity) return Boolean is
+        dx: Wide = Wide(b.position.field_x) - Wide(a.position.field_x)
+        dy: Wide = Wide(b.position.field_y) - Wide(a.position.field_y)
+        dist_sq: Wide = dx ** 2 + dy ** 2
+        min_dist: Wide = RADIUS * 2.0
+        return dist_sq < min_dist * min_dist and dist_sq > 0.000_001
+    end overlapping
+
+    # An entity overlapping another moved away from it, along the line
+    # between them, by half the overlap (the other moves the other half).
+    function moved_away(a: Entity, b: Entity) return Entity is
+        dx: Wide = Wide(b.position.field_x) - Wide(a.position.field_x)
+        dy: Wide = Wide(b.position.field_y) - Wide(a.position.field_y)
+        min_dist: Wide = RADIUS * 2.0
+        dist: Wide = sqrt(dx ** 2 + dy ** 2)
+        if dist < 0.001
+            dist = 0.001
+        end if
+        if dist > min_dist
+            dist = min_dist
+        end if
+        overlap: Wide = (min_dist - dist) / 2.0
+        nx: Wide = dx / dist
+        ny: Wide = dy / dist
+        return Entity(from a,
+            position = Vec2(
+                field_x = to_scalar(Wide(a.position.field_x) - nx * overlap),
+                field_y = to_scalar(Wide(a.position.field_y) - ny * overlap)))
+    end moved_away
+
+    # Apply commands received from AI or player input.
+    function apply_commands(mutable entities: List(Entity),
+                            commands: List(Command)) is
+        for cmd in commands
+            for i in 1..count(entities)
+                if entities[i].id == cmd.target_id
+                    entities[i] = commanded(entities[i], cmd)
+                end if
+            end for
+        end for
+    end apply_commands
+
+    # An entity after one command addressed to it.
+    function commanded(value_e: Entity, cmd: Command) return Entity is
+        SPEED: Wide = 100.0
+        case cmd.kind is
+            when MoveTo
+                # Set velocity toward target.
+                dx: Wide = Wide(cmd.position.field_x) -
+                            Wide(value_e.position.field_x)
+                dy: Wide = Wide(cmd.position.field_y) -
+                            Wide(value_e.position.field_y)
+                len: Wide = sqrt(dx ** 2 + dy ** 2)
+                if len > 0.1
+                    return Entity(from value_e,
+                        velocity = Vec2(
+                            field_x = to_scalar(dx / len * SPEED),
+                            field_y = to_scalar(dy / len * SPEED)),
+                        heading = to_scalar(atan2(dy, dx)))
+                end if
+            when Attack
+                new_health: Health = 0
+                if value_e.health > cmd.value
+                    new_health = value_e.health - cmd.value
+                end if
+                return Entity(from value_e,
+                    health = new_health,
+                    active = new_health > 0)
+            when Stop
+                return Entity(from value_e, velocity = ZERO_VEC)
+            when Create
+                # Handled separately.
+        end case
+        return value_e
+    end commanded
+
+end Physics

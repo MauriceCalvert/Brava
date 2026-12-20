@@ -1,0 +1,809 @@
+-- runtime/memory_debug.brava — guarded debug allocator (-debug-heap).
+--
+-- This file is the DEBUG-RUNTIME replacement for memory.brava. It is
+-- never compiled into the default runtime.obj; rt_debug.bat copies the
+-- canonical runtime sources into a scratch tree, swaps memory.brava for
+-- this file (and sequences.brava for sequences_debug.brava), and builds
+-- runtime_debug.obj from the result. `bravac --debug-heap` links that
+-- object instead of runtime.obj. See docs/debug_heap.md and
+-- BRIEF_2026_87_memory_tooling.md (Option B).
+--
+-- Mechanism (Option B — in-runtime debug allocator at the Store's
+-- acquire). acquire is the runtime's single allocation point, so a
+-- guarded acquire instruments every allocation in the program: seq
+-- headers, seq data buffers, strings, objects, iterators, sort scratch.
+--
+-- Each allocation is laid out as a self-describing guarded block:
+--
+--   [ HEADER  : 32 bytes ]  magic | user_size | quarantine link | 0 (i64 each)
+--   [ LEADING : REDZONE  ]  guard pattern 0xBB
+--   [ STORE   : 16 bytes ]  the uniform header: kind (i64) | count (i64)
+--   [ USER    : size     ]  poison-filled 0xAA on alloc (0 when zeroed)
+--   [ TRAILING: REDZONE  ]  guard pattern 0xBB
+--
+-- Every block is its own block of the memory region: the debug Store bypasses
+-- the production Store's size-class pool (memory.brava), so that each
+-- block has its guards and its own place in the quarantine.
+--
+-- acquire returns the USER pointer (base + HEADER + REDZONE + STORE), so
+-- the Store's header sits at -16 and -8 as in the production Store
+-- (memory.brava) and every value is laid out alike under both. The header
+-- in front of every live allocation IS the registry — no separate flat
+-- table is needed; from any user pointer the block metadata is a fixed
+-- negative offset away. dbg_verify checks one block's header + guards;
+-- dbg_check_at additionally bounds-checks a (offset, want_bytes) access
+-- against the recorded user_size — this is the slot-aware check that
+-- catches an over-read that stays *within* one allocation (the #261
+-- "read 16 bytes from an 8-byte slot" class), which a plain red-zone
+-- between allocations cannot see. seq_at / seq_first / seq_last in
+-- sequences_debug.brava call dbg_check_at before every load, so the
+-- query-lowering read path (#260) is checked.
+--
+-- On any violation dbg_report writes a localised line to stderr
+-- (kind, base, user_size, offset, want) and aborts with exit 134. The
+-- reporter allocates its scratch through the region's allocator
+-- (region_alloc), never the guarded heap_new, so it stays sound even when the heap guards are
+-- already tripped.
+--
+-- Its arithmetic is raw (raw_add, raw_sub): every operand is a block's
+-- geometry, a cursor inside a scratch buffer or a count, far from a
+-- 64-bit word's bound, so the debug Store's free, its checks and its exit
+-- report raise nothing, as the production Store's (finding #1072: a call
+-- of them is followed by no test of the panic word).
+
+package Runtime is
+    use Memory
+
+internal
+
+    -- Guarded-block geometry. REDZONE is generous (64) so a multi-slot
+    -- i128 / box over-read past the buffer end still lands inside the
+    -- trailing red-zone (mapped) rather than an unmapped page, letting the
+    -- size-aware check localise it instead of taking a raw 0xC0000005.
+    DBG_HEADER:   Count = 48
+    DBG_SECRET:   Count = 32
+    -- The guard header's last word: the platform block's address, the
+    -- block's alignment code (log2 of its alignment / 16: 0, 1 or 2) in its
+    -- low bits. Every block is a platform block of HeapAlloc's 16-byte
+    -- alignment; one acquired on a larger boundary (acquire_aligned_or_none)
+    -- starts up to `align - 16` bytes into it, so that its value, 128 bytes
+    -- (a multiple of L) past the guard header, lies on the boundary.
+    DBG_PLATFORM: Count = 40
+    DBG_ALIGN_MAX: Count = 64
+    DBG_REDZONE:  Count = 64
+    DBG_MAGIC:    Count = 6004417402627632573   -- sentinel for "this is a guarded block"
+    DBG_FREED_MAGIC: Count = 6004417402627632574 -- the same block after its free
+    DBG_QUEUED_MAGIC: Count = 6004417402627632575 -- the block of a dead value on the release queue
+    DBG_GUARD:    Byte  = 187                    -- 0xBB
+    DBG_POISON:   Byte  = 170                    -- 0xAA (fresh)
+    DBG_ZERO:     Byte  = 0                      -- (a constant: a literal argument is range-checked)
+    DBG_FREED:    Byte  = 221                    -- 0xDD (use-after-free tripwire)
+    -- The quarantine: freed blocks are kept, poisoned, in a FIFO until it
+    -- holds more than this many bytes; the oldest is then checked (its
+    -- poison must be intact: a write after free is reported) and given back
+    -- to the region. Bounded, so a long run that frees what it acquires
+    -- stays bounded (docs/implement/rc_migration_plan.md 3.2).
+    DBG_QUARANTINE: Count = 67108864             -- 64 MB
+
+    -- Raw (unguarded) allocation straight from the program's memory region
+    -- (region.brava). Used by the reporter for its scratch buffer (so
+    -- reporting never re-enters the guarded path).
+    function dbg_raw_alloc(size: Count) return @Byte is
+        addr: @Byte = region_alloc(size, FALSE)
+        if not addr?
+            -- the reporter has no room for its line: the run ends as a
+            -- violation does (exit 134), and raises nothing (the debug
+            -- Store's free and exit report raise nothing, #1072)
+            Kernel32.exit_process(134)
+        end if
+        return addr
+    end dbg_raw_alloc
+
+    -- Fill n bytes at p with byte v. No store loop: opt would recognise
+    -- it as a @memset idiom and call the (undefined, no-CRT) memset symbol
+    -- (a checked counter used to prevent it; the counters are raw now,
+    -- #1072). A block under 8 bytes is written byte by byte, straight-line;
+    -- a larger one gets its first word (v broadcast across 8 bytes by a
+    -- multiply by the 0x0101010101010101 splat constant) and is then
+    -- doubled by RtlMoveMemory from its own filled prefix.
+    function dbg_fill(p: @Byte, n: Count, v: Byte) is
+        if n < 8
+            if n > 0
+                store_byte(p, v)
+            end if
+            if n > 1
+                store_byte(ptr_add(p, 1), v)
+            end if
+            if n > 2
+                store_byte(ptr_add(p, 2), v)
+            end if
+            if n > 3
+                store_byte(ptr_add(p, 3), v)
+            end if
+            if n > 4
+                store_byte(ptr_add(p, 4), v)
+            end if
+            if n > 5
+                store_byte(ptr_add(p, 5), v)
+            end if
+            if n > 6
+                store_byte(ptr_add(p, 6), v)
+            end if
+            return
+        end if
+        store_i64(p, raw_mul(Count(v), 72340172838076673))  -- v * 0x0101...01
+        filled: Count = 8
+        while filled < n
+            chunk: Count = filled
+            if chunk > raw_sub(n, filled)
+                chunk = raw_sub(n, filled)
+            end if
+            Kernel32.rtl_move_memory(ptr_add(p, filled), p, chunk)
+            filled = raw_add(filled, chunk)
+        end while
+    end dbg_fill
+
+    -- From a user pointer recover the block base (header start).
+    function dbg_base(user: @Byte) return @Byte is
+        return ptr_add(user, raw_sub(0, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER)))
+    end dbg_base
+
+    function dbg_user_size(user: @Byte) return Count is
+        return load_i64(ptr_add(dbg_base(user), 8))
+    end dbg_user_size
+
+    -- The alignment the guarded block at base was acquired on (16 for a
+    -- plain acquire), from its alignment code (DBG_PLATFORM).
+    function dbg_align(base: @Byte) return Count is
+        return raw_shift_left(16, raw_bit_and(load_i64(ptr_add(base, DBG_PLATFORM)), 15))
+    end dbg_align
+
+    -- The platform block the guarded block at base lies in.
+    function dbg_platform(base: @Byte) return @Byte is
+        return int_to_ptr(raw_bit_and(load_i64(ptr_add(base, DBG_PLATFORM)), raw_sub(0, 16)))
+    end dbg_platform
+
+    -- The bytes reserved for the guarded block at base beyond its own
+    -- (dbg_total): the room for its alignment, align - 16.
+    function dbg_align_room(base: @Byte) return Count is
+        return raw_sub(dbg_align(base), 16)
+    end dbg_align_room
+
+    -- Append the decimal spelling of a non-negative integer to a stderr
+    -- scratch buffer at *cursor; returns the new cursor. Writes into the
+    -- caller-provided raw buffer (capacity-checked by construction: the
+    -- reporter sizes its buffer generously).
+    function dbg_put_dec(buf: @Byte, cursor: Count, value: Count) return Count is
+        if value == 0
+            store_byte(ptr_add(buf, cursor), 48)   -- '0'
+            return raw_add(cursor, 1)
+        end if
+        -- Write digits into a 24-byte temp, then copy reversed.
+        tmp: @Byte = dbg_raw_alloc(32)
+        n: Count = 0
+        v: Count = value
+        while v > 0
+            d: Count = raw_remainder(v, 10)
+            -- (a word store of the digit: no Byte conversion, raises
+            -- nothing; tmp has room for the word past the last digit)
+            store_i64(ptr_add(tmp, n), raw_add(d, 48))
+            v = raw_quotient(v, 10)
+            n = raw_add(n, 1)
+        end while
+        i: Count = raw_sub(n, 1)
+        c: Count = cursor
+        while TRUE
+            store_byte(ptr_add(buf, c), load_byte(ptr_add(tmp, i)))
+            c = raw_add(c, 1)
+            exit when i == 0
+            i = raw_sub(i, 1)
+        end while
+        return c
+    end dbg_put_dec
+
+    -- The UTF-8 encoding of the String s (a List(CodePoint)) into buf at
+    -- cursor, at most `limit` code points of it.
+    function dbg_put_text(buf: @Byte, cursor: Count, s: @Byte, limit: Count) return Count is
+        n: Count = seq_length(s)
+        if n > limit
+            n = limit
+        end if
+        c: Count = cursor
+        i: Count = 0
+        while i < n
+            c = raw_add(c, utf8_put(buf, c, seq_slot(s, i)))
+            i = raw_add(i, 1)
+        end while
+        return c
+    end dbg_put_text
+
+    function dbg_put_str(buf: @Byte, cursor: Count, s: @Byte) return Count is
+        return dbg_put_text(buf, cursor, s, 64)
+    end dbg_put_str
+
+    -- Emit a localised violation line and abort. `kind` is a short String
+    -- describing the violation; base/size/offset/want carry the geometry.
+    -- offset/want are -1 when not applicable (guard sweep, bad pointer).
+    function dbg_report(kind: @Byte, user: @Byte,
+                        size: Count, offset: Count, want: Count) is
+        buf: @Byte = dbg_raw_alloc(512)
+        c: Count = 0
+        c = dbg_put_str(buf, c, "debug-heap VIOLATION: ")
+        c = dbg_put_str(buf, c, kind)
+        c = dbg_put_str(buf, c, " base=")
+        c = dbg_put_dec(buf, c, ptr_to_int(user))
+        c = dbg_put_str(buf, c, " user_size=")
+        c = dbg_put_dec(buf, c, size)
+        if offset >= 0
+            c = dbg_put_str(buf, c, " offset=")
+            c = dbg_put_dec(buf, c, offset)
+            c = dbg_put_str(buf, c, " want=")
+            c = dbg_put_dec(buf, c, want)
+        end if
+        -- What the block was: its Store kind, or its descriptor record's
+        -- type name (the header's descriptor word survives a free).
+        word: Count = load_i64(ptr_add(user, raw_sub(0, 16)))
+        if word >= 0 and word < STORE_KINDS
+            c = dbg_put_str(buf, c, " kind=")
+            c = dbg_put_dec(buf, c, word)
+        elsif word >= 65536
+            name: @Byte = load_ptr(ptr_add(int_to_ptr(word), 16))
+            if name?
+                c = dbg_put_str(buf, c, " type=")
+                c = dbg_put_text(buf, c, name, 64)
+            end if
+        end if
+        store_byte(ptr_add(buf, c), 10)
+        c = raw_add(c, 1)
+        stderr: @Byte = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+        Kernel32.write_file(stderr, buf, c, NONE, NONE)
+        Kernel32.exit_process(134)
+    end dbg_report
+
+    -- Verify one block's header magic and both red-zones. Aborts via
+    -- dbg_report on any breach. Immortal storage (count word 0: a literal,
+    -- an interior header of the panic records, frame storage) is the
+    -- Store's too but never acquired or freed, so it has no guards: it is
+    -- accepted as it is. A freed block's count word is 1 (free), so a stale
+    -- access to it reaches the magic check.
+    function dbg_verify(user: @Byte) is
+        if not user?
+            return
+        end if
+        if load_i64(ptr_add(user, raw_sub(0, 8))) == STORE_IMMORTAL
+            return
+        end if
+        dbg_verify_block(user)
+    end dbg_verify
+
+    -- dbg_verify for storage that must be a guarded block whatever its
+    -- count word says (free: the last of several holders' drop leaves 0).
+    function dbg_verify_block(user: @Byte) is
+        base: @Byte = dbg_base(user)
+        if load_i64(base) == DBG_QUEUED_MAGIC
+            dbg_report("use-after-release (a dead value on the release queue)", user,
+                       load_i64(ptr_add(base, 8)), raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        if load_i64(base) == DBG_FREED_MAGIC
+            dbg_report("use-after-free-or-double-free", user,
+                       load_i64(ptr_add(base, 8)), raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        if load_i64(base) <> DBG_MAGIC
+            dbg_report("unregistered-or-corrupt-pointer", user, 0, raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        size: Count = load_i64(ptr_add(base, 8))
+        -- the block's place: on its boundary, inside its platform block
+        align: Count = dbg_align(base)
+        room: Count = raw_sub(ptr_to_int(base), ptr_to_int(dbg_platform(base)))
+        if align > DBG_ALIGN_MAX or raw_bit_and(ptr_to_int(user), raw_sub(align, 1)) <> 0 or room < 0 or room > dbg_align_room(base)
+            dbg_report("misaligned-or-corrupt-block", user, size, raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        -- leading red-zone
+        lead: @Byte = ptr_add(base, DBG_HEADER)
+        i: Count = 0
+        while i < DBG_REDZONE
+            if load_byte(ptr_add(lead, i)) <> DBG_GUARD
+                dbg_report("leading-redzone-overwrite (heap underflow)",
+                           user, size, raw_sub(0, 1), raw_sub(0, 1))
+            end if
+            i = raw_add(i, 1)
+        end while
+        -- trailing red-zone
+        trail: @Byte = ptr_add(user, size)
+        i = 0
+        while i < DBG_REDZONE
+            if load_byte(ptr_add(trail, i)) <> DBG_GUARD
+                dbg_report("trailing-redzone-overwrite (heap overflow)",
+                           user, size, raw_sub(0, 1), raw_sub(0, 1))
+            end if
+            i = raw_add(i, 1)
+        end while
+        dbg_check_descriptor(user, load_i64(ptr_add(user, raw_sub(0, 16))))
+    end dbg_verify_block
+
+    -- The descriptor word of the live block `user` is a kind code or a
+    -- descriptor record (store_kinds.brava) whose kind is one of the
+    -- described kinds and whose name is set.
+    function dbg_check_descriptor(user: @Byte, kind: Count) is
+        if kind >= 0 and kind < STORE_KINDS
+            return
+        end if
+        if kind < STORE_KINDS
+            dbg_report("corrupt-store-header", user, dbg_user_size(user), raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        desc: @Byte = int_to_ptr(kind)
+        dk: Count = load_i64(desc)
+        if dk < STORE_COLLECTION or dk > STORE_VARIANT or not load_ptr(ptr_add(desc, 16))?
+            dbg_report("corrupt-store-descriptor", user, dbg_user_size(user), raw_sub(0, 1), raw_sub(0, 1))
+        end if
+    end dbg_check_descriptor
+
+    -- Size-aware checked access: assert reading/writing `want` bytes at
+    -- `offset` into the allocation behind `user` stays inside user_size,
+    -- and the guards are intact. This is the slot-aware check (Option B's
+    -- decisive advantage over a plain red-zone): an over-read that stays
+    -- within one large contiguous buffer (e.g. an i128 read from an
+    -- 8-byte slot at the buffer's last index) is caught exactly.
+    function dbg_check_at(user: @Byte, offset: Count, want: Count) is
+        if not user?
+            return
+        end if
+        dbg_verify(user)
+        size: Count = dbg_user_size(user)
+        if offset < 0 or raw_add(offset, want) > size
+            dbg_report("out-of-bounds access within allocation",
+                       user, size, offset, want)
+        end if
+    end dbg_check_at
+
+    -- The slot check of the seq accessors (rt_debug.ps1): `want` bytes at
+    -- `offset` into the buffer `data` of the seq `s`. A seq with the
+    -- immortal count (an inline bounded value, a List inside a panic
+    -- record) keeps its buffer in its own frame or interior storage, which
+    -- the Store did not acquire: the access is checked against its
+    -- capacity. A seq's room inside its own block is checked against the
+    -- block; any other seq's buffer is a guarded block (dbg_check_at).
+    function dbg_check_slot(s: @Byte, data: @Byte, index: Count, tag: Count) is
+        -- the slot is as wide as its tag says (finding #1540)
+        shift: Count = raw_sub(3, raw_bit_and(tag, 3))
+        offset: Count = raw_shift_left(index, shift)
+        want: Count = raw_shift_left(1, shift)
+        if s? and load_i64(ptr_add(s, raw_sub(0, 8))) == STORE_IMMORTAL
+            cap_bytes: Count = raw_shift_left(seq_capacity(s), shift)
+            if offset < 0 or raw_add(offset, want) > cap_bytes
+                dbg_report("out-of-bounds access within an immortal seq",
+                           s, cap_bytes, offset, want)
+            end if
+            return
+        end if
+        if s? and seq_data_inline(s)
+            -- the room of a seq made with a known capacity (seq_new_cap,
+            -- finding #1284) is inside the seq's own guarded block, past its
+            -- 24-byte header (seq_room_offset): the block is verified and the
+            -- access checked against the room the block holds
+            dbg_verify(s)
+            room: Count = raw_sub(dbg_user_size(s), seq_room_offset(seq_tag(s)))
+            if offset < 0 or raw_add(offset, want) > room
+                dbg_report("out-of-bounds access within allocation",
+                           s, room, offset, want)
+            end if
+            return
+        end if
+        dbg_check_at(data, offset, want)
+    end dbg_check_slot
+
+    -- Guarded fresh storage of `size` bytes with kind `kind` and count 1,
+    -- zeroed when `zeroed`, poison-filled otherwise; NONE when the region
+    -- has no memory. Counted live under its kind.
+    function acquire_or_none(kind: Count, size: Count, zeroed: Boolean) return @Byte is
+        return acquire_aligned_or_none(kind, size, 16, zeroed)
+    end acquire_or_none
+
+    -- acquire_or_none on an `align`-byte boundary (the production Store's
+    -- acquire_aligned_or_none): the platform block is `align - 16` bytes
+    -- longer and the guarded block starts at its first boundary; the
+    -- platform block and the alignment are recorded (DBG_PLATFORM), and
+    -- dbg_verify_block checks the value's place. NONE for an alignment that
+    -- is not a power of two at most L, as the production Store refuses it.
+    function acquire_aligned_or_none(kind: Count, size: Count, align: Count, zeroed: Boolean) return @Byte is
+        a: Count = align
+        if a < 16
+            a = 16
+        end if
+        if a > DBG_ALIGN_MAX or raw_bit_and(a, raw_sub(a, 1)) <> 0
+            return NONE
+        end if
+        code: Count = 0
+        while raw_shift_left(16, code) < a
+            code = raw_add(code, 1)
+        end while
+        -- (raw: a request is far below the word's range; the scheduler's
+        -- worker block is acquired here by a function that raises
+        -- nothing, sched.brava sched_w)
+        total: Count = raw_add(raw_add(raw_add(raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER), size), DBG_REDZONE), raw_sub(a, 16))
+        if not budget_reserve(total)
+            return NONE
+        end if
+        whole: @Byte = region_alloc(total, FALSE)
+        if not whole?
+            budget_refund(total)
+            return NONE
+        end if
+        base: @Byte = ptr_add(whole, raw_bit_and(raw_sub(0, ptr_to_int(whole)), raw_sub(a, 1)))
+        store_i64(ptr_add(base, DBG_PLATFORM), raw_bit_or(ptr_to_int(whole), code))
+        store_i64(base, DBG_MAGIC)
+        store_i64(ptr_add(base, 8), size)
+        store_i64(ptr_add(base, DBG_SECRET), 0)
+        if secret_allocating()
+            store_i64(ptr_add(base, DBG_SECRET), 1)
+        end if
+        dbg_fill(ptr_add(base, DBG_HEADER), DBG_REDZONE, DBG_GUARD)
+        user: @Byte = ptr_add(base, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER))
+        if kind == STORE_COLLECTION
+            -- The loud-fail net of phase P3: every seq carries its type's
+            -- record (seq_new_desc) or the raw kind (seq_new_raw); the
+            -- plain collection kind means a construction site that names
+            -- no type, whose slots would own nothing.
+            dbg_report("collection-without-descriptor", user, size, raw_sub(0, 1), raw_sub(0, 1))
+        end if
+        store_i64(ptr_add(user, raw_sub(0, 16)), kind)
+        store_i64(ptr_add(user, raw_sub(0, 8)), 1)
+        if zeroed
+            dbg_fill(user, size, DBG_ZERO)
+        else
+            dbg_fill(user, size, DBG_POISON)
+        end if
+        dbg_fill(ptr_add(user, size), DBG_REDZONE, DBG_GUARD)
+        heap_live_add(kind, 1)
+        return user
+    end acquire_aligned_or_none
+
+    -- Allocate `size` bytes, guarded: the runtime's untyped door, as the
+    -- production heap_new.
+    function heap_new(size: Count) return @Byte is
+        return acquire(STORE_UNDESCRIBED, size)
+    end heap_new
+
+public
+
+    function acquire(kind: Count, size: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_or_none(kind, size, FALSE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire
+
+    function acquire_zeroed(kind: Count, size: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_or_none(kind, size, TRUE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire_zeroed
+
+    function try_acquire_zeroed(kind: Count, size: Count) return @Byte is
+        return acquire_or_none(kind, size, TRUE)
+    end try_acquire_zeroed
+
+    function acquire_aligned(kind: Count, size: Count, align: Count) return @Byte is
+        release_allocating(size)
+        addr: @Byte = acquire_aligned_or_none(kind, size, align, FALSE)
+        if not addr?
+            panic_allocation_failure()
+        end if
+        return addr
+    end acquire_aligned
+
+    function heap_new_aligned(size: Count, align: Count) return @Byte is
+        return acquire_aligned(STORE_UNDESCRIBED, size, align)
+    end heap_new_aligned
+
+    -- store_descriptor(p): as the production Store's; the debug Store has
+    -- no pool, so the word holds no class tag.
+    function store_descriptor(p: @Byte) return Count is
+        return load_i64(ptr_add(p, raw_sub(0, STORE_HEADER)))
+    end store_descriptor
+
+    function alloc(bytes: Count) return @Byte is
+        return heap_new(bytes)
+    end alloc
+
+    -- Verify guards, then poison the user region with 0xDD so any
+    -- subsequent read after free reads the freed-pattern (a use-after-free
+    -- tripwire for the size-aware check), and quarantine the block: it is
+    -- returned to the region only once 64 MB of later frees have passed,
+    -- so a stale access in that window is localised by dbg_verify instead
+    -- of faulting on reclaimed memory, and a write after free is reported
+    -- when the block leaves the quarantine.
+    -- The whole guarded block of the user pointer `user`, in bytes.
+    function dbg_total(user: @Byte) return Count is
+        return raw_add(raw_add(raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER), dbg_user_size(user)), DBG_REDZONE)
+    end dbg_total
+
+    -- A quarantined block is released: its poison must be intact, else a
+    -- write after free is reported.
+    function dbg_release(base: @Byte) is
+        user: @Byte = ptr_add(base, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER))
+        size: Count = load_i64(ptr_add(base, 8))
+        expected: Byte = DBG_FREED
+        if load_i64(ptr_add(base, DBG_SECRET)) <> 0
+            expected = DBG_ZERO
+        end if
+        i: Count = 0
+        while i < size
+            if load_byte(ptr_add(user, i)) <> expected
+                dbg_report("write-after-free", user, size, i, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        budget_refund(raw_add(raw_add(raw_add(raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER), size), DBG_REDZONE), dbg_align_room(base)))
+        region_free(dbg_platform(base))
+    end dbg_release
+
+    -- Put the freed block of `user` at the tail of the quarantine and
+    -- release the oldest blocks while it holds more than DBG_QUARANTINE
+    -- bytes. The quarantine's head, tail and byte count, and its lock, are
+    -- the cells of heap_cells() (static_block.brava); a free may come from a
+    -- callback's foreign thread.
+    function dbg_quarantine(user: @Byte) is
+        cells: @Byte = heap_cells()
+        lock: @Byte = ptr_add(cells, 24)
+        base: @Byte = dbg_base(user)
+        store_ptr(ptr_add(base, 16), NONE)
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        tail: @Byte = load_ptr(ptr_add(cells, 8))
+        if tail?
+            store_ptr(ptr_add(tail, 16), base)
+        else
+            store_ptr(cells, base)
+        end if
+        store_ptr(ptr_add(cells, 8), base)
+        bytes: Count = raw_add(load_i64(ptr_add(cells, 16)), dbg_total(user))
+        while bytes > DBG_QUARANTINE
+            head: @Byte = load_ptr(cells)
+            exit when not head?
+            next: @Byte = load_ptr(ptr_add(head, 16))
+            store_ptr(cells, next)
+            if not next?
+                store_ptr(ptr_add(cells, 8), NONE)
+            end if
+            bytes = raw_sub(bytes, dbg_total(ptr_add(head, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER))))
+            dbg_release(head)
+        end while
+        store_i64(ptr_add(cells, 16), bytes)
+        Kernel32.release_srw_lock_exclusive(lock)
+    end dbg_quarantine
+
+    function free(p: @Byte) is
+        if not p?
+            return
+        end if
+        -- a value released through the release queue: its descriptor word
+        -- (an object entry's holds its release function) is restored
+        if load_i64(dbg_base(p)) == DBG_QUEUED_MAGIC
+            store_i64(ptr_add(p, raw_sub(0, 16)), load_i64(ptr_add(dbg_base(p), 24)))
+            store_i64(dbg_base(p), DBG_MAGIC)
+        end if
+        -- Only a drop frees, and a drop never frees immortal storage: the
+        -- count word may be 0 here (the last of several holders' drop), so
+        -- the block is checked whatever it says.
+        dbg_verify_block(p)
+        kind: Count = load_i64(ptr_add(p, raw_sub(0, 16)))
+        size: Count = dbg_user_size(p)
+        if load_i64(ptr_add(dbg_base(p), DBG_SECRET)) <> 0
+            wipe_secret_bytes(p, size)
+            _ = atomic_add(sched_s().debug_secret_wipes, 1)
+            i: Count = 0
+            while i < size
+                if load_byte(ptr_add(p, i)) <> DBG_ZERO
+                    dbg_report("secret-not-erased", p, size, i, 1)
+                end if
+                i = raw_add(i, 1)
+            end while
+        else
+            dbg_fill(p, size, DBG_FREED)
+        end if
+        -- the block is marked freed: a second free, or a checked access,
+        -- reports it (dbg_verify; the count word 1 sends a stale access and
+        -- a stale drop to the magic check)
+        store_i64(dbg_base(p), DBG_FREED_MAGIC)
+        store_i64(ptr_add(p, raw_sub(0, 8)), 1)
+        heap_live_add(kind, raw_sub(0, 1))
+        dbg_quarantine(p)
+    end free
+
+    -- store_queued(v): the dead value v joins the release queue
+    -- (release.brava): its block is marked queued and its descriptor word
+    -- kept in the guard header's spare word (+24), so a stale access to it
+    -- is reported (dbg_verify_block) and its free restores the word. A
+    -- second queueing (a double release) is reported.
+    function store_queued(v: @Byte) is
+        dbg_verify_block(v)
+        base: @Byte = dbg_base(v)
+        store_i64(ptr_add(base, 24), load_i64(ptr_add(v, raw_sub(0, 16))))
+        store_i64(base, DBG_QUEUED_MAGIC)
+    end store_queued
+
+    -- store_check(p): the loud-fail net of the count primitives under the
+    -- debug heap (docs/implement/rc_migration_plan.md P2): the lowerer's dup and drop call
+    -- it first when the unit is built with --debug-heap, so a value without
+    -- a Store header, or a freed one, is reported at the first count change.
+    function store_check(p: @Byte) is
+        dbg_verify(p)
+    end store_check
+
+    -- The name of a kind code, for the exit report.
+    function dbg_kind_name(kind: Count) return @Byte is
+        if kind == STORE_WIDE
+            return "Wide"
+        elsif kind == STORE_TASK
+            return "task"
+        elsif kind == STORE_PANIC_BLOCK
+            return "panic-block"
+        elsif kind == STORE_PANIC_RECORD
+            return "panic-record"
+        elsif kind == STORE_CHANNEL
+            return "channel"
+        elsif kind == STORE_RING
+            return "ring"
+        elsif kind == STORE_CALLBACK
+            return "callback"
+        elsif kind == STORE_CALLBACK_ARGS
+            return "callback-args"
+        elsif kind == STORE_WORKER
+            return "worker"
+        elsif kind == STORE_SCOPE
+            return "scope"
+        elsif kind == STORE_COLLECTION
+            return "collection"
+        elsif kind == STORE_OBJECT
+            return "object"
+        elsif kind == STORE_VARIANT
+            return "variant"
+        elsif kind == STORE_SEQ_SEQ
+            return "seq-collection"
+        elsif kind == STORE_RAW_SEQ
+            return "raw-collection"
+        end if
+        return "undescribed"
+    end dbg_kind_name
+
+    -- The live blocks of every descriptor record named `name` the debug
+    -- heap has seen (the lowerer emits one record per type and unit).
+    function dbg_live_named(name: @Byte) return Count is
+        n: Count = 0
+        d: @Byte = heap_descs()
+        while d?
+            if seq_eq(load_ptr(ptr_add(d, 16)), name)
+                n = raw_add(n, load_i64(ptr_add(d, 32)))
+            end if
+            d = load_ptr(ptr_add(d, 40))
+        end while
+        return n
+    end dbg_live_named
+
+    -- The blocks acquired over the run (live or freed) of every descriptor
+    -- record named `name` the debug heap has seen (static_block.brava,
+    -- heap_live_add: +48).
+    function dbg_acquired_named(name: @Byte) return Count is
+        n: Count = 0
+        d: @Byte = heap_descs()
+        while d?
+            if seq_eq(load_ptr(ptr_add(d, 16)), name)
+                n = raw_add(n, load_i64(ptr_add(d, 48)))
+            end if
+            d = load_ptr(ptr_add(d, 40))
+        end while
+        return n
+    end dbg_acquired_named
+
+    -- Whether a descriptor record before `upto` on the list is named `name`.
+    function dbg_named_before(name: @Byte, upto: @Byte) return Boolean is
+        d: @Byte = heap_descs()
+        while d? and ptr_to_int(d) <> ptr_to_int(upto)
+            if seq_eq(load_ptr(ptr_add(d, 16)), name)
+                return TRUE
+            end if
+            d = load_ptr(ptr_add(d, 40))
+        end while
+        return FALSE
+    end dbg_named_before
+
+    -- One `debug-heap type <name> <n>` line per type with live storage and
+    -- one `debug-heap acquired <name> <n>` line per type acquired at all, n
+    -- the values of the type acquired over the run, live or freed: each
+    -- construction and each copy, never a seq's growth, whose data block is
+    -- undescribed (the descriptor records' names, merged across units), to
+    -- stderr. The harness's `#@alloc-count:` reads the acquired lines.
+    function dbg_report_types() is
+        stderr: @Byte = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+        buf: @Byte = dbg_raw_alloc(320)
+        d: @Byte = heap_descs()
+        while d?
+            name: @Byte = load_ptr(ptr_add(d, 16))
+            if not dbg_named_before(name, d)
+                n: Count = dbg_live_named(name)
+                if n <> 0
+                    c: Count = dbg_put_str(buf, 0, "debug-heap type ")
+                    c = dbg_put_text(buf, c, name, 64)
+                    store_byte(ptr_add(buf, c), 32)
+                    c = dbg_put_dec(buf, raw_add(c, 1), n)
+                    store_byte(ptr_add(buf, c), 10)
+                    Kernel32.write_file(stderr, buf, raw_add(c, 1), NONE, NONE)
+                end if
+                a: Count = dbg_acquired_named(name)
+                if a <> 0
+                    k: Count = dbg_put_str(buf, 0, "debug-heap acquired ")
+                    k = dbg_put_text(buf, k, name, 64)
+                    store_byte(ptr_add(buf, k), 32)
+                    k = dbg_put_dec(buf, raw_add(k, 1), a)
+                    store_byte(ptr_add(buf, k), 10)
+                    Kernel32.write_file(stderr, buf, raw_add(k, 1), NONE, NONE)
+                end if
+            end if
+            d = load_ptr(ptr_add(d, 40))
+        end while
+    end dbg_report_types
+
+    -- heap_exit_report: when main ends, write one `debug-heap type <name>
+    -- <n>` line per described type and one `debug-heap kind <name>
+    -- <n>` line per kind with live storage, then `debug-heap live <n>`, n
+    -- the blocks acquired and not freed other than the scheduler's start-up
+    -- pool and the program's own task (STORE_WORKER: a worker per processor
+    -- and the record of the task main runs as, live until the process
+    -- ends), to stderr. The harness's `#@heap-live-max:` reads the last
+    -- line (W7 of docs/spec/design/rc_reliability.md).
+    function heap_exit_report() is
+        dbg_report_types()
+        buf: @Byte = dbg_raw_alloc(1024)
+        c: Count = 0
+        kind: Count = 0
+        while kind < STORE_KINDS
+            n: Count = heap_live_of(kind)
+            if n <> 0
+                c = dbg_put_str(buf, c, "debug-heap kind ")
+                c = dbg_put_str(buf, c, dbg_kind_name(kind))
+                store_byte(ptr_add(buf, c), 32)
+                c = raw_add(c, 1)
+                c = dbg_put_dec(buf, c, n)
+                store_byte(ptr_add(buf, c), 10)
+                c = raw_add(c, 1)
+            end if
+            kind = raw_add(kind, 1)
+        end while
+        wiped: Count = atomic_load(sched_s().debug_secret_wipes)
+        if wiped > 0
+            c = dbg_put_str(buf, c, "debug-heap secret wipes ")
+            c = dbg_put_dec(buf, c, wiped)
+            store_byte(ptr_add(buf, c), 10)
+            c = raw_add(c, 1)
+        end if
+        c = dbg_put_str(buf, c, "debug-heap live ")
+        c = dbg_put_dec(buf, c, raw_sub(heap_live(), heap_live_of(STORE_WORKER)))
+        store_byte(ptr_add(buf, c), 10)
+        c = raw_add(c, 1)
+        stderr: @Byte = Kernel32.get_std_handle(STD_ERROR_HANDLE)
+        Kernel32.write_file(stderr, buf, c, NONE, NONE)
+    end heap_exit_report
+
+    function with_release(p: @Byte) is
+        free(p)
+    end with_release
+
+    -- Deliberate-fault probe (brief "Prove the instrument before trusting
+    -- it"). Allocates an 8-byte (one-slot) guarded buffer and performs a
+    -- 16-byte read check at offset 0 — i.e. a 16-byte read from an 8-byte
+    -- slot, the exact #261 over-read shape. dbg_check_at must localise it
+    -- (out-of-bounds access, user_size=8 offset=0 want=16) and abort 134.
+    -- Reachable from a user program via a short-form gateway binding to
+    -- @brava_rt_dbg_planted_fault; see _dbg/planted_fault.brava. Never on
+    -- a normal path; harmless to ship in the debug runtime only.
+    function dbg_planted_fault() is
+        buf: @Byte = heap_new(8)
+        dbg_check_at(buf, 0, 16)
+    end dbg_planted_fault
+
+end Runtime

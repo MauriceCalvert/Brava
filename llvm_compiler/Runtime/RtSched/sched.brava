@@ -1,0 +1,321 @@
+-- runtime/sched.brava — the §13 task scheduler (finding #586; D-RC-19:
+-- ported from runtime_sched.ll by R9).
+--
+-- Model (R-13-SCHED-1). Brava tasks are green tasks: each task is a
+-- Windows fiber, multiplexed over a pool of OS threads, the workers (the
+-- program's own thread plus pool - 1 threads started with the first
+-- Task.start). A task leaves its worker only at a runtime point — a wait
+-- (receive, send, join, select, sleep, scope release) or a preemption
+-- point (a loop back-edge whose budget ran out, §13.10.1) — so every
+-- suspended task stands at a safe point, which is where kill delivery
+-- happens (§13.5: the runtime wakes a blocked task directly into
+-- TaskCancelled; a preempted task receives it when it resumes). A
+-- suspended task resumes on whichever worker picks it. With one worker
+-- (manifest `workers = 1`, or ClockMocked) scheduling is deterministic:
+-- tasks are resumed in creation order, round robin.
+--
+-- Locking. Every scheduler structure (the task list and records, scopes,
+-- the zombie slot, the waiter lists) is guarded by one runtime lock (an
+-- SRWLOCK in the static block). A runtime entry point takes it and
+-- releases it before it returns or panics; a fiber switch happens with
+-- the lock held, and the fiber that resumes on that thread releases it.
+-- A record's `active` word marks a fiber executing on some worker (the
+-- current task, or a blocked task whose fiber runs the idle loop): only
+-- that worker may resume it. A new task stays unrunnable (state NEW)
+-- until Task.start has given it its arguments (task_go).
+--
+-- The scheduler polls conditions instead of keeping wait queues: a
+-- blocked task records what it waits for (a channel to be non-empty or
+-- not full, a task to end, a scope to empty, a deadline, any of a
+-- select's channels) and a worker resumes the first task, after its
+-- current one, whose condition holds. A worker with nothing to run
+-- sleeps on its own condition variable (after a short spin); releasing
+-- the lock after a change wakes the sleepers, and a channel hand-off
+-- wakes only the worker that will run the waiting task (finding #695).
+-- When no task can run and every other worker sleeps:
+--   1. mock time (ClockMocked) advances to the earliest pending mock
+--      deadline (R-13-SLEEP-3), or
+--   2. the worker sleeps until the earliest real deadline, or
+--   3. the program is deadlocked: no task can ever end its wait. When
+--      every blocked task waits in join, send or receive, each of them is
+--      woken into Deadlock (R-13-DET-7); otherwise (a select is waiting)
+--      the most recently created task blocked on a channel, a select or a
+--      join is woken into ChannelClosed (§13.8: the other side of its
+--      wait is gone), which lets the program shut down gracefully.
+--
+-- Test-only seed. A program built with `bravac --sched-seed N` (N <> 0)
+-- runs on one worker and sched_pick chooses uniformly among the ready
+-- tasks from a generator started at N (sched_pick_seeded, Sched.seed_state),
+-- not in creation order: verification builds the Core determinism
+-- fixtures (R-13-DET-2) with several seeds and requires one result
+-- (`#@sched-seeds:`). Seed 0, every production build, keeps the order above.
+--
+-- Kill grace period (R-13-KILL-5). A task whose kill was requested and
+-- that has not ended the grace period after the request ends the
+-- process: at its next preemption point or wait, or from the scheduler
+-- while it is blocked, the runtime calls fatal with kind KillTimeout (no
+-- unwind, floor sink, exit code of the manifest). A task the scheduler
+-- cannot reach, inside a foreign call, is ended the same way by the kill
+-- watchdog (fatal.brava).
+--
+-- Per-task state. The panic runtime's state (panic_state.brava: the
+-- payload, the sink stack and its panic-site snapshot) lives in the
+-- worker block of the running thread (wp), which also holds the worker's
+-- current task: a switch saves the block's context into the outgoing
+-- task's record and loads the incoming task's, so the state stays per
+-- task whichever worker runs it. Task.start snapshot-copies the parent's
+-- sink stack into the child (R-13-TCS-3, R-15-REG-1).
+--
+-- #1259. A task blocked in a wait resumes on whichever worker picks it:
+-- no function here keeps the worker block's address (or any other
+-- thread-local value) across a fiber switch; each reads sched_w() again.
+--
+-- Task record (TASK_BYTES, zeroed, the Store kind STORE_TASK):
+--   0   fiber        the task's fiber
+--   8   next         all tasks, in creation order
+--   16  state        READY (or running), BLOCKED, DONE, NEW (not yet
+--                    released by Task.start)
+--   24  wait kind    0 none, 1 receive, 2 send, 3 join, 4 scope, 5 timer,
+--                    6 select, 9 reply, 10 room, 11 drained (callbacks)
+--   32  wait object  channel / task / scope / callback record
+--   40  select n     armed select channels (0 = none)
+--   48  select arr   [n] channels
+--   56  real dl      GetTickCount64 deadline (ms)
+--   64  mock dl      mock-clock deadline (us)
+--   80  dl kind      0 none, 1 real, 2 mock
+--   88  kill         kill pending (R-13-KILL-1)
+--   96  closed       deadlock wake-up pending (ChannelClosed)
+--   104 thunk        i64 (ptr pack): runs the task's function
+--   112 pack         the function and its arguments
+--   120 result       the result slot
+--   128 panicked
+--   136 p_value, 144 p_info, 152 p_type, 160 p_kind: the panic it ended by
+--   168 scope
+--   176 panic_to     Channel(PanicRecord) or NONE
+--   184 id
+--   192 started
+--   200 killed       TaskCancelled delivered
+--   208 grace dl     GetTickCount64 end of the kill grace period
+--   216 result drop  the part function that gives back the result's
+--                    reference (a counted result: the record owns it,
+--                    a join takes a reference of its own; NONE: none)
+--   224 context      CTX_BYTES: the panic state of panic_state.brava
+--   2336 active      its fiber executes on a worker
+--   2344 worker      a worker's own record (never linked, never run)
+--   2352 home        pinned: the worker block of the only thread that may
+--                    resume it (0 = any worker; see cb_local_wait)
+--   2360 on worker   the worker block its fiber last ran on
+--   2368 wprev, 2376 wnext, 2384 wch: its link in the waiter list of the
+--                    channel it sends to / receives from (finding #695)
+--   2392 reserved panic block (panic_info.brava)
+--   2400 panic_to record: the PanicRecord reserved at Task.start for a
+--                    task given panic_to (PANIC_RECORD_BYTES,
+--                    panic_record); NONE once sent, or none
+--   2408 result box  the heap box of a result too wide for the slot
+--                    (task_keep_box), freed with the record
+--   2416 watchdog    the kill watchdog's timer (fatal.brava)
+--   2424 p_owned     the record holds the payload's reference (#1136)
+--   2432 task-current slots (task_slots.brava), five pointers. The static
+--        dead record uses only the preceding prefix.
+--
+-- The record is counted (phase P9, docs/implement/rc_migration_plan.md 6.2): its Store
+-- count is its scope's membership (taken at Task.start, given back when
+-- the scope is released), the fiber's share (given back when the fiber
+-- leaves for good) and one per Task(T) token (the program's values: a
+-- token's dup and drop are task_retain and task_release). The last
+-- reference unlinks the record under the lock and puts it on the reclaim
+-- list; whoever next releases the lock gives back its result, its
+-- payload and its blocks and frees it (sched_reclaim: a release may take
+-- the lock itself).--
+-- Worker block (WB_BYTES, zeroed), reached through a TLS slot so a task
+-- that resumes on another worker finds that worker's. The program's
+-- thread uses the static block's; a worker or a foreign thread (a
+-- callback trampoline) gets a Store block at its first runtime call:
+--   0    the panic state (CTX_BYTES), saved and loaded with the task
+--   2112 cur       the task this worker runs
+--   2120 worker    a scheduler worker (not a foreign thread)
+--   2128 cv        its condition variable (finding #695)
+--   2136 next      its link in the sleepers' stack
+--   2144 claimed   set by the waker that claimed it
+--   2152 ring      its run queue (pools only): { head, count, picks,
+--                  [256] tasks }
+--   2160 standin   the record that stands for the worker while it has no
+--                  task (a pool worker's own record; the program thread's,
+--                  made when a task's fiber first leaves on it)
+--   2168 UTF-8 bytes for a synchronous console write, with encoder slack
+
+package Runtime.RtSched is
+    use Runtime.RtChannelsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicStateL1
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL2
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Memory
+
+public
+
+    -- ── Layouts ─────────────────────────────────────────────────────────
+
+    -- Clear the current task's wait, then deliver a pending kill
+    -- (TaskCancelled) or deadlock wake-up (ChannelClosed); a delivery
+    -- releases the lock first and raises (the caller returns at once).
+    function sched_after_wait(cur: @Byte, closable: Boolean) is
+        code: Count = sched_after_wait_code(cur, closable)
+        if code <> 0
+            sched_raise_wait(code)
+        end if
+    end sched_after_wait
+
+    -- The panic a wait ends in (sched_after_wait_code's code).
+    function sched_raise_wait(code: Count) is
+        if code == 1
+            panic("TaskCancelled", 0)
+            return
+        end if
+        if code >= 11 and code <= 13
+            -- the wait kind 11 receive, 12 send, 13 join: the DeadlockCall
+            -- ordinal Receive 2, Send 1, Join 0
+            panic_deadlock(13 - code)
+            return
+        end if
+        panic("ChannelClosed: no running task can complete this wait (deadlock, §13.8)", 0)
+    end sched_raise_wait
+
+public
+
+    -- A select with no timeout and nothing ready: wait for any channel.
+    function sched_select_wait(arr: @Byte, n: Count) is
+        sched_lock()
+        if sched_all_closed(arr, n)
+            sched_unlock_quiet()
+            panic("ChannelClosed: receive on an empty channel with no send end left (§13.8)", 0)
+            return
+        end if
+        cur: @Byte = sched_init()
+        wr(cur, T_SEL_N, n)
+        wrp(cur, T_SEL_ARR, arr)
+        chan_waiters_add_all(arr, n, 1)
+        c2: @Byte = sched_wait(WAIT_SELECT, NONE)
+        chan_waiters_add_all(arr, n, -1)
+        sched_after_wait(c2, TRUE)
+        wr(c2, T_SEL_N, 0)
+        sched_unlock_quiet()
+    end sched_select_wait
+
+    -- A gateway owns one cell per I/O registration. The cell is fresh for
+    -- each wait, even when the OS reuses the endpoint's descriptor. The
+    -- gateway keeps it alive until the wait has returned and the OS has
+    -- stopped using it. Completion may arrive before the task starts waiting.
+    function sched_external_new() return @Byte is
+        completion: @Byte = heap_new(8)
+        wr(completion, 0, 0)
+        return completion
+    end sched_external_new
+
+    -- ClockWindows: wait up to ms milliseconds of real time (a 32-bit
+    -- argument). Returns early when an armed select can proceed; the
+    -- caller re-reads the clock.
+    function sched_wait_ms(ms32: Count) is
+        ms: Count = raw_bit_and(ms32, 0xFFFF_FFFF)
+        sched_lock()
+        cur: @Byte = sched_init()
+        if sched_alone(cur)
+            sched_unlock_quiet()
+            sched_sleep_ms(ms)
+            return
+        end if
+        wr(cur, T_REAL_DL, raw_add(Kernel32.get_tick_count_64(), ms))
+        wr(cur, T_DL_KIND, 1)
+        c2: @Byte = sched_wait(WAIT_TIMER, NONE)
+        sched_after_wait(c2, FALSE)
+        sched_unlock_quiet()
+    end sched_wait_ms
+
+    -- ClockMocked: wait until the mock count reaches target. Alone, the
+    -- program is blocked, so mock time moves to the deadline at once;
+    -- otherwise the scheduler advances it once every task is blocked
+    -- (R-13-SLEEP-3).
+    function sched_wait_mock(target: Count) is
+        sched_lock()
+        cur: @Byte = sched_init()
+        if sched_alone(cur)
+            mock_clock_advance_to(target)
+            sched_unlock()
+            return
+        end if
+        wr(cur, T_MOCK_DL, target)
+        wr(cur, T_DL_KIND, 2)
+        c2: @Byte = sched_wait(WAIT_TIMER, NONE)
+        sched_after_wait(c2, FALSE)
+        sched_unlock_quiet()
+    end sched_wait_mock
+
+    -- ── Preemption (§13.10.1) ───────────────────────────────────────────
+
+    function sched_preempt() is
+        store_i64(preempt_budget(), PREEMPT_BUDGET)
+        cur0: @Byte = sched_cur()
+        if not cur0?
+            return
+        end if
+        -- A worker sits idle, so no ready task waits for a processor (an
+        -- idle worker is woken by every change and keeps its own
+        -- deadlines): with no kill pending there is nothing to do here.
+        -- The reads are hints; the locked path decides.
+        s: @Sched = sched_s()
+        calm: Boolean = raw_bit_or(atomic_load(ptr_add(cur0, T_KILL)), atomic_load(ptr_add(cur0, T_KILLED))) == 0
+        spare: Boolean = atomic_load(s.idle_n) > 0
+        -- A task on this worker's run queue waits for it (finding #695).
+        queue_empty: Boolean = TRUE
+        ring: @Byte = rdp(sched_w(), WB_RING)
+        if ring?
+            queue_empty = atomic_load(ptr_add(ring, RING_COUNT)) == 0
+        end if
+        if calm and spare and queue_empty
+            return
+        end if
+        sched_lock()
+        cur: @Byte = sched_cur()
+        if sched_escalation_due(cur)
+            sched_terminate(cur)
+        end if
+        t: @Byte = sched_pick()
+        if (not t?) or same(t, cur)
+            -- Nothing else to run here; the kill flag is read at the next
+            -- point.
+            if rd(cur, T_KILL) <> 0
+                sched_mark_cancelled(cur)
+                sched_unlock()
+                panic("TaskCancelled", 0)
+                return
+            end if
+            sched_unlock_quiet()
+            return
+        end if
+        wr(t, TASK_STATE, TASK_READY)
+        sched_switch_to(t)
+        if rd(cur, T_KILL) <> 0
+            sched_mark_cancelled(cur)
+            sched_unlock()
+            panic("TaskCancelled", 0)
+            return
+        end if
+        sched_unlock()
+    end sched_preempt
+
+    -- ── Mock clock (§17.14.6 R-17-CLOCK-21, findings #512, #521) ────────
+    -- The runtime's virtual monotonic count in microseconds. ClockMocked
+    -- reads it as its Instant count and advances it when a wait reaches a
+    -- deadline (the one task is then blocked, R-13-SLEEP-3);
+    -- ClockControlMocked advances it for a test. It only ever moves
+    -- forward. ClockMocked's now() is a fixed base Timestamp plus the
+    -- virtual count plus a signed offset in microseconds, which
+    -- ClockControlMocked.set_timestamp sets.
+
+end Runtime.RtSched

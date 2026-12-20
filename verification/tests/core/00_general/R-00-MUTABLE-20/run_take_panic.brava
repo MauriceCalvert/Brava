@@ -1,0 +1,126 @@
+#@test_id:           T-00-MUTABLE-20-run_take_panic
+#@spec:              R-00-MUTABLE-20, R-00-MUTABLE-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@alloc-count:       9 Box
+#@alloc-count:       9 List(Small)
+#@heap-live-max:     0
+#@expect-stdout:     caught 1
+#@expect-stdout:     caught 2
+#@expect-stdout:     caught 3
+#@expect-stdout:     kept 3 2
+#@expect-stdout:     4 3
+#@prove:             off
+
+# R-00-MUTABLE-20 rule 10 with rule T of the ownership design
+# (docs/implement/ir_codegen_review.md 5.7, T3): an object taken apart
+# for its fields, then a panic before the rebuild. The taken fields and the
+# cell (the token) are freed by the landing on every panic edge; the loan
+# goes back dead (null), and the caller that catches the panic reassigns it.
+# A plain binding a handler reads is not taken (T1): it keeps its value.
+# Each path runs under the guarded debug heap: nothing freed twice or kept.
+#   1. the callee of the taken field panics (the field out, the cell held);
+#   2. a panic between the take and the rebuild, in the function itself;
+#   3. the same through an owned parameter and a plain constructor (T4);
+#   4. a plain binding read by the handler keeps its value.
+use Io
+use Memory
+use Collections
+
+type Small is 0..1000
+
+function set_at(flags: List(Small), at: Small, value: Small) return List(Small)
+    require none
+    ensure  none
+is
+    updated: List(Small) = flags
+    place: @Position(updated) = Position(updated)'try(at)
+    if not place?
+        panic "out of range"
+    end if
+    updated[place] = value
+    return updated
+end set_at
+
+class Box is
+public
+    constructor Box(items_value: List(Small), tag_value: Small) require none is
+        items = items_value
+        tag = tag_value
+    end Box
+    constructor Box(from old: Box, items_value: List(Small), tag_value: Small) require none is
+        items = items_value
+        tag = tag_value
+    end Box
+    function poke(mutable b: Box, at: Small) require none ensure none is
+        b = Box(from b, set_at(b.items, at, 7), b.tag + 1)
+    end poke
+    function poke_late(mutable b: Box, at: Small) require none ensure none is
+        moved: List(Small) = set_at(b.items, 1, 9)
+        if at > 3
+            panic "late"
+        end if
+        b = Box(from b, moved, b.tag + 1)
+    end poke_late
+    function pushed(b: Box, at: Small) return Box require none ensure none is
+        return Box(set_at(b.items, at, 5), b.tag + 1)
+    end pushed
+    function length_of(b: Box) return Small require none ensure none is
+        return count(b.items)
+    end length_of
+    function tag_of(b: Box) return Small require none ensure none is
+        return b.tag
+    end tag_of
+private
+    items: List(Small)
+    tag: Small
+end Box
+
+function fresh() return Box require none ensure none is
+    mutable xs: List(Small) = List()
+    for v in 1..3
+        xs = append(xs, Small(v))
+    end for
+    items: List(Small) = xs
+    return Box(items, 0)
+end fresh
+
+function main() require none ensure none is
+    mutable first: Box = fresh()
+    try
+        poke(mutable first, 9)
+    when panic(e)
+        Io.print_line("caught 1")
+    end try
+    first = fresh()
+    try
+        poke_late(mutable first, 9)
+    when panic(e)
+        Io.print_line("caught 2")
+    end try
+    first = fresh()
+    mutable second: Box = fresh()
+    try
+        second = pushed(second, 9)
+    when panic(e)
+        Io.print_line("caught 3")
+    end try
+    second = fresh()
+    plain: Box = fresh()
+    keep: Box = fresh()
+    try
+        keep = pushed(keep, 2)
+        keep = pushed(keep, 2)
+        plain = pushed(plain, 9)
+    when panic(e)
+        Io.print_line(f"kept {length_of(plain)} {tag_of(keep)}")
+    end try
+    poke(mutable first, 1)
+    poke_late(mutable first, 2)
+    first = pushed(first, 3)
+    second = pushed(second, 1)
+    Io.print_line(f"{tag_of(first) + 1} {length_of(second)}")
+end main

@@ -1,0 +1,117 @@
+#@test_id:           T-17-LINK-1-union_with_fields_over_link
+#@spec:              R-17-LINK-1, R-16-LAYOUT-7, R-13-SEND-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     Applied 7
+#@expect-stdout:     Refused 9 no room
+#@expect-stdout:     Pending
+#@expect-stdout:     Refused 2147483647 
+# A union whose variants have fields is a link message type: its default
+# layout (R-16-LAYOUT-7) is a minimal tag then the variant's fields. The
+# parent sends each variant to a linked child of itself, which sends it
+# back unchanged (finding #2304).
+use Args
+use Clock
+use Collections
+use Concurrent
+use File
+use Io
+use Memory
+use Process
+use Streams
+use Time
+
+type Version is 1..2_147_483_647
+type Text is BoundedString(1_024)
+type Order is (Applied(version: Version), Refused(version: Version, reason: Text), Pending)
+
+function shown(order: Order) return String require none ensure none is
+    case order is
+        when Applied
+            return f"Applied {order.version}"
+        when Refused
+            return f"Refused {order.version} " & to_string(order.reason)
+        when Pending
+            return "Pending"
+    end case
+end shown
+
+# The child: echoes each order until the link ends.
+function echo() require none ensure none is
+    deadline: Instant = mark() + seconds(20)
+    with link: Link(Order, Order) = parent_link(deadline)
+        with incoming: RemoteReceiver(Order) = take_receiver(link)
+            with outgoing: RemoteSender(Order) = take_sender(link)
+                open: Boolean = TRUE
+                while open
+                    message: Result(Order, LinkError) = Concurrent.receive(incoming, deadline)
+                    case message is
+                        when Ok
+                            _ = Concurrent.send(outgoing, message.value, deadline)
+                        when Err
+                            open = FALSE
+                    end case
+                end while
+            when Err(failure)
+                panic f"child could not take its sender: {failure.kind}"
+            end with
+        when Err(failure)
+            panic f"child could not take its receiver: {failure.kind}"
+        end with
+    when Err(failure)
+        panic f"child link failed: {failure.kind}"
+    end with
+end echo
+
+function main() require none ensure none is
+    if arg_count() == 1
+        echo()
+        return
+    end if
+    argument: @OsName = from_string("child")
+    if not argument?
+        panic "no argument"
+    end if
+    deadline: Instant = mark() + seconds(20)
+    reason: Text = "no room"
+    empty: Text = ""
+    orders: List(Order) = List(Applied(version = 7), Refused(version = 9, reason = reason), Pending,
+                               Refused(version = 2_147_483_647, reason = empty))
+    with child: Child = Process.start(linked(program_name(), List(argument)), deadline)
+        with link: Link(Order, Order) = take_link(child, deadline)
+            with outgoing: RemoteSender(Order) = take_sender(link)
+                with incoming: RemoteReceiver(Order) = take_receiver(link)
+                    for order in orders
+                        sent: Result(ByteOffset, LinkError) = Concurrent.send(outgoing, order, deadline)
+                        case sent is
+                            when Ok
+                            when Err
+                                panic f"send failed: {sent.error.kind}"
+                        end case
+                        back: Result(Order, LinkError) = Concurrent.receive(incoming, deadline)
+                        case back is
+                            when Ok
+                                if shown(back.value) <> shown(order)
+                                    panic "the child sent back another order"
+                                end if
+                                print_line(shown(back.value))
+                            when Err
+                                panic f"receive failed: {back.error.kind}"
+                        end case
+                    end for
+                when Err(failure)
+                    panic f"parent could not take its receiver: {failure.kind}"
+                end with
+            when Err(failure)
+                panic f"parent could not take its sender: {failure.kind}"
+            end with
+        when Err(failure)
+            panic f"parent link failed: {failure.kind}"
+        end with
+    when Err(failure)
+        panic f"could not start the child: {failure.kind}"
+    end with
+end main

@@ -1,0 +1,262 @@
+package Runtime.RtProcessLaunchPlat is
+    use Runtime.RtDos
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1Plat
+    use Runtime.RtOsL2
+    use Runtime.RtPlatform
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessCgroupPlat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtProcessStreamL1Plat
+    use Runtime.RtProcessStreamPlat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStrings
+    use Memory
+
+public
+    PROCESS_DUP3: Count = 292
+    PROCESS_LINUX_MAX_ARG_BYTES: Count = 131_072
+
+    function process_system_shell() return @Byte is
+        return os_name_from_string("/bin/sh")
+    end process_system_shell
+
+    function process_linux_native_env(entries: @Byte) return @Byte is
+        pairs: Count = raw_quotient(seq_length(entries), 2)
+        envp: @Byte = dos_zeroed(raw_mul(raw_add(pairs, 1), 8))
+        pair: Count = 0
+        while pair < pairs
+            offset: Count = raw_mul(pair, 2)
+            name: @Byte = os_name_bytes(int_to_ptr(seq_at(entries, offset)))
+            value: @Byte = os_name_bytes(int_to_ptr(seq_at(entries, raw_add(offset, 1))))
+            name_bytes: Count = c_length(name)
+            value_bytes: Count = c_length(value)
+            entry: @Byte = heap_new(raw_add(raw_add(name_bytes, value_bytes), 2))
+            Kernel32.rtl_move_memory(entry, name, name_bytes)
+            store_byte(ptr_add(entry, name_bytes), 61)
+            Kernel32.rtl_move_memory(ptr_add(entry, raw_add(name_bytes, 1)), value, raw_add(value_bytes, 1))
+            free(name)
+            free(value)
+            store_ptr(ptr_add(envp, raw_mul(pair, 8)), entry)
+            pair = raw_add(pair, 1)
+        end while
+        return envp
+    end process_linux_native_env
+
+    function process_linux_exec_child(child: @Byte, merge_error: Boolean, status_w: Count,
+                                      argv: @Byte, envp: @Byte, directory: @Byte, action: @Byte) is
+        store_i64(action, 0)
+        _ = syscall4(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(action), 0, 8)
+        failure: Count = 0
+        index: Count = 0
+        while index < 3 and failure == 0
+            descriptor: Count = load_i64(ptr_add(child, raw_mul(index, 8)))
+            if index == 2 and merge_error
+                descriptor = 1
+            end if
+            if descriptor >= 0
+                failure = process_replace_descriptor(descriptor, index)
+            end if
+            index = raw_add(index, 1)
+        end while
+        if failure == 0 and directory?
+            status: Count = syscall1(SYS_CHDIR, ptr_to_int(directory))
+            if status < 0
+                failure = raw_sub(0, status)
+            end if
+        end if
+        failure_pipe: Count = status_w
+        if failure == 0 and status_w <> 3
+            moved: Count = syscall3(PROCESS_DUP3, status_w, 3, O_CLOEXEC)
+            if moved < 0
+                failure = raw_sub(0, moved)
+            else
+                failure_pipe = 3
+            end if
+        end if
+        if failure == 0
+            closed: Count = syscall3(SYS_CLOSE_RANGE, 4, 4_294_967_295, 0)
+            if closed < 0
+                failure = raw_sub(0, closed)
+            end if
+        end if
+        if failure == 0
+            file: @Byte = load_ptr(argv)
+            failure = raw_sub(0, syscall3(SYS_EXECVE, ptr_to_int(file), ptr_to_int(argv), ptr_to_int(envp)))
+        end if
+        process_linux_failed_start(failure_pipe, action, failure)
+    end process_linux_exec_child
+
+    function process_linux_failed_start(failure_pipe: Count, action: @Byte, failure: Count) is
+        store_i64(action, failure)
+        written: Count = syscall3(SYS_WRITE, failure_pipe, ptr_to_int(action), 8)
+        while written == EINTR_ERR
+            written = syscall3(SYS_WRITE, failure_pipe, ptr_to_int(action), 8)
+        end while
+        _ = syscall1(SYS_EXIT_GROUP, 127)
+    end process_linux_failed_start
+
+    function process_linux_begin(process: @Byte, child: @Byte, merge_error: Boolean, scratch: @Byte,
+                                 argv: @Byte, envp: @Byte, directory: @Byte, start: Count, budget: Count) return Count is
+        status_r: Count = dos_read_end(scratch)
+        status_w: Count = dos_write_end(scratch)
+        if process_budget_expired(start, budget)
+            dos_close(status_r)
+            dos_close(status_w)
+            return PROCESS_TIMED_OUT
+        end if
+        -- Pipe writes must report EPIPE to the worker in the parent.
+        store_i64(scratch, 1)
+        _ = syscall4(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(scratch), 0, 8)
+        cgroup: @Byte = load_ptr(ptr_add(process, PS_CGROUP))
+        gate_r: Count = -1
+        gate_w: Count = -1
+        uid: Count = 0
+        gid: Count = 0
+        pid: Count = -1
+        if cgroup?
+            ids_match: Boolean = FALSE
+            uid = syscall0(107)  -- geteuid
+            gid = syscall0(108)  -- getegid
+            ids_match = uid == syscall0(102) and gid == syscall0(104)  -- getuid, getgid
+            if ids_match and process_pipe(ptr_add(scratch, 32))
+                gate_r = dos_read_end(ptr_add(scratch, 32))
+                gate_w = dos_write_end(ptr_add(scratch, 32))
+                pid = process_clone_contained(ptr_add(process, PS_PIDFD), load_i64(ptr_add(cgroup, CG_DIRECTORY)))
+            end if
+        else
+            pid = process_clone_with_pidfd(ptr_add(process, PS_PIDFD))
+            if pid == -38 or pid == -1
+                -- An unreaped direct child keeps its PID reserved.
+                pid = syscall0(SYS_FORK)
+            end if
+        end if
+        if pid == 0
+            if cgroup? and not process_cgroup_admit_child(gate_r, gate_w, scratch)
+                process_linux_failed_start(status_w, scratch, raw_sub(0, PROCESS_RESTRICTION_UNAVAILABLE))
+            end if
+            process_linux_exec_child(child, merge_error, status_w, argv, envp, directory, scratch)
+        end if
+        dos_close(status_w)
+        if gate_r >= 0
+            dos_close(gate_r)
+        end if
+        if pid < 0
+            if gate_w >= 0
+                dos_close(gate_w)
+            end if
+            dos_close(status_r)
+            if cgroup?
+                return PROCESS_RESTRICTION_UNAVAILABLE
+            end if
+            return pid
+        end if
+        store_i64(process, pid)
+        -- clone3 writes a kernel int; the original slot held a signed i64.
+        pidfd: Count = raw_bit_and(load_i64(ptr_add(process, PS_PIDFD)), 4_294_967_295)
+        if pidfd == 4_294_967_295
+            pidfd = syscall2(SYS_PIDFD_OPEN, pid, 0)
+        end if
+        store_i64(ptr_add(process, PS_PIDFD), pidfd)
+        if cgroup?
+            store_byte(scratch, 1)
+            admitted: Boolean = process_cgroup_map_ids(pid, uid, gid) and process_cgroup_write(gate_w, scratch, 1)
+            dos_close(gate_w)
+            if not admitted
+                dos_close(status_r)
+                return PROCESS_RESTRICTION_UNAVAILABLE
+            end if
+        end if
+        if syscall3(SYS_FCNTL, status_r, F_SETFL, O_NONBLOCK) < 0
+            dos_close(status_r)
+            return -5
+        end if
+        return process_wait_for_exec(status_r, scratch, start, budget)
+    end process_linux_begin
+
+    function process_spawn_native(program: @Byte, arguments: @Byte, directory: @Byte, entries: @Byte,
+                                  stdin_mode: Count, stdout_mode: Count, stderr_mode: Count,
+                                  contained: Boolean, budget: Count) return Count is
+        start: Count = dos_stream_now()
+        n: Count = seq_length(arguments)
+        argv: @Byte = dos_zeroed(raw_mul(raw_add(n, 2), 8))
+        file: @Byte = os_name_bytes(program)
+        store_ptr(argv, file)
+        outcome: Count = 0
+        index: Count = 0
+        while index < n and outcome == 0
+            item: @Byte = os_name_bytes(int_to_ptr(seq_at(arguments, index)))
+            index = raw_add(index, 1)
+            store_ptr(ptr_add(argv, raw_mul(index, 8)), item)
+            if c_length(item) >= PROCESS_LINUX_MAX_ARG_BYTES
+                outcome = raw_sub(PROCESS_UNREPRESENTABLE_BASE, index)
+            end if
+        end while
+        if outcome < 0
+            process_free_vector(argv, NONE)
+            return outcome
+        end if
+        envp: @Byte = int_to_ptr(load_i64(ptr_add(static_block(), STATIC_LX_ENVP)))
+        if entries?
+            envp = process_linux_native_env(entries)
+        end if
+        cwd: @Byte = NONE
+        if directory?
+            cwd = os_name_bytes(directory)
+        end if
+        null_path: @Byte = text_utf8_block("/dev/null")
+        child: @Byte = dos_zeroed(24)
+        scratch: @Byte = dos_zeroed(48)
+        process: @Byte = dos_zeroed(PS_BYTES)
+        store_i64(ptr_add(process, PS_PID), -1)
+        store_i64(ptr_add(process, PS_PIDFD), -1)
+        store_i64(ptr_add(process, PS_STATUS), PS_PENDING)
+        for slot in 0..2
+            offset: Count = raw_mul(slot, 8)
+            store_i64(ptr_add(process, raw_add(PS_PIPES, offset)), -1)
+            store_i64(ptr_add(child, offset), -1)
+        end for
+        outcome = -24
+        merged: Boolean = stderr_mode == PS_MERGE_STDOUT
+        cgroup: @Byte = NONE
+        if contained
+            cgroup = process_cgroup_create()
+            store_ptr(ptr_add(process, PS_CGROUP), cgroup)
+        end if
+        if contained and not cgroup?
+            outcome = PROCESS_RESTRICTION_UNAVAILABLE
+        elsif process_configure(process, child, 0, stdin_mode, scratch, null_path)
+            and process_configure(process, child, 1, stdout_mode, scratch, null_path)
+            and (merged or process_configure(process, child, 2, stderr_mode, scratch, null_path))
+            and process_pipe(scratch)
+            outcome = process_linux_begin(process, child, merged, scratch, argv, envp, cwd, start, budget)
+        else
+        end if
+        for slot in 0..2
+            process_close_slot(child, raw_mul(slot, 8))
+        end for
+        free(child)
+        free(scratch)
+        free(null_path)
+        free(cwd)
+        if entries?
+            process_free_vector(envp, NONE)
+        end if
+        process_free_vector(argv, NONE)
+        if outcome < 0
+            dos_stream_release(ptr_to_int(process), 0)
+            if outcome == -7
+                return PROCESS_UNREPRESENTABLE_BASE
+            end if
+            return outcome
+        end if
+        return ptr_to_int(process)
+    end process_spawn_native
+end Runtime.RtProcessLaunchPlat

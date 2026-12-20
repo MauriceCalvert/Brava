@@ -1,0 +1,229 @@
+# fake_worker.brava
+#
+# A scripted stand-in for brava-display-windows (R-17-DISPLAY-WIN-0): a
+# fixture program launched by the Windows host as its worker runs one of
+# these scripts, chosen by the window title in Hello. It checks what the
+# host sends; a check that fails sends the host a malformed message, so
+# the window is lost and the fixture's output shows it.
+
+package FakeWorker is
+    use Args
+    use Clock
+    use Collections
+    use Display
+    use DisplayWire
+    use File
+    use Image
+    use Memory
+    use ProcessHost
+    use Si
+    use Time
+public
+
+    # The path of this program, for `windows_worker`.
+    function own_path() return String
+        require none ensure none is
+        return display_replacing(Args.program_name())
+    end own_path
+
+    # Plays the worker when this process is a display host's worker
+    # (its standard input and output are links from the host); FALSE
+    # otherwise.
+    function worker_role() return Boolean
+        require none ensure none is
+        with output: PipeLease = take_parent_pipe(1)
+            with input: PipeLease = take_parent_pipe(0)
+                mutable link: Link = Link(buffer = List(), ended = FALSE)
+                hello: @List(Byte) = next_message(input, mutable link)
+                if not hello?
+                    return TRUE
+                end if
+                decoded: HostMessage = host_message(hello, count(hello))
+                case decoded is
+                    when HelloMessage
+                        play(decoded.title, decoded.size, input, output, mutable link)
+                    when TilesMessage | HostPing | HostPong | HostBad
+                        put(output, broken())
+                end case
+            when Err(failure)
+            end with
+            return TRUE
+        when Err(failure)
+            return FALSE
+        end with
+    end worker_role
+
+private
+    group Link is
+        buffer: List(Byte)
+        ended:  Boolean
+    end Link
+
+    function play(title: String, size: Extent, input: PipeLease, output: PipeLease, mutable link: Link)
+        require none ensure none is
+        if title == "mute"
+            drain(input, mutable link)
+            return
+        end if
+        put(output, ready_message(4_096, size, 150 * Percent))
+        if title == "session"
+            session(input, output, mutable link)
+        elsif title == "ping"
+            ping(input, output, mutable link)
+        elsif title == "silent"
+            drain(input, mutable link)
+        elsif title == "garbage"
+            put(output, broken())
+            drain(input, mutable link)
+        elsif title == "exit"
+            return
+        elsif title == "stubborn"
+            drain(input, mutable link)
+            Clock.sleep(seconds(60))
+        else
+            put(output, broken())
+        end if
+    end play
+
+    # Shows two frames, reports input, a resize and a close request.
+    function session(input: PipeLease, output: PipeLease, mutable link: Link)
+        require none ensure none is
+        if not frame_checked(input, output, mutable link, 1, 4, 2, 255, 0)
+            return
+        end if
+        held: Modifiers = Modifiers(shift = TRUE)
+        at: PointerPosition = PointerPosition(column = 3, row = 2)
+        events: List(DisplayEvent) = List(DisplayEvent.KeyPressed(key = KeyA, modifiers = held, repeated = FALSE),
+                                          DisplayEvent.TextEntered(text = event_text("été")),
+                                          DisplayEvent.PointerMoved(at = at, modifiers = Modifiers()),
+                                          DisplayEvent.PointerPressed(at = at, button = Primary, modifiers = Modifiers()),
+                                          DisplayEvent.Wheel(at = at, horizontal = 0, vertical = 120),
+                                          DisplayEvent.FocusChanged(focused = FALSE))
+        for event in events
+            message: @List(Byte) = input_message(event)
+            if message?
+                put(output, message)
+            end if
+        end for
+        put(output, resize_message(Extent(width = 8, height = 4), 100 * Percent))
+        if not frame_checked(input, output, mutable link, 2, 8, 4, 0, 255)
+            return
+        end if
+        closing: @List(Byte) = input_message(DisplayEvent.CloseRequested)
+        if closing?
+            put(output, closing)
+        end if
+        drain(input, mutable link)
+    end session
+
+    # Waits for the host's probe after 10 silent seconds, answers it,
+    # then asks to close.
+    function ping(input: PipeLease, output: PipeLease, mutable link: Link)
+        require none ensure none is
+        message: @List(Byte) = next_message(input, mutable link)
+        if not message?
+            return
+        end if
+        decoded: HostMessage = host_message(message, count(message))
+        case decoded is
+            when HostPing
+                put(output, pong_ack(decoded.token))
+                closing: @List(Byte) = input_message(DisplayEvent.CloseRequested)
+                if closing?
+                    put(output, closing)
+                end if
+            when HelloMessage | TilesMessage | HostPong | HostBad
+                put(output, broken())
+        end case
+        drain(input, mutable link)
+    end ping
+
+    function pong_ack(token: Wide) return List(Byte)
+        require none ensure none is
+        return put64(put32(put32(List(), PONG), 16), token)
+    end pong_ack
+
+    # Reads one Tiles of frame `number`, a `width` x `height` raster in
+    # one region whose first pixel's red and green are given, and
+    # acknowledges it; else breaks the protocol.
+    function frame_checked(input: PipeLease, output: PipeLease, mutable link: Link, number: Wide, width: Wide,
+                           height: Wide, red: Wide, green: Wide) return Boolean
+        require none ensure none is
+        message: @List(Byte) = next_message(input, mutable link)
+        if not message?
+            return FALSE
+        end if
+        decoded: HostMessage = host_message(part(message, 1, 32), count(message))
+        case decoded is
+            when TilesMessage
+                if decoded.number == number and decoded.final and Wide(decoded.width) == width and
+                   Wide(decoded.height) == height and decoded.regions == 1 and word32(message, 33) == 0 and
+                   word32(message, 37) == 0 and word32(message, 41) == width and word32(message, 45) == height and
+                   count(message) == 48 + 4 * width * height and Wide(message[49]) == red and
+                   Wide(message[50]) == green and message[52] == 255
+                    put(output, shown_message(number))
+                    return TRUE
+                end if
+            when HelloMessage | HostPing | HostPong | HostBad
+        end case
+        put(output, broken())
+        return FALSE
+    end frame_checked
+
+    # A message no host accepts: a type outside the table.
+    function broken() return List(Byte)
+        require none ensure none is
+        return put32(put32(List(), 99), 8)
+    end broken
+
+    # The next whole message from the host, or NONE once its input ends.
+    function next_message(input: PipeLease, mutable link: Link) return @List(Byte)
+        require none ensure none is
+        while TRUE
+            length: Wide = declared_length(link.buffer, 1)
+            if length >= 8 and count(link.buffer) >= length
+                message: List(Byte) = part(link.buffer, 1, length)
+                link = Link(from link, buffer = part(link.buffer, length + 1, count(link.buffer)))
+                return message
+            end if
+            if link.ended
+                return NONE
+            end if
+            outcome: PipeRead = read_pipe(input)
+            case outcome is
+                when PipeData
+                    link = Link(from link, buffer = link.buffer & outcome.bytes)
+                when PipeReadWaiting
+                when PipeEof | PipeReadFailed
+                    link = Link(from link, ended = TRUE)
+            end case
+        end while
+        return NONE
+    end next_message
+
+    # Reads until the host closes the input.
+    function drain(input: PipeLease, mutable link: Link)
+        require none ensure none is
+        while TRUE
+            message: @List(Byte) = next_message(input, mutable link)
+            if not message?
+                return
+            end if
+        end while
+    end drain
+
+    function put(output: PipeLease, bytes: List(Byte))
+        require none ensure none is
+        mutable written: Wide = 0
+        while written < count(bytes)
+            outcome: PipeWrite = write_pipe_bytes(output, bytes, PipeOffset(written))
+            case outcome is
+                when PipeProgress
+                    written = written + Wide(outcome.written)
+                when PipeWriteWaiting
+                when PipeWriteClosed | PipeWriteFailed
+                    return
+            end case
+        end while
+    end put
+end FakeWorker

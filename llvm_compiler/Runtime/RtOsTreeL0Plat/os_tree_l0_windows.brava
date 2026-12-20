@@ -1,0 +1,267 @@
+-- runtime/os_tree_l0_windows.brava -- a layer of os_tree_windows.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsTreeL0Plat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsRenamePlat
+    use Runtime.RtOsTreeL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    TREE_WIN_SHARE: Count = 3
+
+    TREE_WIN_SYNC_ACCESS: Count = 0x0010_0000
+
+    TREE_WIN_OPEN_REPARSE: Count = 0x0020_0020
+
+    TREE_WIN_BACKUP: Count = 0x0200_0000
+
+    TREE_WIN_CASE_INSENSITIVE: Count = 64
+
+    TREE_WIN_VOLUME_GUID: Count = 1
+
+    TREE_WIN_ATTR_GUARD: Count = 70  -- hidden, system and device
+
+    TREE_WIN_ATTR_READ_ONLY: Count = 1
+
+    TREE_WIN_SCRATCH: Count = TREE_WORK + TREE_PATH_BYTES
+
+    function tree_name_unit(name: @Byte, i: Count) return Count is
+        return u16_at(name, i)
+    end tree_name_unit
+
+    function tree_name_bytes(units: Count) return Count is
+        return units * 2
+    end tree_name_bytes
+
+    function tree_close_handle(handle: Count) is
+        Kernel32.close_handle(int_to_ptr(handle))
+    end tree_close_handle
+
+    -- NT resolves exactly one name relative to a pinned directory.
+    function tree_win_open_relative(state: @Byte, parent: @Byte, name: @Byte,
+        units: Count, access: Count, name_flags: Count, output: @Byte) return Count is
+        data: @Byte = ptr_add(state, TREE_WIN_SCRATCH)
+        status_block: @Byte = data
+        unicode: @Byte = ptr_add(data, 16)
+        attrs: @Byte = ptr_add(data, 32)
+        store_i64(unicode, 0)
+        u16_store(unicode, 0, units * 2)
+        u16_store(unicode, 1, units * 2)
+        store_ptr(ptr_add(unicode, 8), name)
+        store_i64(attrs, 48)
+        store_ptr(ptr_add(attrs, 8), parent)
+        store_ptr(ptr_add(attrs, 16), unicode)
+        store_i64(ptr_add(attrs, 24), name_flags)
+        store_ptr(ptr_add(attrs, 32), NONE)
+        store_ptr(ptr_add(attrs, 40), NONE)
+        status: Count = Kernel32.nt_open_file(output, raw_bit_or(access, TREE_WIN_SYNC_ACCESS), attrs,
+            status_block, TREE_WIN_SHARE, TREE_WIN_OPEN_REPARSE)
+        if status <> 0
+            return plat_error_code(Kernel32.nt_status_error(status))
+        end if
+        return 0
+    end tree_win_open_relative
+
+    function tree_win_attributes(state: @Byte, handle: @Byte) return Count is
+        data: @Byte = ptr_add(state, TREE_WIN_SCRATCH)
+        if not Kernel32.get_file_information_by_handle_ex(handle, FILE_ATTRIBUTE_TAG_INFO, data, 8)
+            return -plat_error()
+        end if
+        value: Count = raw_bit_and(load_i64(data), 4_294_967_295)
+        if raw_bit_and(value, FILE_ATTRIBUTE_REPARSE_POINT) <> 0 or Kernel32.get_file_type(handle) <> FILE_TYPE_DISK
+            return -TREE_PROTECTED
+        end if
+        return value
+    end tree_win_attributes
+
+    function tree_open_entry(state: @Byte, parent: Count, row: @Byte) return Count is
+        access: Count = DELETE_ACCESS + FILE_READ_ATTRIBUTES + RENAME_LIST_DIRECTORY
+        units: Count = load_i64(ptr_add(row, TREE_NAME_LENGTH))
+        name: @Byte = ptr_add(row, TREE_NAME)
+        i: Count = 0
+        while i < units
+            unit: Count = u16_at(name, i)
+            if tree_path_separator(unit) or unit == 58 or unit == 0
+                return TREE_PROTECTED
+            end if
+            i = i + 1
+        end while
+        slot: @Byte = ptr_add(row, TREE_HANDLE)
+        name_flags: Count = 0
+        if not load_ptr(ptr_add(row, TREE_PARENT))?
+            name_flags = TREE_WIN_CASE_INSENSITIVE
+        end if
+        status: Count = tree_win_open_relative(state, int_to_ptr(parent), name, units, access, name_flags, slot)
+        if status <> 0
+            store_ptr(slot, NONE)
+            return status
+        end if
+        attributes: Count = tree_win_attributes(state, load_ptr(slot))
+        if attributes < 0
+            return -attributes
+        end if
+        if raw_bit_and(attributes, TREE_WIN_ATTR_GUARD) <> 0
+            return TREE_PROTECTED
+        end if
+        if raw_bit_and(attributes, FILE_ATTRIBUTE_DIRECTORY) <> 0
+            store_i64(ptr_add(row, TREE_KIND), KIND_DIRECTORY)
+        else
+            if not load_ptr(ptr_add(row, TREE_PARENT))?
+                return ERR_NOT_DIR
+            end if
+            if raw_bit_and(attributes, TREE_WIN_ATTR_READ_ONLY) <> 0
+                return ERR_ACCESS
+            end if
+            store_i64(ptr_add(row, TREE_KIND), KIND_FILE)
+        end if
+        return 0
+    end tree_open_entry
+
+    function tree_win_open_parent(state: @Byte, path: @Byte, leaf: Count) return Count is
+        -- Only drive-rooted paths are walked. Open the drive then resolve
+        -- each prefix component without evaluating a junction or link.
+        first: Count = u16_at(path, 3)
+        u16_store(path, 3, 0)
+        access: Count = FILE_READ_ATTRIBUTES + RENAME_LIST_DIRECTORY
+        parent: @Byte = Kernel32.create_file_w(path, access, TREE_WIN_SHARE, NONE,
+            OPEN_EXISTING, OPEN_DIRECTORY_OR_REPARSE, NONE)
+        u16_store(path, 3, first)
+        if ptr_to_int(parent) == -1
+            return plat_error()
+        end if
+        store_ptr(ptr_add(state, TREE_ROOT_PARENT), parent)
+        root_attributes: Count = tree_win_attributes(state, parent)
+        if root_attributes < 0
+            return -root_attributes
+        end if
+        if raw_bit_and(root_attributes, FILE_ATTRIBUTE_DIRECTORY) == 0
+            return ERR_NOT_DIR
+        end if
+        start: Count = 3
+        i: Count = 3
+        while i < leaf
+            if u16_at(path, i) == 92
+                count_units: Count = i - start
+                if count_units > 0
+                    output: @Byte = ptr_add(state, TREE_WIN_SCRATCH + 96)
+                    code: Count = tree_win_open_relative(state, parent, ptr_add(path, start * 2), count_units, access, TREE_WIN_CASE_INSENSITIVE, output)
+                    if code <> 0
+                        return code
+                    end if
+                    next_handle: @Byte = load_ptr(output)
+                    Kernel32.close_handle(parent)
+                    parent = next_handle
+                    store_ptr(ptr_add(state, TREE_ROOT_PARENT), parent)
+                    attributes: Count = tree_win_attributes(state, parent)
+                    if attributes < 0
+                        return -attributes
+                    end if
+                    if raw_bit_and(attributes, FILE_ATTRIBUTE_DIRECTORY) == 0
+                        return ERR_NOT_DIR
+                    end if
+                end if
+                start = i + 1
+            end if
+            i = i + 1
+        end while
+        return 0
+    end tree_win_open_parent
+
+    function tree_win_check_protected(state: @Byte, root: @Byte) return Count is
+        target: @Byte = ptr_add(state, TREE_WORK + TREE_PATH_BYTES * 2)
+        capacity: Count = raw_quotient(TREE_PATH_BYTES, 2)
+        target_units: Count = Kernel32.get_final_path_name_by_handle_w(root, target, capacity, TREE_WIN_VOLUME_GUID)
+        if target_units == 0 or target_units >= capacity
+            return TREE_PROTECTED
+        end if
+        -- A normalized volume GUID prefix contains four separators. A volume
+        -- root or an immediate child of it is protected under every alias.
+        slash_count: Count = 0
+        i: Count = 0
+        while i < target_units
+            if u16_at(target, i) == 92
+                slash_count = slash_count + 1
+            end if
+            i = i + 1
+        end while
+        if slash_count < 5
+            return TREE_PROTECTED
+        end if
+        name: @Byte = ptr_add(state, TREE_WORK)
+        u16_store(name, 0, 46)
+        u16_store(name, 1, 0)
+        if tree_win_covers(state, target, target_units, name)
+            return TREE_PROTECTED
+        end if
+        -- USERPROFILE as UTF-16 in the temporary area.
+        key: @Byte = ptr_add(state, TREE_WIN_SCRATCH)
+        store_i64(key, 0x0052_0045_0053_0055)
+        store_i64(ptr_add(key, 8), 0x0046_004f_0052_0050)
+        store_i64(ptr_add(key, 16), 0x0000_0045_004c_0049)
+        home_units: Count = Kernel32.get_environment_variable_w(key, name, capacity)
+        if home_units >= capacity
+            return TREE_PROTECTED
+        end if
+        if home_units > 0 and tree_win_covers(state, target, target_units, name)
+            return TREE_PROTECTED
+        end if
+        return 0
+    end tree_win_check_protected
+
+    function tree_win_covers(state: @Byte, target: @Byte, units: Count, protected_path: @Byte) return Boolean is
+        other: @Byte = Kernel32.create_file_w(protected_path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+            NONE, OPEN_EXISTING, TREE_WIN_BACKUP, NONE)
+        if ptr_to_int(other) == -1
+            return TRUE
+        end if
+        name: @Byte = ptr_add(state, TREE_WIN_SCRATCH)
+        capacity: Count = raw_quotient(TREE_PATH_BYTES, 2)
+        size: Count = Kernel32.get_final_path_name_by_handle_w(other, name, capacity, TREE_WIN_VOLUME_GUID)
+        Kernel32.close_handle(other)
+        if size == 0 or size >= capacity
+            return TRUE
+        end if
+        if size < units or (size > units and u16_at(name, units) <> 92)
+            return FALSE
+        end if
+        equal: Count = raw_bit_and(Kernel32.compare_string_ordinal(target, units, name, units, 1), 4_294_967_295)
+        return equal == 0 or equal == 2
+    end tree_win_covers
+
+    function tree_begin_apply(state: @Byte, root: @Byte) return Count is
+        return 0
+    end tree_begin_apply
+
+    function tree_claim(state: @Byte, row: @Byte) return Count is
+        return 0
+    end tree_claim
+
+    function tree_remove_claim(state: @Byte, row: @Byte) return Count is
+        data: @Byte = ptr_add(state, TREE_WIN_SCRATCH)
+        store_byte(data, 1)
+        handle: @Byte = load_ptr(ptr_add(row, TREE_HANDLE))
+        if not Kernel32.set_file_information_by_handle(handle, FILE_DISPOSITION_INFO, data, 1)
+            return plat_error()
+        end if
+        if not Kernel32.close_handle(handle)
+            return plat_error()
+        end if
+        store_ptr(ptr_add(row, TREE_HANDLE), NONE)
+        return 0
+    end tree_remove_claim
+
+    function tree_restore_claim(state: @Byte, row: @Byte, original: Count) return Count is
+        return original
+    end tree_restore_claim
+
+    function tree_end_apply(state: @Byte, original: Count) return Count is
+        return original
+    end tree_end_apply
+
+end Runtime.RtOsTreeL0Plat

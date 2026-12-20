@@ -1,0 +1,224 @@
+-- The Linux socket syscall entries used by NetLinux. Native ABI values
+-- stay in this platform adapter.
+package Runtime.RtNetPlat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtIoPlat
+    use Runtime.RtNetL0Plat
+    use Runtime.RtOsL0Plat
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Memory
+
+public
+    # The Store syscall audit reads the named package constants.
+    function net_linux_open(domain: Count, ipv6: Boolean, datagram: Boolean) return Count is
+        NET_SOCK_STREAM: Count = 1
+        NET_SOCK_DGRAM: Count = 2
+        DEFAULT_PROTOCOL: Count = 0
+        native_kind: Count = NET_SOCK_STREAM
+        if datagram
+            native_kind = NET_SOCK_DGRAM
+        end if
+        IPPROTO_IPV6: Count = 41
+        IPV6_V6ONLY: Count = 26
+        IPV6_ONLY_DISABLED: Count = 0
+        OPTION_BYTES: Count = 4
+        endpoint: Count = syscall3(SYS_SOCKET, domain, raw_bit_or(native_kind, O_NONBLOCK_CLOEXEC), DEFAULT_PROTOCOL)
+        if endpoint >= 0 and ipv6
+            option: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+            wr(option, 0, IPV6_ONLY_DISABLED)
+            configured: Count = syscall6(SYS_SETSOCKOPT, endpoint, IPPROTO_IPV6, IPV6_V6ONLY, ptr_to_int(option), OPTION_BYTES, 0)
+            if configured <> 0
+                net_linux_close(endpoint)
+                return configured
+            end if
+        end if
+        return endpoint
+    end net_linux_open
+
+    function net_linux_scope_index(endpoint: Count, request: @Byte) return Count is
+        SIOCGIFINDEX: Count = 0x8933
+        status: Count = syscall3(SYS_IOCTL, endpoint, SIOCGIFINDEX, ptr_to_int(request))
+        while status == EINTR_ERR
+            status = syscall3(SYS_IOCTL, endpoint, SIOCGIFINDEX, ptr_to_int(request))
+        end while
+        return status
+    end net_linux_scope_index
+
+    function net_linux_bind(endpoint: Count, address: @Byte, size: Count) return Count is
+        return syscall3(SYS_BIND, endpoint, ptr_to_int(address), size)
+    end net_linux_bind
+
+    function net_linux_connect(endpoint: Count, address: @Byte, size: Count) return Count is
+        return syscall3(SYS_CONNECT, endpoint, ptr_to_int(address), size)
+    end net_linux_connect
+
+    function net_linux_finish_connect(endpoint: Count) return Count is
+        SOL_SOCKET: Count = 1
+        SO_ERROR: Count = 4
+        OPTION_BYTES: Count = 4
+        NATIVE_WORD_BYTES: Count = 8
+        NO_PEER_ADDRESS_BYTES: Count = 0
+        EINVAL: Count = -22
+        block: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        length: @Byte = ptr_add(block, NATIVE_WORD_BYTES)
+        wr(block, 0, 0)
+        wr(length, 0, OPTION_BYTES)
+        status: Count = syscall6(SYS_GETSOCKOPT, endpoint, SOL_SOCKET, SO_ERROR,
+                                 ptr_to_int(block), ptr_to_int(length), 0)
+        if status <> 0
+            return status
+        end if
+        if rd(length, 0) <> OPTION_BYTES
+            return EINVAL
+        end if
+        issue: Count = rd(block, 0)
+        if issue <> 0
+            return raw_sub(0, issue)
+        end if
+
+        -- SO_ERROR can be zero before the handshake is complete. A
+        -- zero-length getpeername probes the connected state only.
+        wr(length, 0, NO_PEER_ADDRESS_BYTES)
+        return syscall3(SYS_GETPEERNAME, endpoint, ptr_to_int(block), ptr_to_int(length))
+    end net_linux_finish_connect
+
+    function net_linux_send_stream(endpoint: Count, buffer: @Byte, size: Count) return Count is
+        MSG_NOSIGNAL: Count = 0x4000
+        outcome: Count = syscall6(SYS_SENDTO, endpoint, ptr_to_int(buffer), size, MSG_NOSIGNAL,
+                                  NET_NO_DATAGRAM_ADDRESS, NET_NO_DATAGRAM_ADDRESS)
+        while outcome == EINTR_ERR
+            outcome = syscall6(SYS_SENDTO, endpoint, ptr_to_int(buffer), size, MSG_NOSIGNAL,
+                               NET_NO_DATAGRAM_ADDRESS, NET_NO_DATAGRAM_ADDRESS)
+        end while
+        return outcome
+    end net_linux_send_stream
+
+    function net_linux_receive_stream(endpoint: Count, buffer: @Byte, size: Count) return Count is
+        NO_FLAGS: Count = 0
+        outcome: Count = syscall6(SYS_RECVFROM, endpoint, ptr_to_int(buffer), size, NO_FLAGS,
+                                  NET_NO_DATAGRAM_ADDRESS, NET_NO_DATAGRAM_ADDRESS)
+        while outcome == EINTR_ERR
+            outcome = syscall6(SYS_RECVFROM, endpoint, ptr_to_int(buffer), size, NO_FLAGS,
+                               NET_NO_DATAGRAM_ADDRESS, NET_NO_DATAGRAM_ADDRESS)
+        end while
+        return outcome
+    end net_linux_receive_stream
+
+    function net_linux_send_datagram(endpoint: Count, buffer: @Byte, size: Count,
+                                     address: @Byte, address_size: Count) return Count is
+        NO_DATAGRAM_FLAGS: Count = 0
+        outcome: Count = syscall6(SYS_SENDTO, endpoint, ptr_to_int(buffer), size,
+                                  NO_DATAGRAM_FLAGS, ptr_to_int(address), address_size)
+        while outcome == EINTR_ERR
+            outcome = syscall6(SYS_SENDTO, endpoint, ptr_to_int(buffer), size,
+                               NO_DATAGRAM_FLAGS, ptr_to_int(address), address_size)
+        end while
+        return outcome
+    end net_linux_send_datagram
+
+    function net_linux_receive_datagram(endpoint: Count, buffer: @Byte, size: Count,
+                                        address: @Byte, address_size: @Byte) return Count is
+        -- Return the original datagram size even if it exceeded the
+        -- buffer. The kernel consumes the datagram in either case.
+        MSG_TRUNC: Count = 0x20
+        outcome: Count = syscall6(SYS_RECVFROM, endpoint, ptr_to_int(buffer), size,
+                                  MSG_TRUNC, ptr_to_int(address), ptr_to_int(address_size))
+        while outcome == EINTR_ERR
+            outcome = syscall6(SYS_RECVFROM, endpoint, ptr_to_int(buffer), size,
+                               MSG_TRUNC, ptr_to_int(address), ptr_to_int(address_size))
+        end while
+        return outcome
+    end net_linux_receive_datagram
+
+    function net_linux_accept(endpoint: Count) return Count is
+        NO_PEER_ADDRESS: Count = 0
+        return syscall4(SYS_ACCEPT4, endpoint, NO_PEER_ADDRESS, NO_PEER_ADDRESS, O_NONBLOCK_CLOEXEC)
+    end net_linux_accept
+
+    function net_linux_listen(endpoint: Count) return Count is
+        -- The Linux kernel clamps the requested backlog to its own limit.
+        MAX_LISTEN_BACKLOG: Count = 2_147_483_647
+        return syscall2(SYS_LISTEN, endpoint, MAX_LISTEN_BACKLOG)
+    end net_linux_listen
+
+    function net_linux_sockname(endpoint: Count, address: @Byte, address_size: @Byte) return Count is
+        return syscall3(SYS_GETSOCKNAME, endpoint, ptr_to_int(address), ptr_to_int(address_size))
+    end net_linux_sockname
+
+    -- Fail a stream closed. The bytes already received are discarded first
+    -- (MSG_TRUNC discards TCP data without copying it), so closing the
+    -- connection sends a FIN after the bytes already written, such as a
+    -- final alert, and no reset that could destroy them at the peer.
+    -- shutdown sends that FIN, but Linux still delivers received bytes
+    -- after SHUT_RD; dup3 then puts a fresh unconnected socket on the
+    -- descriptor, so every later recv and send fails with ENOTCONN or EPIPE
+    -- and the connection itself is closed. The descriptor stays owned by
+    -- the lease until its close.
+    -- With no descriptor free for that socket (EMFILE, ENFILE) or a failed
+    -- dup3, the connection is drained once more instead: after SHUT_RD,
+    -- Linux answers any later data with a reset and queues none of it, so
+    -- the bytes that arrived before the shutdown were the last ones, and
+    -- every later recv reports the end of the stream or the reset.
+    function net_linux_shutdown(endpoint: Count) is
+        SHUT_RDWR: Count = 2
+        NET_AF_INET: Count = 2
+        NET_SOCK_STREAM: Count = 1
+        DEFAULT_PROTOCOL: Count = 0
+        net_linux_drain(endpoint)
+        _ = syscall2(SYS_SHUTDOWN, endpoint, SHUT_RDWR)
+        dead: Count = syscall3(SYS_SOCKET, NET_AF_INET, raw_bit_or(NET_SOCK_STREAM, O_NONBLOCK_CLOEXEC), DEFAULT_PROTOCOL)
+        if dead < 0
+            net_linux_drain(endpoint)
+            return
+        end if
+        replaced: Count = syscall3(SYS_DUP3, dead, endpoint, O_CLOEXEC)
+        while replaced == EINTR_ERR
+            replaced = syscall3(SYS_DUP3, dead, endpoint, O_CLOEXEC)
+        end while
+        net_linux_close(dead)
+        if replaced < 0
+            net_linux_drain(endpoint)
+        end if
+    end net_linux_shutdown
+
+    -- Discard the bytes queued on a stream without copying them, until
+    -- none is left (EAGAIN) or the stream has ended, at most DRAIN_ROUNDS
+    -- reads of DRAIN_BYTES.
+    function net_linux_drain(endpoint: Count) is
+        MSG_TRUNC_DONTWAIT: Count = 0x60
+        DRAIN_BYTES: Count = 65_536
+        DRAIN_ROUNDS: Count = 256
+        rounds: Count = 0
+        while rounds < DRAIN_ROUNDS
+            drained: Count = syscall6(SYS_RECVFROM, endpoint, 0, DRAIN_BYTES, MSG_TRUNC_DONTWAIT,
+                                      NET_NO_DATAGRAM_ADDRESS, NET_NO_DATAGRAM_ADDRESS)
+            if drained <= 0 and drained <> EINTR_ERR
+                rounds = DRAIN_ROUNDS
+            else
+                rounds = rounds + 1
+            end if
+        end while
+    end net_linux_drain
+
+    function net_linux_close(endpoint: Count) is
+        -- Linux relinquishes the descriptor even if close reports EINTR.
+        _ = syscall1(SYS_CLOSE, endpoint)
+    end net_linux_close
+
+    function net_linux_shutdown_output(endpoint: Count) return Boolean is
+        return syscall2(48, endpoint, 1) == 0  -- shutdown(SHUT_WR)
+    end net_linux_shutdown_output
+
+    function net_linux_reset_on_close(endpoint: Count) is
+        SOL_SOCKET: Count = 1
+        SO_LINGER: Count = 13
+        LINGER_BYTES: Count = 8
+        option: @Byte = ptr_add(thread_pointer(), TCB_SCRATCH)
+        -- struct linger { int l_onoff = 1; int l_linger = 0; }
+        store_i64(option, 1)
+        _ = syscall6(SYS_SETSOCKOPT, endpoint, SOL_SOCKET, SO_LINGER, ptr_to_int(option), LINGER_BYTES, 0)
+    end net_linux_reset_on_close
+end Runtime.RtNetPlat

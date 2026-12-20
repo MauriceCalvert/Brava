@@ -1,0 +1,485 @@
+# Formats package — parsers for real-world text formats, each written
+# from its published grammar. See ../parsing.brava, which runs them.
+#
+#   csv_record        CSV, RFC 4180 §2 (quoted fields, doubled quotes)
+#   ini_entries       INI configuration files
+#   http_request      HTTP/1.1 request line and headers, RFC 9112 §3, §5
+#   uri_parts         URI components, RFC 3986 Appendix B
+#   iso_timestamp     ISO 8601 / RFC 3339 date-times, with field checks
+#   access_log        Apache combined log format
+#   semver_compare    Semantic Versioning 2.0.0 precedence (§11)
+#   number_literal    Brava numeric literals with grouped digits (§1.3)
+#
+# Every parser here is rule-free: each format is a regular language.
+# Nested formats (JSON, arithmetic) need a grammar (§17.22.3): see
+# package Grammars.
+
+package Formats is
+
+    use Memory
+    use Parse
+    use Collections
+    use Glyphs
+
+public
+
+    # The ordering of two versions: -1, 0 or 1.
+    type Order is -1..1
+
+    # ---- CSV, RFC 4180 §2 -------------------------------------------
+    #
+    #   field   = escaped / non-escaped
+    #   escaped = DQUOTE *(TEXTDATA / COMMA / CR / LF / 2DQUOTE) DQUOTE
+    #
+    # Each field is followed by a comma or by the end of the record, so
+    # find_all over FIELD_THEN_END visits the fields left to right, empty
+    # fields included.
+
+    DQUOTE: Parser(Match) = char("""")
+    ESCAPED: Parser(Match) = DQUOTE &
+          zero_or_more(either(none_of(""""), text(""""""))).capture("escaped") &
+          DQUOTE
+    NON_ESCAPED: Parser(Match) =
+        zero_or_more(none_of("," & """" & CarriageReturn & LineFeed)).capture("plain")
+    FIELD_THEN_END: Parser(Match) = either(ESCAPED, NON_ESCAPED) &
+          either(char(","), finish())
+
+    # A field's value: the escaped text with each doubled quote made
+    # single, or the plain text as written.
+    function field_value(found: Match) return String
+        require none
+        ensure  none
+    is
+        captures: Map(String, String) = groups(found)
+        escaped: @String = get(captures, "escaped")
+        if escaped?
+            return replace_all(escaped, text(""""""), """")
+        end if
+        plain: @String = get(captures, "plain")
+        if plain?
+            return plain
+        end if
+        return ""
+    end field_value
+
+    function csv_record(line: String) return List(String)
+        require none
+        ensure  none
+    is
+        fields: List(String) = List()
+        for found in find_all(line, FIELD_THEN_END)
+            fields = append(fields, field_value(found))
+        end for
+        return fields
+    end csv_record
+
+    # ---- INI files ---------------------------------------------------
+    #
+    #   [section]
+    #   key = value      ; comments start with ; or #
+
+    BLANKS: Parser(Match) = zero_or_more(one_of(" " & Tab))
+    SECTION_LINE: Parser(Match) = BLANKS & char("[") &
+          one_or_more(none_of("]")).capture("section") &
+          char("]") & BLANKS
+    ENTRY_LINE: Parser(Match) = BLANKS &
+          one_or_more(either(member_of(WordGlyph), char("."))).capture("key") &
+          BLANKS & char("=") & BLANKS &
+          zero_or_more(none_of(";#")).capture("value") &
+          optional(one_of(";#") & zero_or_more(any_char()))
+    INI_LINE_BREAK: Parser(Match) = optional(char("" & CarriageReturn)) & char("" & LineFeed)
+
+    # The text without trailing spaces and tabs.
+    TRAILING_BLANKS: Parser(Match) = one_or_more(one_of(" " & Tab)) & finish()
+
+    function trimmed(s: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(s, TRAILING_BLANKS, "")
+    end trimmed
+
+    # Each entry as "section.key=value". Blank lines, comment lines and
+    # lines of any other form are skipped.
+    function ini_entries(document: String) return List(String)
+        require none
+        ensure  none
+    is
+        entries: List(String) = List()
+        section: String = ""
+        for line in split(document, INI_LINE_BREAK)
+            if matches(line, SECTION_LINE)
+                found: @Match = find(line, SECTION_LINE)
+                if found?
+                    section = get_or_empty(found, "section")
+                end if
+            elsif matches(line, ENTRY_LINE)
+                found: @Match = find(line, ENTRY_LINE)
+                if found?
+                    entries = append(entries, section & "." &
+                        get_or_empty(found, "key") & "=" &
+                        trimmed(get_or_empty(found, "value")))
+                end if
+            else
+                # a blank line, a comment, or a line of no known form
+            end if
+        end for
+        return entries
+    end ini_entries
+
+    # A capture's text, or "" when it did not take part in the match.
+    function get_or_empty(found: Match, name: String) return String
+        require none
+        ensure  none
+    is
+        captured: @String = get(groups(found), name)
+        if captured?
+            return captured
+        end if
+        return ""
+    end get_or_empty
+
+    # ---- HTTP/1.1 request head, RFC 9112 §3 and §5 -------------------
+    #
+    #   request-line = method SP request-target SP HTTP-version CRLF
+    #   field-line   = field-name ":" OWS field-value OWS
+
+    TCHAR: Parser(Match) = either(member_of(WordGlyph), one_of("!#$%&'*+-.^`|~"))
+    TOKEN: Parser(Match) = one_or_more(TCHAR)
+    CRLF: Parser(Match) = char("" & CarriageReturn) & char("" & LineFeed)
+
+    REQUEST_LINE: Parser(Match) = start() &
+          TOKEN.capture("method") & char(" ") &
+          one_or_more(none_of(" ")).capture("target") & char(" ") &
+          (text("HTTP/") & member_of(Digit) & char(".") & member_of(Digit)).capture("version") &
+          CRLF
+
+    FIELD_LINE: Parser(Match) = TOKEN.capture("name") & char(":") & BLANKS &
+          zero_or_more(none_of("" & CarriageReturn & LineFeed)).capture("value") &
+          CRLF
+
+    # The header lines that follow one another from position `at`, each
+    # as "name: value". Each header line holds at least a name, a colon
+    # and CRLF, so every call moves forward.
+    function header_lines(subject: Subject, at: Integral) return List(String)
+        require none
+        ensure  none
+    is
+        field: @Match = match_in(subject, FIELD_LINE, at)
+        if field?
+            return List(get_or_empty(field, "name") & ": " &
+                        trimmed(get_or_empty(field, "value"))) &
+                   header_lines(subject, position(field) + length(field))
+        end if
+        return List()
+    end header_lines
+
+    # The request line as "method target version", then each header as
+    # "name: value". An input that does not start with a request line
+    # gives "malformed request line".
+    function http_request(head: String) return List(String)
+        require none
+        ensure  none
+    is
+        lines: List(String) = List()
+        request: @Match = find(head, REQUEST_LINE)
+        if request?
+            lines = append(lines, get_or_empty(request, "method") & " " &
+                get_or_empty(request, "target") & " " &
+                get_or_empty(request, "version"))
+            return lines & header_lines(subject_of(head),
+                position(request) + length(request))
+        end if
+        return append(lines, "malformed request line")
+    end http_request
+
+    # ---- URI components, RFC 3986 Appendix B ------------------------
+    #
+    #   ^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?
+    #
+    # The RFC's own regular expression, which splits any URI reference
+    # into its five components.
+
+    URI: Parser(Match) =
+        optional(one_or_more(none_of(":/?#")).capture("scheme") & char(":")) &
+        optional(text("//") & zero_or_more(none_of("/?#")).capture("authority")) &
+        zero_or_more(none_of("?#")).capture("path") &
+        optional(char("?") & zero_or_more(none_of("#")).capture("query")) &
+        optional(char("#") & zero_or_more(any_char_all()).capture("fragment"))
+
+    # The components as "name=value", for those present.
+    function uri_parts(reference: String) return List(String)
+        require none
+        ensure  none
+    is
+        parts: List(String) = List()
+        found: @Match = find(reference, URI)
+        if not found?
+            return parts
+        end if
+        captures: Map(String, String) = groups(found)
+        for name in List("scheme", "authority", "path", "query", "fragment")
+            value: @String = get(captures, name)
+            if value?
+                parts = append(parts, name & "=" & value)
+            end if
+        end for
+        return parts
+    end uri_parts
+
+    # ---- ISO 8601 / RFC 3339 date-time -------------------------------
+    #
+    #   date-time = full-date "T" full-time
+    #   full-date = date-fullyear "-" date-month "-" date-mday
+    #   full-time = partial-time time-offset
+    #   time-offset = "Z" / time-numoffset
+    #
+    # The parser checks the shape. The ranges (month 01-12, hour 00-23)
+    # are checked afterwards on the captured text: digit strings of equal
+    # length compare like their values.
+
+    TWO: Parser(Match) = member_of(Digit).repeat(2)
+    TIME_OFFSET: Parser(Match) = either(one_of("Zz"),
+          one_of("+-") & TWO.capture("offset_hour") & char(":") &
+          TWO.capture("offset_minute"))
+
+    TIMESTAMP: Parser(Match) =
+        member_of(Digit).repeat(4).capture("year") & char("-") &
+        TWO.capture("month") & char("-") & TWO.capture("day") &
+        one_of("Tt") &
+        TWO.capture("hour") & char(":") & TWO.capture("minute") & char(":") &
+        TWO.capture("second") &
+        optional(char(".") & one_or_more(member_of(Digit))).capture("fraction") &
+        TIME_OFFSET
+
+    # TRUE when a two-digit capture lies from low to high.
+    function field_in(found: Match, name: String, low: String, high: String)
+        return Boolean
+        require none
+        ensure  none
+    is
+        value: String = get_or_empty(found, name)
+        return value >= low and value <= high
+    end field_in
+
+    # "valid", or the first field out of range, or "malformed".
+    function iso_timestamp(s: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(s, TIMESTAMP)
+        if not found? or not matches(s, TIMESTAMP)
+            return "malformed"
+        end if
+        if not field_in(found, "month", "01", "12")
+            return "month out of range"
+        end if
+        if not field_in(found, "day", "01", "31")
+            return "day out of range"
+        end if
+        if not field_in(found, "hour", "00", "23")
+            return "hour out of range"
+        end if
+        if not field_in(found, "minute", "00", "59")
+            return "minute out of range"
+        end if
+        if not field_in(found, "second", "00", "60")      # 60: a leap second
+            return "second out of range"
+        end if
+        return "valid"
+    end iso_timestamp
+
+    # ---- Apache combined log format ----------------------------------
+    #
+    #   %h %l %u [%t] "%r" %>s %b "%{Referer}i" "%{User-agent}i"
+
+    FIELD: Parser(Match) = one_or_more(none_of(" "))
+    QUOTED_TEXT: Parser(Match) = zero_or_more(none_of(""""))
+
+    ACCESS_LINE: Parser(Match) = start() &
+          FIELD.capture("host") & char(" ") &
+          FIELD & char(" ") &
+          FIELD.capture("user") & text(" [") &
+          one_or_more(none_of("]")).capture("time") & text("] """) &
+          QUOTED_TEXT.capture("request") & text(""" ") &
+          member_of(Digit).repeat(3).capture("status") & char(" ") &
+          either(DIGITS, char("-")).capture("bytes") & text(" """) &
+          QUOTED_TEXT.capture("referer") & text(""" """) &
+          QUOTED_TEXT.capture("agent") & char("""") &
+          finish()
+
+    function access_log(line: String) return List(String)
+        require none
+        ensure  none
+    is
+        fields: List(String) = List()
+        found: @Match = find(line, ACCESS_LINE)
+        if not found?
+            return append(fields, "malformed")
+        end if
+        for name in List("host", "user", "time", "request", "status", "bytes", "agent")
+            fields = append(fields, name & "=" & get_or_empty(found, name))
+        end for
+        return fields
+    end access_log
+
+    # ---- Semantic Versioning 2.0.0 -----------------------------------
+    #
+    #   <valid semver> ::= <version core> [ "-" <pre-release> ] [ "+" <build> ]
+    #   numeric identifiers have no leading zeros.
+
+    NUMERIC_ID: Parser(Match) = either(char("0"),
+          char_range("1", "9") & zero_or_more(member_of(Digit)))
+    ALPHANUMERIC_ID: Parser(Match) =
+        one_or_more(either(member_of(Letter), either(member_of(Digit), char("-"))))
+    IDENTIFIER: Parser(Match) = ALPHANUMERIC_ID
+    DOT_SEPARATED: Parser(Match) = IDENTIFIER & zero_or_more(char(".") & IDENTIFIER)
+
+    SEMVER: Parser(Match) =
+        NUMERIC_ID.capture("major") & char(".") &
+        NUMERIC_ID.capture("minor") & char(".") &
+        NUMERIC_ID.capture("patch") &
+        optional(char("-") & DOT_SEPARATED.capture("pre")) &
+        optional(char("+") & DOT_SEPARATED.capture("build"))
+
+    # The order of two numeric identifiers without leading zeros: a
+    # longer one is larger, and equal lengths compare as text.
+    function compare_numbers(left: String, right: String) return Order
+        require none
+        ensure  none
+    is
+        if count(left) < count(right)
+            return -1
+        elsif count(left) > count(right)
+            return 1
+        elsif left < right
+            return -1
+        elsif left > right
+            return 1
+        else
+            return 0
+        end if
+    end compare_numbers
+
+    # §11.4.1-3: numeric identifiers compare numerically and are lower
+    # than alphanumeric ones, which compare in ASCII order.
+    function compare_identifiers(left: String, right: String) return Order
+        require none
+        ensure  none
+    is
+        left_numeric: Boolean = matches(left, NUMERIC_ID)
+        right_numeric: Boolean = matches(right, NUMERIC_ID)
+        if left_numeric and right_numeric
+            return compare_numbers(left, right)
+        elsif left_numeric
+            return -1
+        elsif right_numeric
+            return 1
+        elsif left < right
+            return -1
+        elsif left > right
+            return 1
+        else
+            return 0
+        end if
+    end compare_identifiers
+
+    # §11.3-4: a version without a pre-release is higher; otherwise the
+    # identifiers compare left to right, and a shorter list is lower.
+    function compare_pre_releases(left: String, right: String) return Order
+        require none
+        ensure  none
+    is
+        if left == right
+            return 0
+        elsif left == ""
+            return 1
+        elsif right == ""
+            return -1
+        else
+            # both have a pre-release: compare identifiers below
+        end if
+        left_ids: List(String) = split(left, char("."))
+        right_ids: List(String) = split(right, char("."))
+        for index in 1..count(left_ids)
+            left_id: @String = get(left_ids, index)
+            right_id: @String = get(right_ids, index)
+            if not right_id?
+                return 1
+            end if
+            if left_id?
+                order: Order = compare_identifiers(left_id, right_id)
+                if order <> 0
+                    return order
+                end if
+            end if
+        end for
+        if count(left_ids) < count(right_ids)
+            return -1
+        end if
+        return 0
+    end compare_pre_releases
+
+    # The precedence of two versions (§11); build metadata is ignored.
+    # A string that is not a valid version orders as "0.0.0-invalid".
+    function semver_compare(left: String, right: String) return Order
+        require none
+        ensure  none
+    is
+        left_found: @Match = find(left, SEMVER)
+        right_found: @Match = find(right, SEMVER)
+        if not left_found? or not right_found?
+            return 0
+        end if
+        for name in List("major", "minor", "patch")
+            order: Order = compare_numbers(get_or_empty(left_found, name),
+                                           get_or_empty(right_found, name))
+            if order <> 0
+                return order
+            end if
+        end for
+        return compare_pre_releases(get_or_empty(left_found, "pre"),
+                                    get_or_empty(right_found, "pre"))
+    end semver_compare
+
+    # ---- Brava numeric literals, §1.3 --------------------------------
+    #
+    # Decimal digits group in threes from the units (and from the point
+    # on each side); hexadecimal and binary digits in fours. Only the
+    # outermost group may be shorter.
+
+    THREE: Parser(Match) = member_of(Digit).repeat(3)
+    INTEGER_PART: Parser(Match) = either(
+        member_of(Digit).between(1, 3) & one_or_more(char("_") & THREE),
+        DIGITS)
+    FRACTION_PART: Parser(Match) = either(
+        zero_or_more(THREE & char("_")) & member_of(Digit).between(1, 3),
+        DIGITS)
+    HEX_DIGIT: Parser(Match) = one_of("0123456789abcdefABCDEF")
+    HEX_LITERAL: Parser(Match) = text("0x") & either(
+        HEX_DIGIT.between(1, 4) & one_or_more(char("_") & HEX_DIGIT.repeat(4)),
+        one_or_more(HEX_DIGIT))
+    BINARY_LITERAL: Parser(Match) = text("0b") & either(
+        one_of("01").between(1, 4) & one_or_more(char("_") & one_of("01").repeat(4)),
+        one_or_more(one_of("01")))
+
+    REAL_LITERAL: Parser(Match) = INTEGER_PART & char(".") & FRACTION_PART
+
+    function number_literal(s: String) return String
+        require none
+        ensure  none
+    is
+        if matches(s, HEX_LITERAL)
+            return "hexadecimal"
+        elsif matches(s, BINARY_LITERAL)
+            return "binary"
+        elsif matches(s, REAL_LITERAL)
+            return "real"
+        elsif matches(s, INTEGER_PART)
+            return "integer"
+        else
+            return "rejected"
+        end if
+    end number_literal
+
+end Formats

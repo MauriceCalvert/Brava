@@ -1,0 +1,116 @@
+#@test_id:           T-13-CLIFE-1-run_class_object_ends
+#@spec:              R-13-CLIFE-1, R-00-PERF-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     dead box send: ChannelClosed
+#@expect-stdout:     shared sent
+#@expect-stdout:     shared sent
+#@expect-stdout:     shared send: ChannelClosed
+#@expect-stdout:     outer send: ChannelClosed
+#@expect-stdout:     listed sent
+#@expect-stdout:     listed send: ChannelClosed
+#@expect-stdout:     returned sent
+#@expect-stdout:     returned send: ChannelClosed
+#@expect-stdout:     done
+#@requires-backend:  llvm
+
+# Sec. 0.4 R-00-PERF-3, Sec. 13.8 (finding #746): a class object is a
+# reference type shared by every holder; the compiler counts its holders
+# and, when the last one is gone, releases the object's fields, so a
+# channel end stored in the object is dropped with it and a send on the
+# other end panics ChannelClosed.
+use Io
+use Panic
+use Collections
+use Concurrent
+
+type Item is 0..9
+
+class Box
+public
+    constructor Box(r: SharedReceiver(Item)) require none is
+        inp = r
+    end Box
+private
+    inp: SharedReceiver(Item)
+end Box
+
+class Outer
+public
+    constructor Outer(b: Box) require none is
+        inner = b
+    end Outer
+private
+    inner: Box
+end Outer
+
+function attempt(out: SharedSender(Item), label: String) require none ensure none is
+    try
+        send(out, Item(1))
+        Io.print_line(label & " sent")
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(label & " send: ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end attempt
+
+# The only holder dies with the frame.
+function dead_box() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    value_b: Box = Box(inp)
+    return out
+end dead_box
+
+# Two holders of one object: the end stays while either is alive.
+function shared() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    value_b: Box = Box(inp)
+    for k in 1..2
+        value_c: Box = value_b
+        attempt(out, "shared")
+    end for
+    return out
+end shared
+
+# An object held only through another object's field.
+function outer() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    value_o: Outer = Outer(Box(inp))
+    return out
+end outer
+
+# An object held by a List element.
+function listed() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    xs: List(Box) = List(Box(inp))
+    attempt(out, "listed")
+    return out
+end listed
+
+function make_box(r: SharedReceiver(Item)) return Box require none ensure none is
+    return Box(r)
+end make_box
+
+# An object returned from a function keeps its end in the caller.
+function returned() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    value_b: Box = make_box(inp)
+    attempt(out, "returned")
+    return out
+end returned
+
+function main() require none ensure none is
+    attempt(dead_box(), "dead box")
+    attempt(shared(), "shared")
+    attempt(outer(), "outer")
+    attempt(listed(), "listed")
+    attempt(returned(), "returned")
+    Io.print_line("done")
+end main

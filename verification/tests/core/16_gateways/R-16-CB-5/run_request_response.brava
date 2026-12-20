@@ -1,0 +1,66 @@
+#@test_id:           T-16-CB-5-run_request_response
+#@spec:              R-16-CB-5, R-16-CB-6, R-16-CB-7, R-16-CB-8, R-16-CB-16
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      windows
+#@expect:            run-pass
+#@expect-stdout:     3
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.4.3 R-16-CB-5 (finding #600): a request-response callback.
+# EnumSystemCodePagesW calls the callback once per installed code page
+# and stops when it returns FALSE. Each call blocks until the handler
+# task, which receives the request, responds: TRUE for the first two
+# pages, FALSE for the third, so the enumeration stops after exactly
+# three requests. The library calls back on the program's own thread,
+# from inside the external call, so the bridge waits by running the
+# scheduler and the handler task gets to respond.
+use Io
+use Task
+
+type Seen is 0..1000
+
+gateway CodePageGw is
+    use Hardware
+    use Channel
+
+    callback on_page(name: Hardware.Pointer) return Hardware.Int32
+
+    function enum_pages(cb: on_page, flags: Hardware.Uint32) return Hardware.Int32
+        is external "kernel32.dll" "EnumSystemCodePagesW"
+
+    # Answers n requests: continue for all but the last.
+    function serve(pages: on_page, n: Seen) return Seen require none ensure none is
+        seen: Seen = 0
+        while seen < n
+            name: Hardware.Pointer = receive(pages)
+            seen = seen + 1
+            if seen < n
+                respond(pages, Hardware.Int32(1))
+            else
+                respond(pages, Hardware.Int32(0))
+            end if
+        end while
+        return seen
+    end serve
+
+    function enumerate(pages: on_page) require none ensure none is
+        done: Hardware.Int32 = enum_pages(pages, Hardware.Uint32(1))
+    end enumerate
+end CodePageGw
+
+function handler(pages: CodePageGw.on_page, n: Seen) return Seen require none ensure none is
+    return CodePageGw.serve(pages, n)
+end handler
+
+function main() require none ensure none is
+    pages: CodePageGw.on_page = CodePageGw.on_page()
+    with root: TaskScope = Task.scope()
+        value_h: Task(Seen) = Task.start(root, handler, pages, Seen(3))
+        CodePageGw.enumerate(pages)
+        Io.print_line(to_string(Task.join(value_h)))
+    end with
+end main

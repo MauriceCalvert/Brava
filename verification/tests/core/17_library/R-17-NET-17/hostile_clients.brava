@@ -1,0 +1,172 @@
+#@test_id:           T-17-NET-17-hostile-clients
+#@spec:              R-17-NET-17, R-17-NET-16, R-17-NET-4
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     tls 1.2 only: lab: alert 70, server: TLS failure
+#@expect-stdout:     no supported_versions: lab: alert 70, server: TLS failure
+#@expect-stdout:     no key_share: lab: alert 109, server: TLS failure
+#@expect-stdout:     no supported_groups: lab: alert 109, server: TLS failure
+#@expect-stdout:     no signature_algorithms: lab: alert 109, server: TLS failure
+#@expect-stdout:     no common suite: lab: alert 40, server: TLS failure
+#@expect-stdout:     no common group: lab: alert 40, server: TLS failure
+#@expect-stdout:     no common scheme: lab: alert 40, server: TLS failure
+#@expect-stdout:     no common protocol: lab: alert 120, server: TLS failure
+#@expect-stdout:     empty protocol name: lab: alert 50, server: TLS failure
+#@expect-stdout:     server name with underscore: lab: alert 47, server: TLS failure
+#@expect-stdout:     server name with final dot: lab: alert 47, server: TLS failure
+#@expect-stdout:     numeric server name: lab: alert 47, server: TLS failure
+#@expect-stdout:     share for an unlisted group: lab: alert 47, server: TLS failure
+#@expect-stdout:     two shares of one group: lab: alert 47, server: TLS failure
+#@expect-stdout:     zero x25519 share: lab: alert 47, server: TLS failure
+#@expect-stdout:     short x25519 share: lab: alert 47, server: TLS failure
+#@expect-stdout:     p256 share off the curve: lab: alert 47, server: TLS failure
+#@expect-stdout:     compression method: lab: alert 47, server: TLS failure
+#@expect-stdout:     duplicate extension: lab: alert 47, server: TLS failure
+#@expect-stdout:     cookie: lab: alert 47, server: TLS failure
+#@expect-stdout:     pre_shared_key not last: lab: alert 47, server: TLS failure
+#@expect-stdout:     second hello without a share: lab: alert 47, server: TLS failure
+#@expect-stdout:     second hello with the other group: lab: alert 47, server: TLS failure
+#@expect-stdout:     second hello changes the suites: lab: alert 47, server: TLS failure
+#@expect-stdout:     second hello changes the name: lab: alert 47, server: TLS failure
+#@expect-stdout:     bad client Finished: lab: alert 51, server: TLS failure
+#@expect-stdout:     finished before hello: lab: alert 10, server: TLS failure
+#@expect-stdout:     oversize hello: lab: alert 50, server: TLS failure
+#@expect-stdout:     truncated hello: lab: alert 50, server: TLS failure
+#@expect-stdout:     oversize record: lab: alert 22, server: TLS failure
+#@expect-stdout:     alert instead of hello: lab: stopped, server: TLS failure
+#@expect-stdout:     application data before hello: lab: alert 20, server: TLS failure
+#@expect-stdout:     silent client: lab: alert 90, server: timed out
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-17: every ClientHello the profile refuses, and a client Finished
+# that does not verify, end the handshake with the alert the profile
+# names (RFC 8446 section 6.2 codes: 10 unexpected_message, 20
+# bad_record_mac, 22 record_overflow, 40 handshake_failure, 47
+# illegal_parameter, 50 decode_error, 51 decrypt_error, 70
+# protocol_version, 109 missing_extension, 120 no_application_protocol);
+# the server reports "TLS failure" and nothing reaches the application.
+# Two ClientHellos are refused: the second, after a HelloRetryRequest,
+# must offer one share of the requested group and repeat everything else
+# of the first. An alert from the client ends the handshake with no answer.
+# A record of application data before any key fails as a record that does
+# not authenticate (bad_record_mac), the record rule of R-17-NET-4. A
+# client that sends nothing meets the deadline: the server sends user_canceled
+# (90) and reports "timed out" (R-17-NET-16, the deadline rule of R-17-NET-4).
+use Clock
+use Collections
+use Io
+use Memory
+use NetSystem
+use NetTlsHandshakeWire
+use NetTlsHello
+use NetTlsServer
+use NetTlsServerHello
+use Task
+use Time
+use TlsLab
+use Utf8
+
+function run_client(port: SocketPort, script: LabScript) return String require none ensure none is
+    return lab_client(port, script)
+end run_client
+
+function run_lab(title: String, script: LabScript) require none ensure none is
+    run_until(title, script, Time.seconds(LAB_SECONDS))
+end run_lab
+
+# The server's deadline is `limit` from the moment it starts accepting.
+function run_until(title: String, script: LabScript, limit: Duration) require none ensure none is
+    credentials: List(ServerCredential) = List(p256_credential(), ed25519_credential())
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_client, port.value, script)
+                    report: ServeReport = serve_once(listener, credentials, protocol_bytes(List("http/1.1")),
+                                                     Clock.mark() + limit)
+                    Io.print_line(title & ": " & Task.join(client) & ", " & serve_text(report))
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end run_until
+
+function hello_case(title: String, hello: LabHello) require none ensure none is
+    run_lab(title, lab_script(hello))
+end hello_case
+
+function retry_case(title: String, first: LabHello, second: LabHello) require none ensure none is
+    run_lab(title, LabScript(from lab_script(first), retry = second))
+end retry_case
+
+function raw_case(title: String, message: List(Byte)) require none ensure none is
+    run_lab(title, LabScript(from lab_script(standard_hello("a.brava.test")), raw_first = message))
+end raw_case
+
+function main() require none ensure none is
+    base: LabHello = standard_hello("a.brava.test")
+    no_words: List(WireWord) = List()
+    no_shares: List(KeyGroup) = List()
+    zeros: List(Byte) = repeat(List(Byte(0)), 32)
+    short: List(Byte) = repeat(List(Byte(9)), 31)
+    hello_case("tls 1.2 only", LabHello(from base, versions = List(TLS12)))
+    hello_case("no supported_versions", LabHello(from base, versions = no_words))
+    hello_case("no key_share", LabHello(from base, key_share = FALSE))
+    hello_case("no supported_groups", LabHello(from base, groups = no_words, shares = no_shares))
+    hello_case("no signature_algorithms", LabHello(from base, schemes = no_words))
+    hello_case("no common suite", LabHello(from base, suites = List(0x1302)))
+    hello_case("no common group", LabHello(from base, groups = List(0x0018), shares = no_shares))
+    hello_case("no common scheme", LabHello(from base, schemes = List(PSS_SCHEME)))
+    hello_case("no common protocol", LabHello(from base, protocols = List("h2")))
+    hello_case("empty protocol name", LabHello(from base, protocols = List("http/1.1", "")))
+    hello_case("server name with underscore", standard_hello("bad_name.brava.test"))
+    hello_case("server name with final dot", standard_hello("a.brava.test."))
+    hello_case("numeric server name", standard_hello("127.0.0.1"))
+    hello_case("share for an unlisted group", LabHello(from base, groups = List(X25519_WORD), shares = List(P256)))
+    hello_case("two shares of one group", LabHello(from base, shares = List(X25519, X25519)))
+    hello_case("zero x25519 share",
+               LabHello(from base, shares = no_shares, raw_shares = List(OfferedShare(code = X25519_WORD, key = zeros))))
+    hello_case("short x25519 share",
+               LabHello(from base, shares = no_shares, raw_shares = List(OfferedShare(code = X25519_WORD, key = short))))
+    hello_case("p256 share off the curve",
+               LabHello(from base, groups = List(P256_WORD), shares = no_shares,
+                        raw_shares = List(OfferedShare(code = P256_WORD, key = List(Byte(4)) & repeat(List(Byte(1)), 64)))))
+    hello_case("compression method", LabHello(from base, compression = List(Byte(0), Byte(1))))
+    hello_case("duplicate extension",
+               LabHello(from base, extra = List(TlsExtension(kind = SUPPORTED_GROUPS_EXTENSION,
+                                                             value = List(Byte(0), Byte(2), Byte(0), Byte(0x1D))))))
+    hello_case("cookie", LabHello(from base, extra = List(TlsExtension(kind = 44, value = List(Byte(0), Byte(1), Byte(7))))))
+    hello_case("pre_shared_key not last",
+               LabHello(from base, extra = List(TlsExtension(kind = 41, value = List(Byte(0), Byte(0), Byte(0), Byte(0))))))
+    retry_case("second hello without a share", LabHello(from base, shares = no_shares),
+               LabHello(from base, shares = no_shares))
+    retry_case("second hello with the other group", LabHello(from base, shares = no_shares),
+               LabHello(from base, shares = List(P256)))
+    retry_case("second hello changes the suites", LabHello(from base, shares = no_shares),
+               LabHello(from base, suites = List(CHACHA_SUITE)))
+    retry_case("second hello changes the name", LabHello(from base, shares = no_shares), standard_hello("b.brava.test"))
+    run_lab("bad client Finished", LabScript(from lab_script(base), bad_finished = TRUE))
+    raw_case("finished before hello", List(Byte(20), Byte(0), Byte(0), Byte(1), Byte(0)))
+    raw_case("oversize hello", List(Byte(1), Byte(0xFF), Byte(0xFF), Byte(0xFF)) & repeat(List(Byte(0)), 100))
+    raw_case("truncated hello", List(Byte(1), Byte(0), Byte(0), Byte(4), Byte(3), Byte(3), Byte(0), Byte(0)))
+    oversize_record: List(Byte) = List(Byte(22), Byte(3), Byte(3), Byte(0x48), Byte(0)) & repeat(List(Byte(0)), 18_432)
+    run_lab("oversize record", LabScript(from lab_script(base), raw_first = oversize_record, raw_record = TRUE))
+    alert_first: List(Byte) = List(Byte(21), Byte(3), Byte(3), Byte(0), Byte(2), Byte(2), Byte(40))
+    run_lab("alert instead of hello", LabScript(from lab_script(base), raw_first = alert_first, raw_record = TRUE))
+    data_first: List(Byte) = List(Byte(23), Byte(3), Byte(3), Byte(0), Byte(1), Byte(0))
+    run_lab("application data before hello", LabScript(from lab_script(base), raw_first = data_first, raw_record = TRUE))
+    silent: List(Byte) = List()
+    run_until("silent client", LabScript(from lab_script(base), raw_first = silent, raw_record = TRUE),
+              Time.seconds(1))
+end main

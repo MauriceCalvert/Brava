@@ -1,0 +1,132 @@
+-- runtime/sched_l3.brava -- a layer of sched.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSchedL3 is
+    use Runtime.RtFatal
+    use Runtime.RtFreeze
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSecretMemoryL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- sched_w(): the running thread's worker block. The first runtime call
+    -- runs on the program's thread, before any other thread exists.
+    function sched_w() return @Byte is
+        s: @Sched = sched_s()
+        if atomic_load(s.tls_ok) == 0
+            idx: Count = raw_bit_and(Kernel32.tls_alloc(), 0xFFFF_FFFF)
+            s.tls_idx = idx
+            main: @Byte = ptr_add(static_block(), STATIC_W_MAIN)
+            _ = Kernel32.tls_set_value(idx, main)
+            atomic_store(s.tls_ok, 1)
+            return main
+        end if
+        index: Count = s.tls_idx
+        w: @Byte = Kernel32.tls_get_value(index)
+        if w?
+            return w
+        end if
+        nw: @Byte = try_acquire_zeroed(STORE_WORKER, WB_BYTES)
+        _ = Kernel32.tls_set_value(index, nw)
+        return nw
+    end sched_w
+
+    -- sched_cur(): the task the running thread runs (NONE before the
+    -- first runtime call that makes the program's root task).
+    function sched_cur() return @Byte is
+        return rdp(sched_w(), WB_CUR)
+    end sched_cur
+
+    function sched_set_cur(t: @Byte) is
+        wrp(sched_w(), WB_CUR, t)
+        secret_select_task(t)
+        freeze_select_task(t)
+    end sched_set_cur
+
+    -- ── The runtime lock ────────────────────────────────────────────────
+
+    -- sched_alloc(kind, n): a zeroed record of n bytes from the Store with
+    -- the kind `kind`; an allocation failure inside the scheduler ends the
+    -- process (its state is not one a raise can leave).
+    function sched_alloc(kind: Count, n: Count) return @Byte is
+        p: @Byte = try_acquire_zeroed(kind, n)
+        if not p?
+            fatal(0, "AllocationFailure inside the runtime's scheduler")
+        end if
+        return p
+    end sched_alloc
+
+    function sched_ctx_save(t: @Byte) is
+        Kernel32.rtl_move_memory(ptr_add(t, T_CTX), sched_w(), CTX_BYTES)
+    end sched_ctx_save
+
+    function sched_ctx_load(t: @Byte) is
+        Kernel32.rtl_move_memory(sched_w(), ptr_add(t, T_CTX), CTX_BYTES)
+    end sched_ctx_load
+
+    -- May this worker resume t? A task pinned to another worker's thread
+    -- (it waits with foreign frames on its stack) only resumes there.
+    function sched_home_ok(t: @Byte) return Boolean is
+        home: Count = rd(t, T_HOME)
+        return home == 0 or home == ptr_to_int(sched_w())
+    end sched_home_ok
+
+    -- Give the worker block wb a run queue. The lock is held.
+    function sched_q_register(wb: @Byte) is
+        if rdp(wb, WB_RING)?
+            return
+        end if
+        s: @Sched = sched_s()
+        n: Count = s.nqueues
+        if n >= RING_SIZE
+            return
+        end if
+        wrp(wb, WB_RING, sched_alloc(STORE_WORKER, RING_BYTES))
+        wrp(ptr_add(static_block(), STATIC_SCHED_QUEUES), raw_shift_left(n, 3), wb)
+        s.nqueues = raw_add(n, 1)
+    end sched_q_register
+
+    -- Put t on the running worker's run queue; FALSE when it has none or
+    -- it is full. The lock is held.
+    function sched_q_push(t: @Byte) return Boolean is
+        ring: @Byte = rdp(sched_w(), WB_RING)
+        if not ring?
+            return FALSE
+        end if
+        cnt: Count = rd(ring, RING_COUNT)
+        if cnt >= RING_SIZE
+            return FALSE
+        end if
+        at: Count = raw_bit_and(raw_add(rd(ring, RING_HEAD), cnt), 255)
+        wrp(ring, raw_add(RING_SLOTS, raw_shift_left(at, 3)), t)
+        wr(ring, RING_COUNT, raw_add(cnt, 1))
+        return TRUE
+    end sched_q_push
+
+public
+
+    -- The console's synchronous, non-alertable write never yields this
+    -- worker. Its temporary UTF-8 bytes stay private to the running write.
+    function console_text_scratch() return @Byte is
+        worker: @Byte = sched_w()
+        if worker?
+            return ptr_add(worker, WB_TEXT)
+        end if
+        return NONE
+    end console_text_scratch
+
+public
+
+    -- wp(off): the address of the running thread's copy of a panic-state
+    -- field (panic_state.brava's offsets).
+    function wp(off: Count) return @Byte is
+        return ptr_add(sched_w(), off)
+    end wp
+
+end Runtime.RtSchedL3

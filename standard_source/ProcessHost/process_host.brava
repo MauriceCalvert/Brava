@@ -1,0 +1,306 @@
+# Mechanical pathname and environment operations for Process.
+package ProcessHost is
+    use Collections
+    use File
+    use Information
+    use Math
+    use Memory
+    use Panic
+    use Streams
+
+public
+    type PathShape is (BareName, RelativePath, AbsolutePath, InvalidPath, EmptyPath)
+    type ProgramProbe is (MissingFile, ExecutableFile, NonExecutableFile, InaccessibleFile, ProbeFailed)
+    type NativeStreamMode is 0..4
+    type PipeIndex is 0..2
+    type PipeOffset is 0..65_536
+    type PipeChunk is BoundedList(Byte, 65_536)
+    type PipeRead is (PipeData(bytes: List(Byte)), PipeReadWaiting, PipeEof, PipeReadFailed)
+    type PipeWrite is (PipeProgress(written: PipeOffset), PipeWriteWaiting, PipeWriteClosed,
+                       PipeWriteFailed(native_code: NativeErrorCode))
+
+    function path_shape(name: OsName) return PathShape
+        panics none require none ensure none is separate
+    function materialize_path(path: OsName, base: @OsName) return @OsName
+        panics none require none ensure none is separate
+    function path_entries(value: OsName) return List(OsName)
+        panics none require none ensure none is separate
+    function executable_suffixes() return List(String)
+        panics none require none ensure none is separate
+    function append_suffix(name: OsName, suffix: String) return OsName
+        panics none require none ensure none is separate
+    function probe_program(path: OsName) return ProgramProbe
+        panics none require none ensure none is separate
+    function same_environment_name(left: OsName, right: OsName) return Boolean
+        panics none require none ensure none is separate
+
+    class ChildLease is Releasable
+    public
+        # NONE preserves the parent environment. Supplied entries are
+        # alternating names and values. Modes are inherit, pipe, null,
+        # merge into stdout (stderr only), and linked stdio (paired).
+        function launch(program: OsName, arguments: List(OsName), directory: @OsName, entries: @List(OsName),
+                        input_mode: NativeStreamMode, output_mode: NativeStreamMode, error_mode: NativeStreamMode,
+                        contained: Boolean, budget: NativeErrorCode) return Result(ChildLease, NativeErrorCode)
+            require none ensure none is
+            if path_shape(program) <> AbsolutePath or input_mode == 3 or output_mode == 3
+                return Result.Err(error = -22)
+            end if
+            if (input_mode == 4) <> (output_mode == 4) or error_mode == 4 or (input_mode == 4 and error_mode == 3)
+                return Result.Err(error = -22)
+            end if
+            if entries? and Math.remainder(count(entries), 2) <> 0
+                return Result.Err(error = -22)
+            end if
+            token: NativeErrorCode = launch_native(program, arguments, directory, entries,
+                input_mode, output_mode, error_mode, contained, budget)
+            if token == -4096
+                panic Panic.TaskCancelled()
+            end if
+            if token <= 0
+                return Result.Err(error = token)
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with lease: ChildLease = ChildLease(token)
+                    unclaimed = FALSE
+                    return Result.Ok(value = lease)
+                end with
+            when panic(failure)
+                if unclaimed
+                    release_native(token, 0)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected native process acquisition panic"
+                end case
+            end try
+        end launch
+
+        function poll_child(lease: ChildLease) return NativeErrorCode
+            require none ensure none is
+            return poll_native(lease.handle)
+        end poll_child
+
+        function terminate_child(lease: ChildLease) return Boolean
+            require none ensure none is
+            return terminate_native(lease.handle)
+        end terminate_child
+
+        function observe(lease: ChildLease) return Result(ChildWatch, NativeErrorCode)
+            require none ensure none is
+            if lease.handle <= 0
+                return Result.Err(error = -1)
+            end if
+            with watch: ChildWatch = ChildWatch(lease.handle, AdoptHostHandle)
+                retain_control(lease.handle)
+                return Result.Ok(value = watch)
+            end with
+        end observe
+
+        function take_pipe(lease: ChildLease, stream: PipeIndex) return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            return adopt_native_pipe(take_native_pipe(lease.handle, NativeErrorCode(stream)), AdoptHostHandle)
+        end take_pipe
+
+        function release(lease: ChildLease)
+            require none ensure none is
+            release_native(lease.handle, 0)
+        end release
+
+    private
+        constructor ChildLease(token: NativeErrorCode)
+            require none is
+            handle = token
+        end ChildLease
+
+        handle: NativeErrorCode
+    end ChildLease
+
+    class ChildWatch is Releasable
+    public
+        constructor ChildWatch(token: NativeErrorCode, key: HostLeaseKey)
+            require none is
+            handle = token
+        end ChildWatch
+
+        function poll_watch(watch: ChildWatch) return NativeErrorCode
+            require none ensure none is
+            return poll_native(watch.handle)
+        end poll_watch
+        function release(watch: ChildWatch)
+            require none ensure none is
+            drop_control(watch.handle)
+        end release
+    private
+        handle: NativeErrorCode
+    end ChildWatch
+
+    class PipeLease is Releasable
+    public
+        constructor PipeLease(token: NativeErrorCode, key: HostLeaseKey)
+            require none is
+            handle = token
+        end PipeLease
+
+        function take_parent_pipe(stream: PipeIndex) return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            token: NativeErrorCode = claim_link_stdio(NativeErrorCode(stream))
+            if token < 0
+                return Result.Err(error = token)
+            end if
+            return adopt_native_pipe(token, AdoptHostHandle)
+        end take_parent_pipe
+
+        function adopt_native_pipe(token: NativeErrorCode, key: HostLeaseKey) return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            if token == 0
+                return Result.Err(error = -1)
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with pipe: PipeLease = PipeLease(token, key)
+                    unclaimed = FALSE
+                    return Result.Ok(value = pipe)
+                end with
+            when panic(failure)
+                if unclaimed
+                    release_native_pipe(token)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected pipe acquisition panic"
+                end case
+            end try
+        end adopt_native_pipe
+
+        function read_pipe(pipe: PipeLease) return PipeRead
+            require none ensure none is
+            return read_pipe(pipe, 65_536 * Octet)
+        end read_pipe
+
+        function read_pipe(pipe: PipeLease, limit: ReadLimit) return PipeRead
+            require none ensure none is
+            status: NativeErrorCode = read_native_pipe(pipe.handle, NativeErrorCode(limit / Octet))
+            if status > 0
+                return PipeData(bytes = adopt_pipe_bytes(status))
+            end if
+            case status is
+                when 0
+                    return PipeEof
+                when -4097
+                    return PipeReadWaiting
+                when -4096
+                    panic Panic.TaskCancelled()
+                when others
+                    return PipeReadFailed
+            end case
+        end read_pipe
+
+        function share_pipe(pipe: PipeLease) return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            with shared: PipeLease = PipeLease(pipe.handle, AdoptHostHandle)
+                keep_native_pipe(pipe.handle)
+                return Result.Ok(value = shared)
+            end with
+        end share_pipe
+
+        function disconnected_pipe() return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            with pipe: PipeLease = PipeLease(-1, AdoptHostHandle)
+                return Result.Ok(value = pipe)
+            end with
+        end disconnected_pipe
+
+        function write_pipe(pipe: PipeLease, bytes: PipeChunk, offset: PipeOffset) return PipeWrite
+            require none ensure none is
+            return write_pipe_bytes(pipe, to_list(bytes), offset)
+        end write_pipe
+
+        function write_pipe_bytes(pipe: PipeLease, bytes: List(Byte), offset: PipeOffset) return PipeWrite
+            require none ensure none is
+            if count(bytes) > 65_536 or offset > count(bytes)
+                return PipeWriteFailed(native_code = -22)
+            end if
+            status: NativeErrorCode = write_native_pipe(pipe.handle, bytes, NativeErrorCode(offset))
+            case status is
+                when -4096
+                    panic Panic.TaskCancelled()
+                when -4097
+                    return PipeWriteWaiting
+                when -32
+                    return PipeWriteClosed
+                when others
+                    written: @PipeOffset = PipeOffset'try(status)
+                    if written?
+                        return PipeProgress(written = written)
+                    end if
+                    return PipeWriteFailed(native_code = status)
+            end case
+        end write_pipe_bytes
+
+        function release(pipe: PipeLease)
+            require none ensure none is
+            release_native_pipe(pipe.handle)
+        end release
+
+        function close_pipe(pipe: PipeLease)
+            require none ensure none is
+            close_native_pipe(pipe.handle)
+        end close_pipe
+
+        function pipe_open(pipe: PipeLease) return Boolean
+            require none ensure none is
+            return native_pipe_open(pipe.handle)
+        end pipe_open
+    private
+        handle: NativeErrorCode
+    end PipeLease
+
+internal
+    function claim_link_stdio(index: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is external "" "brava_rt_process_claim_link_stdio"
+
+    function launch_native(program: OsName, arguments: List(OsName), directory: @OsName, entries: @List(OsName),
+                           input_mode: NativeStreamMode, output_mode: NativeStreamMode, error_mode: NativeStreamMode,
+                           contained: Boolean, budget: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is separate
+    function poll_native(token: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is separate
+    function terminate_native(token: NativeErrorCode) return Boolean
+        panics none require none ensure none is separate
+    function release_native(token: NativeErrorCode, grace: NativeErrorCode)
+        panics none require none ensure none is separate
+
+    function retain_control(token: NativeErrorCode)
+        panics none require none ensure none is external "" "brava_rt_process_control_keep"
+    function drop_control(token: NativeErrorCode)
+        panics none require none ensure none is external "" "brava_rt_process_control_drop"
+    function take_native_pipe(token: NativeErrorCode, index: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is external "" "brava_rt_process_control_take_pipe"
+    function close_native_pipe(token: NativeErrorCode)
+        panics none require none ensure none is external "" "brava_rt_process_pipe_close"
+    function release_native_pipe(token: NativeErrorCode)
+        panics none require none ensure none is external "" "brava_rt_process_pipe_release"
+    function keep_native_pipe(token: NativeErrorCode)
+        panics none require none ensure none is external "" "brava_rt_process_pipe_keep"
+    function native_pipe_open(token: NativeErrorCode) return Boolean
+        panics none require none ensure none is external "" "brava_rt_process_pipe_open"
+    function read_native_pipe(token: NativeErrorCode, limit: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is external "" "brava_rt_process_pipe_read"
+    function adopt_pipe_bytes(token: NativeErrorCode) return List(Byte)
+        panics none require none ensure none is external "" "brava_rt_process_pipe_adopt_bytes"
+    function write_native_pipe(token: NativeErrorCode, bytes: List(Byte), offset: NativeErrorCode) return NativeErrorCode
+        panics none require none ensure none is external "" "brava_rt_process_pipe_write"
+
+private
+    type HostLeaseKey is (AdoptHostHandle)
+end ProcessHost

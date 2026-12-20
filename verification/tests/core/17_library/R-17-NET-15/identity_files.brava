@@ -1,0 +1,373 @@
+#@test_id:           T-17-NET-15-identity-files
+#@spec:              R-17-NET-15
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     p256: loaded a.brava.test b.brava.test
+#@expect-stdout:     ed25519: loaded c.brava.test
+#@expect-stdout:     no extensions: loaded
+#@expect-stdout:     one certificate and its issuer: loaded a.brava.test b.brava.test
+#@expect-stdout:     8 certificates: loaded a.brava.test b.brava.test
+#@expect-stdout:     9 certificates: limit exceeded
+#@expect-stdout:     chain of 1 MiB: loaded a.brava.test b.brava.test
+#@expect-stdout:     chain of 1 MiB + 1: limit exceeded
+#@expect-stdout:     key of 1 MiB: loaded a.brava.test b.brava.test
+#@expect-stdout:     key of 1 MiB + 1: limit exceeded
+#@expect-stdout:     empty chain: invalid argument
+#@expect-stdout:     text only: invalid argument
+#@expect-stdout:     empty key: invalid argument
+#@expect-stdout:     p384 key: invalid argument
+#@expect-stdout:     rsa key: invalid argument
+#@expect-stdout:     encrypted key: invalid argument
+#@expect-stdout:     legacy ec key: invalid argument
+#@expect-stdout:     two keys: invalid argument
+#@expect-stdout:     key with a certificate: invalid argument
+#@expect-stdout:     trailing octet: invalid argument
+#@expect-stdout:     non-minimal length: invalid argument
+#@expect-stdout:     zero scalar: invalid argument
+#@expect-stdout:     pkcs8 v2: invalid argument
+#@expect-stdout:     mismatched key: certificate rejected
+#@expect-stdout:     ed25519 key for a p256 leaf: certificate rejected
+#@expect-stdout:     no digitalSignature: certificate rejected
+#@expect-stdout:     clientAuth only: certificate rejected
+#@expect-stdout:     anyExtendedKeyUsage only: certificate rejected
+#@expect-stdout:     expired: certificate rejected
+#@expect-stdout:     not yet valid: certificate rejected
+#@expect-stdout:     private key in the chain: invalid argument
+#@expect-stdout:     labels differ: invalid argument
+#@expect-stdout:     block left open: invalid argument
+#@expect-stdout:     header line: invalid argument
+#@expect-stdout:     not a certificate: certificate rejected
+#@expect-stdout:     crlf and explanatory text: loaded a.brava.test b.brava.test
+#@expect-stdout:     missing key file: invalid argument
+#@expect-stdout:     missing chain file: invalid argument
+#@run-seconds:       120
+
+# R-17-NET-15: what load(chain_path, key_path, now) answers for every kind
+# of file: P-256 and Ed25519 identities, 1 and 8 certificates, 9 refused,
+# files of exactly 1 MiB accepted and one octet more refused, the wrong
+# curve, RSA, an encrypted key, a legacy EC key, strict-DER and PKCS#8 v1
+# refusals, a key that does not match the leaf, keyUsage and
+# extendedKeyUsage refusals, a leaf outside its validity and the PEM
+# refusals. The PEM texts come from
+# verification/scenarios/net_identity/identity_material.py (fresh keys;
+# nothing checked depends on key bytes); identity_fixture.py writes this
+# file. Each case writes the two files, loads, prints the outcome and
+# releases the identity.
+use Clock
+use Collections
+use File
+use Io
+use Net
+use Time
+use Utf8
+
+CHAIN_PATH: String = "r17net15_chain.pem"
+KEY_PATH: String = "r17net15_key.pem"
+MIB = 1_048_576
+type FileSize is 0..2 * MIB
+
+CA: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBATCBtKADAgECAgFkMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowGDEWMBQGA1UEAwwNQnJh
+    dmEgVGVzdCBDQTAqMAUGAytlcAMhALNCGY+syDFIcBPhHOTORbsEAwD4qKb6aQqM
+    wWyC6MdYoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAFBgMr
+    ZXADQQD9kcu0w+SXmRrNB3e6k9gjQdNrskoDaNn9gJOM1scu77i8GlMMKanEDN5C
+    JnYJ41LnUf/fEAYcUuxYTpa852AE
+    -----END CERTIFICATE-----
+    """
+
+LEAF_P256: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBWzCCAQ2gAwIBAgIBAjAFBgMrZXAwGDEWMBQGA1UEAwwNQnJhdmEgVGVzdCBD
+    QTAeFw0yMDAxMDEwMDAwMDBaFw00OTEyMzEwMDAwMDBaMBcxFTATBgNVBAMMDGEu
+    YnJhdmEudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABOTRaIhAzm95fA5o
+    v3fvX9QpP3BzdmeUTBC946X2mQLzLhrs+nAJdhGRsVelCneWDPW1OU6bHeUaLzdG
+    7ZCgQaSjTjBMMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAl
+    BgNVHREEHjAcggxhLmJyYXZhLnRlc3SCDGIuYnJhdmEudGVzdDAFBgMrZXADQQAa
+    +ZoiQuVny0v7f0vjLLt4WYPQQygBwy33SE7EV3S2OCSptEyDUHSphXqBUpYdVzoq
+    qYfE2wzKZyhL0WY4OskH
+    -----END CERTIFICATE-----
+    """
+
+LEAF_ED25519: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBHTCB0KADAgECAgEDMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwMYy5i
+    cmF2YS50ZXN0MCowBQYDK2VwAyEAXZtOtmp8rZ6PhHwsPWrCJ16iN+y33K0CWw5l
+    z8b+YnSjQDA+MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAX
+    BgNVHREEEDAOggxjLmJyYXZhLnRlc3QwBQYDK2VwA0EAjNtcADrT/gLCQATkD7jH
+    w1nP6scjzGOMSKk0IpJQBAHBBKahNbu+Vb6WFMC5H/UWaZyBpow4TBt2io07oPvm
+    Cw==
+    -----END CERTIFICATE-----
+    """
+
+LEAF_CERTSIGN: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBTDCB/6ADAgECAgEEMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwMYS5i
+    cmF2YS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5NFoiEDOb3l8Dmi/
+    d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2EZGxV6UKd5YM9bU5Tpsd5RovN0bt
+    kKBBpKNAMD4wDgYDVR0PAQH/BAQDAgEGMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBcG
+    A1UdEQQQMA6CDGEuYnJhdmEudGVzdDAFBgMrZXADQQCoY5iNqAghqTPUHzPpaiVA
+    maQ3giiC2oYiar1RMmZxEsTX3/73G4JYDY/thp5IlzCa/bC42nEFZZfSzH+bUOgF
+    -----END CERTIFICATE-----
+    """
+
+LEAF_CLIENT: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBTDCB/6ADAgECAgEFMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwMYS5i
+    cmF2YS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5NFoiEDOb3l8Dmi/
+    d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2EZGxV6UKd5YM9bU5Tpsd5RovN0bt
+    kKBBpKNAMD4wDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMBcG
+    A1UdEQQQMA6CDGEuYnJhdmEudGVzdDAFBgMrZXADQQBEzSgWEJrymLaVjHEihiHe
+    vNE1ffY5sBipKbzovPlOzsuHV8pVDDae2LM3/meV/f/Rp/l6BHJSv3LlN2cCQtcI
+    -----END CERTIFICATE-----
+    """
+
+LEAF_ANY_EKU: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBSDCB+6ADAgECAgEGMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwMYS5i
+    cmF2YS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5NFoiEDOb3l8Dmi/
+    d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2EZGxV6UKd5YM9bU5Tpsd5RovN0bt
+    kKBBpKM8MDowDgYDVR0PAQH/BAQDAgeAMA8GA1UdJQQIMAYGBFUdJQAwFwYDVR0R
+    BBAwDoIMYS5icmF2YS50ZXN0MAUGAytlcANBAFJVrYmi9E4H87O98qTmW85wSDNJ
+    J+jJpKgtinXKwwtClt16aqERCnJ9H26/uXcIKFy5CvyHkC21OZyNdREdHwk=
+    -----END CERTIFICATE-----
+    """
+
+LEAF_EXPIRED: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBTDCB/6ADAgECAgEHMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTAwMDEwMTAwMDAwMFoXDTAxMDEwMTAwMDAwMFowFzEVMBMGA1UEAwwMYS5i
+    cmF2YS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5NFoiEDOb3l8Dmi/
+    d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2EZGxV6UKd5YM9bU5Tpsd5RovN0bt
+    kKBBpKNAMD4wDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBcG
+    A1UdEQQQMA6CDGEuYnJhdmEudGVzdDAFBgMrZXADQQD0wDUV6EsYmcK8p1N/ZA6H
+    uob6FeoqCZd6V+hZi5x7Gvey4O4AhIN0dOT16rbGkblwOK46AVp6AJS+2smPy5oE
+    -----END CERTIFICATE-----
+    """
+
+LEAF_FUTURE: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBUTCCAQOgAwIBAgIBCDAFBgMrZXAwGDEWMBQGA1UEAwwNQnJhdmEgVGVzdCBD
+    QTAiGA8yMDkwMDEwMTAwMDAwMFoYDzIwOTEwMTAxMDAwMDAwWjAXMRUwEwYDVQQD
+    DAxhLmJyYXZhLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATk0WiIQM5v
+    eXwOaL9371/UKT9wc3ZnlEwQveOl9pkC8y4a7PpwCXYRkbFXpQp3lgz1tTlOmx3l
+    Gi83Ru2QoEGko0AwPjAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUH
+    AwEwFwYDVR0RBBAwDoIMYS5icmF2YS50ZXN0MAUGAytlcANBALD4RBbJj6p8GB84
+    lSQgXWAprdXijIg0sJZMN8W6Zcprc2VCKXq1w5EUXsQhiYbYwe2HvRCvIhMxTkK/
+    apYUbww=
+    -----END CERTIFICATE-----
+    """
+
+LEAF_BARE: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBDTCBwKADAgECAgEJMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowGjEYMBYGA1UEAwwPYmFy
+    ZS5icmF2YS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5NFoiEDOb3l8
+    Dmi/d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2EZGxV6UKd5YM9bU5Tpsd5Rov
+    N0btkKBBpDAFBgMrZXADQQA9P26Sysu4RSpZW/E/oKgEirNvcuMoBFsfJmHss8WA
+    UMt1rwgZNUrRNvzpWULzMMtFt54xh83Bo6xqacccDFMA
+    -----END CERTIFICATE-----
+    """
+
+KEY_P256: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9IPlpiDAMeagq0Rc
+    RfnAF+cJp4gOdMlvwZTJdH1ppIKhRANCAATk0WiIQM5veXwOaL9371/UKT9wc3Zn
+    lEwQveOl9pkC8y4a7PpwCXYRkbFXpQp3lgz1tTlOmx3lGi83Ru2QoEGk
+    -----END PRIVATE KEY-----
+    """
+
+KEY_OTHER: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWp2eHV1LMcJ3t95e
+    kt9z9WrhecwbK3QLO/pwukS2VaWhRANCAAThuH+U6HiV6ClCyyscyzJvrceXi+7W
+    jpXzSU4bJXQ6WO/sH62ju7tzPhlAnhQ6IraOyU9nLkfVV+m9OGdoIXJA
+    -----END PRIVATE KEY-----
+    """
+
+KEY_ED25519: String = """
+    -----BEGIN PRIVATE KEY-----
+    MC4CAQAwBQYDK2VwBCIEIAagLQQnQx3Yod7x2CZkixzGQkrVbsanT6WJVDl77XET
+    -----END PRIVATE KEY-----
+    """
+
+KEY_P384: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAry2uy8kfUiqtIihpD
+    K10GXjKQ2IXq3PbOc4LNjbifxuvvYcPKKSigEphyMmNxzLehZANiAATKQwabzYj0
+    y50h0cDioIHx4TtuIGc37ZvVkS3gJ9sjXWzsOA/EysOYabfTAyI5Bh8xl3ACmDMf
+    9EUQ2u8gd+4TD3uzFXXPcBS1Ckw4f8ufPrU1Fn+4ApQ7daWiwVAt2kY=
+    -----END PRIVATE KEY-----
+    """
+
+KEY_RSA: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDGNKQr0+Sk4JQu
+    Y8RKSUN0Rvr3m4C1f1E1Sevm7aJn+ALBGopAl2+Xvf3b+Mb6JtfbADXoLBozOcyr
+    KY1EGb7xscYMcjOWPZDnXpwDaXEFXukSFD8tu2jaKrKVHFbpiwxu0FkP7Tf86jzE
+    Vt9zwSnkAlpv1s+nJBuqJebm+0YCtodMsGIVT6f63fcRR1tiv56UPpmOmknz7sP2
+    4jBs1lwLb2ZpTTshaz6ZkdOfytVYVnzzoKXpnFHbBHPD4aW3OYSogijvbittstRb
+    C+472ORL3eALGRXXPEgNyVCK8BWZ6cd3DqtIhp9l3azEnMr0ifbPaQ3B5qdhXeIk
+    2FdfBaRfAgMBAAECggEAIyyrZ+XCQWpjkbn910saL/P6zN9pX4xZLpJQTZqlhDr0
+    zi02FNFrKew7NYL4WON00jY+2tWczrN2uXd1zPyesMjiQ0ovEn4ZjZ3yJP7c4l2e
+    EinKroSATpteNu0hFXAqRC4waA2qrnUpVJSwMhw5IXAzeX6POnPDfxYb3KkCGy/V
+    5cxT2eam3IFQqsKUwN9UDhB6X55gw4YocedXTyGjFJCSnUdpZMURXYJ/8Dd3oMVh
+    cibn0W9pQEqiLGNJoNN2Siephwim2ysVSzyYiqkQu6xpK85/WWPWU075Sn25kPmP
+    6mLyhVLazbYx7v4j68h8sVxQ+pXceZWEmmxtGW06VQKBgQD81gLXMD0dkuTpCtOj
+    UbaZwBOntKsZzsUEFWUt66SZSI2+Viux/YajhkG4SV2E8CizkxPiaCF66ePgsNPi
+    vPJJg4tOtQ42SZ9MwZc/NmTASL313/ZQiqF/HMXu+ur74sb2Jv7sFUdaRVxfCn0r
+    peBfMOTLXlADnZMt3x5XcpN4xQKBgQDIr52abfs5oguVlwEhBDZDppqkMa0O7r4M
+    yUUTLb2SEXrORzsNw5hmgA/KoRGWFrzU+e0pdCLVzcp9akBl1dCcV8GD+/gtfkdx
+    lNBajyF1VoKxYteZcdI/heO/vODQW+iAbFDV8VOgovnSeMgvZMCr4j6b2CEyvTMc
+    E/V2UEJS0wKBgQDnlyhW76qrcigXhoFA8dIulw/p58VqCEnSab6aB2Rnu1uKYuf3
+    S2COXKXKJflxkYHWqvvlwLgaHC9NWutanvPXfpSV7aYs99bgudrOXgZ/UqIdm53F
+    PJadFj//nPqs6paQVjvfB8ap2yq3K6Zn2rLgvqpz1dm41hdAR0VFmH+YeQKBgCgJ
+    uWS8+nkmFi+S/9upbnYSwBlv+7nV8b61TP2li4OfzyNmXKbDVh1lAUGI3uxVvviy
+    oBk8HVMQiox47T4j6Um3zFjbpUjWP8SuTt8yXRd+2fYv5Rms9qhLuwNe2G9ZVsqA
+    UaRNUETlHvhZtn6WGEZyjdEjzoPD8XVxmfAv1PuXAoGBAKHyWRwk0wrNjM6eVynt
+    aczTPAgPiQ3qQMacoS6Rl0HvAz8y1K3yrTDP8PhfPW+ZB89kocgx+qaEPV5kDDKI
+    6wbf16ZJsDep6qongHQKndamjs5UYo2WlBQpjTNbGx94PjqSw5KJSLpAcSUgpJOn
+    VHvSnrJaSyHr/IA4ipTTgHC7
+    -----END PRIVATE KEY-----
+    """
+
+KEY_ENCRYPTED: String = """
+    -----BEGIN ENCRYPTED PRIVATE KEY-----
+    MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBdDFROsG//GzVEPWcN
+    BUH2AgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQIedXTSwVmAcT0V2w
+    NybU0QSBkPVeM45J/vWtP94DkZcFlLtzoQwOq2ZGV8wO21xB5bPdTxZgeitiQdkn
+    1MpmGLsdDYln0BGw80cTqQmOFO6dSjAXTCuYtBtM6qsnlx6iOVwi5oCVEjAJlx0o
+    cxrO6tx3CTsPt9DtM7NrllxqGAqvwCu4gWWe1+ZV+terdwG5g5qNz0sHNx0j2b79
+    gFf8x3+7EA==
+    -----END ENCRYPTED PRIVATE KEY-----
+    """
+
+KEY_SEC1: String = """
+    -----BEGIN EC PRIVATE KEY-----
+    MHcCAQEEIPSD5aYgwDHmoKtEXEX5wBfnCaeIDnTJb8GUyXR9aaSCoAoGCCqGSM49
+    AwEHoUQDQgAE5NFoiEDOb3l8Dmi/d+9f1Ck/cHN2Z5RMEL3jpfaZAvMuGuz6cAl2
+    EZGxV6UKd5YM9bU5Tpsd5RovN0btkKBBpA==
+    -----END EC PRIVATE KEY-----
+    """
+
+KEY_TRAILING: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9IPlpiDAMeagq0Rc
+    RfnAF+cJp4gOdMlvwZTJdH1ppIKhRANCAATk0WiIQM5veXwOaL9371/UKT9wc3Zn
+    lEwQveOl9pkC8y4a7PpwCXYRkbFXpQp3lgz1tTlOmx3lGi83Ru2QoEGkAA==
+    -----END PRIVATE KEY-----
+    """
+
+KEY_LONG_LENGTH: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIEuAgEAMAUGAytlcAQiBCAGoC0EJ0Md2KHe8dgmZIscxkJK1W7Gp0+liVQ5e+1x
+    Ew==
+    -----END PRIVATE KEY-----
+    """
+
+KEY_ZERO_SCALAR: String = """
+    -----BEGIN PRIVATE KEY-----
+    MEECAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEJzAlAgEBBCAAAAAAAAAAAAAAAAAA
+    AAAAAAAAAAAAAAAAAAAAAAAAAA==
+    -----END PRIVATE KEY-----
+    """
+
+KEY_ED25519_V2: String = """
+    -----BEGIN PRIVATE KEY-----
+    MFECAQEwBQYDK2VwBCIEIAagLQQnQx3Yod7x2CZkixzGQkrVbsanT6WJVDl77XET
+    gSEAXZtOtmp8rZ6PhHwsPWrCJ16iN+y33K0CWw5lz8b+YnQ=
+    -----END PRIVATE KEY-----
+    """
+
+function outcome(label: String, chain: List(Byte), key: List(Byte), at: Timestamp) return String
+    require none ensure none is
+    _ = File.write_bytes(CHAIN_PATH, chain)
+    _ = File.write_bytes(KEY_PATH, key)
+    with identity: ServerIdentity = load(CHAIN_PATH, KEY_PATH, at)
+        mutable shown: String = ""
+        for name in names(identity)
+            shown = shown & " " & to_string(name)
+        end for
+        return label & ": loaded" & shown
+    when Err(failure)
+        return label & ": " & failure.reason
+    end with
+end outcome
+
+function check(label: String, chain: String, key: String) require none ensure none is
+    print_line(outcome(label, encode(chain), encode(key), now()))
+end check
+
+# `text` after explanatory text that makes the whole `size` octets.
+function padded(text: String, size: FileSize) return List(Byte) require none ensure none is
+    body: List(Byte) = encode(LineFeed & text)
+    if count(body) > size
+        panic "the text alone is over the size"
+    end if
+    amount: FileSize = FileSize(size - count(body))
+    pad: List(Byte) = repeat(encode("x"), amount)
+    return pad & body
+end padded
+
+function main() require none ensure none is
+    newline: String = "" & LineFeed
+    check("p256", LEAF_P256, KEY_P256)
+    check("ed25519", LEAF_ED25519, KEY_ED25519)
+    check("no extensions", LEAF_BARE, KEY_P256)
+    check("one certificate and its issuer", LEAF_P256 & newline & CA, KEY_P256)
+    check("8 certificates", LEAF_P256 & newline & join(repeat(List(CA), 7), newline), KEY_P256)
+    check("9 certificates", LEAF_P256 & newline & join(repeat(List(CA), 8), newline), KEY_P256)
+    print_line(outcome("chain of 1 MiB", padded(LEAF_P256, MIB), encode(KEY_P256), now()))
+    print_line(outcome("chain of 1 MiB + 1", padded(LEAF_P256, MIB + 1), encode(KEY_P256), now()))
+    print_line(outcome("key of 1 MiB", encode(LEAF_P256), padded(KEY_P256, MIB), now()))
+    print_line(outcome("key of 1 MiB + 1", encode(LEAF_P256), padded(KEY_P256, MIB + 1), now()))
+    check("empty chain", "", KEY_P256)
+    check("text only", "no certificate here", KEY_P256)
+    check("empty key", LEAF_P256, "")
+    check("p384 key", LEAF_P256, KEY_P384)
+    check("rsa key", LEAF_P256, KEY_RSA)
+    check("encrypted key", LEAF_P256, KEY_ENCRYPTED)
+    check("legacy ec key", LEAF_P256, KEY_SEC1)
+    check("two keys", LEAF_P256, KEY_P256 & newline & KEY_P256)
+    check("key with a certificate", LEAF_P256, KEY_P256 & newline & LEAF_P256)
+    check("trailing octet", LEAF_P256, KEY_TRAILING)
+    check("non-minimal length", LEAF_ED25519, KEY_LONG_LENGTH)
+    check("zero scalar", LEAF_P256, KEY_ZERO_SCALAR)
+    check("pkcs8 v2", LEAF_ED25519, KEY_ED25519_V2)
+    check("mismatched key", LEAF_P256, KEY_OTHER)
+    check("ed25519 key for a p256 leaf", LEAF_P256, KEY_ED25519)
+    check("no digitalSignature", LEAF_CERTSIGN, KEY_P256)
+    check("clientAuth only", LEAF_CLIENT, KEY_P256)
+    check("anyExtendedKeyUsage only", LEAF_ANY_EKU, KEY_P256)
+    check("expired", LEAF_EXPIRED, KEY_P256)
+    check("not yet valid", LEAF_FUTURE, KEY_P256)
+    check("private key in the chain", LEAF_P256 & newline & KEY_P256, KEY_P256)
+    check("labels differ", replace(LEAF_P256, "-----END CERTIFICATE-----", "-----END X509 CRL-----"), KEY_P256)
+    check("block left open", replace(LEAF_P256, "-----END CERTIFICATE-----", ""), KEY_P256)
+    check("header line", replace(KEY_P256, "-----BEGIN PRIVATE KEY-----",
+                                 "-----BEGIN PRIVATE KEY-----" & newline & "Proc-Type: 4,ENCRYPTED"), KEY_P256)
+    check("not a certificate", LEAF_P256 & newline & "-----BEGIN CERTIFICATE-----" & newline & "AAAA" & newline &
+          "-----END CERTIFICATE-----", KEY_P256)
+    check("crlf and explanatory text", "subject=a.brava.test" & newline & replace(LEAF_P256, newline,
+                                       String(CarriageReturn, LineFeed)), KEY_P256)
+    with gone: ServerIdentity = load(CHAIN_PATH, "r17net15_missing.pem", now())
+        print_line("missing key file: loaded")
+    when Err(failure)
+        print_line("missing key file: " & failure.reason)
+    end with
+    with gone: ServerIdentity = load("r17net15_missing.pem", KEY_PATH, now())
+        print_line("missing chain file: loaded")
+    when Err(failure)
+        print_line("missing chain file: " & failure.reason)
+    end with
+    _ = File.delete_file(CHAIN_PATH)
+    _ = File.delete_file(KEY_PATH)
+end main

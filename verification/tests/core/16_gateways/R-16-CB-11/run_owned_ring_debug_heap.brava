@@ -1,0 +1,80 @@
+#@test_id:           T-16-CB-11-run_owned_ring_debug_heap
+#@spec:              R-16-CB-4, R-16-CB-11
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      windows
+#@expect:            run-pass
+#@heap-live-max:     10
+#@expect-stdout:     pulled 200
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 16.4 R-16-CB-4 (finding #1261): a pull callback's ring owns a
+# reference to each counted value it holds. The Brava side sends a fresh
+# List and drops its own reference at once, before the foreign side pulls
+# it; a thread of the platform's (CreateThread, the callback as its start
+# routine) then pulls twice: the first pull hands the List out, the second
+# finds the ring empty (silence) and gives the List back. Under the old
+# borrowed pointer the List was freed before the pull and the pointer handed
+# to C dangled; now it lives until the foreign side's next pull. 200 rounds,
+# then one List is left queued and given back by the ring's teardown at
+# the program's end: the debug runtime's exit report counts a handful of
+# blocks, not one per round.
+use Collections
+use Io
+
+type Round is 0..1000
+
+gateway ThreadGw is
+    use Collections
+    use Channel
+    use Hardware
+
+    # A pull callback: Brava supplies the buffers the foreign side reads.
+    callback on_frame() return List(Byte)
+
+    function create_thread(attributes: Hardware.Pointer, stack: Hardware.Uint64,
+                           start: on_frame, parameter: Hardware.Pointer,
+                           flags: Hardware.Uint32, id: Hardware.Pointer) return Hardware.Pointer
+        require none
+        ensure  none
+        is external "kernel32.dll" "CreateThread"
+
+    function wait_for(handle: Hardware.Pointer, milliseconds: Hardware.Uint32) return Hardware.Uint32
+        require none
+        ensure  none
+        is external "kernel32.dll" "WaitForSingleObject"
+
+    function close(handle: Hardware.Pointer) return Hardware.Int32
+        require none
+        ensure  none
+        is external "kernel32.dll" "CloseHandle"
+
+    # One foreign pull: a platform thread runs the callback's trampoline
+    # as its start routine; the program waits for it to end.
+    function pull_once(frames: on_frame) require none ensure none is
+        thread: Hardware.Pointer = create_thread(Hardware.Pointer(0), Hardware.Uint64(0), frames,
+                                                 Hardware.Pointer(0), Hardware.Uint32(0), Hardware.Pointer(0))
+        _ = wait_for(thread, Hardware.Uint32(10000))
+        _ = close(thread)
+    end pull_once
+
+    function rounds(n: Round) return Round require none ensure none is
+        frames: on_frame = on_frame(capacity = 2)
+        done: Round = 0
+        while done < n
+            send(frames, List(Byte(1), Byte(2), Byte(3)))
+            pull_once(frames)
+            pull_once(frames)
+            done = done + 1
+        end while
+        send(frames, List(Byte(4)))
+        return done
+    end rounds
+end ThreadGw
+
+function main() require none ensure none is
+    Io.print_line(f"pulled {ThreadGw.rounds(200)}")
+end main

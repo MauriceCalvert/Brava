@@ -1,0 +1,1141 @@
+# jpeg.brava
+#
+# §17.45 ImageCodec, baseline JPEG (docs/graphics/03_codecs.md §7,
+# G-CODEC-JPEG-1..4, with the decoder rules G-CODEC-2..8).
+#
+# Layout of the decoder:
+#   decode_jpeg      the marker loop: SOI, tables (DQT, DHT, DRI),
+#                    APPn/COM (metadata limit), one frame header, scans,
+#                    EOI; then colour conversion into RGBA.
+#   decode_scan      one scan's MCUs, restart markers, DC prediction.
+#   decode_block     one 8x8 block: table-driven Huffman decoding (a
+#                    9-bit lookup plus a canonical slow path) with the bit
+#                    reader inlined; dequantisation in place.
+#   idct_block       the exact-integer jpeg_idct_islow of G-CODEC-JPEG-3.
+#
+# Component samples go into one flat plane (every component's block
+# grid, padded to whole MCUs); the raster is built once at the end.
+#
+# Exact-arithmetic bound (G-CODEC-JPEG-3). A decoded coefficient lies in
+# -32_768..32_767 (DC: checked; AC: a size of at most 10 bits) and a
+# quantisation value in 1..65_535, so a dequantised coefficient lies in
+# +-2_147_450_880 < 2^31 (IdctValue). Through the column butterfly every
+# intermediate is below 2^47 and the descaled column output below
+# 2^35.9 (< 2^36, IdctValue); through the row butterfly every
+# intermediate is below 2^51.9 (< 2^54, IdctTerm). Every product is a
+# value below 2^38 times a constant below 2^15, every sum at most three
+# IdctTerms, so each expression is evaluated in 64-bit integers and the
+# arithmetic is exact (no wrap-around) for every input.
+
+package ImageCodec is
+    use Collections
+    use Image
+    use Math
+    use Bits
+    use Memory
+public
+
+    function decode_jpeg(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        if total < 2 or byte_at(bytes, 0) <> 0xFF or byte_at(bytes, 1) <> 0xD8
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "JPEG: the file starts with SOI (FF D8)"))
+        end if
+        # Zig-zag position k (0-based) -> natural (row-major) index.
+        natural: List(Byte) = List(0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+                                   12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+                                   35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+                                   58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63)
+        # Quantisation tables 0..3, 64 values each in zig-zag order.
+        mutable quant: List(QuantValue) = repeat(List(QuantValue(0)), 256)
+        mutable quant_defined: List(Boolean) = repeat(List(FALSE), 4)
+        # Huffman tables: slot = class * 4 + id (class 0 DC, 1 AC).
+        mutable fast: List(FastEntry) = repeat(List(FastEntry(0)), 8 * 512)
+        mutable maxcode: List(CodeLimit) = repeat(List(CodeLimit(-1)), 8 * 18)
+        mutable valoff: List(ValueOffset) = repeat(List(ValueOffset(0)), 8 * 18)
+        mutable symbols: List(Byte) = repeat(List(Byte(0)), 8 * 256)
+        mutable symbol_counts: List(SymbolTotal) = repeat(List(SymbolTotal(0)), 8)
+        mutable huff_defined: List(Boolean) = repeat(List(FALSE), 8)
+        restart: RestartCount = 0
+        metadata: Wide = 0
+        adobe_transform: AdobeTransform = -1
+        # Frame.
+        frame_seen: Boolean = FALSE
+        components: ComponentCount = 0
+        mutable comp_id: List(Byte) = repeat(List(Byte(0)), 3)
+        mutable comp_h: List(Sampling) = repeat(List(Sampling(1)), 3)
+        mutable comp_v: List(Sampling) = repeat(List(Sampling(1)), 3)
+        mutable comp_tq: List(Byte) = repeat(List(Byte(0)), 3)
+        mutable covered: List(Boolean) = repeat(List(FALSE), 3)
+        mutable comp_base: List(PlaneIndex) = repeat(List(PlaneIndex(0)), 3)
+        mutable comp_stride: List(PlaneIndex) = repeat(List(PlaneIndex(0)), 3)
+        columns: Word32 = 0
+        rows: Word32 = 0
+        max_h: Sampling = 1
+        max_v: Sampling = 1
+        mcus_across: BlockSpan = 0
+        mcus_down: BlockSpan = 0
+        plane_total: PlaneIndex = 0
+        mutable plane: List(Byte) = List()
+        at: ByteOffset = 2
+        while TRUE
+            if at >= total
+                return Result.Err(error = fail(CodecErrorKind.Truncated, total, "JPEG: the input ends before EOI"))
+            end if
+            if byte_at(bytes, at) <> 0xFF
+                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: a marker is expected"))
+            end if
+            # Fill bytes FF before a marker.
+            while at < total and byte_at(bytes, at) == 0xFF
+                at = at + 1
+            end while
+            if at >= total
+                return Result.Err(error = fail(CodecErrorKind.Truncated, total, "JPEG: the input ends inside a marker"))
+            end if
+            marker: Byte = byte_at(bytes, at)
+            marker_at: ByteOffset = at - 1
+            at = at + 1
+            # Standalone markers.
+            standalone: Boolean = FALSE
+            case marker is
+                when 0xD9
+                    # EOI
+                    if not frame_seen
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: EOI before the frame header"))
+                    end if
+                    for part in 1..components
+                        if not covered[part]
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at,
+                                "JPEG: a component that no scan covers"))
+                        end if
+                    end for
+                    if at < total
+                        return Result.Err(error = fail(CodecErrorKind.TrailingData, at, "JPEG: bytes follow EOI"))
+                    end if
+                    model: ColourModel = ColourModel.Grey
+                    if components == 3
+                        model = ColourModel.YCbCr
+                        if adobe_transform == 0
+                            model = ColourModel.Rgb
+                            if max_h <> 1 or max_v <> 1
+                                return Result.Err(error = fail(CodecErrorKind.Unsupported, marker_at,
+                                    "JPEG: an RGB (Adobe transform 0) frame has sampling factors 1 x 1"))
+                            end if
+                        end if
+                    end if
+                    sized: Result(Extent, CodecError) = checked_size(columns, rows, options, marker_at)
+                    case sized is
+                        when Err
+                            return Result.Err(error = sized.error)
+                        when Ok
+                            size: Extent = sized.value
+                            rgba: List(Byte) = jpeg_rgba(plane, size, model, comp_base, comp_stride, max_h, max_v)
+                            return built(size, rgba, marker_at)
+                    end case
+                when 0xD8
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: SOI appears twice"))
+                when 0xD0..0xD7
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at,
+                        "JPEG: a restart marker outside entropy-coded data"))
+                when 0x01
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: TEM is not part of a baseline file"))
+                when others
+                    standalone = FALSE
+            end case
+            # Marker segments: a 2-byte length, at least 2.
+            if at + 2 > total
+                return Result.Err(error = fail(CodecErrorKind.Truncated, total, "JPEG: the input ends inside a segment segment_length"))
+            end if
+            segment_length: Word32 = be16(bytes, at)
+            if segment_length < 2
+                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: a segment segment_length is at least 2"))
+            end if
+            if at + segment_length > total
+                return Result.Err(error = fail(CodecErrorKind.Truncated, total, "JPEG: the input ends inside a segment"))
+            end if
+            body: ByteOffset = at + 2
+            finish: ByteOffset = at + segment_length
+            case marker is
+                when 0xC0 | 0xC1
+                    # SOF0 baseline, SOF1 extended sequential (8-bit only).
+                    if frame_seen
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: a second frame header"))
+                    end if
+                    if segment_length < 8
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: a frame header has at least 8 bytes"))
+                    end if
+                    if byte_at(bytes, body) <> 8
+                        return Result.Err(error = fail(CodecErrorKind.Unsupported, body, "JPEG: only 8-bit samples are supported"))
+                    end if
+                    rows = be16(bytes, body + 1)
+                    columns = be16(bytes, body + 3)
+                    declared: Byte = byte_at(bytes, body + 5)
+                    if rows == 0
+                        return Result.Err(error = fail(CodecErrorKind.Unsupported, body + 1,
+                            "JPEG: a frame height of 0 (height given by DNL) is not supported"))
+                    end if
+                    if declared == 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, body + 5, "JPEG: a frame has at least one component"))
+                    end if
+                    if declared <> 1 and declared <> 3
+                        return Result.Err(error = fail(CodecErrorKind.Unsupported, body + 5,
+                            "JPEG: only one (grey) or three (YCbCr, RGB) components are supported"))
+                    end if
+                    if segment_length <> 8 + 3 * declared
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: a frame header has 8 + 3 x Nf bytes"))
+                    end if
+                    sized_frame: Result(Extent, CodecError) = checked_size(columns, rows, options, body + 1)
+                    case sized_frame is
+                        when Err
+                            return Result.Err(error = sized_frame.error)
+                        when Ok
+                            components = ComponentCount(declared)
+                    end case
+                    for part in 1..components
+                        spot: ByteOffset = body + 6 + 3 * (part - 1)
+                        identity: Byte = byte_at(bytes, spot)
+                        factors: Byte = byte_at(bytes, spot + 1)
+                        table: Byte = byte_at(bytes, spot + 2)
+                        horizontal: Byte = shift_right(factors, 4)
+                        vertical: Byte = bit_and(factors, 15)
+                        if horizontal < 1 or horizontal > 4 or vertical < 1 or vertical > 4
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1,
+                                "JPEG: sampling factors are in 1..4"))
+                        end if
+                        if table > 3
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 2,
+                                "JPEG: a quantisation table selector is in 0..3"))
+                        end if
+                        for earlier in 1..part - 1
+                            if comp_id[earlier] == identity
+                                return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                    "JPEG: two components have the same identifier"))
+                            end if
+                        end for
+                        if part == 1 and (horizontal > 2 or vertical > 2)
+                            return Result.Err(error = fail(CodecErrorKind.Unsupported, spot + 1,
+                                "JPEG: the luma sampling factors are 1 or 2"))
+                        end if
+                        if part > 1 and (horizontal <> 1 or vertical <> 1)
+                            return Result.Err(error = fail(CodecErrorKind.Unsupported, spot + 1,
+                                "JPEG: the chroma sampling factors are 1 x 1"))
+                        end if
+                        comp_id[part] = identity
+                        comp_h[part] = Sampling(horizontal)
+                        comp_v[part] = Sampling(vertical)
+                        comp_tq[part] = table
+                    end for
+                    max_h = comp_h[1]
+                    max_v = comp_v[1]
+                    mcus_across = BlockSpan(Math.quotient(columns + 8 * max_h - 1, Wide(8 * max_h)))
+                    mcus_down = BlockSpan(Math.quotient(rows + 8 * max_v - 1, Wide(8 * max_v)))
+                    plane_total = 0
+                    for part in 1..components
+                        comp_base[part] = plane_total
+                        stride: PlaneIndex = PlaneIndex(mcus_across * comp_h[part] * 8)
+                        comp_stride[part] = stride
+                        plane_total = PlaneIndex(plane_total + stride * (mcus_down * comp_v[part] * 8))
+                    end for
+                    frame_seen = TRUE
+                when 0xC2 | 0xC6 | 0xCA | 0xCE
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, marker_at, "JPEG: progressive frames are not supported"))
+                when 0xC3 | 0xC7 | 0xCB | 0xCF
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, marker_at, "JPEG: lossless frames are not supported"))
+                when 0xC5 | 0xDE | 0xDF
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, marker_at, "JPEG: hierarchical frames are not supported"))
+                when 0xC9 | 0xCC | 0xCD
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, marker_at, "JPEG: arithmetic coding is not supported"))
+                when 0xC4
+                    problem: @CodecError = read_dht(bytes, body, finish, mutable fast, mutable maxcode, mutable valoff,
+                                                    mutable symbols, mutable symbol_counts, mutable huff_defined)
+                    if problem?
+                        return Result.Err(error = problem)
+                    end if
+                when 0xDB
+                    spot: ByteOffset = body
+                    while spot < finish
+                        precision: Byte = shift_right(byte_at(bytes, spot), 4)
+                        table: Byte = bit_and(byte_at(bytes, spot), 15)
+                        if precision > 1 or table > 3
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a quantisation table has precision 0 or 1 and an identifier in 0..3"))
+                        end if
+                        width: Word32 = 1 + precision
+                        if spot + 1 + 64 * width > finish
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a quantisation table overruns its segment"))
+                        end if
+                        for position in 0..63
+                            value: Word32 = Word32(byte_at(bytes, spot + 1 + position))
+                            if precision == 1
+                                value = be16(bytes, spot + 1 + 2 * position)
+                            end if
+                            if value == 0
+                                return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1 + width * position,
+                                    "JPEG: a quantisation value is not 0"))
+                            end if
+                            quant[table * 64 + position + 1] = QuantValue(value)
+                        end for
+                        quant_defined[table + 1] = TRUE
+                        spot = spot + 1 + 64 * width
+                    end while
+                when 0xDD
+                    if segment_length <> 4
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: DRI has 4 bytes"))
+                    end if
+                    restart = RestartCount(be16(bytes, body))
+                when 0xDC
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at,
+                        "JPEG: DNL appears only after a frame of height 0"))
+                when 0xE0..0xEF | 0xFE
+                    # APPn and COM: skipped metadata (G-CODEC-3).
+                    metadata = metadata + (segment_length - 2)
+                    if metadata > options.limits.metadata
+                        return Result.Err(error = fail(CodecErrorKind.TooLarge, marker_at,
+                            "JPEG: the APPn and COM segments pass the metadata limit"))
+                    end if
+                    if marker == 0xEE and segment_length >= 7 and byte_at(bytes, body) == 0x41 and
+                       byte_at(bytes, body + 1) == 0x64 and byte_at(bytes, body + 2) == 0x6F and
+                       byte_at(bytes, body + 3) == 0x62 and byte_at(bytes, body + 4) == 0x65
+                        # Adobe APP14: "Adobe", version, flags0, flags1, transform.
+                        if segment_length < 14
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                                "JPEG: an Adobe APP14 segment has 12 data bytes"))
+                        end if
+                        transform: Byte = byte_at(bytes, body + 11)
+                        if transform > 2
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, body + 11,
+                                "JPEG: the Adobe transform is 0, 1 or 2"))
+                        end if
+                        adobe_transform = AdobeTransform(transform)
+                    end if
+                when 0xDA
+                    # SOS
+                    if not frame_seen
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: a scan before the frame header"))
+                    end if
+                    if components == 3 and adobe_transform == 2
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at,
+                            "JPEG: the Adobe transform 2 (YCCK) needs four components"))
+                    end if
+                    in_scan: Byte = byte_at(bytes, body)
+                    if in_scan < 1 or in_scan > components
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, body,
+                            "JPEG: a scan has 1 to Nf components"))
+                    end if
+                    if segment_length <> 6 + 2 * in_scan
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "JPEG: a scan header has 6 + 2 x Ns bytes"))
+                    end if
+                    tail: ByteOffset = body + 1 + 2 * in_scan
+                    if byte_at(bytes, tail) <> 0 or byte_at(bytes, tail + 1) <> 63 or byte_at(bytes, tail + 2) <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, tail,
+                            "JPEG: a sequential scan has Ss 0, Se 63, Ah 0 and Al 0"))
+                    end if
+                    if count(plane) == 0
+                        plane = filled_bytes(plane_total, 0)
+                    end if
+                    mutable parts: List(PlaneIndex) = repeat(List(PlaneIndex(0)), 21)
+                    previous: ComponentCount = 0
+                    for member in 1..in_scan
+                        spot: ByteOffset = body + 1 + 2 * (member - 1)
+                        identity: Byte = byte_at(bytes, spot)
+                        tables: Byte = byte_at(bytes, spot + 1)
+                        found: ComponentCount = 0
+                        for part in 1..components
+                            if comp_id[part] == identity
+                                found = ComponentCount(part)
+                            end if
+                        end for
+                        if found == 0
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a scan names a component the frame lacks"))
+                        end if
+                        if found <= previous
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: scan components follow the frame order, each once"))
+                        end if
+                        if covered[found]
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a component that two scans cover"))
+                        end if
+                        previous = found
+                        dc_id: Byte = shift_right(tables, 4)
+                        ac_id: Byte = bit_and(tables, 15)
+                        if dc_id > 3 or ac_id > 3
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1,
+                                "JPEG: a Huffman table selector is in 0..3"))
+                        end if
+                        if (not huff_defined[dc_id + 1]) or (not huff_defined[ac_id + 5])
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1,
+                                "JPEG: a component refers to a missing Huffman table"))
+                        end if
+                        if not quant_defined[comp_tq[found] + 1]
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a component refers to a missing quantisation table"))
+                        end if
+                        if not table_symbols_valid(symbols, symbol_counts, TableSlot(dc_id))
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1,
+                                "JPEG: a DC Huffman table holds a size above 11"))
+                        end if
+                        if not table_symbols_valid(symbols, symbol_counts, TableSlot(ac_id + 4))
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot + 1,
+                                "JPEG: an AC Huffman table holds a size above 10 or an undefined run code"))
+                        end if
+                        covered[found] = TRUE
+                        slot: Wide = (member - 1) * 7
+                        parts[slot + 1] = comp_base[found]
+                        parts[slot + 2] = comp_stride[found]
+                        if in_scan == 1
+                            parts[slot + 3] = 1
+                            parts[slot + 4] = 1
+                        else
+                            parts[slot + 3] = PlaneIndex(comp_h[found])
+                            parts[slot + 4] = PlaneIndex(comp_v[found])
+                        end if
+                        parts[slot + 5] = PlaneIndex(dc_id)
+                        parts[slot + 6] = PlaneIndex(ac_id + 4)
+                        parts[slot + 7] = PlaneIndex(comp_tq[found] * 64)
+                    end for
+                    scan_across: BlockSpan = mcus_across
+                    scan_down: BlockSpan = mcus_down
+                    if in_scan == 1
+                        # Non-interleaved: the component's own block grid.
+                        only: Wide = 0
+                        for part in 1..components
+                            if comp_id[part] == byte_at(bytes, body + 1)
+                                only = part
+                            end if
+                        end for
+                        if only >= 1 and only <= 3
+                            comp_columns: Wide = Math.quotient(columns * comp_h[only] + max_h - 1, Wide(max_h))
+                            comp_rows: Wide = Math.quotient(rows * comp_v[only] + max_v - 1, Wide(max_v))
+                            scan_across = BlockSpan(Math.quotient(comp_columns + 7, 8))
+                            scan_down = BlockSpan(Math.quotient(comp_rows + 7, 8))
+                        end if
+                    end if
+                    scanned: Result(ByteOffset, CodecError) =
+                        decode_scan(bytes, finish, parts, ComponentCount(in_scan), scan_across, scan_down, restart,
+                                    fast, maxcode, valoff, symbols, quant, natural, mutable plane)
+                    case scanned is
+                        when Err
+                            return Result.Err(error = scanned.error)
+                        when Ok
+                            finish = scanned.value
+                    end case
+                when others
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, marker_at, "JPEG: an unknown or reserved marker"))
+            end case
+            at = finish
+        end while
+        return Result.Err(error = fail(CodecErrorKind.Malformed, 0, "JPEG: unreachable"))
+    end decode_jpeg
+private
+
+    type QuantValue     is 0..65_535
+    type JpegCoef       is -32_768..32_767
+    type JpegMagnitude  is 0..65_535
+    type IdctValue      is -2 ** 36..2 ** 36
+    type PairSum        is -2 ** 38..2 ** 38
+    type IdctTerm       is -2 ** 54..2 ** 54
+    type BitAcc         is 0..2 ** 54
+    type BitCount       is 0..64
+    type PadCount       is 0..8_191
+    type FastEntry      is 0..4_095
+    type FastIndex      is 0..511
+    type Codeword       is 0..2 ** 17
+    type CodeLimit      is -1..65_535
+    type ValueOffset    is -65_536..256
+    type SymbolTotal    is 0..256
+    type TableSlot      is 0..31
+    type CoefIndex      is 0..80
+    type SymbolSize     is 0..15
+    type CodeLength     is 1..17
+    type PlaneIndex     is 0..2 ** 34
+    type MarkerSequence is 0..7
+    type ComponentCount is 0..3
+    type Sampling       is 1..4
+    type BlockSpan      is 0..2 ** 14
+    type RestartCount   is 0..65_535
+    type AdobeTransform is -1..2
+    type SymbolPlace    is -65_536..2 ** 17
+    type DcSum          is -65_536..65_536
+    type RgbaIndex      is 0..2 ** 31
+    type ColourSum      is 0..2 ** 30
+    type ColourValue    is -512..512
+    type BlockOutcome   is (Decoded, BadCode, RanOut, PastEnd, DcRange)
+    type ColourModel    is (Grey, YCbCr, Rgb)
+
+
+    # DHT: one or more tables; canonical codes, an over-subscribed code
+    # space is Malformed. Fills the 9-bit lookup (`fast`: length * 256 +
+    # symbol, 0 for a longer code) and the slow path (`maxcode`, `valoff`
+    # per length) of each table.
+    function read_dht(bytes: List(Byte), origin: ByteOffset, finish: ByteOffset, mutable fast: List(FastEntry),
+                      mutable maxcode: List(CodeLimit), mutable valoff: List(ValueOffset),
+                      mutable symbols: List(Byte), mutable symbol_counts: List(SymbolTotal),
+                      mutable huff_defined: List(Boolean)) return @CodecError
+        require none
+        ensure  none
+    is
+        spot: ByteOffset = origin
+        while spot < finish
+            if spot + 17 > finish
+                return fail(CodecErrorKind.Malformed, spot, "JPEG: a Huffman table overruns its segment")
+            end if
+            kind: Byte = shift_right(byte_at(bytes, spot), 4)
+            identity: Byte = bit_and(byte_at(bytes, spot), 15)
+            if kind > 1 or identity > 3
+                return fail(CodecErrorKind.Malformed, spot, "JPEG: a Huffman table has class 0 or 1 and an identifier in 0..3")
+            end if
+            slot: TableSlot = TableSlot(kind * 4 + identity)
+            listed: Wide = 0
+            for code_length in 1..16
+                listed = listed + byte_at(bytes, spot + code_length)
+            end for
+            if listed > 256
+                return fail(CodecErrorKind.Malformed, spot, "JPEG: a Huffman table has at most 256 symbols")
+            end if
+            if spot + 17 + listed > finish
+                return fail(CodecErrorKind.Malformed, spot, "JPEG: a Huffman table overruns its segment")
+            end if
+            for entry in 1..512
+                fast[slot * 512 + entry] = 0
+            end for
+            codeword: Codeword = 0
+            taken: SymbolTotal = 0
+            for code_length in 1..16
+                here: Byte = byte_at(bytes, spot + code_length)
+                valoff[slot * 18 + code_length + 1] = ValueOffset(taken - codeword)
+                maxcode[slot * 18 + code_length + 1] = -1
+                for member in 1..here
+                    if codeword >= shift_left(Codeword(1), code_length)
+                        return fail(CodecErrorKind.Malformed, spot, "JPEG: a Huffman table over-subscribes its code space")
+                    end if
+                    symbol: Byte = byte_at(bytes, spot + 17 + taken)
+                    symbols[slot * 256 + taken + 1] = symbol
+                    if code_length <= 9
+                        start_entry: Wide = Wide(shift_left(codeword, 9 - code_length))
+                        span: Wide = Wide(shift_left(Codeword(1), 9 - code_length))
+                        for filler in 1..span
+                            fast[slot * 512 + start_entry + filler] = FastEntry(code_length * 256 + symbol)
+                        end for
+                    end if
+                    maxcode[slot * 18 + code_length + 1] = CodeLimit(codeword)
+                    codeword = codeword + 1
+                    taken = SymbolTotal(taken + 1)
+                end for
+                codeword = codeword * 2
+            end for
+            symbol_counts[slot + 1] = taken
+            huff_defined[slot + 1] = TRUE
+            spot = spot + 17 + listed
+        end while
+        return NONE
+    end read_dht
+
+    # A DC table's symbols are sizes 0..11; an AC table's are run/size
+    # pairs with a size of 1..10, or 0x00 (EOB) and 0xF0 (ZRL)
+    # (ITU-T T.81 F.1.2, 8-bit samples).
+    function table_symbols_valid(symbols: List(Byte), symbol_counts: List(SymbolTotal), slot: TableSlot) return Boolean
+        require none
+        ensure  none
+    is
+        listed: SymbolTotal = symbol_counts[slot + 1]
+        for member in 1..listed
+            symbol: Byte = symbols[slot * 256 + member]
+            if slot < 4
+                if symbol > 11
+                    return FALSE
+                end if
+            else
+                size: Byte = bit_and(symbol, 15)
+                if size > 10 or (size == 0 and symbol <> 0 and symbol <> 0xF0)
+                    return FALSE
+                end if
+            end if
+        end for
+        return TRUE
+    end table_symbols_valid
+
+    # One scan: `parts` holds 7 entries per scan component (plane base,
+    # plane stride, blocks across and down per MCU, DC slot, AC slot,
+    # quantisation origin). Returns the offset of the marker that ends
+    # the entropy-coded data.
+    function decode_scan(bytes: List(Byte), origin: ByteOffset, parts: List(PlaneIndex), part_count: ComponentCount,
+                         mcus_across: BlockSpan, mcus_down: BlockSpan, restart: RestartCount,
+                         fast: List(FastEntry), maxcode: List(CodeLimit), valoff: List(ValueOffset),
+                         symbols: List(Byte), quant: List(QuantValue), natural: List(Byte),
+                         mutable plane: List(Byte)) return Result(ByteOffset, CodecError)
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        # The bit reader (see decode_block).
+        mutable acc: BitAcc = 0
+        mutable bits: BitCount = 0
+        mutable pad: PadCount = 0
+        mutable at: ByteOffset = origin
+        mutable stopped: Boolean = FALSE
+        mutable block: List(IdctValue) = repeat(List(IdctValue(0)), 64)
+        mutable predictions: List(JpegCoef) = repeat(List(JpegCoef(0)), 3)
+        until_restart: RestartCount = restart
+        expected: MarkerSequence = 0
+        last_row: BlockSpan = mcus_down
+        last_column: BlockSpan = mcus_across
+        for mcu_row in 1..last_row
+            for mcu_column in 1..last_column
+                if restart > 0
+                    if until_restart == 0
+                        if bits - pad >= 8
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                                "JPEG: entropy-coded data continues past a restart interval"))
+                        end if
+                        spot: ByteOffset = at
+                        if spot >= total
+                            return Result.Err(error = fail(CodecErrorKind.Truncated, total,
+                                "JPEG: the entropy-coded data ends before every block is decoded"))
+                        end if
+                        if bytes[spot + 1] <> 0xFF
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot, "JPEG: a restart marker is expected"))
+                        end if
+                        while spot < total and bytes[spot + 1] == 0xFF
+                            spot = spot + 1
+                        end while
+                        if spot >= total
+                            return Result.Err(error = fail(CodecErrorKind.Truncated, total,
+                                "JPEG: the entropy-coded data ends before every block is decoded"))
+                        end if
+                        if bytes[spot + 1] <> 0xD0 + expected
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, spot,
+                                "JPEG: a restart marker is missing or out of sequence"))
+                        end if
+                        acc = 0
+                        bits = 0
+                        pad = 0
+                        at = spot + 1
+                        stopped = FALSE
+                        predictions[1] = 0
+                        predictions[2] = 0
+                        predictions[3] = 0
+                        expected = MarkerSequence(Math.remainder(expected + 1, 8))
+                        until_restart = restart
+                    end if
+                    until_restart = RestartCount(until_restart - 1)
+                end if
+                for part in 1..part_count
+                    slot: TableSlot = TableSlot((part - 1) * 7)
+                    base: PlaneIndex = parts[slot + 1]
+                    stride: PlaneIndex = parts[slot + 2]
+                    across: PlaneIndex = parts[slot + 3]
+                    down: PlaneIndex = parts[slot + 4]
+                    dc_slot: TableSlot = TableSlot(parts[slot + 5])
+                    ac_slot: TableSlot = TableSlot(parts[slot + 6])
+                    quant_origin: PlaneIndex = parts[slot + 7]
+                    for block_down in 1..down
+                        for block_across in 1..across
+                            outcome: BlockOutcome = decode_block(bytes, mutable acc, mutable bits, mutable pad, mutable at,
+                                                                 mutable stopped, mutable block, mutable predictions,
+                                                                 ComponentCount(part), dc_slot, ac_slot, quant_origin,
+                                                                 fast, maxcode, valoff, symbols, quant, natural)
+                            case outcome is
+                                when Decoded
+                                    pixel_row: PlaneIndex = PlaneIndex(((mcu_row - 1) * down + block_down - 1) * 8)
+                                    pixel_column: PlaneIndex = PlaneIndex(((mcu_column - 1) * across + block_across - 1) * 8)
+                                    idct_block(mutable block, mutable plane, PlaneIndex(base + pixel_row * stride + pixel_column),
+                                               stride)
+                                when RanOut
+                                    return Result.Err(error = fail(CodecErrorKind.Truncated, at,
+                                        "JPEG: the entropy-coded data ends before every block is decoded"))
+                                when BadCode
+                                    return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                                        "JPEG: a Huffman code that the table does not define"))
+                                when PastEnd
+                                    return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                                        "JPEG: a run passes the 64th coefficient of a block"))
+                                when DcRange
+                                    return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                                        "JPEG: a DC coefficient outside -32768..32767"))
+                            end case
+                        end for
+                    end for
+                end for
+            end for
+        end for
+        if bits - pad >= 8
+            return Result.Err(error = fail(CodecErrorKind.Malformed, at,
+                "JPEG: entropy-coded data continues after the last block of a scan"))
+        end if
+        return Result.Ok(value = at)
+    end decode_scan
+
+    # One block: the DC difference and the AC run/size codes through the
+    # 9-bit lookup (slow path for codes of 10..16 bits), dequantised into
+    # `block` in natural order.
+    #
+    # The bit reader is inlined: `acc` holds `bits` bits (the low ones
+    # count; higher bits are stale), of which the last `pad` are zero
+    # padding supplied after a marker or the end of the input; `at` is
+    # the next unread byte; `stopped` says a marker or the end was
+    # reached. A refill (when fewer than 32 bits remain) leaves 41..48,
+    # enough for a code (at most 16 bits) and its extra bits (at most 15).
+    # A block that consumed padding ran out of data (RanOut), whatever
+    # else the padding decoded to.
+    function decode_block(bytes: List(Byte), mutable acc: BitAcc, mutable bits: BitCount, mutable pad: PadCount,
+                          mutable at: ByteOffset, mutable stopped: Boolean, mutable block: List(IdctValue),
+                          mutable predictions: List(JpegCoef), part: ComponentCount, dc_slot: TableSlot,
+                          ac_slot: TableSlot, quant_origin: PlaneIndex, fast: List(FastEntry),
+                          maxcode: List(CodeLimit), valoff: List(ValueOffset), symbols: List(Byte),
+                          quant: List(QuantValue), natural: List(Byte)) return BlockOutcome
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        word: BitAcc = acc
+        held: BitCount = bits
+        padding: PadCount = pad
+        next_byte: ByteOffset = at
+        ended: Boolean = stopped
+        outcome: BlockOutcome = BlockOutcome.Decoded
+        index: CoefIndex = 0
+        slot: TableSlot = dc_slot
+        while index <= 63
+            if held < 32
+                word = bit_and(word, shift_left(BitAcc(1), held) - 1)
+                while held <= 40
+                    if ended
+                        word = word * 256
+                        held = held + 8
+                        padding = PadCount(padding + 8)
+                    elsif next_byte >= total
+                        ended = TRUE
+                    else
+                        value: Byte = bytes[next_byte + 1]
+                        if value <> 0xFF
+                            word = word * 256 + value
+                            held = held + 8
+                            next_byte = next_byte + 1
+                        elsif next_byte + 1 < total and bytes[next_byte + 2] == 0
+                            word = word * 256 + 255
+                            held = held + 8
+                            next_byte = next_byte + 2
+                        else
+                            ended = TRUE
+                        end if
+                    end if
+                end while
+            end if
+            peek: FastIndex = FastIndex(bit_and(shift_right(word, held - 9), 511))
+            entry: FastEntry = fast[slot * 512 + peek + 1]
+            code_length: CodeLength = 1
+            symbol: Byte = 0
+            if entry > 0
+                code_length = CodeLength(shift_right(entry, 8))
+                symbol = Byte(bit_and(entry, 255))
+            else
+                code_length = 10
+                found: Boolean = FALSE
+                while code_length <= 16 and (not found)
+                    codeword: BitAcc = bit_and(shift_right(word, held - code_length),
+                                               shift_left(BitAcc(1), code_length) - 1)
+                    if codeword <= maxcode[slot * 18 + code_length + 1]
+                        place: SymbolPlace = codeword + valoff[slot * 18 + code_length + 1]
+                        if place >= 0 and place <= 255
+                            symbol = symbols[slot * 256 + place + 1]
+                            found = TRUE
+                        else
+                            code_length = 17
+                        end if
+                    else
+                        code_length = CodeLength(code_length + 1)
+                    end if
+                end while
+                if not found
+                    outcome = BlockOutcome.BadCode
+                    if held - 16 < padding
+                        outcome = BlockOutcome.RanOut
+                    end if
+                    exit when TRUE
+                end if
+            end if
+            held = BitCount(held - code_length)
+            size: SymbolSize = SymbolSize(bit_and(symbol, 15))
+            extra: JpegCoef = 0
+            if size > 0
+                raw: JpegMagnitude = JpegMagnitude(bit_and(shift_right(word, held - size), shift_left(BitAcc(1), size) - 1))
+                held = BitCount(held - size)
+                if raw < shift_left(JpegMagnitude(1), size - 1)
+                    extra = JpegCoef(raw - shift_left(JpegMagnitude(1), size) + 1)
+                else
+                    extra = JpegCoef(raw)
+                end if
+            end if
+            if index == 0
+                # DC: the symbol is the size of the difference.
+                dc: DcSum = predictions[part] + extra
+                if dc < -32_768 or dc > 32_767
+                    outcome = BlockOutcome.DcRange
+                    exit when TRUE
+                end if
+                coefficient: JpegCoef = JpegCoef(dc)
+                predictions[part] = coefficient
+                block[1] = IdctValue(coefficient * quant[quant_origin + 1])
+                index = 1
+                slot = ac_slot
+            else
+                run: Byte = shift_right(symbol, 4)
+                if size > 0
+                    index = CoefIndex(index + run)
+                    if index > 63
+                        outcome = BlockOutcome.PastEnd
+                        exit when TRUE
+                    end if
+                    block[natural[index + 1] + 1] = IdctValue(extra * quant[quant_origin + index + 1])
+                    index = CoefIndex(index + 1)
+                elsif run == 15
+                    index = CoefIndex(index + 16)
+                    if index > 64
+                        outcome = BlockOutcome.PastEnd
+                        exit when TRUE
+                    end if
+                else
+                    index = 64
+                end if
+            end if
+        end while
+        acc = word
+        bits = held
+        pad = padding
+        at = next_byte
+        stopped = ended
+        if held < padding
+            return BlockOutcome.RanOut
+        end if
+        return outcome
+    end decode_block
+
+    # jpeg_idct_islow (IJG jidctint.c), exact (G-CODEC-JPEG-3): columns
+    # (descale 11 bits), then rows (descale 18 bits), each result + 128
+    # clamped to 0..255, written to `plane` at 0-based `origin` with row
+    # pitch `stride`. Straight-line over locals; leaves `block` all zero.
+    function idct_block(mutable block: List(IdctValue), mutable plane: List(Byte), origin: PlaneIndex,
+                        stride: PlaneIndex)
+        require none
+        ensure  none
+    is
+        # Pass 1: the eight columns, into locals w<row><column>.
+        w00: IdctValue, w10: IdctValue, w20: IdctValue, w30: IdctValue,
+        w40: IdctValue, w50: IdctValue, w60: IdctValue, w70: IdctValue =
+            idct_column(block[1], block[9], block[17], block[25], block[33], block[41], block[49], block[57])
+        w01: IdctValue, w11: IdctValue, w21: IdctValue, w31: IdctValue,
+        w41: IdctValue, w51: IdctValue, w61: IdctValue, w71: IdctValue =
+            idct_column(block[2], block[10], block[18], block[26], block[34], block[42], block[50], block[58])
+        w02: IdctValue, w12: IdctValue, w22: IdctValue, w32: IdctValue,
+        w42: IdctValue, w52: IdctValue, w62: IdctValue, w72: IdctValue =
+            idct_column(block[3], block[11], block[19], block[27], block[35], block[43], block[51], block[59])
+        w03: IdctValue, w13: IdctValue, w23: IdctValue, w33: IdctValue,
+        w43: IdctValue, w53: IdctValue, w63: IdctValue, w73: IdctValue =
+            idct_column(block[4], block[12], block[20], block[28], block[36], block[44], block[52], block[60])
+        w04: IdctValue, w14: IdctValue, w24: IdctValue, w34: IdctValue,
+        w44: IdctValue, w54: IdctValue, w64: IdctValue, w74: IdctValue =
+            idct_column(block[5], block[13], block[21], block[29], block[37], block[45], block[53], block[61])
+        w05: IdctValue, w15: IdctValue, w25: IdctValue, w35: IdctValue,
+        w45: IdctValue, w55: IdctValue, w65: IdctValue, w75: IdctValue =
+            idct_column(block[6], block[14], block[22], block[30], block[38], block[46], block[54], block[62])
+        w06: IdctValue, w16: IdctValue, w26: IdctValue, w36: IdctValue,
+        w46: IdctValue, w56: IdctValue, w66: IdctValue, w76: IdctValue =
+            idct_column(block[7], block[15], block[23], block[31], block[39], block[47], block[55], block[63])
+        w07: IdctValue, w17: IdctValue, w27: IdctValue, w37: IdctValue,
+        w47: IdctValue, w57: IdctValue, w67: IdctValue, w77: IdctValue =
+            idct_column(block[8], block[16], block[24], block[32], block[40], block[48], block[56], block[64])
+        # Leave the block all zero for the next one (most coefficients already are).
+        for position in 1..64
+            if block[position] <> 0
+                block[position] = 0
+            end if
+        end for
+        # Pass 2: the eight rows, into the plane.
+        idct_row(w00, w01, w02, w03, w04, w05, w06, w07, mutable plane, origin + 0 * stride)
+        idct_row(w10, w11, w12, w13, w14, w15, w16, w17, mutable plane, origin + 1 * stride)
+        idct_row(w20, w21, w22, w23, w24, w25, w26, w27, mutable plane, origin + 2 * stride)
+        idct_row(w30, w31, w32, w33, w34, w35, w36, w37, mutable plane, origin + 3 * stride)
+        idct_row(w40, w41, w42, w43, w44, w45, w46, w47, mutable plane, origin + 4 * stride)
+        idct_row(w50, w51, w52, w53, w54, w55, w56, w57, mutable plane, origin + 5 * stride)
+        idct_row(w60, w61, w62, w63, w64, w65, w66, w67, mutable plane, origin + 6 * stride)
+        idct_row(w70, w71, w72, w73, w74, w75, w76, w77, mutable plane, origin + 7 * stride)
+    end idct_block
+
+    # One column of pass 1: eight dequantised coefficients (rows 0..7) to
+    # eight workspace values. A column whose AC terms are all zero gives
+    # 4 x its DC term, which is the butterfly's exact value.
+    function idct_column(in0: IdctValue, in1: IdctValue, in2: IdctValue, in3: IdctValue, in4: IdctValue,
+                         in5: IdctValue, in6: IdctValue, in7: IdctValue)
+        return IdctValue, IdctValue, IdctValue, IdctValue, IdctValue, IdctValue, IdctValue, IdctValue
+        require none
+        ensure  none
+    is
+        if in1 == 0 and in2 == 0 and in3 == 0 and in4 == 0 and in5 == 0 and in6 == 0 and in7 == 0
+            flat: IdctValue = IdctValue(in0 * 4)
+            return flat, flat, flat, flat, flat, flat, flat, flat
+        end if
+        # Even part.
+        z1: IdctTerm = (in2 + in6) * 4_433
+        tmp2: IdctTerm = z1 - in6 * 15_137
+        tmp3: IdctTerm = z1 + in2 * 6_270
+        tmp0: IdctTerm = (in0 + in4) * 8_192
+        tmp1: IdctTerm = (in0 - in4) * 8_192
+        tmp10: IdctTerm = tmp0 + tmp3
+        tmp13: IdctTerm = tmp0 - tmp3
+        tmp11: IdctTerm = tmp1 + tmp2
+        tmp12: IdctTerm = tmp1 - tmp2
+        # Odd part.
+        sum1: PairSum = in7 + in1
+        sum2: PairSum = in5 + in3
+        sum3: PairSum = in7 + in3
+        sum4: PairSum = in5 + in1
+        z5: IdctTerm = (sum3 + sum4) * 9_633
+        m1: IdctTerm = sum1 * -7_373
+        m2: IdctTerm = sum2 * -20_995
+        m3: IdctTerm = sum3 * -16_069 + z5
+        m4: IdctTerm = sum4 * -3_196 + z5
+        odd0: IdctTerm = in7 * 2_446 + m1 + m3
+        odd1: IdctTerm = in5 * 16_819 + m2 + m4
+        odd2: IdctTerm = in3 * 25_172 + m2 + m3
+        odd3: IdctTerm = in1 * 12_299 + m1 + m4
+        return IdctValue(shift_right(IdctTerm(tmp10 + odd3 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp11 + odd2 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp12 + odd1 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp13 + odd0 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp13 - odd0 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp12 - odd1 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp11 - odd2 + 1_024), 11)),
+               IdctValue(shift_right(IdctTerm(tmp10 - odd3 + 1_024), 11))
+    end idct_column
+
+    # One row of pass 2: eight workspace values to eight samples at the
+    # 0-based plane offset `line`.
+    function idct_row(in0: IdctValue, in1: IdctValue, in2: IdctValue, in3: IdctValue, in4: IdctValue,
+                      in5: IdctValue, in6: IdctValue, in7: IdctValue, mutable plane: List(Byte), line: PlaneIndex)
+        require none
+        ensure  none
+    is
+        out0: IdctTerm = shift_right(IdctTerm(in0 * 8_192 + 131_072), 18) + 128
+        out1: IdctTerm = out0
+        out2: IdctTerm = out0
+        out3: IdctTerm = out0
+        out4: IdctTerm = out0
+        out5: IdctTerm = out0
+        out6: IdctTerm = out0
+        out7: IdctTerm = out0
+        if in1 <> 0 or in2 <> 0 or in3 <> 0 or in4 <> 0 or in5 <> 0 or in6 <> 0 or in7 <> 0
+            z1: IdctTerm = (in2 + in6) * 4_433
+            tmp2: IdctTerm = z1 - in6 * 15_137
+            tmp3: IdctTerm = z1 + in2 * 6_270
+            tmp0: IdctTerm = (in0 + in4) * 8_192 + 131_072
+            tmp1: IdctTerm = (in0 - in4) * 8_192 + 131_072
+            tmp10: IdctTerm = tmp0 + tmp3
+            tmp13: IdctTerm = tmp0 - tmp3
+            tmp11: IdctTerm = tmp1 + tmp2
+            tmp12: IdctTerm = tmp1 - tmp2
+            sum1: PairSum = in7 + in1
+            sum2: PairSum = in5 + in3
+            sum3: PairSum = in7 + in3
+            sum4: PairSum = in5 + in1
+            z5: IdctTerm = (sum3 + sum4) * 9_633
+            m1: IdctTerm = sum1 * -7_373
+            m2: IdctTerm = sum2 * -20_995
+            m3: IdctTerm = sum3 * -16_069 + z5
+            m4: IdctTerm = sum4 * -3_196 + z5
+            odd0: IdctTerm = in7 * 2_446 + m1 + m3
+            odd1: IdctTerm = in5 * 16_819 + m2 + m4
+            odd2: IdctTerm = in3 * 25_172 + m2 + m3
+            odd3: IdctTerm = in1 * 12_299 + m1 + m4
+            out0 = shift_right(IdctTerm(tmp10 + odd3), 18) + 128
+            out7 = shift_right(IdctTerm(tmp10 - odd3), 18) + 128
+            out1 = shift_right(IdctTerm(tmp11 + odd2), 18) + 128
+            out6 = shift_right(IdctTerm(tmp11 - odd2), 18) + 128
+            out2 = shift_right(IdctTerm(tmp12 + odd1), 18) + 128
+            out5 = shift_right(IdctTerm(tmp12 - odd1), 18) + 128
+            out3 = shift_right(IdctTerm(tmp13 + odd0), 18) + 128
+            out4 = shift_right(IdctTerm(tmp13 - odd0), 18) + 128
+        end if
+        # Clamp to 0..255 (no range-limit table, no masking).
+        if out0 < 0
+            out0 = 0
+        end if
+        if out0 > 255
+            out0 = 255
+        end if
+        if out1 < 0
+            out1 = 0
+        end if
+        if out1 > 255
+            out1 = 255
+        end if
+        if out2 < 0
+            out2 = 0
+        end if
+        if out2 > 255
+            out2 = 255
+        end if
+        if out3 < 0
+            out3 = 0
+        end if
+        if out3 > 255
+            out3 = 255
+        end if
+        if out4 < 0
+            out4 = 0
+        end if
+        if out4 > 255
+            out4 = 255
+        end if
+        if out5 < 0
+            out5 = 0
+        end if
+        if out5 > 255
+            out5 = 255
+        end if
+        if out6 < 0
+            out6 = 0
+        end if
+        if out6 > 255
+            out6 = 255
+        end if
+        if out7 < 0
+            out7 = 0
+        end if
+        if out7 > 255
+            out7 = 255
+        end if
+        plane[line + 1] = Byte(out0)
+        plane[line + 2] = Byte(out1)
+        plane[line + 3] = Byte(out2)
+        plane[line + 4] = Byte(out3)
+        plane[line + 5] = Byte(out4)
+        plane[line + 6] = Byte(out5)
+        plane[line + 7] = Byte(out6)
+        plane[line + 8] = Byte(out7)
+    end idct_row
+
+
+    # `total` copies of `value`, by doubling (a few large concatenations
+    # instead of `repeat`'s one per element).
+    function filled_bytes(total: PlaneIndex, value: Byte) return List(Byte)
+        require none
+        ensure  none
+    is
+        if total == 0
+            return List()
+        end if
+        mutable out: List(Byte) = List(value)
+        while count(out) * 2 <= total
+            out = out & out
+        end while
+        if count(out) < total
+            out = out & slice(out, 1..total - count(out))
+        end if
+        result: List(Byte) = out
+        return result
+    end filled_bytes
+
+    # Upsampling by replication and the exact YCbCr -> RGB of
+    # G-CODEC-JPEG-3, into row-major RGBA. With d = Cb - 128, e = Cr - 128:
+    # R = Y + 1.402 e, G = Y - 0.344 136 d - 0.714 136 e, B = Y + 1.772 d,
+    # each an exact rational rounded HalfEven (computed over 10^3 or
+    # 10^6, biased to stay non-negative), then clamped. R has no tie for
+    # e in -128..127; B ties at d = -125 and 125, G at (d, e) = (-50, 50)
+    # and (50, -50).
+    function jpeg_rgba(plane: List(Byte), size: Extent, model: ColourModel, comp_base: List(PlaneIndex),
+                       comp_stride: List(PlaneIndex), max_h: Sampling, max_v: Sampling) return List(Byte)
+        require none
+        ensure  none
+    is
+        last_row: Side = size.height
+        last_column: Side = size.width
+        mutable out: List(Byte) = filled_bytes(4 * size.width * size.height, 255)
+        luma_base: PlaneIndex = comp_base[1]
+        luma_stride: PlaneIndex = comp_stride[1]
+        case model is
+            when Grey
+                for row in 1..last_row
+                    source: PlaneIndex = PlaneIndex(luma_base + (row - 1) * luma_stride)
+                    target: RgbaIndex = RgbaIndex((row - 1) * 4 * last_column)
+                    for column in 1..last_column
+                        grey: Byte = plane[source + column]
+                        spot: RgbaIndex = RgbaIndex(target + column * 4)
+                        out[spot - 3] = grey
+                        out[spot - 2] = grey
+                        out[spot - 1] = grey
+                    end for
+                end for
+            when Rgb
+                green_base: PlaneIndex = comp_base[2]
+                blue_base: PlaneIndex = comp_base[3]
+                for row in 1..last_row
+                    offset: PlaneIndex = PlaneIndex((row - 1) * luma_stride)
+                    target: RgbaIndex = RgbaIndex((row - 1) * 4 * last_column)
+                    for column in 1..last_column
+                        spot: RgbaIndex = RgbaIndex(target + column * 4)
+                        out[spot - 3] = plane[luma_base + offset + column]
+                        out[spot - 2] = plane[green_base + offset + column]
+                        out[spot - 1] = plane[blue_base + offset + column]
+                    end for
+                end for
+            when YCbCr
+                cb_base: PlaneIndex = comp_base[2]
+                cr_base: PlaneIndex = comp_base[3]
+                chroma_stride: PlaneIndex = comp_stride[2]
+                for row in 1..last_row
+                    source: PlaneIndex = PlaneIndex(luma_base + (row - 1) * luma_stride)
+                    chroma_row: PlaneIndex = PlaneIndex(shift_right(PlaneIndex(row - 1), max_v - 1) * chroma_stride + 1)
+                    target: RgbaIndex = RgbaIndex((row - 1) * 4 * last_column)
+                    for column in 1..last_column
+                        luma: Byte = plane[source + column]
+                        chroma: PlaneIndex = PlaneIndex(chroma_row + shift_right(PlaneIndex(column - 1), max_h - 1))
+                        cb: Byte = plane[cb_base + chroma]
+                        cr: Byte = plane[cr_base + chroma]
+                        # Biased by 256 (R, B) and 256 (G) so every sum is non-negative.
+                        red_sum: ColourSum = 1_000 * luma + 1_402 * cr - 179_456 + 500 + 256_000
+                        red: ColourValue = Math.quotient(red_sum, 1_000) - 256
+                        blue_sum: ColourSum = 1_000 * luma + 1_772 * cb - 226_816 + 500 + 256_000
+                        blue: ColourValue = Math.quotient(blue_sum, 1_000) - 256
+                        if Math.remainder(blue_sum, 1_000) == 0 and Math.remainder(blue + 256, 2) == 1
+                            blue = blue - 1
+                        end if
+                        green_sum: ColourSum = 1_000_000 * luma - 344_136 * cb - 714_136 * cr + 135_458_816 +
+                                               500_000 + 256_000_000
+                        green: ColourValue = Math.quotient(green_sum, 1_000_000) - 256
+                        if Math.remainder(green_sum, 1_000_000) == 0 and Math.remainder(green + 256, 2) == 1
+                            green = green - 1
+                        end if
+                        if red < 0
+                            red = 0
+                        end if
+                        if red > 255
+                            red = 255
+                        end if
+                        if green < 0
+                            green = 0
+                        end if
+                        if green > 255
+                            green = 255
+                        end if
+                        if blue < 0
+                            blue = 0
+                        end if
+                        if blue > 255
+                            blue = 255
+                        end if
+                        spot: RgbaIndex = RgbaIndex(target + column * 4)
+                        out[spot - 3] = Byte(red)
+                        out[spot - 2] = Byte(green)
+                        out[spot - 1] = Byte(blue)
+                    end for
+                end for
+        end case
+        result: List(Byte) = out
+        return result
+    end jpeg_rgba
+end ImageCodec

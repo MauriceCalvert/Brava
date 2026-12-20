@@ -1,0 +1,205 @@
+-- runtime/deadline.brava — the time budget of a delivery step (R-15-SINK-15,
+-- R-15-PANIC-6; finding #1320).
+--
+-- A step of a panic's delivery that runs user code (a sink's deliver, the
+-- payload's formatter) runs under a deadline. The deadline is a timer-queue
+-- timer; when it fires, a system thread takes the runtime lock and requests
+-- the kill of the task that runs the step (sched_kill, the task-kill
+-- mechanism of §13.5): TaskCancelled reaches the step at its next
+-- preemption point or wait, its own `with` releases run, and the step ends
+-- as a panic that the delivery turns into a SinkTimeout.
+--
+-- A deadline is a record of DL_BYTES (the platform's timer handle, the
+-- expired flag, the done flag, the task, whether the kill is the deadline's
+-- own, and the kill state the task carried into the step):
+--
+--   +0 timer, +8 expired, +16 done, +24 task, +32 mine,
+--   +40 saved (the task carried a kill), +48 its pending request,
+--   +56 its delivered flag, +64 its grace period left (milliseconds),
+--   +72 whether a grace period ran
+--
+-- A step has its own budget, and the budget is what bounds it. A task that
+-- runs the step may already carry a kill (the scope it ran in was left by
+-- a panic, which cancelled it): its request, its delivered mark and its
+-- grace period belong to that earlier kill. deadline_begin puts them aside
+-- and stops the grace period's watchdog, so the step starts with a task no
+-- kill has touched and the step's own kill (the budget's) is requested,
+-- delivered and ended like any other (R-15-SINK-15); deadline_end puts the
+-- earlier kill back, its grace period resuming with the time it had left
+-- (finding #1763).
+--
+-- deadline_end takes the record away and answers whether the budget was
+-- used up. What the kill left on the task (its kill flags, its grace
+-- period and the watchdog's timer) is given back, when the kill was the
+-- deadline's own: the task goes on with the walk. A kill the program or a
+-- scope requested is left alone.
+--
+-- The kill is delivered at a preemption point, and a unit that starts no
+-- task has none: a step that never returns there is not reached by the
+-- kill, and the watchdog the kill armed ends the process with the fatal
+-- KillTimeout once the grace period (manifest `kill_grace_milliseconds`)
+-- is over (R-13-KILL-5). What the step had already done (an exit code it
+-- set, a line it wrote) is not undone by its kill.
+
+package Runtime.RtDeadline is
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL2
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Runtime.RtStoreKinds
+    use Runtime.RtTasksL0
+    use Memory
+
+public
+
+    DL_TIMER:   Count = 0
+    DL_EXPIRED: Count = 8
+    DL_DONE:    Count = 16
+    DL_TASK:    Count = 24
+    DL_MINE:    Count = 32
+    DL_SAVED:   Count = 40
+    DL_S_KILL:  Count = 48
+    DL_S_KILLED: Count = 56
+    DL_S_LEFT:  Count = 64
+    DL_S_GRACE: Count = 72
+    DL_BYTES:   Count = 80
+
+    -- a sink's budget when none is registered (R-15-SINK-15): 5 s, in
+    -- microseconds
+    DEFAULT_BUDGET_US: Count = 5000000
+
+    -- the longest due time the platform's timer takes, in milliseconds
+    DL_MAX_MS: Count = 2147483646
+
+    function deadline_callback_address() return @Byte
+        is intrinsic "brava.code_address" "deadline_fire"
+
+    -- deadline_begin(budget_us): the deadline of the running task's step,
+    -- armed for budget_us microseconds from now. NONE when none could be
+    -- made (no memory, or the platform refused a timer): the step then
+    -- runs unbounded, as it did before the budget was enforced. Called
+    -- without the lock.
+    function deadline_begin(budget_us: Count) return @Byte is
+        d: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, DL_BYTES)
+        if not d?
+            return NONE
+        end if
+        t: @Byte = sched_init_locked()
+        wrp(d, DL_TASK, t)
+        sched_lock()
+        if rd(t, T_KILL) <> 0 or rd(t, T_KILLED) <> 0 or rd(t, T_GRACE_DL) <> 0
+            wr(d, DL_SAVED, 1)
+            wr(d, DL_S_KILL, rd(t, T_KILL))
+            wr(d, DL_S_KILLED, rd(t, T_KILLED))
+            gd: Count = rd(t, T_GRACE_DL)
+            if gd <> 0
+                now: Count = Kernel32.get_tick_count_64()
+                left: Count = 0
+                if raw_ult(now, gd)
+                    left = raw_sub(gd, now)
+                end if
+                wr(d, DL_S_GRACE, 1)
+                wr(d, DL_S_LEFT, left)
+            end if
+            wr(t, T_KILL, 0)
+            wr(t, T_KILLED, 0)
+            wr(t, T_GRACE_DL, 0)
+            watchdog_disarm(t)
+        end if
+        sched_unlock_quiet()
+        ms: Count = raw_quotient(raw_add(budget_us, 999), 1000)
+        if raw_ult(DL_MAX_MS, ms)
+            ms = DL_MAX_MS
+        end if
+        if not Kernel32.create_timer_queue_timer(ptr_add(d, DL_TIMER), NONE, deadline_callback_address(),
+                                                 d, ms, 0, WT_EXECUTEONLYONCE)
+            free(d)
+            return NONE
+        end if
+        return d
+    end deadline_begin
+
+    -- deadline_fire: the timer callback (VOID CALLBACK f(PVOID, BOOLEAN)),
+    -- on a pool thread, when the budget is used up. It takes the runtime
+    -- lock, which only the steps' own threads hold briefly, and releases it
+    -- without the reclaim (that needs the thread's own worker block).
+    function deadline_fire(d: @Byte, fired: Count) is
+        sched_lock()
+        if rd(d, DL_DONE) == 0
+            wr(d, DL_EXPIRED, 1)
+            t: @Byte = rdp(d, DL_TASK)
+            if rd(t, TASK_STATE) <> TASK_ENDED and rd(t, T_KILLED) == 0 and rd(t, T_KILL) == 0 and rd(t, T_GRACE_DL) == 0
+                wr(d, DL_MINE, 1)
+                sched_kill(t)
+                sched_notify()
+            end if
+        end if
+        Kernel32.release_srw_lock_exclusive(sched_s().lock)
+    end deadline_fire
+
+    -- deadline_end(d): the step is over (it returned or it ended as a
+    -- panic). TRUE when the budget was used up (the kill was requested).
+    -- The kill the deadline made is taken back, whether or not it was
+    -- delivered; the timer is deleted waiting for a callback already
+    -- running (without the lock, which that callback may be waiting for),
+    -- so none reads the record after this returns.
+    function deadline_end(d: @Byte) return Boolean is
+        if not d?
+            return FALSE
+        end if
+        sched_lock()
+        wr(d, DL_DONE, 1)
+        expired: Boolean = rd(d, DL_EXPIRED) <> 0
+        t: @Byte = rdp(d, DL_TASK)
+        if rd(d, DL_MINE) <> 0 and rd(t, TASK_STATE) <> TASK_ENDED
+            wr(t, T_KILL, 0)
+            wr(t, T_KILLED, 0)
+            wr(t, T_GRACE_DL, 0)
+            watchdog_disarm(t)
+        end if
+        if rd(d, DL_SAVED) <> 0 and rd(t, TASK_STATE) <> TASK_ENDED
+            -- the earlier kill comes back, unless another kill reached the
+            -- task during the step (that one governs)
+            if rd(t, T_KILL) == 0 and rd(t, T_KILLED) == 0 and rd(t, T_GRACE_DL) == 0
+                wr(t, T_KILL, rd(d, DL_S_KILL))
+                wr(t, T_KILLED, rd(d, DL_S_KILLED))
+                if rd(d, DL_S_GRACE) <> 0
+                    left: Count = rd(d, DL_S_LEFT)
+                    wr(t, T_GRACE_DL, raw_add(Kernel32.get_tick_count_64(), left))
+                    watchdog_arm(t, left)
+                end if
+            end if
+        end if
+        sched_unlock_quiet()
+        timer: @Byte = load_ptr(ptr_add(d, DL_TIMER))
+        if timer?
+            _ = Kernel32.delete_timer_queue_timer(NONE, timer, int_to_ptr(-1))
+        end if
+        free(d)
+        return expired
+    end deadline_end
+
+    -- panic_walk_budget(): the time the payload's formatter gets (R-15-PANIC-6):
+    -- the smallest budget of the sinks the walk delivers to (the snapshot
+    -- of the raise), and the default when it delivers to none.
+    function panic_walk_budget() return Count is
+        n: Count = panic_sink_count()
+        best: Count = DEFAULT_BUDGET_US
+        i: Count = 0
+        while i < n
+            b: Count = load_i64(ptr_add(ptr_add(wp(PS_SITE_STACK), raw_shift_left(i, 6)), 24))
+            if i == 0 or raw_ult(b, best)
+                best = b
+            end if
+            i = raw_add(i, 1)
+        end while
+        return best
+    end panic_walk_budget
+
+end Runtime.RtDeadline

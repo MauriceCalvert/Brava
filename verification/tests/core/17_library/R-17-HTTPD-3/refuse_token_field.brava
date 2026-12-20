@@ -1,0 +1,136 @@
+#@test_id:           T-17-HTTPD-3-refuse_token_field
+#@spec:              R-17-HTTPD-3, R-17-HTTPD-11, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     refused: services[2].fields[1]: "Authorization" carries the token, which never reaches a worker
+# R-17-HTTPD-11: the token never reaches a worker, so a token-verified
+# service cannot declare the Authorization field.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""host" &
+        "s"":[""example.test""]},{""address"":""0.0.0.0"",""port"":8443,""hosts"":[""ex" &
+        "ample.test"",""other.test""],""identities"":[{""chain"":""example.pem"",""ke" &
+        "y"":""example.key""},{""chain"":""other.pem"",""key"":""other.key""}]}],""serv" &
+        "ices"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/" &
+        "orders/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/" &
+        "json"",""body_limit"":1024,""pool"":{""program"":""orders"",""arguments"":[]," &
+        """workers"":1,""queue"":4,""queue_deadline_milliseconds"":1000},""reply_d" &
+        "eadline_milliseconds"":5000,""cors"":{""origins"":[""https://app.example" &
+        ".test""],""methods"":[""GET"",""POST""],""fields"":[],""credentials"":false,""" &
+        "max_age_seconds"":600}},{""name"":""account"",""routes"":[{""host"":""exampl" &
+        "e.test"",""path"":""/account""}],""methods"":[""GET""],""authentication"":{""t" &
+        "oken_verifier"":""11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=""},""po" &
+        "ol"":{""program"":""account"",""arguments"":[],""workers"":1,""queue"":4,""que" &
+        "ue_deadline_milliseconds"":1000},""fields"":[""Authorization""]},{""name" &
+        """:""site"",""routes"":[{""host"":""example.test"",""path"":""/site/{file}""}]," &
+        """methods"":[""GET"",""HEAD""],""static"":""site""}]}"
+
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+# The status line of the first response, the last record, and whether the
+# output holds a field line of that name.
+function first_status(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    return line
+                end if
+            end for
+            return "no response"
+    end case
+end first_status
+
+function statuses(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    mutable found: String = ""
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    if count(found) > 0
+                        found = found & ", "
+                    end if
+                    found = found & right(line, count(line) - 9)
+                end if
+            end for
+    end case
+    result: String = found
+    return result
+end statuses
+
+function has_field(outcome: Result(ScriptedOutcome, String), name: String) return Boolean
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return FALSE
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, name & ":")
+                    return TRUE
+                end if
+            end for
+            return FALSE
+    end case
+end has_field
+
+function records_of(outcome: Result(ScriptedOutcome, String)) return List(String)
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return List()
+        when Ok
+            return outcome.value.records
+    end case
+end records_of
+
+function refusal(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            return "accepted"
+    end case
+end refusal
+
+function main() require none ensure none is
+    print_line(refusal(exchange(ScriptedConnection(configuration = CONFIGURATION,
+                                                   input = lines_of(List("GET /orders/1 HTTP/1.1", "Host: example.test", ""))))))
+end main

@@ -1,0 +1,211 @@
+-- runtime/panic_info_l1.brava -- a layer of panic_info.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicInfoL1 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Memory
+
+public
+
+    -- panic_symbolize(info): the return addresses the raise captured,
+    -- named, once per panic: the unwind data of a frame's address
+    -- (RtlLookupFunctionEntry) gives the exact start of its function, and
+    -- the function table the name of the function that starts there. The
+    -- names go in order into the block's frame cells (at most 16) and
+    -- PanicInfo.stack lists them. Allocates nothing; raises nothing. A
+    -- captured address's cell is the lookup's image-base out-word (the
+    -- address is read first and never again).
+    --
+    -- The raising function (PB_HEAD, from the raise site of a `panic`
+    -- statement) heads the chain: when the optimizer folded it into its
+    -- caller, the first named frame is that caller's, and the raising
+    -- function's name goes in front of it (finding #2330). A raising
+    -- function the table names nothing (NONE, or not listed) adds nothing.
+    function panic_symbolize(info: @Byte) is
+        if not info?
+            return
+        end if
+        if load_i64(ptr_add(info, PB_SYMBOLIZED)) <> 0
+            return
+        end if
+        store_i64(ptr_add(info, PB_SYMBOLIZED), 1)
+        nraw: Count = load_i64(ptr_add(info, PB_RAW_COUNT))
+        cells: @Byte = ptr_add(info, PB_NAMES)
+        -- (the entries between the markers are other objects of the
+        -- image: walked by address, not by offsets from a marker)
+        first: Count = raw_add(ptr_to_int(function_table_begin()), 16)
+        last: Count = ptr_to_int(function_table_end())
+        -- the raising function's start and name (0 and NONE: no head)
+        head: Count = ptr_to_int(load_ptr(ptr_add(info, PB_HEAD)))
+        head_name: @Byte = NONE
+        if head <> 0
+            h: Count = first
+            while h <> last
+                if load_i64(int_to_ptr(h)) == head
+                    head_name = load_ptr(int_to_ptr(raw_add(h, 8)))
+                    h = last
+                else
+                    h = raw_add(h, 16)
+                end if
+            end while
+        end if
+        out: Count = 0
+        i: Count = 0
+        while i < nraw and out < 16
+            cell: @Byte = ptr_add(ptr_add(info, PB_RAW), raw_shift_left(i, 3))
+            pc: Count = load_i64(cell)
+            store_i64(cell, 0)
+            rf: @Byte = Kernel32.rtl_lookup_function_entry(pc, cell, NONE)
+            if rf?
+                start: Count = raw_add(load_i64(cell), raw_bit_and(load_i64(rf), 4294967295))
+                e: Count = first
+                while e <> last
+                    if load_i64(int_to_ptr(e)) == start
+                        name: @Byte = load_ptr(int_to_ptr(raw_add(e, 8)))
+                        if name?
+                            if head_name?
+                                -- the first named frame: the raising
+                                -- function's own, or the caller it was
+                                -- folded into (the head goes first)
+                                if start <> head
+                                    store_ptr(cells, head_name)
+                                    out = 1
+                                end if
+                                head_name = NONE
+                            end if
+                            if out < 16
+                                store_ptr(ptr_add(cells, raw_shift_left(out, 3)), name)
+                                out = raw_add(out, 1)
+                            end if
+                        end if
+                        e = last
+                    else
+                        e = raw_add(e, 16)
+                    end if
+                end while
+            end if
+            i = raw_add(i, 1)
+        end while
+        if head_name?
+            -- no named frame above the raise (a task's raising function
+            -- folded into its start-up helper): the head alone
+            store_ptr(cells, head_name)
+            out = 1
+        end if
+        _ = interior_seq(ptr_add(info, PB_STACK_HDR), out, 16, cells)
+    end panic_symbolize
+
+public
+
+    -- image_put_text(img, s): appends the code points of s to the image img
+    -- while it has room (a bounded image truncates, R-15-SINK-20).
+    function image_put_text(img: @Byte, s: @Byte) is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            len: Count = load_i64(img)
+            exit when not raw_ult(len, seq_capacity(img))
+            slot_store(load_ptr(ptr_add(img, 16)), len, seq_tag(img), seq_slot(s, i))
+            store_i64(img, raw_add(len, 1))
+            i = raw_add(i, 1)
+        end while
+    end image_put_text
+
+public
+
+    -- panic_info_copy(block, dst): a PanicInfo value of its own, copied from
+    -- the reserved block into the INFO_COPY_BYTES at dst, so that no later
+    -- panic of the task changes it (R-00-MUTABLE-17). Nothing is allocated;
+    -- every pointer of the copy points into dst.
+    function panic_info_copy(block: @Byte, dst: @Byte) is
+        Kernel32.rtl_move_memory(dst, block, PANIC_INFO_BYTES)
+        panic_symbolize(block)
+        n: Count = load_i64(ptr_add(block, PB_STACK_LIST))
+        cells: @Byte = ptr_add(dst, 80)
+        Kernel32.rtl_move_memory(cells, ptr_add(block, PB_NAMES), 128)
+        store_ptr(ptr_add(dst, PB_STACK), interior_seq(ptr_add(dst, 40), n, 16, cells))
+        if not load_ptr(ptr_add(block, PB_SUPPRESSED))?
+            store_ptr(ptr_add(dst, PB_SUPPRESSED), NONE)
+            return
+        end if
+        nested: @Byte = ptr_add(dst, 256)
+        Kernel32.rtl_move_memory(nested, ptr_add(block, PB_NESTED), PANIC_INFO_BYTES)
+        store_ptr(ptr_add(nested, PB_STACK), interior_seq(ptr_add(dst, 296), 0, 0, NONE))
+        store_ptr(ptr_add(nested, PB_SUPPRESSED), NONE)
+        cell: @Byte = ptr_add(dst, 248)
+        lst: @Byte = interior_seq(ptr_add(dst, 208), 1, 1, cell)
+        store_ptr(cell, nested)
+        store_ptr(ptr_add(dst, PB_SUPPRESSED), lst)
+    end panic_info_copy
+
+public
+
+    -- panic_record_info(info, area): the PanicRecordInfo of the record
+    -- (§17.26: bounded, acyclic) for the panic whose block is `info`, built
+    -- in the REC_AREA_BYTES at `area`: +0 the group (source, line, stack,
+    -- utc_microseconds, suppressed). The call chain is the block's, at most
+    -- 16 names, each cut at PANIC_TEXT_CAP; `suppressed` is a flat list of
+    -- at most 8 PanicSuppressed (source, line, payload_image; a suppressed
+    -- panic keeps its PanicInfo only, so its image is empty), the earliest
+    -- first. Allocates nothing; raises nothing.
+    function panic_record_info(info: @Byte, area: @Byte) is
+        panic_symbolize(info)
+        interior_header(ptr_add(area, raw_sub(0, 16)))
+        store_ptr(area, text_bounded(ptr_add(area, RA_SRC_VIEW), load_ptr(ptr_add(info, PB_SOURCE))))
+        store_i64(ptr_add(area, 8), load_i64(ptr_add(info, PB_LINE)))
+        n: Count = load_i64(ptr_add(info, PB_STACK_LIST))
+        cells: @Byte = ptr_add(area, RA_STACK_CELLS)
+        i: Count = 0
+        while i < n and i < 16
+            nm: @Byte = load_ptr(ptr_add(ptr_add(info, PB_NAMES), raw_shift_left(i, 3)))
+            store_ptr(ptr_add(cells, raw_shift_left(i, 3)),
+                      text_bounded(ptr_add(ptr_add(area, RA_NAME_VIEWS), raw_mul(i, 40)), nm))
+            i = raw_add(i, 1)
+        end while
+        if n > 16
+            n = 16
+        end if
+        store_ptr(ptr_add(area, 16), interior_seq(ptr_add(area, RA_STACK_HDR), n, 16, cells))
+        store_i64(ptr_add(area, 24), load_i64(ptr_add(info, PB_UTC)))
+        sup: @Byte = load_ptr(ptr_add(info, PB_SUPPRESSED))
+        m: Count = 0
+        if sup?
+            m = load_i64(sup)
+        end if
+        if m > 8
+            m = 8
+        end if
+        scells: @Byte = ptr_add(area, RA_SUP_CELLS)
+        j: Count = 0
+        while j < m
+            entry: @Byte = load_ptr(ptr_add(load_ptr(ptr_add(sup, 16)), raw_shift_left(j, 3)))
+            g: @Byte = ptr_add(ptr_add(ptr_add(area, RA_SUP_GROUPS), raw_mul(j, RA_SUP_STRIDE)), 16)
+            interior_header(ptr_add(g, raw_sub(0, 16)))
+            store_ptr(g, text_bounded(ptr_add(ptr_add(area, RA_SUP_VIEWS), raw_mul(j, 40)), load_ptr(ptr_add(entry, PB_SOURCE))))
+            store_i64(ptr_add(g, 8), load_i64(ptr_add(entry, PB_LINE)))
+            store_ptr(ptr_add(g, 16), "")
+            store_ptr(ptr_add(scells, raw_shift_left(j, 3)), g)
+            j = raw_add(j, 1)
+        end while
+        -- the walk's own entries follow (a payload formatter or a sink that
+        -- used up its budget), while the list has room
+        w: Count = load_i64(ptr_add(info, PB_WALK_COUNT))
+        k: Count = 0
+        while k < w and m < 8
+            e: @Byte = ptr_add(ptr_add(info, PB_WALK_ENTRIES), raw_mul(k, 24))
+            g2: @Byte = ptr_add(ptr_add(ptr_add(area, RA_SUP_GROUPS), raw_mul(m, RA_SUP_STRIDE)), 16)
+            interior_header(ptr_add(g2, raw_sub(0, 16)))
+            store_ptr(g2, load_ptr(e))
+            store_i64(ptr_add(g2, 8), load_i64(ptr_add(e, 8)))
+            store_ptr(ptr_add(g2, 16), load_ptr(ptr_add(e, 16)))
+            store_ptr(ptr_add(scells, raw_shift_left(m, 3)), g2)
+            m = raw_add(m, 1)
+            k = raw_add(k, 1)
+        end while
+        store_ptr(ptr_add(area, 32), interior_seq(ptr_add(area, RA_SUP_HDR), m, 8, scells))
+    end panic_record_info
+
+end Runtime.RtPanicInfoL1

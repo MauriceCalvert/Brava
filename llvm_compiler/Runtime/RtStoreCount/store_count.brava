@@ -1,0 +1,95 @@
+-- runtime/store_count.brava — the Store's count primitives for the
+-- runtime's own Brava code (docs/spec/design/rc_reliability.md 2.1, D-RC-19).
+--
+-- dup, drop and unique are the run-time half of the contract the lowerer's
+-- emitted brava_store_dup / brava_store_drop / brava_store_unique keep in
+-- each unit (lower/store.go): the same three rules, kept in step by
+-- TestStoreCountInStep.
+--
+--   dup(v)     the count at -8 rises by one; the immortal count
+--              (STORE_IMMORTAL) is never changed
+--   drop(v)    the count falls by one; TRUE when that was the last
+--              reference (the caller then releases the children and frees
+--              the storage); the sole holder (count 1) is the last without
+--              an update, since no other holder exists to change the count;
+--              an immortal value is never the last
+--   unique(v)  TRUE exactly when the count is 1 (D-RC-4's test)
+--
+-- A count may be shared by tasks on several worker threads, so in a program
+-- that can share every access is atomic (acquire reads, acquire-release
+-- updates, as the emitted drop and unique; R-16-INTR-16). The link word
+-- brava_multitask (multitask_word) says whether it can: the driver defines it
+-- 0 only when no code the program can reach starts a thread, a task or a
+-- channel (rule A1, cmd/bravac/multitask.go); every count is then
+-- task-local and plain loads and stores do (R-00-PERF-3), as in the
+-- emitted helpers. LTO folds the word. The immortal
+-- test is an atomic load, never a read-modify-write, because an immortal
+-- literal's header lies in read-only storage. Each first calls
+-- store_check, empty in the production Store and the debug heap's header
+-- check under --debug-heap, as the emitted helpers do in a --debug-heap
+-- unit. These functions are the Store's (lower/storecheck.go,
+-- storeFunctions): no other runtime function touches a header.
+
+package Runtime.RtStoreCount is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    STORE_COUNT_AT: Count = 8   -- the count word sits this far before a value
+
+    -- 0 when every count of the program is task-local (lower.MultitaskSymbol)
+    function multitask_word() return Count
+        is intrinsic "brava.link_word" "brava_multitask"
+
+    function dup(v: @Byte) is
+        store_check(v)
+        count: @Byte = ptr_add(v, raw_sub(0, STORE_COUNT_AT))
+        if multitask_word() == 0
+            now: Count = load_i64(count)
+            if now <> STORE_IMMORTAL
+                store_i64(count, raw_add(now, 1))
+            end if
+            return
+        end if
+        if atomic_load(count) == STORE_IMMORTAL
+            return
+        end if
+        _ = atomic_add(count, 1)
+    end dup
+
+    function drop(v: @Byte) return Boolean is
+        store_check(v)
+        count: @Byte = ptr_add(v, raw_sub(0, STORE_COUNT_AT))
+        if multitask_word() == 0
+            held: Count = load_i64(count)
+            if held == 1
+                return TRUE
+            end if
+            if held == STORE_IMMORTAL
+                return FALSE
+            end if
+            store_i64(count, raw_sub(held, 1))
+            return FALSE
+        end if
+        now: Count = atomic_load(count)
+        if now == 1
+            return TRUE
+        end if
+        if now == STORE_IMMORTAL
+            return FALSE
+        end if
+        return atomic_add(count, raw_sub(0, 1)) == 1
+    end drop
+
+    function unique(v: @Byte) return Boolean is
+        count: @Byte = ptr_add(v, raw_sub(0, STORE_COUNT_AT))
+        if multitask_word() == 0
+            return load_i64(count) == 1
+        end if
+        return atomic_load(count) == 1
+    end unique
+
+end Runtime.RtStoreCount

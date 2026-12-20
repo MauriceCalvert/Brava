@@ -1,0 +1,186 @@
+#@test_id:           T-17-STREAM-1-run_protobuf_schema
+#@spec:              R-17-STREAM-1, R-17-PROTOBUF-SCHEMA-1, R-17-PROTOBUF-SCHEMA-2
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+
+use Collections
+use Protobuf
+use Streams
+use Information
+
+function schema_for_test() return MessageSchema require none ensure none is
+    schema: MessageSchema = Map(1 = FieldSpec(kind = UnsignedField),
+        2 = FieldSpec(kind = ZigzagField),
+        3 = FieldSpec(kind = BoolField),
+        4 = FieldSpec(kind = Fixed32Field),
+        5 = FieldSpec(kind = StringField),
+        6 = FieldSpec(kind = BytesField),
+        7 = FieldSpec(kind = SignedField),
+        8 = FieldSpec(kind = Fixed64Field),
+        9 = FieldSpec(kind = UnsignedField, repeated = TRUE))
+    return schema
+end schema_for_test
+
+function main() require none ensure none is
+    schema: MessageSchema = schema_for_test()
+    expected: List(Byte) = List(8, 172, 2, 16, 3, 24, 1, 37, 4, 3, 2, 1,
+        42, 3, 104, 195, 169, 50, 2, 0, 255, 56, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 1, 65, 1, 0, 0, 0, 0, 0, 0, 0,
+        72, 10, 72, 11, 80, 3)
+    decode_round_trip(schema, expected)
+    packed: List(Byte) = List(74, 2, 10, 11)
+    unpacked: List(Byte) = List(72, 10, 72, 11)
+    verify_encoding(schema, packed, unpacked)
+    wrong_wire: List(Byte) = List(13, 0, 0, 0, 0)
+    check_rejected(schema, wrong_wire, WrongWireType)
+    bad_text: List(Byte) = List(42, 1, 255)
+    check_rejected(schema, bad_text, InvalidText)
+    short: List(Byte) = List(42, 2, 104)
+    check_rejected(schema, short, TruncatedMessage)
+    bad_word: List(Byte) = List(8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2)
+    check_rejected(schema, bad_word, InvalidVarint)
+    inner: MessageSchema = Map(1 = FieldSpec(kind = ZigzagField))
+    registry: SchemaRegistry = Map(1 = inner)
+    nested: MessageSchema = Map(1 = FieldSpec(kind = EmbeddedField, embedded = 1))
+    nested_bytes: List(Byte) = List(10, 2, 8, 3)
+    check_embedded(nested, registry, nested_bytes)
+    invalid_child: List(Byte) = List(10, 1, 8)
+    invalid: Result(List(MessageField), MessageError) = decode_message(nested, registry, invalid_child, 100)
+    case invalid is
+        when Ok
+            panic "truncated child was accepted"
+        when Err
+            if invalid.error.kind <> TruncatedMessage
+                panic "wrong error for truncated child"
+            end if
+    end case
+end main
+
+function check_embedded(schema: MessageSchema, registry: SchemaRegistry, bytes: List(Byte))
+    require none ensure none is
+    decoded: Result(List(MessageField), MessageError) = decode_message(schema, registry, bytes, 100)
+    case decoded is
+        when Err
+            panic "valid nested fields were refused"
+        when Ok
+            encoded: Result(List(Byte), MessageError) = encode_message(schema, registry, decoded.value, 100)
+            case encoded is
+                when Err
+                    panic "nested fields did not encode"
+                when Ok
+                    if encoded.value <> bytes
+                        panic "nested wire encoding differs"
+                    end if
+            end case
+            mutable writer: MemoryWriter = memory_writer(100 * Octet)
+            written: Result(ByteOffset, MessageStreamError) = write_message(mutable writer, schema, registry, decoded.value, 99)
+            case written is
+                when Err
+                    panic "framed nested encode failed"
+                when Ok
+                    if written.value <> count(bytes) + 1
+                        panic "framed nested byte count is incorrect"
+                    end if
+            end case
+            mutable reader: MemoryReader = MemoryReader(snapshot(writer))
+            framed: Result(MessageFrame, MessageStreamError) = read_message(mutable reader, schema, registry, 99)
+            case framed is
+                when Err
+                    panic "framed nested decode failed"
+                when Ok
+                    step: MessageFrame = framed.value
+                    case step is
+                        when EndOfMessages
+                            panic "framed nested message missing"
+                        when DecodedMessage
+                            round_trip: Result(List(Byte), MessageError) = encode_message(schema, registry, step.fields, 100)
+                            case round_trip is
+                                when Err
+                                    panic "framed nested fields did not encode"
+                                when Ok
+                                    if round_trip.value <> bytes
+                                        panic "framed nested fields differ"
+                                    end if
+                            end case
+                    end case
+            end case
+    end case
+end check_embedded
+
+function check_rejected(schema: MessageSchema, bytes: List(Byte), kind: MessageErrorKind)
+    require none ensure none is
+    outcome: Result(List(MessageField), MessageError) = decode_message(schema, bytes, 100)
+    case outcome is
+        when Ok
+            panic "invalid wire message was accepted"
+        when Err
+            if outcome.error.kind <> kind
+                panic "wrong schema error"
+            end if
+    end case
+end check_rejected
+
+function verify_encoding(schema: MessageSchema, bytes: List(Byte), expected: List(Byte))
+    require none ensure none is
+    outcome: Result(List(MessageField), MessageError) = decode_message(schema, bytes, 100)
+    case outcome is
+        when Err
+            panic "valid wire message was refused"
+        when Ok
+            verify_fields(schema, outcome.value, expected)
+    end case
+end verify_encoding
+
+function verify_fields(schema: MessageSchema, fields: List(MessageField), expected: List(Byte))
+    require none ensure none is
+    outcome: Result(List(Byte), MessageError) = encode_message(schema, fields, 100)
+    case outcome is
+        when Err
+            panic "schema could not encode valid fields"
+        when Ok
+            if outcome.value <> expected
+                panic "encoded wire data differs from the reference"
+            end if
+    end case
+end verify_fields
+
+function decode_round_trip(schema: MessageSchema, bytes: List(Byte))
+    require none ensure none is
+    outcome: Result(List(MessageField), MessageError) = decode_message(schema, bytes, 100)
+    case outcome is
+        when Err
+            panic "valid reference message was refused"
+        when Ok
+            if count(outcome.value) <> 11
+                panic "the decoder lost a field"
+            end if
+            verify_fields(schema, outcome.value, bytes)
+            mutable writer: MemoryWriter = memory_writer(100 * Octet)
+            written: Result(ByteOffset, MessageStreamError) = write_message(mutable writer, schema, outcome.value, 99)
+            case written is
+                when Err
+                    panic "framed encode failed"
+                when Ok
+                    if written.value <> count(bytes) + 1
+                        panic "framed byte count is incorrect"
+                    end if
+            end case
+            mutable reader: MemoryReader = MemoryReader(snapshot(writer))
+            framed: Result(MessageFrame, MessageStreamError) = read_message(mutable reader, schema, 99)
+            case framed is
+                when Err
+                    panic "framed decode failed"
+                when Ok
+                    step: MessageFrame = framed.value
+                    case step is
+                        when EndOfMessages
+                            panic "framed message missing"
+                        when DecodedMessage
+                            verify_fields(schema, step.fields, bytes)
+                    end case
+            end case
+    end case
+end decode_round_trip

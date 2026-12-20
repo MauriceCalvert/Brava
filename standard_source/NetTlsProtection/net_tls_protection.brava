@@ -1,0 +1,177 @@
+# TLS 1.3 AEAD record protection for both negotiated cipher suites.
+package NetTlsProtection is
+    use Bits
+    use Collections
+    use Hash
+    use Memory
+    use AesCore
+    use AesGcmCore
+    use NetChacha20
+    use NetChachaAead
+    use NetTlsKeys
+    use NetTlsRecord
+
+public
+    type RecordError is (RecordLimitReached, InvalidRecord, AuthenticationFailed,
+                         InvalidInnerRecord, InnerRecordOverflow)
+
+    group ProtectedRecord is
+        wire: List(Byte)
+        next: RecordProtector
+    end ProtectedRecord
+
+    group PlainRecord is
+        plaintext: InnerRecord
+        next: RecordProtector
+    end PlainRecord
+
+    class RecordProtector is
+    public
+        function new_protection(traffic: Digest, cipher: RecordCipher) return @RecordProtector require none ensure none is
+            material: @RecordMaterial = record_material(traffic, cipher)
+            if not material?
+                return NONE
+            end if
+            case cipher is
+                when Aes128Gcm
+                    key: @AesKey = aes128_key(material.key)
+                    if key?
+                        return RecordProtector(AesCipher(aes = key), traffic, cipher, material.iv, FIRST_SEQUENCE)
+                    end if
+                when Chacha20Poly1305
+                    key: @Chacha20Key = chacha20_key(material.key)
+                    if key?
+                        return RecordProtector(ChachaKey(chacha = key), traffic, cipher, material.iv, FIRST_SEQUENCE)
+                    end if
+            end case
+            return NONE
+        end new_protection
+
+        function protect_record(session: RecordProtector, content: RecordContent, message: List(Byte),
+                                padding: PaddingLength) return Result(ProtectedRecord, RecordError)
+            require none ensure none is
+            sequence: @UsableSequence = usable_sequence(session)
+            if not sequence?
+                return Result.Err(error = RecordLimitReached)
+            end if
+            inner: @List(Byte) = encode_inner(content, message, padding)
+            nonce: @List(Byte) = record_nonce(session.iv, Word64(sequence))
+            if not inner? or not nonce?
+                return Result.Err(error = InvalidRecord)
+            end if
+            size: @RecordLength = RecordLength'try(count(inner) + RECORD_TAG_BYTES)
+            if not size?
+                return Result.Err(error = InvalidRecord)
+            end if
+            header: @List(Byte) = encode_header(ApplicationRecord, size)
+            if not header?
+                return Result.Err(error = InvalidRecord)
+            end if
+            protected: @List(Byte) = protect(session.keys, nonce, inner, header)
+            if not protected? or count(protected) <> size
+                return Result.Err(error = InvalidRecord)
+            end if
+            advanced: RecordProtector = advance(session, sequence)
+            return Result.Ok(value = ProtectedRecord(wire = header & protected, next = advanced))
+        end protect_record
+
+        function open_protected(session: RecordProtector, header: List(Byte), sealed: List(Byte))
+            return Result(PlainRecord, RecordError) require none ensure none is
+            sequence: @UsableSequence = usable_sequence(session)
+            if not sequence?
+                return Result.Err(error = RecordLimitReached)
+            end if
+            outer: @RecordHeader = parse_header(header)
+            nonce: @List(Byte) = record_nonce(session.iv, Word64(sequence))
+            if not nonce? or not outer? or outer.content <> ApplicationRecord or outer.size <> count(sealed)
+                return Result.Err(error = InvalidRecord)
+            end if
+            cleartext: @List(Byte) = authenticate(session.keys, nonce, sealed, outer.associated_data)
+            if not cleartext?
+                return Result.Err(error = AuthenticationFailed)
+            end if
+            if count(cleartext) > MAX_TLS_INNER
+                return Result.Err(error = InnerRecordOverflow)
+            end if
+            inner: @InnerRecord = decode_inner(cleartext)
+            if not inner?
+                return Result.Err(error = InvalidInnerRecord)
+            end if
+            advanced: RecordProtector = advance(session, sequence)
+            return Result.Ok(value = PlainRecord(plaintext = inner, next = advanced))
+        end open_protected
+
+        # Keep one usable record for announcing the next traffic key.
+        function requires_key_update(session: RecordProtector) return Boolean require none ensure none is
+            return session.sequence >= Word64'last - 1 or
+                   (session.cipher == Aes128Gcm and session.sequence >= AES_RECORD_LIMIT - 1)
+        end requires_key_update
+
+        function update_protection(session: RecordProtector) return @RecordProtector require none ensure none is
+            empty: List(Byte) = List()
+            updated: @List(Byte) = expand_label(session.traffic, TRAFFIC_UPDATE_LABEL, empty, SHA256_BYTES)
+            if updated?
+                return new_protection(Digest(bytes = updated), session.cipher)
+            end if
+            return NONE
+        end update_protection
+
+    private
+        constructor RecordProtector(key: CipherKey, secret: Digest, suite: RecordCipher, nonce: List(Byte),
+                                    next_sequence: Word64) require none is
+            keys = key
+            traffic = secret
+            cipher = suite
+            iv = nonce
+            sequence = next_sequence
+        end RecordProtector
+
+        keys: CipherKey
+        traffic: Digest
+        cipher: RecordCipher
+        iv: List(Byte)
+        sequence: Word64
+
+        function usable_sequence(session: RecordProtector) return @UsableSequence require none ensure none is
+            sequence: Word64 = session.sequence
+            if session.cipher == Aes128Gcm and sequence >= AES_RECORD_LIMIT
+                return NONE
+            end if
+            return UsableSequence'try(sequence)
+        end usable_sequence
+
+        function advance(session: RecordProtector, used: UsableSequence) return RecordProtector
+            require none ensure none is
+            return RecordProtector(session.keys, session.traffic, session.cipher, session.iv, Word64(used + 1))
+        end advance
+    end RecordProtector
+
+private
+    type CipherKey is (AesCipher(aes: AesKey), ChachaKey(chacha: Chacha20Key))
+    type UsableSequence is 0..Word64'last - 1
+    FIRST_SEQUENCE: Word64 = 0
+    # Round down the AES-GCM usage bound in RFC 8446 §5.5.
+    AES_RECORD_LIMIT: Word64 = 2 ** 24
+    RECORD_TAG_BYTES = 16
+    TRAFFIC_UPDATE_LABEL: String = "traffic upd"
+
+    function protect(keys: CipherKey, nonce: List(Byte), inner: List(Byte), header: List(Byte))
+        return @List(Byte) require none ensure none is
+        case keys is
+            when AesCipher
+                return AesGcmCore.seal(keys.aes, nonce, inner, header)
+            when ChachaKey
+                return NetChachaAead.seal_record(keys.chacha, nonce, inner, header)
+        end case
+    end protect
+
+    function authenticate(keys: CipherKey, nonce: List(Byte), sealed: List(Byte), header: List(Byte))
+        return @List(Byte) require none ensure none is
+        case keys is
+            when AesCipher
+                return AesGcmCore.open_record(keys.aes, nonce, sealed, header)
+            when ChachaKey
+                return NetChachaAead.open_record(keys.chacha, nonce, sealed, header)
+        end case
+    end authenticate
+end NetTlsProtection

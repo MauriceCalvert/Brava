@@ -1,0 +1,126 @@
+-- runtime/panic_info_l2.brava -- a layer of panic_info.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicInfoL2 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Memory
+
+public
+
+public
+
+    -- panic_site(source, line, fn): the raise site of a panic statement, kept
+    -- in the block until panic_info_new copies it into the PanicInfo; fn is
+    -- the start of the function that holds the statement (NONE when the
+    -- function table names none), the head of the call chain
+    -- (panic_symbolize).
+    function panic_site(source: @Byte, line: Count, fn: @Byte) is
+        p: @Byte = panic_info_of(sched_current_task())
+        store_ptr(ptr_add(p, PB_SITE_SOURCE), source)
+        store_i64(ptr_add(p, PB_SITE_LINE), line)
+        store_ptr(ptr_add(p, PB_SITE_FN), fn)
+    end panic_site
+
+    -- panic_head(fn): the function that raises, for a raise with no site of
+    -- its own (a check's, in a function that holds a `panic` statement): the
+    -- head of the call chain (panic_symbolize), kept in the block until
+    -- panic_info_new takes it.
+    function panic_head(fn: @Byte) is
+        store_ptr(ptr_add(panic_info_of(sched_current_task()), PB_SITE_FN), fn)
+    end panic_head
+
+public
+
+    -- panic_info_new(): the raise's PanicInfo, in the running task's
+    -- reserved block: the raise site (the empty String and line 0 when the
+    -- panic carries none), an empty stack List the call chain fills when it
+    -- is read (the 16 return addresses above this frame, captured now), the
+    -- wall clock in UTC microseconds since 0001-01-01, no suppressed panic,
+    -- no payload image yet. Allocates nothing.
+    function panic_info_new() return @Byte is
+        p: @Byte = panic_info_of(sched_current_task())
+        src: @Byte = load_ptr(ptr_add(p, PB_SITE_SOURCE))
+        if not src?
+            src = ""
+        end if
+        line: Count = load_i64(ptr_add(p, PB_SITE_LINE))
+        store_ptr(ptr_add(p, PB_HEAD), load_ptr(ptr_add(p, PB_SITE_FN)))
+        store_ptr(ptr_add(p, PB_SITE_SOURCE), NONE)
+        store_i64(ptr_add(p, PB_SITE_LINE), 0)
+        store_ptr(ptr_add(p, PB_SITE_FN), NONE)
+        store_ptr(ptr_add(p, PB_SOURCE), src)
+        store_i64(ptr_add(p, PB_LINE), line)
+        store_ptr(ptr_add(p, PB_STACK), interior_seq(ptr_add(p, PB_STACK_HDR), 0, 0, NONE))
+        store_i64(ptr_add(p, PB_SYMBOLIZED), 0)
+        n: Count = Kernel32.rtl_capture_stack_back_trace(1, 16, ptr_add(p, PB_RAW), NONE)
+        store_i64(ptr_add(p, PB_RAW_COUNT), raw_bit_and(n, 65535))
+        -- the clock is read into the utc slot, then turned into microseconds
+        -- (a 100 ns count below 2**63: the quotient and the sum are exact)
+        utc: @Byte = ptr_add(p, PB_UTC)
+        Kernel32.get_system_time_precise(utc)
+        store_i64(utc, raw_add(raw_quotient(load_i64(utc), 10), UTC_1601_MICROSECONDS))
+        -- the previous panic's suppressed List (panic_record_suppressed's,
+        -- on the heap; not the block's interior one) is given back: no copy
+        -- refers to it (an info a handler binds is a copy) (#1071)
+        old: @Byte = load_ptr(ptr_add(p, PB_SUPPRESSED))
+        if old?
+            if ptr_to_int(old) <> ptr_to_int(ptr_add(p, PB_SUP_INTERIOR))
+                seq_free(old)
+            end if
+        end if
+        store_ptr(ptr_add(p, PB_SUPPRESSED), NONE)
+        store_ptr(ptr_add(p, PB_FMT), NONE)
+        store_i64(ptr_add(p, PB_BUILT), 0)
+        return p
+    end panic_info_new
+
+public
+
+    -- panic_get_info(): the PanicInfo of the panic in flight (NONE outside
+    -- one), its call chain named.
+    function panic_get_info() return @Byte is
+        i: @Byte = load_ptr(wp(PS_INFO))
+        panic_symbolize(i)
+        return i
+    end panic_get_info
+
+public
+
+    -- panic_make_record(value, kind): the PanicRecord the walk hands to
+    -- each sink (R-15-SINK-11): { payload_type, payload_image, info,
+    -- annotations }, in the reserved block when delivery starts. The type
+    -- is the payload's type name, or a catalogue panic's message; the image
+    -- the message of a String panic or the typed payload's bounded image;
+    -- the annotations an empty Map of the block. Allocates nothing; the
+    -- record is lent to the sinks.
+    function panic_make_record(value: @Byte, kind: Count) is
+        info: @Byte = load_ptr(wp(PS_INFO))
+        if not info?
+            return
+        end if
+        panic_symbolize(info)
+        tname: @Byte = load_ptr(wp(PS_TYPE))
+        if not tname?
+            tname = value
+        end if
+        img: @Byte = value
+        if kind <> 0
+            img = panic_image(info, tname)
+        end if
+        area: @Byte = ptr_add(info, PB_REC_AREA)
+        panic_record_info(info, area)
+        rec: @Byte = ptr_add(info, PB_RECORD)
+        interior_header(ptr_add(rec, raw_sub(0, 16)))
+        store_ptr(rec, text_bounded(ptr_add(area, RA_TYPE_VIEW), tname))
+        store_ptr(ptr_add(rec, 8), text_bounded(ptr_add(area, RA_IMG_VIEW), img))
+        store_ptr(ptr_add(rec, 16), area)
+        store_ptr(ptr_add(rec, 24), interior_seq(ptr_add(info, PB_ANNOTATIONS), 0, 0, NONE))
+    end panic_make_record
+
+end Runtime.RtPanicInfoL2

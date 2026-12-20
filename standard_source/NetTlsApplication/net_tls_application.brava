@@ -1,0 +1,252 @@
+# TLS application records and post-handshake messages.
+package NetTlsApplication is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetSystem
+    use NetTlsClient
+    use NetTlsHandshakeWire
+    use NetTlsProtection
+    use NetTlsRecord
+    use NetTlsSocket
+
+public
+    type TlsRead is (TlsData(bytes: List(Byte), session: TlsSession),
+                     TlsClosed(session: TlsSession), TlsReadFailed)
+
+    # Every TLS failure fails the connection closed (R-17-NET-4): after the
+    # alert RFC 8446 defines for it, the transport is shut down, so no copy
+    # of the session value reads or writes on the connection again.
+    function write_tls(lease: SocketLease, initial: TlsSession, data: List(Byte), deadline: Instant)
+        return @TlsSession require none ensure none is
+        try
+            written: @TlsSession = write_records(lease, initial, data, deadline)
+            if not written?
+                shut_down(lease)
+            end if
+            return written
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end write_tls
+
+    function read_tls(lease: SocketLease, initial: TlsSession, deadline: Instant) return TlsRead
+        require none ensure none is
+        try
+            outcome: TlsRead = read_records(lease, initial, deadline)
+            case outcome is
+                when TlsReadFailed
+                    shut_down(lease)
+                when TlsData | TlsClosed
+            end case
+            return outcome
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end read_tls
+
+    function close_tls(lease: SocketLease, session: TlsSession, deadline: Instant) return Boolean
+        require none ensure none is
+        try
+            advanced: @RecordProtector = send_tls_record(lease, session.sending, AlertRecord, CLOSE_ALERT, deadline)
+            if not advanced?
+                shut_down(lease)
+            end if
+            return advanced?
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end close_tls
+
+private
+    function write_records(lease: SocketLease, initial: TlsSession, data: List(Byte), deadline: Instant)
+        return @TlsSession require none ensure none is
+        position: ElementCount = 0
+        sending: RecordProtector = initial.sending
+        while position < count(data)
+            end_at: ElementCount = count(data)
+            if end_at - position > MAX_TLS_FRAGMENT
+                end_at = ElementCount(position + MAX_TLS_FRAGMENT)
+            end if
+            if requires_key_update(sending)
+                updated: @RecordProtector = send_update(lease, sending, deadline)
+                if not updated?
+                    return NONE
+                end if
+                sending = updated
+            end if
+            start_at: ElementCount = ElementCount(position + 1)
+            if end_at < start_at or end_at > count(data)
+                return NONE
+            end if
+            payload: List(Byte) = slice(data, start_at..end_at)
+            advanced: @RecordProtector = send_tls_record(lease, sending, ApplicationRecord, payload, deadline)
+            if not advanced?
+                return NONE
+            end if
+            sending = advanced
+            position = end_at
+        end while
+        return TlsSession(from initial, sending = sending)
+    end write_records
+
+    function read_records(lease: SocketLease, initial: TlsSession, deadline: Instant) return TlsRead
+        require none ensure none is
+        if initial.receive_closed
+            return TlsClosed(session = initial)
+        end if
+        receiving: RecordProtector = initial.receiving
+        sending: RecordProtector = initial.sending
+        peer_updates: PeerKeyUpdateCount = initial.peer_updates
+        reader: HandshakeReader = start_handshake()
+        partial: Boolean = FALSE
+        for _ in 1..POST_HANDSHAKE_RECORD_LIMIT
+            received: TlsRecordRead = receive_or_abandon(lease, receiving, WriteSide(sending = sending, during_handshake = FALSE), deadline)
+            case received is
+                when RecordAlertFailure
+                    send_record_alert(lease, sending, received.reason, deadline)
+                    return TlsReadFailed
+                when RecordInputStopped
+                    return TlsReadFailed
+                when RecordReceived
+                    incoming: TlsRecord = received.value
+                    if not incoming.next?
+                        return TlsReadFailed
+                    end if
+                    receiving = incoming.next
+                    message: List(Byte) = incoming.plaintext.message
+                    case incoming.plaintext.content is
+                        when ApplicationRecord
+                            if partial
+                                send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                                return TlsReadFailed
+                            end if
+                            if count(message) > 0
+                                session: TlsSession = TlsSession(receiving = receiving, sending = sending,
+                                                                 peer_updates = peer_updates)
+                                return TlsData(bytes = message, session = session)
+                            end if
+                        when AlertRecord
+                            # TLS 1.3 gives the alert description precedence over the legacy level.
+                            description: @Byte = get(message, ALERT_DESCRIPTION_INDEX)
+                            if partial or not description? or description <> CLOSE_NOTIFY
+                                return TlsReadFailed
+                            end if
+                            session: TlsSession = TlsSession(receiving = receiving, sending = sending,
+                                                             peer_updates = peer_updates, receive_closed = TRUE)
+                            return TlsClosed(session = session)
+                        when ChangeCipherSpec
+                            send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+                            return TlsReadFailed
+                        when HandshakeRecord
+                            while count(message) > 0
+                                step: HandshakeStep = read_handshake(reader, message)
+                                case step is
+                                    when InvalidHandshakeFrame
+                                        send_record_alert(lease, sending, RecordDecodeError, deadline)
+                                        return TlsReadFailed
+                                    when HandshakeMore
+                                        reader = step.next
+                                        partial = TRUE
+                                        message = List()
+                                    when HandshakeReady
+                                        session: TlsSession = TlsSession(receiving = receiving, sending = sending,
+                                                                         peer_updates = peer_updates)
+                                        updated: @TlsSession = post_handshake(lease, session,
+                                                                             step.message, step.remainder, deadline)
+                                        if not updated?
+                                            return TlsReadFailed
+                                        end if
+                                        receiving = updated.receiving
+                                        sending = updated.sending
+                                        peer_updates = updated.peer_updates
+                                        reader = start_handshake()
+                                        partial = FALSE
+                                        message = step.remainder
+                                end case
+                            end while
+                    end case
+            end case
+        end for
+        # More records without application data than one maximal
+        # post-handshake message spans: fail with an alert (R-17-NET-4).
+        send_record_alert(lease, sending, RecordUnexpectedMessage, deadline)
+        return TlsReadFailed
+    end read_records
+
+    # Records one read may take before application data or a close: one
+    # post-handshake message in records of one byte, plus one empty record.
+    POST_HANDSHAKE_RECORD_LIMIT = MAX_HANDSHAKE_RECORDS + 1
+    ALERT_WARNING: Byte = 1
+    ALERT_DESCRIPTION_INDEX = 2
+    CLOSE_NOTIFY: Byte = 0
+    CLOSE_ALERT: List(Byte) = List(ALERT_WARNING, CLOSE_NOTIFY)
+    UPDATE_NOT_REQUESTED: Byte = 0
+    UPDATE_REQUESTED: Byte = 1
+
+    function send_update(lease: SocketLease, sending: RecordProtector, deadline: Instant) return @RecordProtector
+        require none ensure none is
+        body: List(Byte) = List(UPDATE_NOT_REQUESTED)
+        message: @List(Byte) = handshake_message(KEY_UPDATE, body)
+        if not message?
+            return NONE
+        end if
+        advanced: @RecordProtector = send_tls_record(lease, sending, HandshakeRecord, message, deadline)
+        if not advanced?
+            return NONE
+        end if
+        return update_protection(advanced)
+    end send_update
+
+    function post_handshake(lease: SocketLease, current: TlsSession, message: HandshakeMessage,
+                            remainder: List(Byte), deadline: Instant) return @TlsSession require none ensure none is
+        case message.kind is
+            when NEW_SESSION_TICKET
+                failure: @RecordAlert = check_new_session_ticket(message.body)
+                if failure?
+                    send_record_alert(lease, current.sending, failure, deadline)
+                    return NONE
+                end if
+                return current
+            when KEY_UPDATE
+                # RFC 8446 section 4.6.3 fixes the body to one request octet;
+                # section 5.1 aligns the key change with the record boundary.
+                if count(message.body) <> 1
+                    send_record_alert(lease, current.sending, RecordDecodeError, deadline)
+                    return NONE
+                end if
+                requested: @Byte = get(message.body, 1)
+                if not requested?
+                    return NONE
+                end if
+                if requested <> UPDATE_REQUESTED and requested <> UPDATE_NOT_REQUESTED
+                    send_record_alert(lease, current.sending, RecordIllegalParameter, deadline)
+                    return NONE
+                end if
+                updates: PeerKeyUpdateCount = current.peer_updates
+                if count(remainder) <> 0 or updates == PeerKeyUpdateCount'last
+                    send_record_alert(lease, current.sending, RecordUnexpectedMessage, deadline)
+                    return NONE
+                end if
+                received: @RecordProtector = update_protection(current.receiving)
+                sent: @RecordProtector = current.sending
+                if requested == UPDATE_REQUESTED
+                    sent = send_update(lease, current.sending, deadline)
+                end if
+                if received? and sent?
+                    count_after: PeerKeyUpdateCount = updates + 1
+                    return TlsSession(receiving = received, sending = sent, peer_updates = count_after)
+                end if
+            when others
+                # This client sends no post_handshake_auth (section 4.6.2), so
+                # only tickets and key updates may follow the handshake.
+                send_record_alert(lease, current.sending, RecordUnexpectedMessage, deadline)
+                return NONE
+        end case
+        return NONE
+    end post_handshake
+end NetTlsApplication

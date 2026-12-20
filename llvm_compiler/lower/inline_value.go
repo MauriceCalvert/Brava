@@ -1,0 +1,255 @@
+package lower
+
+// Inline values held by value, sub-step 7.1 (plumbing; value-representation
+// plan step 7, docs/spec/design/value_representation_design.md 8): the
+// decision of which types are held by value (inlineHeld) and the helpers
+// that move such a value between its two forms, a block in the frame and
+// a Store cell: box, unbox, copy, drop and dup. Nothing calls them yet:
+// with the testing knob off (Options.TestInlineValues 0) inlineHeld is
+// false for every type and the emitted IR is what it was.
+//
+// A block is the cell's payload struct `%T` (groupLayout, the form steps 4
+// and 5 gave every group and class cell), so a pointer to a block is
+// ABI-identical to a cell pointer for any callee that only reads fields.
+// The helpers are driven by the inline layout, check.LayoutOf: the one
+// reference of a value of k = 1 is at Layout.RefOffset, present only when
+// the union tag named by Layout.RefWhen marks it; a value of k = 0 holds
+// none and drop and dup emit nothing. inlineHeld admits a type only when
+// the inline layout and the cell layout (check.CellLayoutOf) agree on every
+// component's offset and size and on which one is the reference, so that
+// the bytes of a block and the payload of a cell are one and the same and
+// a box or an unbox is a memcpy of the payload.
+//
+// Ownership: boxBlock moves the block's reference into the cell (the
+// caller stops owning it: the slot that held it is nulled); unboxBlock and
+// copyBlock leave the source and give the destination a reference of its
+// own (a retain).
+
+import (
+	"fmt"
+
+	"bravac/check"
+)
+
+// inlineInfo is what the helpers need of a type held by value.
+type inlineInfo struct {
+	ti  *check.TypeInfo
+	gl  groupLayout // the cell: its struct is the block's type
+	lay *check.Layout
+	// refTI is the type of the one reference, nil for k = 0
+	refTI *check.TypeInfo
+}
+
+// inlineHeld reports whether a value of type ti is held by value, and what
+// the helpers need of it. The exclusions of sub-step 7.1: debug mode, the
+// runtime units, Releasable (linear) types, a type parameter, a Hardware
+// group, a bounded collection held in the object, and a type whose inline
+// layout is not its cell's. The knob gives the level: 1 admits k = 0, 2
+// also k = 1.
+func (l *lowerer) inlineHeld(ti *check.TypeInfo) (*inlineInfo, bool) {
+	if l.testInlineValues <= 0 || ti == nil || l.debugMode || l.runtime || (l.cr != nil && l.cr.RuntimeUnit) {
+		return nil, false
+	}
+	if ti.Kind != check.TkGroup && ti.Kind != check.TkClass {
+		return nil, false
+	}
+	if hasTypeParam(ti) || check.IsHardwareRaw(ti) || l.implementsReleasable(ti) {
+		return nil, false
+	}
+	gl, ok := l.layoutForTypeInfo(ti)
+	if !ok || gl.generic || !gl.counted {
+		return nil, false
+	}
+	for _, c := range gl.inlineCaps {
+		if c != 0 {
+			return nil, false
+		}
+	}
+	owner := ti
+	if o := l.layoutOwner[gl.typeName]; o != nil {
+		owner = o
+	}
+	lay := check.LayoutOf(owner, cellTarget)
+	if lay.Form != check.Inline || !lay.HasStaticSize || lay.Kind == "hardware" || lay.Refs > 1 || (lay.Refs == 1 && l.testInlineValues < 2) {
+		return nil, false
+	}
+	if lay.Refs == 1 && lay.RefOffset < 0 {
+		return nil, false
+	}
+	if !congruentWithCell(lay, check.CellLayoutOf(owner, cellTarget)) {
+		return nil, false
+	}
+	info := &inlineInfo{ti: ti, gl: gl, lay: lay}
+	if lay.Refs == 1 {
+		info.refTI = refComponentType(lay)
+		if info.refTI == nil {
+			return nil, false
+		}
+	}
+	return info, true
+}
+
+// congruentWithCell reports whether the inline layout lay and the cell
+// layout cell put every component at one offset, with one size, and agree
+// on which is a reference. A component that is an inline aggregate in lay
+// and plain bytes in the cell (an optional scalar, a Range value) is the
+// same bytes when it holds no reference.
+func congruentWithCell(lay, cell *check.Layout) bool {
+	if len(lay.Components) != len(cell.Components) {
+		return false
+	}
+	byName := make(map[string]check.Component, len(cell.Components))
+	for _, c := range cell.Components {
+		byName[c.Name] = c
+	}
+	for _, c := range lay.Components {
+		cc, ok := byName[c.Name]
+		if !ok || c.Offset != cc.Offset || c.Size != cc.Size || c.Count != 0 || cc.Count != 0 || c.Ref != cc.Ref {
+			return false
+		}
+		if c.Layout != nil && (c.Layout.Refs != 0 || cc.Layout != nil || cc.Ref) {
+			return false
+		}
+		if c.Layout == nil && cc.Layout != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// refComponentType is the type of the one counted reference lay holds
+// (found through nested inline components), nil when there is none.
+func refComponentType(lay *check.Layout) *check.TypeInfo {
+	for _, c := range lay.Components {
+		switch {
+		case c.Ref:
+			return c.Type
+		case c.Layout != nil && c.Layout.Refs > 0:
+			return refComponentType(c.Layout)
+		}
+	}
+	return nil
+}
+
+// blockAlloca allocates a block of the value's cell struct in the entry
+// of the function being built and returns its address, aligned as the
+// layout asks (the cell's payload sits on that boundary, design 3.2).
+func (l *lowerer) blockAlloca(info *inlineInfo) string {
+	l.layoutSlots++
+	name := fmt.Sprintf("%%iv.slot%d", l.layoutSlots)
+	entry := l.b.Fn.Blocks[0]
+	line := fmt.Sprintf("  %s = alloca %%%s, align %d", name, info.gl.typeName, max(info.gl.align, info.lay.Align, 1))
+	entry.Lines = append([]string{line}, entry.Lines...)
+	return name
+}
+
+// emitBlockCopy copies the payload of the cell struct of info from src to
+// dst (two addresses of that struct that do not overlap).
+func (l *lowerer) emitBlockCopy(info *inlineInfo, dst, src string) {
+	size := l.emitSizeof(info.gl.typeName)
+	l.ensureLLVMDecl("@llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+	l.b.Emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", dst, src, size)
+}
+
+// boxBlock acquires a cell for the value in block and returns its address
+// (a payload address, as every cell value): the payload is copied in and
+// the block's reference, if any, becomes the cell's. The caller gives up
+// the block's reference (it nulls the slot that owns it).
+func (l *lowerer) boxBlock(info *inlineInfo, block string) string {
+	cell := l.allocObject(info.gl)
+	l.emitBlockCopy(info, cell, block)
+	return cell
+}
+
+// unboxBlock copies the value of cell into block and retains its
+// reference: the cell keeps its own.
+func (l *lowerer) unboxBlock(info *inlineInfo, block, cell string) {
+	l.emitBlockCopy(info, block, cell)
+	l.dupRef(info, block)
+}
+
+// copyBlock copies the value of the block src into the block dst and
+// retains its reference: both own one.
+func (l *lowerer) copyBlock(info *inlineInfo, dst, src string) {
+	l.emitBlockCopy(info, dst, src)
+	l.dupRef(info, dst)
+}
+
+// dupRef retains the reference the value at block holds (nothing for k =
+// 0), when it is there.
+func (l *lowerer) dupRef(info *inlineInfo, block string) {
+	l.withRef(info.lay, block, func(r string) {
+		l.walkHeld("retain", value{reg: r, ty: "ptr"}, info.refTI)
+	})
+}
+
+// dropRef releases the reference the value at block holds (nothing for k
+// = 0), when it is there.
+func (l *lowerer) dropRef(info *inlineInfo, block string) {
+	l.withRef(info.lay, block, func(r string) {
+		l.walkHeld("release", value{reg: r, ty: "ptr"}, info.refTI)
+	})
+}
+
+// withRef emits use(r) for r, the reference word of the value at block,
+// guarded by lay.RefWhen when the reference is there only for some members
+// of a union; nothing when lay holds no reference.
+func (l *lowerer) withRef(lay *check.Layout, block string, use func(r string)) {
+	if lay.Refs == 0 {
+		return
+	}
+	if lay.Refs != 1 || lay.RefOffset < 0 {
+		panic(fmt.Sprintf("lower: a by-value %s with %d references, the one at %d (value-representation step 7)", check.DisplayName(l.cr, lay.Type), lay.Refs, lay.RefOffset))
+	}
+	var then, done string
+	if w := lay.RefWhen; w != nil {
+		present := l.emitRefPresent(block, w)
+		then, done = l.b.FreshLabel("iv_ref"), l.b.FreshLabel("iv_noref")
+		l.b.Emit("br i1 %s, label %%%s, label %%%s", present, then, done)
+		l.b.StartBlock(then)
+	}
+	addr := block
+	if lay.RefOffset != 0 {
+		addr = l.b.FreshReg()
+		l.b.Emit("%s = getelementptr "+pInb+" i8, ptr %s, i64 %d", addr, block, lay.RefOffset)
+	}
+	r := l.b.FreshReg()
+	l.b.Emit("%s = load ptr, ptr %s", r, addr)
+	use(r)
+	if done != "" {
+		l.b.Emit("br label %%%s", done)
+		l.b.StartBlock(done)
+	}
+}
+
+// emitRefPresent is the condition i1 that the union tag w names, at its
+// offset in the value at block, marks a member that holds the reference.
+func (l *lowerer) emitRefPresent(block string, w *check.RefPresence) string {
+	ty := fmt.Sprintf("i%d", w.TagBytes*8)
+	addr := block
+	if w.TagOffset != 0 {
+		addr = l.b.FreshReg()
+		l.b.Emit("%s = getelementptr "+pInb+" i8, ptr %s, i64 %d", addr, block, w.TagOffset)
+	}
+	tag := l.b.FreshReg()
+	l.b.Emit("%s = load %s, ptr %s", tag, ty, addr)
+	acc := ""
+	for m, marked := range w.Members {
+		if !marked {
+			continue
+		}
+		eq := l.b.FreshReg()
+		l.b.Emit("%s = icmp eq %s %s, %d", eq, ty, tag, m)
+		if acc == "" {
+			acc = eq
+			continue
+		}
+		or := l.b.FreshReg()
+		l.b.Emit("%s = or i1 %s, %s", or, acc, eq)
+		acc = or
+	}
+	if acc == "" {
+		return "false"
+	}
+	return acc
+}

@@ -1,0 +1,148 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-protobuf
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     protobuf: 2000 mutated frame streams read
+
+# R-00-INPUT-3 / R-00-INPUT-6, the deterministic fuzz driver of #2067 over
+# Protobuf.read_delimited: a fixed-seed generator mutates a stream of
+# size-delimited frames (flip a byte, truncate, splice, rotate) and the
+# reader answers every mutant frame by frame (a message, the end of the
+# frames, or a FrameError) with no panic, at most 16 frames per stream.
+
+use Bits
+use Collections
+use Io
+use Protobuf
+use Streams
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# A hostile byte: a boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 6)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function fuzz_protobuf(seed: Seed) return Tally require none ensure none is
+    corpus: List(Byte) = List(Byte(3), Byte(1), Byte(2), Byte(3), Byte(5), Byte(9), Byte(9), Byte(9), Byte(9),
+        Byte(9), Byte(0), Byte(130), Byte(1), Byte(7), Byte(7), Byte(7), Byte(7), Byte(7), Byte(7), Byte(7))
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        mutable reader: MemoryReader = MemoryReader(wire)
+        mutable frames: Tally = 0
+        mutable going: Boolean = TRUE
+        while going and frames < 16
+            step: Result(FrameStep, FrameError) = read_delimited(mutable reader, 100)
+            frames = frames + 1
+            case step is
+                when Err
+                    going = FALSE
+                when Ok
+                    case step.value is
+                        when EndOfFrames
+                            going = FALSE
+                        when Message
+                            going = TRUE
+                    end case
+            end case
+        end while
+        done = done + 1
+    end for
+    return done
+end fuzz_protobuf
+
+function main() require none ensure none is
+    Io.print_line(f"protobuf: {fuzz_protobuf(20261214)} mutated frame streams read")
+end main

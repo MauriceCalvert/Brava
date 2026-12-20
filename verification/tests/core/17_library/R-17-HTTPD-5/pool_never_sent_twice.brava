@@ -1,0 +1,270 @@
+#@test_id:           T-17-HTTPD-5-pool_never_sent_twice
+#@spec:              R-17-HTTPD-5
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     no request sent twice
+#@expect-stdout:     no request answered twice
+#@expect-stdout:     every request answered or in flight
+#@expect-stdout:     every failure cause but a panic occurred
+# R-17-HTTPD-5: a request is never sent twice. Two workers, a queue of
+# one and short deadlines run through 300 mixed steps on each of two
+# pools, one healthy and one overloaded: arrivals, replies,
+# workers ending while they hold a request (502), time passing (queue
+# deadlines 503, reply deadlines 504, restarts). Every send names a ticket
+# not sent before, every ticket is answered at most once, and at the end
+# every ticket is answered or still in the pool.
+use Collections
+use HttpServerPool
+use Io
+use Math
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+type Choice is 0..10
+
+group Tally is
+    pool: Pool
+    now: PoolMilliseconds
+    sent: List(TicketNumber)
+    answered: List(TicketNumber)
+    causes: List(FailureCause)
+end Tally
+
+function holds(items: List(TicketNumber), ticket: TicketNumber) return Boolean
+    require none
+    ensure  none
+is
+    for item in items
+        if item == ticket
+            return TRUE
+        end if
+    end for
+    return FALSE
+end holds
+
+# Carries out a step's events: started workers are ready at once; sends and
+# answers are counted.
+function carried(tally: Tally, events: List(PoolEvent)) return Tally
+    require none
+    ensure  none
+is
+    pool: Pool = tally.pool
+    sent: List(TicketNumber) = tally.sent
+    answered: List(TicketNumber) = tally.answered
+    causes: List(FailureCause) = tally.causes
+    pending: List(PoolEvent) = events
+    while count(pending) > 0
+        event: @PoolEvent = get(pending, 1)
+        if not event?
+            panic "no pending event"
+        end if
+        pending = right(pending, count(pending) - 1)
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, tally.now)
+                pool = ready.pool
+                pending = pending & ready.events
+            when SendRequest
+                if holds(sent, event.ticket)
+                    panic f"ticket {event.ticket} was sent twice"
+                end if
+                sent = append(sent, event.ticket)
+            when Refuse
+                if holds(answered, event.ticket)
+                    panic f"ticket {event.ticket} was answered twice"
+                end if
+                answered = append(answered, event.ticket)
+                causes = append(causes, event.cause)
+            when EndWorker | EndStream
+        end case
+    end while
+    return Tally(from tally, pool = pool, sent = sent, answered = answered, causes = causes)
+end carried
+
+# The first worker busy with a request, and its life and ticket.
+group Held is
+    worker: WorkerNumber
+    life: LifeNumber
+    ticket: TicketNumber
+end Held
+
+function first_busy(pool: Pool) return @Held
+    require none
+    ensure  none
+is
+    for position in 1..count(pool.slots)
+        slot: @WorkerSlot = get(pool.slots, position)
+        worker: @WorkerNumber = WorkerNumber'try(position)
+        if slot? and worker?
+            state: WorkerState = slot.state
+            case state is
+                when WorkerBusy
+                    return Held(worker = worker, life = slot.life, ticket = state.ticket)
+                when WorkerStarting | WorkerIdle | WorkerStreaming | WorkerWaiting
+            end case
+        end if
+    end for
+    return NONE
+end first_busy
+
+# 300 mixed steps on a fresh pool. Under stress requests arrive faster
+# than the workers reply, so the queue fills and the service degrades.
+function run(stress: Boolean) return Tally
+    require none
+    ensure  none
+is
+    tally: Tally = Tally(pool = ready_pool(2, 1, 300, 500), now = 0, sent = List(), answered = List(),
+                          causes = List())
+    for round in 1..300
+        choice: Choice = Choice(remainder(round * 7, 11))
+        if stress and choice == 4
+            choice = 0
+        end if
+        case choice is
+            when 0 | 1 | 2 | 3
+                arrival: Arrival = arrive(tally.pool, tally.now)
+                tally = carried(Tally(from tally, pool = arrival.pool), arrival.events)
+            when 4 | 5 | 6
+                held: @Held = first_busy(tally.pool)
+                if held?
+                    replied: PoolStep = worker_replied(tally.pool, held.worker, held.life, held.ticket, tally.now,
+                                                       NONE)
+                    if not replied.accepted
+                        panic "a busy worker's reply was refused"
+                    end if
+                    if holds(tally.answered, held.ticket)
+                        panic f"ticket {held.ticket} was answered twice"
+                    end if
+                    tally = carried(Tally(from tally, pool = replied.pool,
+                                          answered = append(tally.answered, held.ticket)), replied.events)
+                end if
+            when 7
+                held: @Held = first_busy(tally.pool)
+                if held?
+                    ended: PoolStep = worker_ended(tally.pool, held.worker, held.life, tally.now)
+                    tally = carried(Tally(from tally, pool = ended.pool), ended.events)
+                end if
+            when others
+                now: PoolMilliseconds = PoolMilliseconds(round * 150)
+                advanced: PoolStep = advance(tally.pool, now)
+                tally = carried(Tally(from tally, pool = advanced.pool, now = now), advanced.events)
+        end case
+    end for
+    return tally
+end run
+
+# Every ticket either answered or still in the pool.
+function accounted(tally: Tally)
+    require none
+    ensure  none
+is
+    unaccounted: List(TicketNumber) = List()
+    issued: PoolMilliseconds = tally.pool.last_ticket
+    for ticket in 1..issued
+        number: TicketNumber = TicketNumber(ticket)
+        if not holds(tally.answered, number) and not queued(tally.pool, number)
+            in_flight: Boolean = FALSE
+            for slot in tally.pool.slots
+                state: WorkerState = slot.state
+                case state is
+                    when WorkerBusy
+                        if state.ticket == number
+                            in_flight = TRUE
+                        end if
+                    when WorkerStarting | WorkerIdle | WorkerStreaming | WorkerWaiting
+                end case
+            end for
+            if not in_flight
+                unaccounted = append(unaccounted, number)
+            end if
+        end if
+    end for
+    if count(unaccounted) > 0
+        panic f"{count(unaccounted)} requests were neither answered nor in flight"
+    end if
+    if count(tally.sent) == 0 or count(tally.answered) == 0
+        panic "the run sent or answered nothing"
+    end if
+end accounted
+
+function produced(causes: List(FailureCause), wanted: FailureCause) return Boolean
+    require none
+    ensure  none
+is
+    for cause in causes
+        if cause == wanted
+            return TRUE
+        end if
+    end for
+    return FALSE
+end produced
+
+function main() require none ensure none is
+    healthy: Tally = run(FALSE)
+    stressed: Tally = run(TRUE)
+    print_line("no request sent twice")
+    print_line("no request answered twice")
+    accounted(healthy)
+    accounted(stressed)
+    print_line("every request answered or in flight")
+    for wanted in List(QueueFull, QueueDeadline, Degraded, WorkerEnded, ReplyDeadline)
+        if not produced(healthy.causes, wanted) and not produced(stressed.causes, wanted)
+            panic "the runs never produced " & cause_name(wanted)
+        end if
+    end for
+    print_line("every failure cause but a panic occurred")
+    print_line(f"healthy: issued {healthy.pool.last_ticket} sent {count(healthy.sent)} answered {count(healthy.answered)}")
+    print_line(f"stressed: issued {stressed.pool.last_ticket} sent {count(stressed.sent)} answered {count(stressed.answered)}")
+end main

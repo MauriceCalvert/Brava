@@ -1,0 +1,948 @@
+# Test harness of the TLS server fixtures (R-17-NET-16, R-17-NET-17), step
+# S5 of docs/implement/net_server_plan.md. One process holds both ends of a
+# loopback connection: the server handshake (NetTlsServer) runs in the
+# fixture's main task and a client in a started task, either the Brava
+# client of R-17-NET-4 (NetTlsClient.negotiate_tls) or the lab client
+# below, which builds every ClientHello field itself and can misbehave on
+# purpose, so each hostile case shows the alert the server answers with.
+package TlsLab is
+    use Clock
+    use Collections
+    use Hash
+    use Memory
+    use NetAddress
+    use NetCertificateSignatures
+    use NetEd25519
+    use NetP256
+    use NetPem
+    use NetPkcs8
+    use NetServerIdentity
+    use NetSystem
+    use NetTlsApplication
+    use NetTlsClient
+    use NetTlsClientAuth
+    use NetTlsHandshakeWire
+    use NetTlsHello
+    use NetTlsKeys
+    use NetTlsProtection
+    use NetTlsRecord
+    use NetTlsServer
+    use NetTlsServerHello
+    use NetTlsSocket
+    use NetX25519
+    use NetX509
+    use Time
+    use TlsLabMaterial
+    use Utf8
+
+public
+    LAB_SECONDS = 20
+    X25519_WORD: WireWord = 0x001D
+    P256_WORD: WireWord = 0x0017
+    AES_SUITE: WireWord = 0x1301
+    CHACHA_SUITE: WireWord = 0x1303
+    ECDSA_SCHEME: WireWord = 0x0403
+    ED25519_WORD: WireWord = 0x0807
+    PSS_SCHEME: WireWord = 0x0804
+    TLS13: WireWord = 0x0304
+    TLS12: WireWord = 0x0303
+
+    # A listening loopback socket on an ephemeral port.
+    group LocalPort is
+        port: SocketPort
+    end LocalPort
+
+    function local_endpoint(port: SocketPort) return SocketEndpoint require none ensure none is
+        loopback: SocketIp = Ipv4(address = IpWord(first = 127, second = 0, third = 0, fourth = 1))
+        return SocketEndpoint(address = loopback, port = port)
+    end local_endpoint
+
+    function listen_local() return Result(SocketLease, SocketStatus) require none ensure none is
+        with lease: SocketLease = acquire(SocketIpv4, StreamSocket)
+            outcome: SocketStatus = bind_address(lease, local_endpoint(0))
+            if outcome == SocketReady
+                outcome = begin_listening(lease)
+            end if
+            if outcome <> SocketReady
+                return Result.Err(error = outcome)
+            end if
+            return Result.Ok(value = lease)
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end listen_local
+
+    function lab_deadline() return Instant require none ensure none is
+        return Clock.mark() + Time.seconds(LAB_SECONDS)
+    end lab_deadline
+
+    # Test identities, checked as ServerIdentity.load checks them.
+    function credential(chain_pem: String, key_pem: String) return ServerCredential require none ensure none is
+        parts: Result(IdentityParts, IdentityRefusal) =
+            assemble_identity(Utf8.encode(chain_pem), Utf8.encode(key_pem), network_utc())
+        case parts is
+            when Err
+                panic "the test identity does not load"
+            when Ok
+                return ServerCredential(kind = parts.value.kind, key = parts.value.secret, chain = parts.value.chain)
+        end case
+    end credential
+
+    function p256_credential() return ServerCredential require none ensure none is
+        return credential(P256_LEAF_PEM & ("" & LineFeed) & CA_PEM, P256_KEY_PEM)
+    end p256_credential
+
+    function ed25519_credential() return ServerCredential require none ensure none is
+        return credential(ED25519_LEAF_PEM & ("" & LineFeed) & CA_PEM, ED25519_KEY_PEM)
+    end ed25519_credential
+
+    function wild_credential() return ServerCredential require none ensure none is
+        return credential(WILD_LEAF_PEM, WILD_KEY_PEM)
+    end wild_credential
+
+    function anchor() return List(Byte) require none ensure none is
+        blocks: Result(List(PemBlock), PemFailure) = read_pem_blocks(Utf8.encode(CA_PEM), 1)
+        case blocks is
+            when Err
+                panic "the test CA does not read"
+            when Ok
+                first: @PemBlock = get(blocks.value, 1)
+                if not first?
+                    panic "the test CA does not read"
+                end if
+                return first.der
+        end case
+    end anchor
+
+    function protocol_bytes(names: List(String)) return List(List(Byte)) require none ensure none is
+        encoded: List(List(Byte)) = List()
+        for item in names
+            encoded = append(encoded, Utf8.encode(item))
+        end for
+        return encoded
+    end protocol_bytes
+
+    # The server end: accept one connection, run the handshake, echo one
+    # application message back with "echo:" before it, close.
+    group ServeReport is
+        outcome: String
+        identity: Count
+        protocol: @Count
+        server_name: @String
+        received: List(Byte)
+    end ServeReport
+
+    function serve_once(listener: SocketLease, credentials: List(ServerCredential), protocols: List(List(Byte)),
+                        deadline: Instant) return ServeReport require none ensure none is
+        empty: List(Byte) = List()
+        with lease: SocketLease = accept_connection(listener, deadline)
+            result: Result(ServerHandshake, ServerHandshakeFailure) =
+                accept_handshake(lease, credentials, protocols, deadline)
+            case result is
+                when Err
+                    reason: String = "TLS failure"
+                    if result.error == ServerTimedOut
+                        reason = "timed out"
+                    end if
+                    return ServeReport(outcome = reason, identity = 0, protocol = NONE, server_name = NONE,
+                                       received = empty)
+                when Ok
+                    decided: ServerHandshake = result.value
+                    read: TlsRead = read_tls(lease, decided.session, deadline)
+                    case read is
+                        when TlsData
+                            echoed: @TlsSession = write_tls(lease, read.session, Utf8.encode("echo:") & read.bytes,
+                                                            deadline)
+                            if echoed?
+                                _ = close_tls(lease, echoed, deadline)
+                            end if
+                            return ServeReport(outcome = "connected", identity = decided.identity,
+                                               protocol = decided.protocol, server_name = decided.server_name,
+                                               received = read.bytes)
+                        when TlsClosed | TlsReadFailed
+                            return ServeReport(outcome = "no data", identity = decided.identity,
+                                               protocol = decided.protocol, server_name = decided.server_name,
+                                               received = empty)
+                    end case
+            end case
+        when Err(failure)
+            return ServeReport(outcome = "accept failed", identity = 0, protocol = NONE, server_name = NONE,
+                               received = empty)
+        end with
+    end serve_once
+
+    function serve_text(report: ServeReport) return String require none ensure none is
+        text: String = "server: " & report.outcome
+        if report.outcome == "connected"
+            text = text & f", identity {report.identity}"
+            agreed: @Count = report.protocol
+            if agreed?
+                text = text & f", protocol {agreed}"
+            else
+                text = text & ", no protocol"
+            end if
+            host: @String = report.server_name
+            if host?
+                text = text & ", name " & host
+            else
+                text = text & ", no name"
+            end if
+            text = text & ", got " & Utf8.decode_replacing(report.received)
+        end if
+        return text
+    end serve_text
+
+    # The client of R-17-NET-4, against the test CA, sending `message`,
+    # reading the echo and the server's close_notify, and closing with its
+    # own.
+    function brava_client(port: SocketPort, host: String, message: List(Byte)) return String
+        require none ensure none is
+        deadline: Instant = lab_deadline()
+        empty: List(List(Byte)) = List()
+        trust: TrustSettings = TrustSettings(anchors = List(anchor()), distrusted = empty)
+        with lease: SocketLease = connect_socket(local_endpoint(port), deadline)
+            session: Result(TlsSession, TlsHandshakeFailure) =
+                negotiate_tls(lease, host, "http/1.1", trust, network_utc(), deadline)
+            case session is
+                when Err
+                    if session.error == TlsCertificateRejected
+                        return "client: certificate rejected"
+                    end if
+                    return "client: TLS failure"
+                when Ok
+                    written: @TlsSession = write_tls(lease, session.value, message, deadline)
+                    if not written?
+                        return "client: write failed"
+                    end if
+                    read: TlsRead = read_tls(lease, written, deadline)
+                    case read is
+                        when TlsData
+                            # The server's close_notify, then the client's: an
+                            # orderly end on both sides (a socket closed with
+                            # unread input is reset).
+                            ending: TlsRead = read_tls(lease, read.session, deadline)
+                            _ = close_tls(lease, read.session, deadline)
+                            text: String = "client: connected, got " & Utf8.decode_replacing(read.bytes)
+                            case ending is
+                                when TlsClosed
+                                    return text
+                                when TlsData | TlsReadFailed
+                                    return text & ", no close_notify"
+                            end case
+                        when TlsClosed | TlsReadFailed
+                            return "client: connected, no reply"
+                    end case
+            end case
+        when Err(failure)
+            return "client: connect failed"
+        end with
+    end brava_client
+
+    # The lab client. A ClientHello is described field by field; an empty
+    # list leaves its extension out (`key_share` FALSE leaves key_share out).
+    group LabHello is
+        versions: List(WireWord)
+        suites: List(WireWord)
+        groups: List(WireWord)
+        shares: List(KeyGroup)
+        raw_shares: List(OfferedShare)
+        key_share: Boolean
+        schemes: List(WireWord)
+        server_name: @String
+        protocols: List(String)
+        compat: Boolean
+        compression: List(Byte)
+        extra: List(TlsExtension)
+    end LabHello
+
+    # The ClientHello of the Brava client, with the server name `host`.
+    function standard_hello(host: @String) return LabHello require none ensure none is
+        no_raw: List(OfferedShare) = List()
+        no_extra: List(TlsExtension) = List()
+        return LabHello(versions = List(TLS13), suites = List(AES_SUITE, CHACHA_SUITE),
+                        groups = List(X25519_WORD, P256_WORD), shares = List(X25519), raw_shares = no_raw,
+                        key_share = TRUE, schemes = List(PSS_SCHEME, ECDSA_SCHEME, ED25519_WORD),
+                        server_name = host, protocols = List("http/1.1"), compat = TRUE,
+                        compression = List(Byte(0)), extra = no_extra)
+    end standard_hello
+
+    # What the lab client does after its first ClientHello: the second
+    # ClientHello after a HelloRetryRequest (NONE: the first with one share
+    # of the requested group), a Finished that does not verify, a whole
+    # raw first ClientHello message in place of the described one (with
+    # `raw_record`, the raw bytes are sent as they are, record header
+    # included), and
+    # records sent after the handshake in place of the application message.
+    group LabScript is
+        hello: LabHello
+        retry: @LabHello
+        bad_finished: Boolean
+        raw_first: @List(Byte)
+        raw_record: Boolean
+        message: List(Byte)
+        client_auth: @LabClientAuth
+    end LabScript
+
+    function lab_script(hello: LabHello) return LabScript require none ensure none is
+        return LabScript(hello = hello, retry = NONE, bad_finished = FALSE, raw_first = NONE,
+                         raw_record = FALSE, message = Utf8.encode("ping"), client_auth = NONE)
+    end lab_script
+
+    # The lab client's answer to a CertificateRequest (R-17-NET-19): its
+    # chain and key, and how it misbehaves. LabProperProof sends
+    # Certificate, CertificateVerify and Finished and reports the session;
+    # the others stop before Finished and report the server's alert:
+    # LabNoCertificate an empty Certificate, LabBadVerify a CertificateVerify
+    # whose signature does not verify, LabNoVerify a Finished in place of the
+    # CertificateVerify, LabWrongScheme a CertificateVerify under a scheme
+    # the request did not list.
+    type LabAuthMode is (LabProperProof, LabNoCertificate, LabBadVerify, LabNoVerify, LabWrongScheme)
+
+    group LabClientAuth is
+        chain: List(List(Byte))
+        kind: PrivateKeyKind
+        key: List(Byte)
+        mode: LabAuthMode
+    end LabClientAuth
+
+    # The lab client's report: the outcome and, for a connection, what the
+    # server chose and the echo it sent.
+    function lab_client(port: SocketPort, script: LabScript) return String require none ensure none is
+        deadline: Instant = lab_deadline()
+        with lease: SocketLease = connect_socket(local_endpoint(port), deadline)
+            return lab_handshake(lease, script, deadline)
+        when Err(failure)
+            return "lab: connect failed"
+        end with
+    end lab_client
+
+private
+    group LabShare is
+        named: KeyGroup
+        public_key: List(Byte)
+        secret: List(Byte)
+    end LabShare
+
+    type LabRead is (LabMessage(message: HandshakeMessage, next: @RecordProtector, rest: List(Byte)), LabAlert(description: Byte),
+                     LabStopped)
+
+    function octet(value: Count) return Byte require none ensure none is
+        narrowed: @Byte = Byte'try(value)
+        if not narrowed?
+            panic "lab length over 255"
+        end if
+        return narrowed
+    end octet
+
+    function message_of(read: LabRead) return HandshakeMessage require none ensure none is
+        case read is
+            when LabMessage
+                return read.message
+            when LabAlert | LabStopped
+                panic "not a handshake message"
+        end case
+    end message_of
+
+    function alert_text(description: Byte) return String require none ensure none is
+        return f"lab: alert {description}"
+    end alert_text
+
+    function make_shares(groups: List(KeyGroup)) return List(LabShare) require none ensure none is
+        shares: List(LabShare) = List()
+        for named in groups
+            secret: @List(Byte) = network_entropy()
+            if not secret?
+                panic "no entropy"
+            end if
+            case named is
+                when X25519
+                    key: @List(Byte) = x25519_public(secret)
+                    if not key?
+                        panic "no x25519 key"
+                    end if
+                    shares = append(shares, LabShare(named = named, public_key = key, secret = secret))
+                when P256
+                    domain: @P256Domain = p256_domain()
+                    if not domain?
+                        panic "no p256 domain"
+                    end if
+                    key: @List(Byte) = p256_public(domain, secret)
+                    if not key?
+                        panic "no p256 key"
+                    end if
+                    shares = append(shares, LabShare(named = named, public_key = key, secret = secret))
+            end case
+        end for
+        return shares
+    end make_shares
+
+    function lab_sized(bytes: List(Byte)) return List(Byte) require none ensure none is
+        size: @WireWord = WireWord'try(count(bytes))
+        if not size?
+            panic "lab vector too long"
+        end if
+        return encode_wire_word(size) & bytes
+    end lab_sized
+
+    function words(values: List(WireWord)) return List(Byte) require none ensure none is
+        bytes: List(Byte) = List()
+        for value in values
+            bytes = bytes & encode_wire_word(value)
+        end for
+        return bytes
+    end words
+
+    function encode_hello(hello: LabHello, random: List(Byte), session_id: List(Byte), shares: List(LabShare))
+        return List(Byte) require none ensure none is
+        extensions: List(Byte) = List()
+        if count(hello.versions) > 0
+            versions: List(Byte) = words(hello.versions)
+            extensions = extensions & extension(SUPPORTED_VERSIONS_EXTENSION, List(octet(count(versions))) & versions)
+        end if
+        if count(hello.groups) > 0
+            extensions = extensions & extension(SUPPORTED_GROUPS_EXTENSION, lab_sized(words(hello.groups)))
+        end if
+        if count(hello.schemes) > 0
+            extensions = extensions & extension(SIGNATURE_ALGORITHMS_EXTENSION, lab_sized(words(hello.schemes)))
+        end if
+        host: @String = hello.server_name
+        if host?
+            name: List(Byte) = Utf8.encode(host)
+            extensions = extensions & extension(SERVER_NAME_EXTENSION, lab_sized(List(Byte(0)) & lab_sized(name)))
+        end if
+        if count(hello.protocols) > 0
+            names: List(Byte) = List()
+            for protocol in hello.protocols
+                encoded: List(Byte) = Utf8.encode(protocol)
+                names = names & List(octet(count(encoded))) & encoded
+            end for
+            extensions = extensions & extension(ALPN_EXTENSION, lab_sized(names))
+        end if
+        for item in hello.extra
+            extensions = extensions & extension(item.kind, item.value)
+        end for
+        if hello.key_share
+            entries: List(Byte) = List()
+            for share in shares
+                entries = entries & encode_wire_word(group_word(share.named)) & lab_sized(share.public_key)
+            end for
+            for raw in hello.raw_shares
+                entries = entries & encode_wire_word(raw.code) & lab_sized(raw.key)
+            end for
+            extensions = extensions & extension(KEY_SHARE_EXTENSION, lab_sized(entries))
+        end if
+        body: List(Byte) = List(Byte(3), Byte(3)) & random & List(octet(count(session_id))) & session_id &
+                           lab_sized(words(hello.suites)) & List(octet(count(hello.compression))) & hello.compression &
+                           lab_sized(extensions)
+        message: @List(Byte) = handshake_message(CLIENT_HELLO, body)
+        if not message?
+            panic "lab ClientHello too long"
+        end if
+        return message
+    end encode_hello
+
+    function extension(kind: WireWord, value: List(Byte)) return List(Byte) require none ensure none is
+        return encode_wire_word(kind) & lab_sized(value)
+    end extension
+
+    function key_shares(shares: List(LabShare)) return List(KeyShare) require none ensure none is
+        offered: List(KeyShare) = List()
+        for share in shares
+            offered = append(offered, KeyShare(named = share.named, public_key = share.public_key))
+        end for
+        return offered
+    end key_shares
+
+    function lab_offer(hello: LabHello, random: List(Byte), session_id: List(Byte), shares: List(LabShare))
+        return ClientOffer require none ensure none is
+        protocol: @String = NONE
+        if count(hello.protocols) > 0
+            protocol = "http/1.1"
+        end if
+        return ClientOffer(random = random, session_id = session_id, server_name = hello.server_name,
+                           application_protocol = protocol, shares = key_shares(shares))
+    end lab_offer
+
+    # One handshake message: plaintext before the keys (`protection` NONE),
+    # then protected; a dummy change_cipher_spec is skipped.
+    function read_message(lease: SocketLease, reader: HandshakeReader, protection: @RecordProtector,
+                          pending: List(Byte), deadline: Instant) return LabRead require none ensure none is
+        current: HandshakeReader = reader
+        fragment: List(Byte) = pending
+        keys: @RecordProtector = protection
+        for _ in 1..64
+            step: HandshakeStep = read_handshake(current, fragment)
+            case step is
+                when InvalidHandshakeFrame
+                    return LabStopped
+                when HandshakeReady
+                    return LabMessage(message = step.message, next = keys, rest = step.remainder)
+                when HandshakeMore
+                    current = step.next
+            end case
+            received: TlsRecordRead = receive_tls_record(lease, keys, deadline)
+            case received is
+                when RecordAlertFailure | RecordInputStopped
+                    return LabStopped
+                when RecordReceived
+                    record: TlsRecord = received.value
+                    keys = record.next
+                    case record.plaintext.content is
+                        when ChangeCipherSpec
+                            fragment = List()
+                        when HandshakeRecord
+                            fragment = record.plaintext.message
+                        when AlertRecord
+                            description: @Byte = get(record.plaintext.message, 2)
+                            if description?
+                                return LabAlert(description = description)
+                            end if
+                            return LabStopped
+                        when ApplicationRecord
+                            return LabStopped
+                    end case
+            end case
+        end for
+        return LabStopped
+    end read_message
+
+    function read_alert(lease: SocketLease, protection: @RecordProtector, deadline: Instant) return String
+        require none ensure none is
+        reader: HandshakeReader = start_handshake()
+        empty: List(Byte) = List()
+        read: LabRead = read_message(lease, reader, protection, empty, deadline)
+        case read is
+            when LabAlert
+                return alert_text(read.description)
+            when LabMessage | LabStopped
+                return "lab: no alert"
+        end case
+    end read_alert
+
+    function shared_secret(shares: List(LabShare), peer: KeyShare) return List(Byte) require none ensure none is
+        for share in shares
+            if share.named == peer.named
+                if share.named == X25519
+                    agreed: @List(Byte) = x25519_agree(share.secret, peer.public_key)
+                    if agreed?
+                        return agreed
+                    end if
+                else
+                    domain: @P256Domain = p256_domain()
+                    if domain?
+                        agreed: @List(Byte) = p256_agree(domain, share.secret, peer.public_key)
+                        if agreed?
+                            return agreed
+                        end if
+                    end if
+                end if
+            end if
+        end for
+        panic "the lab client cannot agree on the server's share"
+    end shared_secret
+
+    function suite_name(cipher: RecordCipher) return String require none ensure none is
+        if cipher == Aes128Gcm
+            return "aes128-gcm"
+        end if
+        return "chacha20-poly1305"
+    end suite_name
+
+    function group_name(named: KeyGroup) return String require none ensure none is
+        if named == X25519
+            return "x25519"
+        end if
+        return "p256"
+    end group_name
+
+    function lab_handshake(lease: SocketLease, script: LabScript, deadline: Instant) return String
+        require none ensure none is
+        hello: LabHello = script.hello
+        random: @List(Byte) = network_entropy()
+        session: @List(Byte) = network_entropy()
+        if not random? or not session?
+            panic "no entropy"
+        end if
+        session_id: List(Byte) = List()
+        if hello.compat
+            session_id = session
+        end if
+        shares: List(LabShare) = make_shares(hello.shares)
+        first: List(Byte) = encode_hello(hello, random, session_id, shares)
+        raw: @List(Byte) = script.raw_first
+        if raw?
+            first = raw
+        end if
+        if script.raw_record
+            if not write_all(lease, first, deadline)
+                return "lab: send failed"
+            end if
+        else
+            if not send_plain_handshake(lease, first, deadline)
+                return "lab: send failed"
+            end if
+        end if
+        empty: List(Byte) = List()
+        reply: LabRead = read_message(lease, start_handshake(), NONE, empty, deadline)
+        case reply is
+            when LabAlert
+                return alert_text(reply.description)
+            when LabStopped
+                return "lab: stopped"
+            when LabMessage
+        end case
+        hello_message: HandshakeMessage = message_of(reply)
+        choice: Result(HelloChoice, HelloFailure) =
+            decode_server_choice(hello_message.body, lab_offer(hello, random, session_id, shares))
+        retried: Boolean = FALSE
+        transcript: List(Byte) = first & hello_message.encoded
+        cipher: RecordCipher = Aes128Gcm
+        peer: KeyShare = KeyShare(named = X25519, public_key = empty)
+        local: List(LabShare) = shares
+        case choice is
+            when Err
+                return "lab: bad ServerHello"
+            when Ok
+                decided: HelloChoice = choice.value
+                case decided is
+                    when ServerHello
+                        cipher = decided.cipher
+                        peer = decided.share
+                    when HelloRetry
+                        retried = TRUE
+                        requested: @KeyGroup = decided.requested_group
+                        if not requested?
+                            return "lab: retry without a group"
+                        end if
+                        second_hello: LabHello = LabHello(from hello, shares = List(requested))
+                        override: @LabHello = script.retry
+                        if override?
+                            second_hello = override
+                        end if
+                        local = make_shares(second_hello.shares)
+                        second: List(Byte) = encode_hello(second_hello, random, session_id, local)
+                        compressed: @List(Byte) = handshake_message(MESSAGE_HASH, sha_256(first).bytes)
+                        if not compressed? or not send_plain_handshake(lease, second, deadline)
+                            return "lab: send failed"
+                        end if
+                        final: LabRead = read_message(lease, start_handshake(), NONE, empty, deadline)
+                        case final is
+                            when LabAlert
+                                return alert_text(final.description)
+                            when LabStopped
+                                return "lab: stopped"
+                            when LabMessage
+                        end case
+                        second_choice: Result(HelloChoice, HelloFailure) =
+                            decode_server_choice(message_of(final).body, lab_offer(second_hello, random, session_id, local))
+                        case second_choice is
+                            when Err
+                                return "lab: bad second ServerHello"
+                            when Ok
+                                again: HelloChoice = second_choice.value
+                                case again is
+                                    when HelloRetry
+                                        return "lab: second HelloRetryRequest"
+                                    when ServerHello
+                                        cipher = again.cipher
+                                        peer = again.share
+                                end case
+                        end case
+                        transcript = compressed & hello_message.encoded & second & message_of(final).encoded
+                end case
+        end case
+        return finish_lab(lease, script, cipher, shared_secret(local, peer), transcript, peer.named, retried, deadline)
+    end lab_handshake
+
+    function finish_lab(lease: SocketLease, script: LabScript, cipher: RecordCipher, shared: List(Byte),
+                        hello_transcript: List(Byte), named: KeyGroup, retried: Boolean, deadline: Instant) return String
+        require none ensure none is
+        secrets: @HandshakeSecrets = handshake_secrets(shared, sha_256(hello_transcript))
+        if not secrets?
+            return "lab: no secrets"
+        end if
+        incoming: @RecordProtector = new_protection(secrets.traffic.server, cipher)
+        outgoing: @RecordProtector = new_protection(secrets.traffic.client, cipher)
+        if not incoming? or not outgoing?
+            return "lab: no keys"
+        end if
+        transcript: List(Byte) = hello_transcript
+        kinds: List(Byte) = List(ENCRYPTED_EXTENSIONS, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED)
+        auth: @LabClientAuth = script.client_auth
+        request: List(Byte) = List()
+        if auth?
+            kinds = List(ENCRYPTED_EXTENSIONS, CERTIFICATE_REQUEST, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED)
+        end if
+        messages: List(HandshakeMessage) = List()
+        keys: @RecordProtector = incoming
+        rest: List(Byte) = List()
+        for kind in kinds
+            read: LabRead = read_message(lease, start_handshake(), keys, rest, deadline)
+            case read is
+                when LabAlert
+                    return alert_text(read.description)
+                when LabStopped
+                    return "lab: stopped in the server flight"
+                when LabMessage
+                    if read.message.kind <> kind
+                        return "lab: unexpected server message"
+                    end if
+                    keys = read.next
+                    rest = read.rest
+                    messages = append(messages, read.message)
+            end case
+        end for
+        if auth?
+            if count(messages) <> 5
+                return "lab: short flight"
+            end if
+            request = messages[2].encoded
+            messages = List(messages[1], messages[3], messages[4], messages[5])
+        end if
+        if count(messages) <> 4
+            return "lab: short flight"
+        end if
+        extensions: HandshakeMessage = messages[1]
+        certificate: HandshakeMessage = messages[2]
+        verify: HandshakeMessage = messages[3]
+        finished: HandshakeMessage = messages[4]
+        chain: Result(List(List(Byte)), ChainFailure) = decode_certificate_chain(certificate.body)
+        leaf: @Certificate = NONE
+        case chain is
+            when Err
+                return "lab: bad Certificate"
+            when Ok
+                first_der: @List(Byte) = get(chain.value, 1)
+                if first_der?
+                    leaf = read_certificate(first_der)
+                end if
+        end case
+        if not leaf?
+            return "lab: no leaf"
+        end if
+        transcript = transcript & extensions.encoded & request & certificate.encoded
+        fields: @SignatureMessage = certificate_verify(verify.body)
+        if not fields?
+            return "lab: bad CertificateVerify"
+        end if
+        scheme: VerificationScheme = Ed25519
+        scheme_text: String = "ed25519"
+        if fields.scheme == ECDSA_SCHEME
+            scheme = EcdsaP256Sha256
+            scheme_text = "ecdsa_secp256r1_sha256"
+        else
+            if fields.scheme <> ED25519_WORD
+                return "lab: unexpected scheme"
+            end if
+        end if
+        space: Byte = 0x20
+        separator: Byte = 0
+        padding: List(Byte) = repeat(List(space), 64)
+        context: List(Byte) = Utf8.encode("TLS 1.3, server CertificateVerify")
+        content: List(Byte) = padding & context & List(separator) & sha_256(transcript).bytes
+        if not verify_tls_signature(leaf.public_key, scheme, content, fields.signature)
+            return "lab: CertificateVerify does not verify"
+        end if
+        transcript = transcript & verify.encoded
+        server_mac: @Digest = finished_mac(secrets.traffic.server, sha_256(transcript))
+        if not server_mac? or server_mac.bytes <> finished.body
+            return "lab: server Finished does not verify"
+        end if
+        transcript = transcript & finished.encoded
+        traffic: @TrafficSecrets = application_secrets(secrets.handshake, sha_256(transcript))
+        if not traffic?
+            return "lab: no client keys"
+        end if
+        if auth?
+            proof: LabProof = client_proof(lease, outgoing, transcript, auth, deadline)
+            case proof is
+                when LabProofFailed
+                    return "lab: client proof not sent"
+                when LabProofStopped
+                    after_finished: @RecordProtector = new_protection(traffic.server, cipher)
+                    return read_alert(lease, after_finished, deadline)
+                when LabProofSent
+                    outgoing = proof.next
+                    transcript = proof.transcript
+            end case
+        end if
+        client_mac: @Digest = finished_mac(secrets.traffic.client, sha_256(transcript))
+        if not client_mac?
+            return "lab: no client keys"
+        end if
+        mac: List(Byte) = client_mac.bytes
+        if script.bad_finished
+            first_octet: @Byte = get(mac, 1)
+            if first_octet?
+                flipped: Byte = 255 - first_octet
+                mac = List(flipped) & right(mac, count(mac) - 1)
+            end if
+        end if
+        message: @List(Byte) = handshake_message(FINISHED, mac)
+        if not message?
+            return "lab: no Finished"
+        end if
+        if script.hello.compat
+            if not write_all(lease, List(Byte(20), Byte(3), Byte(3), Byte(0), Byte(1), Byte(1)), deadline)
+                return "lab: send failed"
+            end if
+        end if
+        sent: @RecordProtector = send_tls_record(lease, outgoing, HandshakeRecord, message, deadline)
+        if not sent?
+            return "lab: send failed"
+        end if
+        if auth?
+            # A server that rejects the client's chain answers with an
+            # alert under its application key; one that accepts it closes
+            # the connection.
+            verdict: String = read_alert(lease, new_protection(traffic.server, cipher), deadline)
+            if verdict <> "lab: no alert"
+                return verdict
+            end if
+            return "lab: authenticated, " & suite_name(cipher) & ", " & scheme_text & ", request " &
+                   request_text(request)
+        end if
+        if script.bad_finished
+            # The server's alert after its Finished is under its application
+            # key (RFC 8446 section 7.3).
+            after: @RecordProtector = new_protection(traffic.server, cipher)
+            return read_alert(lease, after, deadline)
+        end if
+        receiving: @RecordProtector = new_protection(traffic.server, cipher)
+        sending: @RecordProtector = new_protection(traffic.client, cipher)
+        if not receiving? or not sending?
+            return "lab: no application keys"
+        end if
+        session: TlsSession = TlsSession(receiving = receiving, sending = sending, peer_updates = 0)
+        written: @TlsSession = write_tls(lease, session, script.message, deadline)
+        if not written?
+            return "lab: write failed"
+        end if
+        reply: TlsRead = read_tls(lease, written, deadline)
+        echo: String = "no reply"
+        case reply is
+            when TlsData
+                echo = Utf8.decode_replacing(reply.bytes)
+            when TlsClosed | TlsReadFailed
+        end case
+        report: String = "lab: connected, " & suite_name(cipher) & ", " & group_name(named) & ", " & scheme_text
+        if retried
+            report = report & ", retried"
+        end if
+        report = report & ", " & extensions_text(extensions.body) & ", " & leaf_text(leaf) & ", got " & echo
+        return report
+    end finish_lab
+
+    # The server's EncryptedExtensions as text: the ALPN protocol and
+    # whether server_name was acknowledged.
+    function extensions_text(body: List(Byte)) return String require none ensure none is
+        parsed: @List(TlsExtension) = parse_extensions(body)
+        if not parsed?
+            return "bad extensions"
+        end if
+        protocol: String = "no alpn"
+        acknowledged: String = "no name ack"
+        for item in parsed
+            if item.kind == ALPN_EXTENSION
+                protocol = "alpn " & Utf8.decode_replacing(right(item.value, count(item.value) - 3))
+            end if
+            if item.kind == SERVER_NAME_EXTENSION
+                acknowledged = "name ack"
+            end if
+        end for
+        return protocol & ", " & acknowledged
+    end extensions_text
+
+    function leaf_text(leaf: Certificate) return String require none ensure none is
+        names: @List(String) = dns_names(leaf)
+        if not names?
+            return "leaf ?"
+        end if
+        text: String = "leaf"
+        for item in names
+            text = text & " " & item
+        end for
+        return text
+    end leaf_text
+    type LabProof is (LabProofSent(next: RecordProtector, transcript: List(Byte)), LabProofStopped,
+                      LabProofFailed)
+
+    # The client's Certificate and CertificateVerify as the mode says. A
+    # mode that misbehaves stops there: the server's alert is next.
+    function client_proof(lease: SocketLease, outgoing: RecordProtector, transcript: List(Byte),
+                          auth: LabClientAuth, deadline: Instant) return LabProof require none ensure none is
+        certificate: @List(Byte) = certificate_message(auth.chain)
+        if auth.mode == LabNoCertificate
+            certificate = empty_client_certificate()
+        end if
+        if not certificate?
+            return LabProofFailed
+        end if
+        content: List(Byte) = client_verify_content(sha_256(transcript & certificate).bytes)
+        signed: Result(List(Byte), String) = Result.Err(error = "")
+        scheme: WireWord = ECDSA_SCHEME
+        case auth.kind is
+            when P256PrivateKey
+                signed = sign_p256(auth.key, content)
+            when Ed25519PrivateKey
+                signed = sign_ed25519(auth.key, content)
+                scheme = ED25519_WORD
+        end case
+        if auth.mode == LabWrongScheme
+            scheme = PSS_SCHEME
+        end if
+        signature: List(Byte) = List()
+        case signed is
+            when Err
+                return LabProofFailed
+            when Ok
+                signature = signed.value
+        end case
+        if auth.mode == LabBadVerify
+            first_octet: @Byte = get(signature, 1)
+            if first_octet?
+                flipped: Byte = 255 - first_octet
+                signature = List(flipped) & right(signature, count(signature) - 1)
+            end if
+        end if
+        verify: @List(Byte) = certificate_verify_message(scheme, signature)
+        if not verify?
+            return LabProofFailed
+        end if
+        flight: List(Byte) = certificate & verify
+        if auth.mode == LabNoCertificate
+            flight = certificate
+        end if
+        if auth.mode == LabNoVerify
+            stray: @List(Byte) = handshake_message(FINISHED, repeat(List(Byte(0)), 32))
+            if not stray?
+                return LabProofFailed
+            end if
+            flight = certificate & stray
+        end if
+        sent: @RecordProtector = send_tls_record(lease, outgoing, HandshakeRecord, flight, deadline)
+        if not sent?
+            return LabProofFailed
+        end if
+        if auth.mode <> LabProperProof
+            return LabProofStopped
+        end if
+        return LabProofSent(next = sent, transcript = transcript & certificate & verify)
+    end client_proof
+
+    # The CertificateRequest as text: its context length and listed schemes.
+    function request_text(request: List(Byte)) return String require none ensure none is
+        if count(request) < 4
+            return "none"
+        end if
+        schemes: @List(WireWord) = requested_schemes(right(request, count(request) - 4))
+        if not schemes?
+            return "unreadable"
+        end if
+        text: String = "schemes"
+        for scheme in schemes
+            text = text & f" {scheme}"
+        end for
+        return text
+    end request_text
+end TlsLab

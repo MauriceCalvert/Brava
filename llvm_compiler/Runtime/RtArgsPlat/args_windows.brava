@@ -1,0 +1,250 @@
+-- runtime/args_windows.brava -- command-line arguments on Windows (§14.2, §17.13).
+--
+-- The Windows platform file of the arguments (R-16-INTR-16, one platform
+-- file per operating system). The process command line is one UTF-16 string
+-- (GetCommandLineW), tokenised here with the MSVC rules; args_linux.brava
+-- reads the already-tokenised argv of the kernel instead. The two files define
+-- the same four accessors; args.brava keeps the UTF-16 helpers both
+-- platforms' OsName code shares.
+
+package Runtime.RtArgsPlat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL1
+    use Runtime.RtOsL2
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Memory
+
+public
+
+    -- Tokeniser shared by every accessor. Walks the command line `w`.
+    -- When `target` names an existing token it materialises that token's
+    -- unescaped UTF-16 content into a fresh buffer and returns a 3-slot
+    -- record [found=1, wbuf, units]; otherwise it returns [found=0,
+    -- token_count, 0]. The command line is never longer than the buffer
+    -- we size to it, so one allocation of the full code-unit length is
+    -- always enough headroom for any single token's content.
+    --
+    -- Token 0 (the programme name) uses the special rule: if it opens
+    -- with a quote it runs to the next quote (quotes stripped), otherwise
+    -- to the first whitespace; no backslash escapes apply. Tokens 1.. use
+    -- the MSVCRT backslash/quote rule: 2n backslashes + quote => n
+    -- backslashes and a quote toggle; 2n+1 => n backslashes and a literal
+    -- quote; backslashes not before a quote are literal.
+    function arg_tokenise(w: @Byte, target: Count) return @Byte is
+        rec: @Byte = heap_new(24)
+        store_i64(rec, 0)
+        store_i64(ptr_add(rec, 8), 0)
+        store_i64(ptr_add(rec, 16), 0)
+        if not w?
+            return rec
+        end if
+
+        -- Total command-line length in code units; bounds the scan and
+        -- sizes the per-token content buffer.
+        clen: Count = 0
+        while u16_at(w, clen) <> 0
+            clen = clen + 1
+        end while
+
+        out: @Byte = heap_new((clen + 1) * 2)
+        i:     Count = 0
+        token: Count = 0
+
+        -- Programme name (token 0).
+        c: Count = u16_at(w, i)
+        if c <> 0
+            outlen: Count = 0
+            if c == 34            -- opening quote: copy until closing quote
+                i = i + 1
+                while u16_at(w, i) <> 0 and u16_at(w, i) <> 34
+                    u16_store(out, outlen, u16_at(w, i))
+                    outlen = outlen + 1
+                    i = i + 1
+                end while
+                if u16_at(w, i) == 34
+                    i = i + 1     -- step past closing quote
+                end if
+            else                  -- copy until whitespace
+                while u16_at(w, i) <> 0 and (not arg_is_space(u16_at(w, i)))
+                    u16_store(out, outlen, u16_at(w, i))
+                    outlen = outlen + 1
+                    i = i + 1
+                end while
+            end if
+            if target == 0
+                store_i64(rec, 1)
+                store_i64(ptr_add(rec, 8), ptr_to_int(out))
+                store_i64(ptr_add(rec, 16), outlen)
+                return rec
+            end if
+            token = 1
+        end if
+
+        -- User arguments (tokens 1..).
+        more: Boolean = TRUE
+        while more
+            while u16_at(w, i) <> 0 and arg_is_space(u16_at(w, i))
+                i = i + 1
+            end while
+            if u16_at(w, i) == 0
+                more = FALSE
+            end if
+          if more
+            outlen:    Count   = 0
+            in_quotes: Boolean = FALSE
+            scanning:  Boolean = TRUE
+            while scanning
+                cc: Count = u16_at(w, i)
+                if cc == 0
+                    scanning = FALSE
+                elsif (not in_quotes) and arg_is_space(cc)
+                    scanning = FALSE
+                elsif cc == 92           -- backslash run
+                    nslash: Count = 0
+                    while u16_at(w, i) == 92
+                        nslash = nslash + 1
+                        i = i + 1
+                    end while
+                    if u16_at(w, i) == 34
+                        -- Emit floor(nslash/2) literal backslashes; an
+                        -- odd count escapes the quote (literal "), an even
+                        -- count toggles the quote state.
+                        pairs: Count = raw_quotient(nslash, 2)
+                        k: Count = 0
+                        while k < pairs
+                            u16_store(out, outlen, 92)
+                            outlen = outlen + 1
+                            k = k + 1
+                        end while
+                        if raw_remainder(nslash, 2) == 0
+                            in_quotes = not in_quotes
+                        else
+                            u16_store(out, outlen, 34)
+                            outlen = outlen + 1
+                        end if
+                        i = i + 1
+                    else
+                        -- Backslashes not before a quote are literal.
+                        k: Count = 0
+                        while k < nslash
+                            u16_store(out, outlen, 92)
+                            outlen = outlen + 1
+                            k = k + 1
+                        end while
+                    end if
+                elsif cc == 34
+                    in_quotes = not in_quotes
+                    i = i + 1
+                else
+                    u16_store(out, outlen, cc)
+                    outlen = outlen + 1
+                    i = i + 1
+                end if
+            end while
+            if token == target
+                store_i64(rec, 1)
+                store_i64(ptr_add(rec, 8), ptr_to_int(out))
+                store_i64(ptr_add(rec, 16), outlen)
+                return rec
+            end if
+            token = token + 1
+          end if
+        end while
+
+        free(out)
+        -- Not found: report the total token count.
+        store_i64(rec, 0)
+        store_i64(ptr_add(rec, 8), token)
+        store_i64(ptr_add(rec, 16), 0)
+        return rec
+    end arg_tokenise
+
+public
+
+    -- Number of command-line arguments, NOT including the programme name
+    -- (§17.13 R-17-ARGS-4). Token count minus one (the programme name);
+    -- never negative.
+    function arg_count() return Count is
+        w:   @Byte = Kernel32.get_command_line_w()
+        rec: @Byte = arg_tokenise(w, -1)
+        total: Count = load_i64(ptr_add(rec, 8))
+        free(rec)
+        if total <= 0
+            return 0
+        end if
+        return total - 1
+    end arg_count
+
+    -- The user argument at one-based position, equal to its token index.
+    function arg(position: Count) return @Byte is
+        if position < 1
+            panic_index_out_of_range()
+        end if
+        rec: @Byte = arg_tokenise(Kernel32.get_command_line_w(), position)
+        if load_i64(rec) == 0
+            free(rec)
+            panic_index_out_of_range()
+        end if
+        return arg_name(rec)
+    end arg
+
+    -- The programme name is token zero.
+    function program_name() return @Byte is
+        rec: @Byte = arg_tokenise(Kernel32.get_command_line_w(), 0)
+        if load_i64(rec) == 0
+            free(rec)
+            return os_name_new(seq_new_raw_tag(SEQ_TAG_UNITS))
+        end if
+        return arg_name(rec)
+    end program_name
+
+    function arg_name(rec: @Byte) return @Byte is
+        buf: @Byte = int_to_ptr(load_i64(ptr_add(rec, 8)))
+        units: Count = load_i64(ptr_add(rec, 16))
+        name: @Byte = os_name_of_wide(buf, units)
+        free(buf)
+        free(rec)
+        return name
+    end arg_name
+
+    -- The path of the program's own executable file, the process module's
+    -- name (GetModuleFileNameW), or an empty name when it cannot be read.
+    -- The Windows display host finds its worker beside it
+    -- (R-17-DISPLAY-WIN-0).
+    function program_file() return @Byte is
+        capacity: Count = 32_768
+        buffer: @Byte = heap_new(raw_mul(capacity, 2))
+        units: Count = Kernel32.get_module_file_name_w(NONE, buffer, capacity)
+        if units <= 0 or units >= capacity
+            units = 0
+        end if
+        name: @Byte = os_name_of_wide(buffer, units)
+        free(buffer)
+        return name
+    end program_file
+
+    -- The result owns its OsName elements through the template's descriptor.
+    function os_args(template: @Byte) return @Byte is
+        wide: @Byte = Kernel32.get_command_line_w()
+        result: @Byte = seq_new_like(template)
+        position: Count = 1
+        while TRUE
+            rec: @Byte = arg_tokenise(wide, position)
+            if load_i64(rec) == 0
+                free(rec)
+                return result
+            end if
+            seq_append(result, ptr_to_int(arg_name(rec)))
+            position = position + 1
+        end while
+        return result
+    end os_args
+
+end Runtime.RtArgsPlat

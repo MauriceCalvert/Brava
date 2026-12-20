@@ -1,0 +1,67 @@
+#@test_id:           T-13-KILL-5-run_escalate_busy
+#@spec:              R-13-KILL-5, R-13-KILL-4, R-13-JOIN-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-fail
+#@expect-exit:       137
+#@expect-stdout:     worker running
+#@expect-stdout:     caught the kill, ignoring it
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.5.2 R-13-KILL-5: a task that catches TaskCancelled and keeps
+# computing instead of returning is still there when the grace period
+# (the manifest's kill_grace_milliseconds, 250 here) is over: the
+# runtime ends the process with the fatal KillTimeout, exit code 137.
+# join never returns.
+use Io
+use Panic
+use Concurrent
+use Task
+
+type Num is 0..1_000_000
+
+function stubborn(ready: SharedSender(Num)) require none ensure none is
+    value_i: Num = 0
+    try
+        send(ready, Num(1))
+        while TRUE
+            value_i = value_i + 1
+            if value_i == 1_000_000
+                value_i = 0
+            end if
+        end while
+    when panic(e)
+        Io.print_line("caught the kill, ignoring it")
+        while TRUE
+            value_i = value_i + 1
+            if value_i == 1_000_000
+                value_i = 0
+            end if
+        end while
+    end try
+end stubborn
+
+function main() require none ensure none is
+    ready_out: SharedSender(Num), ready: SharedReceiver(Num) = channel()
+    with root: TaskScope = Task.scope()
+        value_w: Task() = Task.start(root, stubborn, ready_out)
+        value_r: Num = receive(ready)
+        Io.print_line("worker running")
+        Concurrent.kill(value_w)
+        try
+            Task.join(value_w)
+            Io.print_line("returned")
+        when panic(e)
+            case e is
+                when TaskCancelled
+                    Io.print_line("escalated")
+                when others
+                    Io.print_line("other panic")
+            end case
+        end try
+        Io.print_line(to_string(Concurrent.is_complete(value_w)))
+    end with
+end main

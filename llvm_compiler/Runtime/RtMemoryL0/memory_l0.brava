@@ -1,0 +1,374 @@
+-- runtime/memory_l0.brava -- a layer of memory.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtMemoryL0 is
+    use Runtime.RtBudget
+    use Runtime.RtFreeze
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRegion
+    use Runtime.RtReleaseL0
+    use Runtime.RtSecretMemoryL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- The pool: the largest pooled block (header included), the slab size,
+    -- and the bit position of the class tag in the descriptor word.
+    STORE_SMALL_MAX: Count = 512
+
+    STORE_SLAB:      Count = 65536
+
+    STORE_TAG_SHIFT: Count = 56
+
+    STORE_SECRET_TAG: Count = 128
+
+    STORE_CLASS_MASK: Count = 15
+
+    -- An aligned block (acquire_aligned_or_none, value-representation
+    -- design 3.2): its value starts `pad` bytes (16, 32 or 48) past the
+    -- place the block's own header would give it, so that it lies on an
+    -- `align`-byte boundary (align a power of two, 16 < align <=
+    -- STORE_ALIGN_MAX, the target's line L); its header is moved with it,
+    -- to -16 and -8 of the value, and the pad is kept in bits 4-5 of the
+    -- tag byte (STORE_PAD_BITS, the pad itself, a multiple of 16 below 64),
+    -- from which free finds the block's start. 0 for every other block.
+    STORE_PAD_BITS:  Count = 48
+
+    STORE_ALIGN_MAX: Count = 64
+
+    -- The thread's own free blocks: in the thread's Store words
+    -- (brava.store_thread) after the release queue's four, per class a
+    -- head and a count; at most STORE_TC_MAX blocks a class (a free past
+    -- that goes to the shared list, so a thread that frees what others
+    -- allocate keeps at most 8 x 64 blocks).
+    STORE_TC_BASE:   Count = 32
+
+    STORE_TC_MAX:    Count = 64
+
+    -- The size class of a block of `total` bytes (header included,
+    -- total <= STORE_SMALL_MAX).
+    function store_class(total: Count) return Count is
+        if total <= 32
+            return 0
+        elsif total <= 48
+            return 1
+        elsif total <= 64
+            return 2
+        elsif total <= 96
+            return 3
+        elsif total <= 128
+            return 4
+        elsif total <= 192
+            return 5
+        elsif total <= 256
+            return 6
+        end if
+        return 7
+    end store_class
+
+    function store_class_size(c: Count) return Count is
+        if c == 0
+            return 32
+        elsif c == 1
+            return 48
+        elsif c == 2
+            return 64
+        elsif c == 3
+            return 96
+        elsif c == 4
+            return 128
+        elsif c == 5
+            return 192
+        elsif c == 6
+            return 256
+        end if
+        return 512
+    end store_class_size
+
+    -- A block of class c from its free list, else carved from the class's
+    -- slab (a new 64 KB slab from the program's memory region when it is
+    -- used up); NONE when the region has no memory.
+    function store_take(c: Count) return @Byte is
+        tc: @Byte = ptr_add(store_thread(), raw_add(STORE_TC_BASE, raw_shift_left(c, 4)))
+        own: @Byte = load_ptr(tc)
+        if own?
+            store_ptr(tc, load_ptr(own))
+            store_i64(ptr_add(tc, 8), raw_sub(load_i64(ptr_add(tc, 8)), 1))
+            return own
+        end if
+        cell: @Byte = ptr_add(store_cells(), raw_shift_left(c, 5))
+        lock: @Byte = ptr_add(cell, 24)
+        store_lock(lock)
+        base: @Byte = load_ptr(cell)
+        if base?
+            store_ptr(cell, load_ptr(base))
+            store_unlock(lock)
+            return base
+        end if
+        csize: Count = store_class_size(c)
+        bump: @Byte = load_ptr(ptr_add(cell, 8))
+        if not bump? or raw_add(ptr_to_int(bump), csize) > ptr_to_int(load_ptr(ptr_add(cell, 16)))
+            bump = store_refill(cell)
+            if not bump?
+                store_unlock(lock)
+                return NONE
+            end if
+        end if
+        store_ptr(ptr_add(cell, 8), ptr_add(bump, csize))
+        store_unlock(lock)
+        return bump
+    end store_take
+
+    -- Fresh storage of `size` bytes with kind `kind` and count 1, zeroed
+    -- when `zeroed`; NONE when the region has no memory. With store_take,
+    -- the only call of the region's allocator for values. A block that
+    -- fits the pool is zeroed in place (at most 64 words); a larger one is
+    -- a block of the region.
+    function acquire_or_none(kind: Count, size: Count, zeroed: Boolean) return @Byte is
+        total: Count = raw_add(size, STORE_HEADER)
+        if total > STORE_SMALL_MAX
+            return store_big_acquire(kind, size, zeroed, secret_allocating())
+        end if
+        c: Count = store_class(total)
+        base: @Byte = store_take(c)
+        if not base?
+            return NONE
+        end if
+        -- (raw: c is a class, 0..7, so c + 1 cannot overflow; the Store's
+        -- acquire raises nothing but its own AllocationFailure, #1072)
+        tag: Count = raw_add(c, 1)
+        if secret_allocating()
+            tag = raw_bit_or(tag, STORE_SECRET_TAG)
+        end if
+        store_i64(base, raw_bit_or(kind, raw_shift_left(tag, STORE_TAG_SHIFT)))
+        store_i64(ptr_add(base, 8), 1)
+        if zeroed
+            -- (the block is a whole class size, a multiple of 16)
+            at: Count = STORE_HEADER
+            end_at: Count = store_class_size(c)
+            while at < end_at
+                store_i64(ptr_add(base, at), 0)
+                at = raw_add(at, 8)
+            end while
+        end if
+        return ptr_add(base, STORE_HEADER)
+    end acquire_or_none
+
+public
+
+    -- Fresh storage of `size` bytes as acquire_or_none's, its value on an
+    -- `align`-byte boundary (value-representation design 3.2: a type that
+    -- holds one reference is aligned to the power of two at or above its
+    -- size, up to L). An alignment of at most 16 is every block's (the
+    -- header keeps HeapAlloc's 16 bytes): the plain acquire_or_none, no
+    -- cost. A larger one takes a block `align - 16` bytes longer, from the
+    -- pool or the region as its total decides, and moves the value and
+    -- its header up to the first boundary in it; the pad is recorded in
+    -- the tag byte (STORE_PAD_BITS) for free. NONE when the region has
+    -- no memory, or for an alignment that is not a power of two at most
+    -- STORE_ALIGN_MAX (a lowerer defect, refused as a failed acquire).
+    function acquire_aligned_or_none(kind: Count, size: Count, align: Count, zeroed: Boolean) return @Byte is
+        if align <= STORE_HEADER
+            return acquire_or_none(kind, size, zeroed)
+        end if
+        if align > STORE_ALIGN_MAX or raw_bit_and(align, raw_sub(align, 1)) <> 0
+            return NONE
+        end if
+        -- (raw: align - 16 is at most 48; a size the sum would wrap is
+        -- refused as the platform would refuse it)
+        longer: Count = raw_add(size, raw_sub(align, STORE_HEADER))
+        if raw_ult(longer, size)
+            return NONE
+        end if
+        p: @Byte = acquire_or_none(kind, longer, zeroed)
+        if not p?
+            return NONE
+        end if
+        pad: Count = raw_bit_and(raw_sub(0, ptr_to_int(p)), raw_sub(align, 1))
+        if pad == 0
+            return p
+        end if
+        word: Count = load_i64(ptr_add(p, raw_sub(0, STORE_HEADER)))
+        q: @Byte = ptr_add(p, pad)
+        store_i64(ptr_add(q, raw_sub(0, STORE_HEADER)), raw_bit_or(word, raw_shift_left(pad, STORE_TAG_SHIFT)))
+        store_i64(ptr_add(q, raw_sub(0, 8)), 1)
+        return q
+    end acquire_aligned_or_none
+
+public
+
+    -- A new slab for the class cell `cell` (the caller holds the cell's
+    -- lock): the slab's base, its end stored in the cell; NONE when the
+    -- budget or the region has no memory. The cold half of store_take,
+    -- a call of its own (public: not inlined into the pool's fast path).
+    function store_refill(cell: @Byte) return @Byte is
+        freeze_check()
+        if not budget_reserve(STORE_SLAB)
+            return NONE
+        end if
+        slab: @Byte = region_alloc(STORE_SLAB, FALSE)
+        if not slab?
+            budget_refund(STORE_SLAB)
+            return NONE
+        end if
+        store_ptr(ptr_add(cell, 16), ptr_add(slab, STORE_SLAB))
+        return slab
+    end store_refill
+
+public
+
+    -- A block of the region for acquire_or_none (a request too large for the
+    -- pool), as the pool's fast path never is: the cold half of
+    -- acquire_or_none, a call of its own.
+    function store_big_acquire(kind: Count, size: Count, zeroed: Boolean, secret: Boolean) return @Byte is
+        freeze_check()
+        total: Count = raw_add(size, STORE_HEADER)
+        -- With a budget the block has a prefix of one size word (16
+        -- bytes, which keeps the alignment): free gives back what was
+        -- reserved, whatever the region rounds the block to.
+        prefix: Count = 0
+        if secret or store_budget_limit() <> 0
+            prefix = STORE_HEADER
+            if raw_ult(raw_add(total, prefix), size)
+                return NONE
+            end if
+            if not budget_reserve(raw_add(total, prefix))
+                return NONE
+            end if
+        end if
+        big: @Byte = region_alloc(raw_add(total, prefix), zeroed)
+        if not big?
+            if prefix <> 0
+                budget_refund(raw_add(total, prefix))
+            end if
+            return NONE
+        end if
+        if prefix <> 0
+            store_i64(big, raw_add(total, prefix))
+            big = ptr_add(big, prefix)
+        end if
+        descriptor: Count = kind
+        if secret
+            descriptor = raw_bit_or(kind, raw_shift_left(STORE_SECRET_TAG, STORE_TAG_SHIFT))
+        end if
+        store_i64(big, descriptor)
+        store_i64(ptr_add(big, 8), 1)
+        return ptr_add(big, STORE_HEADER)
+    end store_big_acquire
+
+public
+
+    -- Gives a block of the region (class tag 0) back; `base` is its header.
+    -- With a budget the size word in front of it is refunded. Cold half of
+    -- free.
+    function store_big_free(base: @Byte, secret: Boolean) is
+        whole: @Byte = base
+        if secret or store_budget_limit() <> 0
+            -- The prefix records the requested extent, including both headers.
+            whole = ptr_add(base, raw_sub(0, STORE_HEADER))
+            extent: Count = load_i64(whole)
+            if secret
+                wipe_secret_bytes(ptr_add(base, STORE_HEADER), raw_sub(raw_sub(extent, STORE_HEADER), STORE_HEADER))
+            end if
+            budget_refund(extent)
+        end if
+        region_free(whole)
+    end store_big_free
+
+public
+
+    -- try_acquire_zeroed(kind, size): as acquire_zeroed, NONE on failure.
+    -- For code that runs on a thread with no task to receive a panic (the
+    -- callback bridge's foreign threads, a worker's block).
+    function try_acquire_zeroed(kind: Count, size: Count) return @Byte is
+        return acquire_or_none(kind, size, TRUE)
+    end try_acquire_zeroed
+
+public
+
+    -- The storage acquire returned at `p` is given back: a pooled block to
+    -- its class's free list (the link is the descriptor word), a block of
+    -- the region back to the region. The block starts at the header, or the
+    -- pad of an aligned block (STORE_PAD_BITS) before it.
+    function free(p: @Byte) is
+        if not p?
+            return
+        end if
+        -- (raw arithmetic: the header's offset is a constant and the tag is
+        -- at least 1 where it is decremented, so free raises nothing, as
+        -- every drop must: R-00-RC-3, #1072)
+        flags: Count = raw_shift_right(load_i64(ptr_add(p, raw_sub(0, STORE_HEADER))), STORE_TAG_SHIFT)
+        base: @Byte = ptr_add(p, raw_sub(0, raw_add(STORE_HEADER, raw_bit_and(flags, STORE_PAD_BITS))))
+        tag: Count = raw_bit_and(flags, STORE_CLASS_MASK)
+        secret: Boolean = raw_bit_and(flags, STORE_SECRET_TAG) <> 0
+        if tag == 0
+            store_big_free(base, secret)
+            return
+        end if
+        if secret
+            wipe_secret_bytes(ptr_add(base, STORE_HEADER), raw_sub(store_class_size(raw_sub(tag, 1)), STORE_HEADER))
+        end if
+        tc: @Byte = ptr_add(store_thread(), raw_add(STORE_TC_BASE, raw_shift_left(raw_sub(tag, 1), 4)))
+        n: Count = load_i64(ptr_add(tc, 8))
+        if n < STORE_TC_MAX
+            store_ptr(base, load_ptr(tc))
+            store_ptr(tc, base)
+            store_i64(ptr_add(tc, 8), raw_add(n, 1))
+            return
+        end if
+        cell: @Byte = ptr_add(store_cells(), raw_shift_left(raw_sub(tag, 1), 5))
+        lock: @Byte = ptr_add(cell, 24)
+        store_lock(lock)
+        store_ptr(base, load_ptr(cell))
+        store_ptr(cell, base)
+        store_unlock(lock)
+    end free
+
+public
+
+    -- store_descriptor(p): the descriptor word of the value at p, a kind
+    -- code or the address of a descriptor record (store_kinds.brava), with
+    -- the pool's class tag masked off. The runtime's collection operations
+    -- read a seq's descriptor through it: a result built from a source
+    -- carries the source's descriptor, and the release of a slot follows
+    -- the record's part functions (phase P3, D-RC-2).
+    function store_descriptor(p: @Byte) return Count is
+        return raw_bit_and(load_i64(ptr_add(p, raw_sub(0, STORE_HEADER))), raw_sub(raw_shift_left(1, STORE_TAG_SHIFT), 1))
+    end store_descriptor
+
+public
+
+    -- heap_exit_report: called when main ends. The production allocator
+    -- keeps no count; the debug allocator (runtime_debug_src) prints its
+    -- live-object count here.
+    function heap_exit_report() is
+    end heap_exit_report
+
+public
+
+    -- store_queued(v): v, dead, joins the release queue (release.brava).
+    -- The production Store marks nothing; the debug heap marks the block,
+    -- so a stale access to it is reported.
+    function store_queued(v: @Byte) is
+    end store_queued
+
+public
+
+    -- store_check(p): the debug heap's check of p's header before a count
+    -- change (runtime_debug_src/memory_debug.brava). The lowerer calls it
+    -- only in a unit built with --debug-heap; the production Store checks
+    -- nothing.
+    function store_check(p: @Byte) is
+    end store_check
+
+public
+
+    -- With-statement release hook: invoked when a Releasable binding
+    -- goes out of scope. Currently just frees the underlying pointer.
+    function with_release(p: @Byte) is
+        free(p)
+    end with_release
+
+end Runtime.RtMemoryL0

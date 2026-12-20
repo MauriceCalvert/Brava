@@ -1,0 +1,183 @@
+package Process is
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use IoChannels
+    use Memory
+    use Panic
+    use ProcessHost
+    use Streams
+    use Time
+
+internal
+    function service_child(watch: ChildWatch, input_pipe: PipeLease, output_pipe: PipeLease, error_pipe: PipeLease,
+                           input: Receiver(ByteChunk), output: Sender(ChildEvent), token: NativeErrorCode,
+                           terminal: ChildEvent, started: Sender(Boolean))
+        require none ensure none is
+        try
+            Channel.send(started, TRUE)
+            exchange_child_io(watch, input_pipe, output_pipe, error_pipe, input, output, token, terminal)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected child service panic"
+            end case
+        end try
+    end service_child
+
+private
+    function exchange_child_io(watch: ChildWatch, input_pipe: PipeLease, output_pipe: PipeLease, error_pipe: PipeLease,
+                               input: Receiver(ByteChunk), output: Sender(ChildEvent), token: NativeErrorCode,
+                               terminal: ChildEvent)
+        require none ensure none is
+        mutable queued: @ByteChunk = NONE
+        mutable offset: PipeOffset = 0
+        mutable accepted: ByteTotal = 0
+        mutable progress_pending: Boolean = FALSE
+        mutable input_closed: Boolean = not pipe_open(input_pipe)
+        mutable ended: Boolean = FALSE
+
+        while TRUE
+            moved: Boolean = FALSE
+            native: NativeErrorCode = poll_watch(watch)
+            if (not ended) and native <> -2 and event_room(output)
+                status: @ExitStatus = decode_status(native)
+                if status?
+                    _ = publish_event(output, Ended(status = status))
+                else
+                    _ = publish_event(output, Failed(error = ChildFailure(
+                        kind = HostFailure, message = "could not collect child status", native_code = native)))
+                end if
+                ended = TRUE
+                moved = TRUE
+            end if
+
+            if pipe_open(input_pipe)
+                if native <> -2
+                    close_pipe(input_pipe)
+                    moved = TRUE
+                else
+                    if not queued?
+                        queued = Concurrent.try_receive(input)
+                        offset = 0
+                    end if
+                    chunk: @ByteChunk = queued
+                    if chunk?
+                        if count(chunk) == 0
+                            queued = NONE
+                            moved = TRUE
+                        else
+                            written: PipeWrite = write_pipe(input_pipe, chunk, offset)
+                            case written is
+                                when PipeProgress
+                                    advance: @PipeOffset = PipeOffset'try(offset + written.written)
+                                    if advance?
+                                        offset = advance
+                                        if offset >= count(chunk)
+                                            queued = NONE
+                                        end if
+                                    else
+                                        close_pipe(input_pipe)
+                                    end if
+                                    sum: @ByteTotal = ByteTotal'try(accepted + written.written)
+                                    if sum?
+                                        accepted = sum
+                                    else
+                                        accepted = ByteTotal'last
+                                    end if
+                                    progress_pending = TRUE
+                                    moved = TRUE
+                                when PipeWriteWaiting
+                                when PipeWriteClosed
+                                    close_pipe(input_pipe)
+                                    moved = TRUE
+                                when PipeWriteFailed
+                                    if event_room(output)
+                                        _ = publish_event(output, Failed(error = ChildFailure(
+                                            kind = HostFailure, message = "could not write child input",
+                                            native_code = written.native_code)))
+                                        close_pipe(input_pipe)
+                                        moved = TRUE
+                                    end if
+                            end case
+                        end if
+                    else
+                        if not input_has_sender(input)
+                            close_pipe(input_pipe)
+                            moved = TRUE
+                        end if
+                    end if
+                end if
+            end if
+
+            if progress_pending and publish_progress(output, InputTaken(total = accepted))
+                progress_pending = FALSE
+                moved = TRUE
+            end if
+            if (not progress_pending) and (not input_closed) and (not pipe_open(input_pipe)) and event_room(output)
+                _ = publish_event(output, InputClosed(accepted = accepted))
+                input_closed = TRUE
+                moved = TRUE
+            end if
+            if service_output(output_pipe, StandardOutput, output)
+                moved = TRUE
+            end if
+            if service_output(error_pipe, StandardError, output)
+                moved = TRUE
+            end if
+
+            if ended and input_closed and (not pipe_open(output_pipe)) and (not pipe_open(error_pipe))
+                finish_event_stream(token, terminal)
+                return
+            end if
+            if not moved
+                sleep(milliseconds(2))
+            end if
+        end while
+    end exchange_child_io
+
+    function service_output(pipe: PipeLease, stream: StreamName, output: Sender(ChildEvent))
+        return Boolean require none ensure none is
+        if (not pipe_open(pipe)) or (not event_room(output))
+            return FALSE
+        end if
+        entry: PipeRead = read_pipe(pipe)
+        case entry is
+            when PipeData
+                chunk: @ByteChunk = bounded_chunk(entry.bytes)
+                if chunk?
+                    _ = publish_event(output, OutputChunk(stream = stream, bytes = chunk))
+                else
+                    _ = publish_event(output, Failed(error = ChildFailure(kind = HostFailure,
+                        message = "child output exceeded the chunk size")))
+                    close_pipe(pipe)
+                end if
+            when PipeEof
+                _ = publish_event(output, OutputEnded(stream = stream))
+                close_pipe(pipe)
+            when PipeReadFailed
+                _ = publish_event(output, Failed(error = ChildFailure(kind = HostFailure,
+                    message = "could not read child output")))
+                close_pipe(pipe)
+            when PipeReadWaiting
+                return FALSE
+        end case
+        return TRUE
+    end service_output
+
+    function event_room(output: Sender(ChildEvent)) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_has_room"
+    function input_has_sender(input: Receiver(ByteChunk)) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_has_sender"
+    function publish_event(output: Sender(ChildEvent), event: ChildEvent) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_publish"
+    function publish_progress(output: Sender(ChildEvent), event: ChildEvent) return Boolean
+        require none ensure none is external "" "brava_rt_io_channel_progress"
+end Process

@@ -1,0 +1,295 @@
+#@test_id:           T-17-DISPLAY-WEB-1-session
+#@spec:              R-17-DISPLAY-WEB-1, R-17-DISPLAY-WEB-2, R-17-DISPLAY-WEB-3, R-17-DISPLAY-WEB-4
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     HTTP/1.1 404 Not Found
+#@expect-stdout:     HTTP/1.1 421 Misdirected Request
+#@expect-stdout:     HTTP/1.1 405 Method Not Allowed
+#@expect-stdout:     HTTP/1.1 200 OK
+#@expect-stdout:     HTTP/1.1 200 OK
+#@expect-stdout:     HTTP/1.1 403 Forbidden
+#@expect-stdout:     HTTP/1.1 101 Switching Protocols
+#@expect-stdout:     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+#@expect-stdout:     hello: type 1, version 1, title web test
+#@expect-stdout:     tiles: type 3, frame 1, final 1, size 4x2, regions 1
+#@expect-stdout:     region: 0 0 4 2, first pixel 255 0 0 255
+#@expect-stdout:     Opened(size = Extent(width = 4, height = 2), scale = 100)
+#@expect-stdout:     FrameShown(number = 1)
+#@expect-stdout:     CloseRequested
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@prove:             off
+#@stdlib-path:       fixture
+
+# Sec. 17.49 R-17-DISPLAY-WEB-1..4: the program is its own browser. It asks
+# the host for a stranger's path, with a wrong Host, with POST, for the page
+# and the script, and upgrades without the page's Origin; then it upgrades
+# with RFC 6455's sample key, reads Hello, reports Ready (a 4x2 view at
+# 100 %), reads the frame's one band, acknowledges it and closes. The
+# entropy provider is fixed, so the token is 32 zeros.
+use Display
+use Si
+use Image
+use Channel
+use Collections
+use Net
+use Task
+use Io
+use Utf8
+use Math
+use Discrete
+
+PORT = 47_311
+PREFIX: String = "/00000000000000000000000000000000/"
+
+type Wide is -2 ** 62..2 ** 62
+
+function crlf() return String require none ensure none is
+    return Utf8.decode_replacing(List(Byte(13), Byte(10)))
+end crlf
+
+function request(path: String, method: String, host: String, extra: String) return String
+    require none ensure none is
+    nl: String = crlf()
+    return method & " " & path & " HTTP/1.1" & nl & "Host: " & host & nl & extra & nl
+end request
+
+# Bytes from `events` until at least `wanted` are held or the connection ends.
+function gather(events: Receiver(ConnectionEvent), held: List(Byte), wanted: Wide) return List(Byte)
+    require none ensure none is
+    mutable got: List(Byte) = held
+    ended: Boolean = FALSE
+    while count(got) < wanted and (not ended)
+        event: ConnectionEvent = receive(events)
+        case event is
+            when Received
+                for octet in event.bytes
+                    got = append(got, octet)
+                end for
+            when PeerFinished | Net.Lost | Finished
+                ended = TRUE
+            when Accepted
+        end case
+    end while
+    done: List(Byte) = got
+    return done
+end gather
+
+# The first line of `bytes`.
+function first_line(bytes: List(Byte)) return String
+    require none ensure none is
+    text: String = Utf8.decode_replacing(bytes)
+    for place in 1..count(text)
+        if Discrete.code(text[place]) == 13
+            return slice(text, 1..place - 1)
+        end if
+    end for
+    return text
+end first_line
+
+function word32(bytes: List(Byte), at: Wide) return Wide
+    require none ensure none is
+    return Wide(bytes[at]) + 256 * Wide(bytes[at + 1]) + 65_536 * Wide(bytes[at + 2]) + 16_777_216 * Wide(bytes[at + 3])
+end word32
+
+function put32(out: List(Byte), value: Wide) return List(Byte)
+    require none ensure none is
+    return append(append(append(append(out, Byte(Math.remainder(value, 256))),
+                                       Byte(Math.remainder(Math.quotient(value, 256), 256))),
+                                Byte(Math.remainder(Math.quotient(value, 65_536), 256))),
+                  Byte(Math.quotient(value, 16_777_216)))
+end put32
+
+# One masked client frame (mask 0, RFC 6455 5.3) of `opcode` and a short payload.
+function client_frame(opcode: Wide, payload: List(Byte)) return List(Byte)
+    require none ensure none is
+    return List(Byte(128 + opcode), Byte(128 + count(payload)), Byte(0), Byte(0), Byte(0), Byte(0)) & payload
+end client_frame
+
+# One plain request: the response's status line.
+function ask(text: String) return String
+    require none ensure none is
+    with connection: TcpConnection = connect("127.0.0.1", PORT)
+        with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+            with output: Sender(ByteChunk) = take_output(connection)
+                send_bytes(output, Utf8.encode(text))
+            when Err(error)
+                return "no output"
+            end with
+            return first_line(gather(events, List(), 1_000_000))
+        when Err(error)
+            return "no events"
+        end with
+    when Err(error)
+        return "no connection"
+    end with
+end ask
+
+function send_bytes(output: Sender(ByteChunk), bytes: List(Byte))
+    require count(bytes) <= 65_536 ensure none is
+    empty: ByteChunk = List()
+    send(output, empty & bytes)
+end send_bytes
+
+# The `at`-th line of the response head in `bytes` that starts with `name`.
+function head_line(bytes: List(Byte), name: String) return String
+    require none ensure none is
+    for line in split(Utf8.decode_replacing(bytes), crlf())
+        if starts_with(line, name)
+            return line
+        end if
+    end for
+    return "missing " & name
+end head_line
+
+# The bytes from the next frame that is not the host's ping on: under
+# load the host's liveness ping (R-17-DISPLAY-WEB-2) can come first.
+function skip_pings(events: Receiver(ConnectionEvent), held: List(Byte)) return List(Byte)
+    require none ensure none is
+    got: List(Byte) = gather(events, held, 2)
+    if count(got) >= 2 and got[1] == 137
+        size: Wide = Wide(got[2])
+        whole: List(Byte) = gather(events, got, 2 + size)
+        return skip_pings(events, rest_after(whole, 2 + size))
+    end if
+    return got
+end skip_pings
+
+# The bytes after the first `used`.
+function rest_after(bytes: List(Byte), used: Wide) return List(Byte)
+    require none ensure none is
+    if used >= count(bytes)
+        return List()
+    end if
+    return slice(bytes, used + 1..count(bytes))
+end rest_after
+
+# Bytes until the response head in `held` is complete or the connection ends.
+function head_of(events: Receiver(ConnectionEvent), held: List(Byte)) return List(Byte)
+    require none ensure none is
+    if head_end(held) > 0
+        return held
+    end if
+    more: List(Byte) = gather(events, held, count(held) + 1)
+    if count(more) == count(held)
+        return more
+    end if
+    return head_of(events, more)
+end head_of
+
+# Where the head ends: the position after CR LF CR LF, or 0.
+function head_end(bytes: List(Byte)) return Wide
+    require none ensure none is
+    for place in 1..count(bytes) - 3
+        if bytes[place] == 13 and bytes[place + 1] == 10 and bytes[place + 2] == 13 and bytes[place + 3] == 10
+            return place + 4
+        end if
+    end for
+    return 0
+end head_end
+
+function browser() return Boolean
+    require none ensure none is
+    visit()
+    return TRUE
+end browser
+
+function visit()
+    require none ensure none is
+    authority: String = f"127.0.0.1:{PORT}"
+    origin: String = "Origin: http://" & authority & crlf()
+    Io.print_line(ask(request("/elsewhere", "GET", authority, "")))
+    Io.print_line(ask(request(PREFIX, "GET", "example.com", "")))
+    Io.print_line(ask(request(PREFIX, "POST", authority, "")))
+    Io.print_line(ask(request(PREFIX, "GET", authority, "")))
+    Io.print_line(ask(request(PREFIX & "display.js", "GET", authority, "")))
+    nl: String = crlf()
+    upgrade: String = "Upgrade: websocket" & nl & "Connection: keep-alive, Upgrade" & nl &
+                      "Sec-WebSocket-Version: 13" & nl & "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" & nl
+    Io.print_line(ask(request(PREFIX & "socket", "GET", authority, "Origin: http://example.com" & nl & upgrade)))
+    with connection: TcpConnection = connect("127.0.0.1", PORT)
+        with events: Receiver(ConnectionEvent) = Net.take_events(connection)
+            with output: Sender(ByteChunk) = take_output(connection)
+                send_bytes(output, Utf8.encode(request(PREFIX & "socket", "GET", authority, origin & upgrade)))
+                answer: List(Byte) = head_of(events, List())
+                ending: Wide = head_end(answer)
+                if ending == 0
+                    Io.print_line("the host closed before its answer")
+                    return
+                end if
+                Io.print_line(first_line(answer))
+                Io.print_line(head_line(slice(answer, 1..ending - 1), "Sec-WebSocket-Accept"))
+                # Hello: a short binary frame
+                after_head: List(Byte) = skip_pings(events, rest_after(answer, ending - 1))
+                hello_size: Wide = Wide(after_head[2])
+                with_hello: List(Byte) = gather(events, after_head, 2 + hello_size)
+                hello: List(Byte) = slice(with_hello, 3..2 + hello_size)
+                title: String = Utf8.decode_replacing(slice(hello, 25..count(hello)))
+                Io.print_line(f"hello: type {word32(hello, 1)}, version {word32(hello, 9)}, title {title}")
+                # Ready: no kernels, largest side 4096, 100 %, a 4x2 view
+                ready: List(Byte) = put32(put32(put32(put32(put32(put32(put32(put32(List(), 2), 32), 0), 4096), 0), 100), 4), 2)
+                send_bytes(output, client_frame(2, ready))
+                # Tiles: 32 bytes of head, one region of 16 + 32
+                after_hello: List(Byte) = skip_pings(events, rest_after(with_hello, 2 + hello_size))
+                tiles_size: Wide = Wide(after_hello[2])
+                with_tiles: List(Byte) = gather(events, after_hello, 2 + tiles_size)
+                tiles: List(Byte) = slice(with_tiles, 3..2 + tiles_size)
+                Io.print_line(f"tiles: type {word32(tiles, 1)}, frame {word32(tiles, 9)}, final {word32(tiles, 17)}, size {word32(tiles, 21)}x{word32(tiles, 25)}, regions {word32(tiles, 29)}")
+                Io.print_line(f"region: {word32(tiles, 33)} {word32(tiles, 37)} {word32(tiles, 41)} {word32(tiles, 45)}, first pixel {tiles[49]} {tiles[50]} {tiles[51]} {tiles[52]}")
+                shown: List(Byte) = put32(put32(put32(put32(List(), 8), 16), 1), 0)
+                send_bytes(output, client_frame(2, shown))
+                send_bytes(output, client_frame(8, List(Byte(3), Byte(232))))
+                # the host's close frame, or the end of the connection
+                _ = gather(events, rest_after(with_tiles, 2 + tiles_size), 4)
+            when Err(error)
+                Io.print_line("no output")
+            end with
+        when Err(error)
+            Io.print_line("no events")
+        end with
+    when Err(error)
+        Io.print_line("no connection")
+    end with
+end visit
+
+function main()
+    require none ensure none is
+    mutable seen: List(String) = List()
+    with workers: TaskScope = Task.scope()
+        visitor: Task(Boolean) = Task.start(workers, browser)
+        spec: WindowSpec = WindowSpec(title = "web test", size = Extent(width = 4, height = 2),
+                                      settings = DisplaySettings(port = PORT, connect_seconds = 20 * Second))
+        with window: Window = Display.open(spec)
+            with frames: Sender(FramePart) = take_frames(window)
+                with events: Receiver(DisplayEvent) = Display.take_events(window)
+                    for step in 1..10
+                        event: DisplayEvent = receive(events)
+                        seen = append(seen, describe(event))
+                        case event is
+                            when Opened
+                                send_frame(frames, Frame.RasterFrame(image = blank(Extent(width = 4, height = 2),
+                                                                     Pixel(red = 255, green = 0, blue = 0))))
+                            when CloseRequested | Display.Lost
+                                exit
+                            when FrameShown | Resized | FocusChanged | KeyPressed | KeyReleased | TextEntered |
+                                 PointerMoved | PointerPressed | PointerReleased | Wheel | EventsDropped
+                        end case
+                    end for
+                when Err(error)
+                    seen = append(seen, "no events")
+                end with
+            when Err(error)
+                seen = append(seen, "no frames")
+            end with
+        when Err(error)
+            seen = append(seen, f"open failed: {error}")
+        end with
+        _ = Task.join(visitor)
+    end with
+    for line in seen
+        Io.print_line(line)
+    end for
+end main

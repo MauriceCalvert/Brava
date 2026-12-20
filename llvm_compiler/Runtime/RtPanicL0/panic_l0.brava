@@ -1,0 +1,140 @@
+-- runtime/panic_l0.brava -- a layer of panic.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicL0 is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+public
+
+    -- floor_newline: the address of one newline byte (10) in the static
+    -- block, so the floor sinks and the raise's fallback write their line
+    -- end without allocating (R-15-SINK-20). The word is written on every
+    -- call, atomically (the same value from every thread), so it is never
+    -- read before it is set.
+    function floor_newline() return @Byte is
+        p: @Byte = ptr_add(static_block(), STATIC_FLOOR_NEWLINE)
+        atomic_store(p, 10)
+        return p
+    end floor_newline
+
+public
+
+    -- deadlock_record(value): is the payload one of the three records of the
+    -- Deadlock panic the scheduler raises (panic_deadlock)? The runtime's
+    -- own record has no unit formatter, so delivery writes its image here.
+    function deadlock_record(value: @Byte) return Boolean is
+        off: Count = raw_sub(ptr_to_int(value), raw_add(ptr_to_int(static_block()), STATIC_DEADLOCK))
+        return raw_ult(off, 24)
+    end deadlock_record
+
+public
+
+    -- deadlock_image(info, value): the image of a Deadlock record, the text
+    -- the derived Formattable of `Deadlock{call: DeadlockCall}` gives
+    -- (`Deadlock(call = Receive)`, R-13-DET-7, §17.26), written into the
+    -- block's image with nothing allocated (R-15-SINK-20).
+    function deadlock_image(info: @Byte, value: @Byte) is
+        img: @Byte = image_reset(info)
+        image_put_text(img, "Deadlock(call = ")
+        call: Count = atomic_load(value)
+        if call == 0
+            image_put_text(img, "Join")
+        elsif call == 1
+            image_put_text(img, "Send")
+        else
+            image_put_text(img, "Receive")
+        end if
+        image_put_text(img, ")")
+        store_i64(ptr_add(info, PB_BUILT), 1)
+    end deadlock_image
+
+public
+
+    -- panic_annotations_release(ann): the references the annotations Map
+    -- `ann` holds (every key and value) are given back and its data buffer
+    -- is freed; the Map is left empty. ann is an interior Map of a block
+    -- (NONE: nothing).
+    function panic_annotations_release(ann: @Byte) is
+        if not ann?
+            return
+        end if
+        n: Count = seq_length(ann)
+        data: @Byte = load_ptr(ptr_add(ann, 16))
+        store_i64(ann, 0)
+        store_i64(ptr_add(ann, 8), 0)
+        store_ptr(ptr_add(ann, 16), NONE)
+        if data?
+            i: Count = 0
+            while i < n
+                store_release(int_to_ptr(load_i64(ptr_add(data, raw_shift_left(i, 3)))))
+                i = raw_add(i, 1)
+            end while
+            free(data)
+        end if
+    end panic_annotations_release
+
+public
+
+    -- ── Panic sink machinery (R-15-SINK-*) ────────────────────────────────
+    --
+    -- The exit code (R-15-EXIT-1, R-15-TERM-2): 134 unless a sink's deliver
+    -- set another (panic_set_exit_code); two static words, the code and
+    -- its set flag (the block is zero at start).
+    function panic_get_exit_code() return Count is
+        b: @Byte = static_block()
+        if atomic_load(ptr_add(b, STATIC_EXIT_CODE_SET)) == 0
+            return 134
+        end if
+        return atomic_load(ptr_add(b, STATIC_EXIT_CODE))
+    end panic_get_exit_code
+
+public
+
+    -- panic_set_exit_code(code): the process's exit code after the walk
+    -- (R-15-TERM-2: a sink's deliver sets it during the program-root walk;
+    -- it is read only on the unrecovered path).
+    function panic_set_exit_code(code: Count) is
+        b: @Byte = static_block()
+        atomic_store(ptr_add(b, STATIC_EXIT_CODE), code)
+        atomic_store(ptr_add(b, STATIC_EXIT_CODE_SET), 1)
+    end panic_set_exit_code
+
+public
+
+    -- floor_serialised: the floor sink's delivery under its spin lock
+    -- (R-15-FLOOR-1: concurrent invocations from different tasks are
+    -- serialised), so two tasks' records never interleave within a line.
+    -- The fatal end (fatal.brava) calls floor_deliver directly: its own
+    -- claim already lets one thread end the process, and a fault inside
+    -- a delivery must not wait on the lock its own thread holds.
+    function floor_serialised(value: @Byte, kind: Count) is
+        lock: @Byte = ptr_add(static_block(), STATIC_FLOOR_LOCK)
+        store_lock(lock)
+        Program.floor_deliver(value, kind, FALSE)
+        store_unlock(lock)
+    end floor_serialised
+
+public
+
+    -- The floor sink the program's build selected (R-15-FLOOR-3, finding
+    -- #63 M5): the program's link fragment defines `brava_floor_deliver`
+    -- (cmd/bravac emitFloorDeliverFragment), a call of one of the catalogue
+    -- variants below or of a User sink's deliver, with the platform's
+    -- calling convention. It raises nothing (the floor is the last
+    -- delivery: a panic of a User floor sink is not delivered again).
+    gateway Program is
+        function floor_init() is external "" "brava_floor_init"
+
+        function floor_deliver(value: @Byte, kind: Count, fatal_path: Boolean)
+            is external "" "brava_floor_deliver"
+    end Program
+
+end Runtime.RtPanicL0

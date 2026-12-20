@@ -1,0 +1,746 @@
+package Net is
+    use Clock
+    use Collections
+    use Information
+    use Concurrent
+    use LinkProtocol
+    use Memory
+    use NetPkcs8
+    use NetResolver
+    use NetServerIdentity
+    use NetSystem
+    use NetTlsApplication
+    use NetTlsClient
+    use NetTlsProtection
+    use NetTlsRecord
+    use NetTlsServer
+    use NetX509
+    use Panic
+    use Streams
+    use Task
+    use Time
+
+public
+    # The identity a program presents on its links (R-17-NET-11): its
+    # certificate chain and private key, and the anchors it trusts its
+    # peers' chains to lead to. The system trust store plays no part.
+    group LinkIdentity is
+        certificate_chain: List(List(Byte))   # DER, this program's certificate first
+        private_key:       List(Byte)         # PKCS#8 DER, for the first certificate
+        trust_anchors:     List(List(Byte))   # DER certificates that may vouch for the peer
+    end LinkIdentity
+
+    # A link to the Brava peer at `host`:`port` (R-17-NET-11): mutual TLS
+    # 1.3 under the profile of R-17-NET-4, the peer's chain checked against
+    # `identity.trust_anchors` at the current UTC and against `peer_name`,
+    # this program's chain and a proof of its key presented, then the link
+    # handshake of R-17-LINK-3 inside TLS. The deadline covers the whole
+    # opening. No value crosses before both steps succeed.
+    function connect_link(host: String, port: Port, identity: LinkIdentity, peer_name: String, deadline: Instant)
+        return Result(Concurrent.Link(S, R), NetError) require none ensure none is
+        layouts: LayoutPair = LayoutPair(outgoing = fingerprint_of(S), incoming = fingerprint_of(R))
+        with transport: TlsLinkTransport =
+                secure_client_transport(host, port, identity, peer_name, layouts, deadline, ReadCredential)
+            with link: Concurrent.Link(S, R) = new_peer_link(transport_peer(transport, ReadCredential))
+                with service: LinkService = link_service(link)
+                    with workers: TaskScope = Task.scope()
+                        Task.detach(workers, serve_tls_link, transport, service, maximum_size_of(R), maximum_size_of(S))
+                        keep_link_workers(workers)
+                        seal_link(link)
+                        return Result.Ok(value = link)
+                    end with
+                when Err(problem)
+                    return Result.Err(error = NetError(reason = RESOURCE_EXHAUSTED, link = problem))
+                end with
+            when Err(problem)
+                return Result.Err(error = NetError(reason = RESOURCE_EXHAUSTED, link = problem))
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end connect_link
+
+    # A link from the next Brava peer that connects to `listener`
+    # (R-17-NET-11, R-17-NET-19): the TLS server role of R-17-NET-17 with
+    # `identity`'s chain and key, a CertificateRequest, and the client's
+    # chain checked against `identity.trust_anchors` at the current UTC;
+    # then the link handshake of R-17-LINK-3 inside TLS. The deadline covers
+    # the accept and the whole opening.
+    function accept_link(listener: TcpListener, identity: LinkIdentity, deadline: Instant)
+        return Result(Concurrent.Link(S, R), NetError) require none ensure none is
+        layouts: LayoutPair = LayoutPair(outgoing = fingerprint_of(S), incoming = fingerprint_of(R))
+        with transport: TlsLinkTransport =
+                secure_server_transport(listener, identity, layouts, deadline, ReadCredential)
+            with link: Concurrent.Link(S, R) = new_peer_link(transport_peer(transport, ReadCredential))
+                with service: LinkService = link_service(link)
+                    with workers: TaskScope = Task.scope()
+                        Task.detach(workers, serve_tls_link, transport, service, maximum_size_of(R), maximum_size_of(S))
+                        keep_link_workers(workers)
+                        seal_link(link)
+                        return Result.Ok(value = link)
+                    end with
+                when Err(problem)
+                    return Result.Err(error = NetError(reason = RESOURCE_EXHAUSTED, link = problem))
+                end with
+            when Err(problem)
+                return Result.Err(error = NetError(reason = RESOURCE_EXHAUSTED, link = problem))
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end accept_link
+
+    # The name the peer's certificate carries, for a link opened by
+    # connect_link or accept_link; NONE for any other link (R-17-NET-12).
+    function peer_name(link: Concurrent.Link(S, R)) return @String require none ensure none is
+        return link_peer_name(link)
+    end peer_name
+
+    # A connection on which both steps of a link's opening have succeeded:
+    # the socket, the record state, the name the peer's certificate carries
+    # (R-17-NET-12) and the plaintext that followed the peer's link
+    # handshake. Plumbing of connect_link and accept_link: its functions
+    # take a key only package Net can name; the link's worker owns it, and
+    # releasing it closes the socket.
+    class TlsLinkTransport is Releasable
+    public
+        # Only package Net can supply the key (CredentialAccess, internal).
+        constructor TlsLinkTransport(bound: SocketLease, access: CredentialAccess, session: NetTlsClient.TlsSession,
+                                     peer_name: String, rest: List(Byte))
+            require none
+        is
+            socket = bound
+            receiving = session.receiving
+            sending = session.sending
+            updates = session.peer_updates
+            peer = peer_name
+            following = rest
+        end TlsLinkTransport
+
+        function release(transport: TlsLinkTransport) require none ensure none is
+            NetSystem.release(transport.socket)
+        end release
+
+        function watch_transport(transport: TlsLinkTransport, access: CredentialAccess)
+            return Result(SocketWatcher, TransferStatus) require none ensure none is
+            return watch_socket(transport.socket)
+        end watch_transport
+
+        function transport_records(transport: TlsLinkTransport, access: CredentialAccess) return TlsRecordState
+            require none ensure none is
+            return TlsRecordState(receiving = transport.receiving, sending = transport.sending,
+                                  updates = transport.updates)
+        end transport_records
+
+        function transport_peer(transport: TlsLinkTransport, access: CredentialAccess) return String
+            require none ensure none is
+            return transport.peer
+        end transport_peer
+
+        function transport_following(transport: TlsLinkTransport, access: CredentialAccess) return List(Byte)
+            require none ensure none is
+            return transport.following
+        end transport_following
+
+        # The opening of connect_link (R-17-NET-11): the identity checked
+        # before the connection; TLS with its chain and key presented and
+        # the peer's chain checked against its anchors and peer_name now;
+        # then the link handshakes.
+        function secure_client_transport(host: String, port: Port, identity: LinkIdentity, peer_name: String,
+                                         layouts: LayoutPair, deadline: Instant, access: CredentialAccess)
+            return Result(TlsLinkTransport, NetError) require none ensure none is
+            if port == Port'first
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            checked: Result(IdentityParts, NetError) = checked_link_identity(identity)
+            case checked is
+                when Err
+                    return Result.Err(error = checked.error)
+                when Ok
+                    credential: ClientCredential =
+                        ClientCredential(kind = checked.value.kind, key = checked.value.secret, chain = checked.value.chain)
+                    with lease: SocketLease = dial(host, SocketPort(port), deadline)
+                        handshake: Result(MutualSession, TlsHandshakeFailure) =
+                            negotiate_mutual_tls(lease, peer_name, credential, identity.trust_anchors, network_utc(),
+                                                 deadline)
+                        case handshake is
+                            when Err
+                                if handshake.error == TlsCertificateRejected
+                                    return Result.Err(error = NetError(reason = CERTIFICATE_REJECTED))
+                                end if
+                                return Result.Err(error = tls_step_error(deadline))
+                            when Ok
+                                name: @String = chain_peer_name(handshake.value.peer_chain)
+                                if not name?
+                                    shut_down(lease)
+                                    return Result.Err(error = NetError(reason = CERTIFICATE_REJECTED))
+                                end if
+                                opening: HelloExchange = exchange_hellos(lease, handshake.value.session, layouts, deadline)
+                                case opening is
+                                    when HelloFailed
+                                        return Result.Err(error = opening.error)
+                                    when HelloDone
+                                        with transport: TlsLinkTransport =
+                                                TlsLinkTransport(lease, ReadCredential, opening.session, name, opening.rest)
+                                            return Result.Ok(value = transport)
+                                        end with
+                                end case
+                        end case
+                    when Err(failure)
+                        return Result.Err(error = dial_error(failure))
+                    end with
+            end case
+        end secure_client_transport
+
+        # The opening of accept_link (R-17-NET-19): the identity checked
+        # before the accept; TLS with its chain and key, a
+        # CertificateRequest, the client's chain checked against its anchors
+        # now; then the link handshakes.
+        function secure_server_transport(listener: TcpListener, identity: LinkIdentity, layouts: LayoutPair,
+                                         deadline: Instant, access: CredentialAccess)
+            return Result(TlsLinkTransport, NetError) require none ensure none is
+            checked: Result(IdentityParts, NetError) = checked_link_identity(identity)
+            case checked is
+                when Err
+                    return Result.Err(error = checked.error)
+                when Ok
+                    credential: ServerCredential =
+                        ServerCredential(kind = checked.value.kind, key = checked.value.secret, chain = checked.value.chain)
+                    with lease: SocketLease = accept_link_lease(listener, deadline, ReadCredential)
+                        authority: ClientAuthority = ClientAuthority(anchors = identity.trust_anchors, utc = network_utc())
+                        handshake: Result(ServerHandshake, ServerHandshakeFailure) =
+                            accept_mutual_handshake(lease, credential, authority, deadline)
+                        case handshake is
+                            when Err
+                                case handshake.error is
+                                    when ServerCertificateRejected
+                                        return Result.Err(error = NetError(reason = CERTIFICATE_REJECTED))
+                                    when ServerTimedOut
+                                        return Result.Err(error = NetError(reason = LINK_TIMED_OUT))
+                                    when ServerTlsFailed
+                                        return Result.Err(error = NetError(reason = TLS_FAILURE))
+                                end case
+                            when Ok
+                                name: @String = chain_peer_name(handshake.value.client_chain)
+                                if not name?
+                                    shut_down(lease)
+                                    return Result.Err(error = NetError(reason = CERTIFICATE_REJECTED))
+                                end if
+                                opening: HelloExchange = exchange_hellos(lease, handshake.value.session, layouts, deadline)
+                                case opening is
+                                    when HelloFailed
+                                        return Result.Err(error = opening.error)
+                                    when HelloDone
+                                        with transport: TlsLinkTransport =
+                                                TlsLinkTransport(lease, ReadCredential, opening.session, name, opening.rest)
+                                            return Result.Ok(value = transport)
+                                        end with
+                                end case
+                        end case
+                    when Err(failure)
+                        case failure is
+                            when AcceptExpired
+                                return Result.Err(error = NetError(reason = LINK_TIMED_OUT))
+                            when AcceptFailed
+                                return Result.Err(error = socket_error(failure.status))
+                        end case
+                    end with
+            end case
+        end secure_server_transport
+    private
+        socket: SocketLease
+        receiving: RecordProtector
+        sending: RecordProtector
+        updates: Count
+        peer: String
+        following: List(Byte)
+    end TlsLinkTransport
+
+internal
+    TLS_FAILURE: String = "TLS failure"
+    CERTIFICATE_REJECTED: String = "certificate rejected"
+    PROTOCOL_VIOLATION: String = "protocol violation"
+    RESOURCE_EXHAUSTED: String = "resource exhausted"
+    LIMIT_EXCEEDED: String = "limit exceeded"
+    LINK_TIMED_OUT: String = "timed out"
+
+    # How the link handshakes inside TLS ended (R-17-LINK-3): agreed, with
+    # the session after them and the plaintext that followed the peer's
+    # handshake, or the error the opening returns.
+    type HelloExchange is (HelloDone(session: NetTlsClient.TlsSession, rest: List(Byte)), HelloFailed(error: NetError))
+
+    # The identity checked before any connection (R-17-NET-11): no anchors
+    # is "invalid argument", and so is an identity link_identity refuses
+    # as invalid; too long a chain is "limit exceeded"; a key that is not
+    # the leaf's, "certificate rejected".
+    function checked_link_identity(identity: LinkIdentity) return Result(IdentityParts, NetError)
+        require none ensure none is
+        if count(identity.trust_anchors) == 0
+            return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+        end if
+        parts: Result(IdentityParts, IdentityRefusal) = link_credential(identity)
+        case parts is
+            when Err
+                return Result.Err(error = identity_refusal(parts.error))
+            when Ok
+                return Result.Ok(value = parts.value)
+        end case
+    end checked_link_identity
+
+    # The identity's key and chain, checked (NetServerIdentity.link_identity)
+    # inside a secret-memory scope: the parsed key and every intermediate
+    # are wiped when they are released, as for ServerIdentity.load.
+    function link_credential(identity: LinkIdentity) return Result(IdentityParts, IdentityRefusal)
+        require none ensure none is
+        prepare_identity_scope()
+        with protected: IdentityScope = new_identity_scope()
+            enter_identity_scope()
+            return link_identity(identity.certificate_chain, identity.private_key)
+        end with
+    end link_credential
+
+    function identity_refusal(refusal: IdentityRefusal) return NetError require none ensure none is
+        case refusal is
+            when IdentityInvalid
+                return NetError(reason = INVALID_ARGUMENT)
+            when IdentityTooLarge
+                return NetError(reason = LIMIT_EXCEEDED)
+            when IdentityRejected
+                return NetError(reason = CERTIFICATE_REJECTED)
+        end case
+    end identity_refusal
+
+    function chain_peer_name(chain: List(List(Byte))) return @String require none ensure none is
+        leaf_bytes: @List(Byte) = get(chain, 1)
+        if not leaf_bytes?
+            return NONE
+        end if
+        leaf: @Certificate = read_certificate(leaf_bytes)
+        if not leaf?
+            return NONE
+        end if
+        return certificate_peer_name(leaf)
+    end chain_peer_name
+
+    # A TLS step that failed with no certificate rejected on this side: the
+    # deadline, or the peer's alert, a record that does not authenticate or
+    # a connection that ended.
+    function tls_step_error(deadline: Instant) return NetError require none ensure none is
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return NetError(reason = LINK_TIMED_OUT, link = LinkError(kind = LinkErrorKind.TimedOut))
+        end if
+        return NetError(reason = TLS_FAILURE)
+    end tls_step_error
+
+    # The link handshakes inside TLS (R-17-LINK-3): this side's goes out,
+    # the peer's is read and checked. Before the peer's handshake arrives
+    # this side cannot tell that the peer accepted its certificate, so an
+    # alert, a record that does not authenticate or a connection that ends
+    # is the TLS step failing ("TLS failure"); a close_notify before it is
+    # a missing handshake (LinkLost), and a handshake that does not agree,
+    # its LinkError. A refused handshake ends with close_notify.
+    function exchange_hellos(lease: SocketLease, session: NetTlsClient.TlsSession, layouts: LayoutPair,
+                             deadline: Instant) return HelloExchange require none ensure none is
+        hello: @List(Byte) = hello_frame(layouts)
+        if not hello?
+            shut_down(lease)
+            return HelloFailed(error = NetError(reason = RESOURCE_EXHAUSTED))
+        end if
+        written: @NetTlsClient.TlsSession = write_tls(lease, session, hello, deadline)
+        if not written?
+            return HelloFailed(error = tls_step_error(deadline))
+        end if
+        current: NetTlsClient.TlsSession = written
+        plain: List(Byte) = List()
+        for _ in 1..MAX_HELLO_RECORDS
+            scanned: HelloScan = scan_hello(plain, layouts)
+            case scanned is
+                when HelloAgreed
+                    return HelloDone(session = current, rest = scanned.rest)
+                when HelloRefused
+                    _ = close_tls(lease, current, deadline)
+                    shut_down(lease)
+                    return HelloFailed(error = NetError(reason = PROTOCOL_VIOLATION,
+                                                        link = LinkError(kind = scanned.kind)))
+                when HelloIncomplete
+            end case
+            read: TlsRead = read_tls(lease, current, deadline)
+            case read is
+                when TlsData
+                    current = read.session
+                    plain = plain & read.bytes
+                when TlsClosed
+                    shut_down(lease)
+                    return HelloFailed(error = NetError(reason = PROTOCOL_VIOLATION,
+                                                        link = LinkError(kind = LinkErrorKind.LinkLost)))
+                when TlsReadFailed
+                    return HelloFailed(error = tls_step_error(deadline))
+            end case
+        end for
+        _ = close_tls(lease, current, deadline)
+        shut_down(lease)
+        return HelloFailed(error = NetError(reason = PROTOCOL_VIOLATION,
+                                            link = LinkError(kind = LinkErrorKind.DecodeFailed)))
+    end exchange_hellos
+
+    function keep_link_workers(scope: TaskScope)
+        require none ensure none is external "" "brava_rt_scope_keep_link_workers"
+
+    # The worker of a link over TLS: it owns the connection, opened. It
+    # carries the link's frames (R-17-LINK-6) in TLS records both ways until
+    # both directions have ended or the link is lost; then close_notify goes
+    # out and the transport closes.
+    function serve_tls_link(transport: TlsLinkTransport, service: LinkService, maximum_in: MessageSize,
+                            maximum_out: MessageSize)
+        require none ensure none is
+        try
+            with watcher: SocketWatcher = watch_transport(transport, ReadCredential)
+                carry_tls_link(watcher, service, transport_records(transport, ReadCredential),
+                               transport_following(transport, ReadCredential), maximum_in, maximum_out)
+            when Err(failure)
+                lose_link(service, FALSE)
+            end with
+        when panic(failure)
+            lose_link(service, FALSE)
+            case failure is
+                when TaskCancelled
+                    return
+                when AllocationFailure
+                    panic Panic.AllocationFailure()
+                when StackExhausted
+                    panic Panic.StackExhausted()
+                when others
+                    panic "unexpected TLS link panic"
+            end case
+        end try
+    end serve_tls_link
+
+private
+    LINK_IDLE_MILLISECONDS = 1
+    # After close_notify and the end of its write side, the worker reads on
+    # until the peer closes or this time has passed, so the last records
+    # reach the peer before the transport closes.
+    LINGER_MILLISECONDS = 2_000
+    HELLO_FRAME_BYTES = 66
+    FRAME_SLACK_BYTES = 8
+    # Records the link handshake may span: it is 66 octets.
+    MAX_HELLO_RECORDS = 66
+
+    # How the link's frames stand in the decrypted input.
+    type FrameScan is (FrameIncomplete, FrameRead(message: WireMessage, rest: List(Byte)), FrameMalformed)
+    type HelloScan is (HelloIncomplete, HelloAgreed(rest: List(Byte)), HelloRefused(kind: LinkErrorKind))
+
+    function carry_tls_link(socket: SocketWatcher, service: LinkService, initial: TlsRecordState,
+                            following: List(Byte), maximum_in: MessageSize, maximum_out: MessageSize)
+        require none ensure none is
+        mutable state: TlsRecordState = initial
+        mutable queued: List(Byte) = List()
+        mutable inbox: List(Byte) = List()
+        mutable plain: List(Byte) = following
+        mutable pending: @List(Byte) = NONE
+        mutable sent_end: Boolean = FALSE
+        mutable peer_end: Boolean = FALSE
+        mutable peer_closed: Boolean = FALSE
+        mutable failed: Boolean = FALSE
+        mutable alert: @Byte = NONE
+        mutable decode_failure: Boolean = FALSE
+        mutable tls_failure: Boolean = FALSE
+        while TRUE
+            moved: Boolean = FALSE
+            # Out: the queued records, then the next value or the end.
+            if count(queued) > 0
+                sent: Result(SocketTransferCount, TransferStatus) =
+                    try_stream_write(socket, left(queued, MAX_SOCKET_TRANSFER_BYTES))
+                case sent is
+                    when Ok
+                        if sent.value > 0 and sent.value <= count(queued)
+                            queued = right(queued, count(queued) - sent.value)
+                            moved = TRUE
+                        else
+                            failed = TRUE
+                        end if
+                    when Err
+                        if sent.error <> TransferPending
+                            failed = TRUE
+                        end if
+                end case
+            else
+                if not sent_end
+                    outgoing: @Result(List(Byte), LinkError) = take_encoded(service)
+                    if outgoing?
+                        taken: Result(List(Byte), LinkError) = outgoing
+                        frame: @List(Byte) = NONE
+                        case taken is
+                            when Ok
+                                frame = value_frame(taken.value, maximum_out)
+                            when Err
+                                if taken.error.kind == LinkErrorKind.Closed
+                                    frame = end_frame()
+                                    sent_end = TRUE
+                                end if
+                        end case
+                        if frame?
+                            sealed: @TlsSealed = seal_records(state, frame)
+                            if sealed?
+                                state = sealed.state
+                                queued = sealed.wire
+                            else
+                                failed = TRUE
+                            end if
+                        else
+                            failed = TRUE
+                        end if
+                        moved = TRUE
+                    end if
+                end if
+            end if
+            # In: a value waiting for room, a frame, a record, the socket.
+            if (not failed) and pending?
+                waiting: List(Byte) = pending
+                if supply_encoded(service, waiting)
+                    pending = NONE
+                    moved = TRUE
+                end if
+            end if
+            if (not failed) and (not pending?)
+                if not peer_end
+                    frame_scan: FrameScan = scan_frame(plain, maximum_in)
+                    case frame_scan is
+                        when FrameRead
+                            plain = frame_scan.rest
+                            message: WireMessage = frame_scan.message
+                            case message is
+                                when ValueFrame
+                                    pending = message.bytes
+                                when EndFrame
+                                    peer_end = TRUE
+                                    peer_ended(service)
+                            end case
+                            moved = TRUE
+                        when FrameMalformed
+                            decode_failure = TRUE
+                            failed = TRUE
+                        when FrameIncomplete
+                    end case
+                else
+                    if count(plain) > 0
+                        # Bytes after the end of the peer's values.
+                        decode_failure = TRUE
+                        failed = TRUE
+                    end if
+                end if
+                if (not moved) and (not failed) and (not peer_closed)
+                    record: @List(Byte) = complete_record(inbox)
+                    if record?
+                        inbox = right(inbox, count(inbox) - count(record))
+                        outcome: RecordOutcome = open_record(state, record)
+                        case outcome is
+                            when RecordData
+                                state = outcome.state
+                                plain = plain & outcome.bytes
+                            when RecordUpdate
+                                state = outcome.state
+                                queued = queued & outcome.reply
+                            when RecordClosed
+                                state = outcome.state
+                                peer_closed = TRUE
+                            when RecordFailed
+                                alert = outcome.alert
+                                tls_failure = TRUE
+                                failed = TRUE
+                        end case
+                        moved = TRUE
+                    else
+                        pulled: Result(List(Byte), TransferStatus) = try_stream_read(socket, CHUNK_BYTES)
+                        case pulled is
+                            when Ok
+                                if count(pulled.value) == 0
+                                    # The transport ended without close_notify.
+                                    failed = TRUE
+                                else
+                                    inbox = inbox & pulled.value
+                                    if count(inbox) > TLS_HEADER_SIZE + MAX_TLS_CIPHERTEXT + CHUNK_BYTES
+                                        tls_failure = TRUE
+                                        failed = TRUE
+                                    end if
+                                end if
+                                moved = TRUE
+                            when Err
+                                if pulled.error <> TransferPending
+                                    failed = TRUE
+                                end if
+                        end case
+                    end if
+                end if
+            end if
+            if peer_closed and not peer_end and not failed
+                # close_notify before the end of the peer's values.
+                failed = TRUE
+            end if
+            if service_lost(service) and not failed
+                failed = TRUE
+            end if
+            if failed
+                lose_link(service, decode_failure)
+                failure_alert: @Byte = alert
+                if failure_alert?
+                    sealed_alert: @TlsSealed = seal_alert(state, TLS_FATAL, failure_alert)
+                    if sealed_alert? and count(queued) == 0
+                        _ = try_stream_write(socket, sealed_alert.wire)
+                    end if
+                    close_watched_stream(socket)
+                else
+                    if tls_failure
+                        close_watched_stream(socket)
+                    else
+                        close_link_transport(socket, state, queued, count(queued) == 0)
+                    end if
+                end if
+                return
+            end if
+            if sent_end and peer_end and count(queued) == 0 and not pending?
+                close_link_transport(socket, state, queued, TRUE)
+                return
+            end if
+            if not moved
+                sleep(milliseconds(LINK_IDLE_MILLISECONDS))
+            end if
+        end while
+    end carry_tls_link
+
+    # The end of the transport: what is queued, then close_notify when the
+    # write side sits between records (`notify`), the end of the write side,
+    # and the peer's input read until it closes or LINGER_MILLISECONDS pass.
+    function close_link_transport(socket: SocketWatcher, state: TlsRecordState, queued: List(Byte), notify: Boolean)
+        require none ensure none is
+        rest: List(Byte) = queued
+        if notify
+            closure: @TlsSealed = seal_alert(state, TLS_WARNING, TLS_CLOSE_NOTIFY)
+            if closure?
+                rest = rest & closure.wire
+            end if
+        end if
+        stop: Instant = Clock.mark() + Time.milliseconds(LINGER_MILLISECONDS)
+        while count(rest) > 0 and Clock.remaining(stop) > Time.ZERO_DURATION
+            sent: Result(SocketTransferCount, TransferStatus) = try_stream_write(socket, left(rest, MAX_SOCKET_TRANSFER_BYTES))
+            case sent is
+                when Ok
+                    if sent.value > 0 and sent.value <= count(rest)
+                        rest = right(rest, count(rest) - sent.value)
+                    else
+                        rest = List()
+                    end if
+                when Err
+                    if sent.error <> TransferPending
+                        rest = List()
+                    else
+                        sleep(milliseconds(LINK_IDLE_MILLISECONDS))
+                    end if
+            end case
+        end while
+        if shutdown_output(socket)
+            while Clock.remaining(stop) > Time.ZERO_DURATION
+                pulled: Result(List(Byte), TransferStatus) = try_stream_read(socket, CHUNK_BYTES)
+                case pulled is
+                    when Ok
+                        if count(pulled.value) == 0
+                            close_watched_stream(socket)
+                            return
+                        end if
+                    when Err
+                        if pulled.error <> TransferPending
+                            close_watched_stream(socket)
+                            return
+                        end if
+                        sleep(milliseconds(LINK_IDLE_MILLISECONDS))
+                end case
+            end while
+        end if
+        close_watched_stream(socket)
+    end close_link_transport
+
+    # The frames of a link (R-17-LINK-6), written by LinkProtocol into
+    # memory: the handshake, a value, the end of the values.
+    function hello_frame(layouts: LayoutPair) return @List(Byte) require none ensure none is
+        mutable target: MemoryWriter = memory_writer(HELLO_FRAME_BYTES * Octet)
+        written: Result(Streams.ByteOffset, LinkError) = write_hello(mutable target, layouts)
+        case written is
+            when Err
+                return NONE
+            when Ok
+                return snapshot(target)
+        end case
+    end hello_frame
+
+    function value_frame(bytes: List(Byte), maximum: MessageSize) return @List(Byte) require none ensure none is
+        capacity: @MemoryCapacity = MemoryCapacity'try((count(bytes) + FRAME_SLACK_BYTES) * Octet)
+        if not capacity?
+            return NONE
+        end if
+        mutable target: MemoryWriter = memory_writer(capacity)
+        written: Result(Streams.ByteOffset, LinkError) = write_value(mutable target, bytes, maximum)
+        case written is
+            when Err
+                return NONE
+            when Ok
+                return snapshot(target)
+        end case
+    end value_frame
+
+    function end_frame() return @List(Byte) require none ensure none is
+        mutable target: MemoryWriter = memory_writer(FRAME_SLACK_BYTES * Octet)
+        written: Result(Streams.ByteOffset, LinkError) = write_end(mutable target)
+        case written is
+            when Err
+                return NONE
+            when Ok
+                return snapshot(target)
+        end case
+    end end_frame
+
+    # The peer's link handshake at the front of `plain`, read by
+    # LinkProtocol.read_hello. A frame not yet whole reads as the end of
+    # the input (LinkLost): wait for more.
+    function scan_hello(plain: List(Byte), layouts: LayoutPair) return HelloScan require none ensure none is
+        mutable source: MemoryReader = MemoryReader(plain)
+        read: Result(Boolean, LinkError) = read_hello(mutable source, layouts)
+        case read is
+            when Ok
+                return HelloAgreed(rest = consumed_rest(plain, source))
+            when Err
+                if read.error.kind == LinkErrorKind.LinkLost
+                    return HelloIncomplete
+                end if
+                return HelloRefused(kind = read.error.kind)
+        end case
+    end scan_hello
+
+    # The next frame of `plain` (LinkProtocol.read_wire_message, its size
+    # bound checked from the length prefix, before the frame is whole).
+    function scan_frame(plain: List(Byte), maximum: MessageSize) return FrameScan require none ensure none is
+        mutable source: MemoryReader = MemoryReader(plain)
+        read: Result(WireMessage, LinkError) = read_wire_message(mutable source, maximum)
+        case read is
+            when Ok
+                return FrameRead(message = read.value, rest = consumed_rest(plain, source))
+            when Err
+                if read.error.kind == LinkErrorKind.LinkLost
+                    return FrameIncomplete
+                end if
+                return FrameMalformed
+        end case
+    end scan_frame
+
+    function consumed_rest(plain: List(Byte), source: MemoryReader) return List(Byte) require none ensure none is
+        at: Result(Streams.ByteOffset, StreamError) = position(source)
+        case at is
+            when Err
+                return List()
+            when Ok
+                if at.value >= count(plain)
+                    return List()
+                end if
+                return right(plain, count(plain) - at.value)
+        end case
+    end consumed_rest
+end Net

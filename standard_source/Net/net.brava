@@ -1,0 +1,722 @@
+# Networking interfaces and socket operations (§17.12).
+
+package Net is
+    use Channel
+    use Clock
+    use Concurrent
+    use Time
+    use NetAddress
+    use NetHttpRequest
+    use NetHttpTransport
+    use NetResolver
+    use NetSmtp
+    use NetSmtpTransport
+    use NetPkcs8
+    use NetTlsServer
+    use Collections
+    use Information
+    use Memory
+    use NetSystem
+    use Streams
+    use Task
+
+public
+
+    type Port        is 0..65_535
+    type HttpStatus is 100..599
+    type ByteCount  is 0..MAX_LENGTH unit Octet
+    type ByteChunk is BoundedList(Byte, 65_536)
+    type DatagramHost is BoundedString(DATAGRAM_HOST_CAPACITY)
+    type FailureReason is BoundedString(256)
+
+    EVENT_CAPACITY = 64
+    CHUNK_BYTES = 65_536
+
+    group NetError is Equatable, Formattable
+        reason: String
+        link: @Concurrent.LinkError = NONE
+    end NetError
+
+    group NetTransferError is Equatable, Formattable
+        reason: FailureReason
+    end NetTransferError
+
+    type ConnectionEvent is
+        (Received(bytes: ByteChunk),
+         Accepted(total: ByteCount),
+         PeerFinished,
+         Lost(error: NetTransferError),
+         Finished)
+
+    group Datagram is Formattable
+        data: ByteChunk
+        host: DatagramHost
+        port: Port
+    end Datagram
+
+    type DatagramEvent is
+        (Arrived(datagram: Datagram),
+         Oversized(host: DatagramHost, port: Port),
+         SendFailed(datagram: Datagram, error: NetTransferError))
+
+    # HTTP
+
+    group HttpResponse is
+        status: HttpStatus
+        headers: Map(String, String)
+        body: List(Byte)
+    end HttpResponse
+
+    function http_get(url: String) return Result(HttpResponse, NetError) require none ensure none is
+        headers: Map(String, String) = Map()
+        return http_without_body(HttpGet, url, headers)
+    end http_get
+
+    function http_get(url: String, headers: Map(String, String)) return Result(HttpResponse, NetError)
+        require none ensure none is
+        return http_without_body(HttpGet, url, headers)
+    end http_get
+
+    function http_post(url: String, headers: Map(String, String), body: List(Byte))
+        return Result(HttpResponse, NetError) require none ensure none is
+        return request_http(HttpPost, url, headers, body)
+    end http_post
+
+    function http_put(url: String, headers: Map(String, String), body: List(Byte))
+        return Result(HttpResponse, NetError) require none ensure none is
+        return request_http(HttpPut, url, headers, body)
+    end http_put
+
+    function http_delete(url: String) return Result(HttpResponse, NetError) require none ensure none is
+        headers: Map(String, String) = Map()
+        return http_without_body(HttpDelete, url, headers)
+    end http_delete
+
+    function http_delete(url: String, headers: Map(String, String)) return Result(HttpResponse, NetError)
+        require none ensure none is
+        return http_without_body(HttpDelete, url, headers)
+    end http_delete
+
+
+    # SMTP submission
+    function smtp_submit(host: String, port: Port, hello_name: String, security: SubmissionSecurity,
+                         envelope: SmtpEnvelope, message: List(Byte), deadline: Instant)
+        return Result(SmtpDelivery, SmtpFailure) require none ensure none is
+        if port == Port'first
+            return Result.Err(error = InvalidSubmission)
+        end if
+        peer: SubmissionPeer = SubmissionPeer(hostname = host, hello_name = hello_name, security = security)
+        with lease: SocketLease = dial(host, SocketPort(port), deadline)
+            return submit_message(lease, peer, envelope, message, NONE, deadline)
+        when Err(failure)
+            problem: NetError = dial_error(failure)
+            if Clock.remaining(deadline) == ZERO_DURATION
+                return Result.Err(error = SmtpTimeout)
+            end if
+            return Result.Err(error = SmtpConnectionFailure(reason = problem.reason))
+        end with
+    end smtp_submit
+
+    # TCP
+
+    class TcpConnection is ByteReader, ByteWriter, Releasable
+    public
+        # Only this file can supply the private key to adopt a lease.
+        constructor TcpConnection(bound: SocketLease, key: TcpLeaseKey, transfer_deadline: @Instant,
+                                  service: TcpChannels, session: @Net.TlsSession)
+            require none
+        is
+            socket = bound
+            deadline = transfer_deadline
+            channels = service
+            tls = session
+        end TcpConnection
+
+        # What the handshake of a connection from accept_tls decided; NONE
+        # for a connection without TLS (R-17-NET-16).
+        function tls_session(c: TcpConnection) return @Net.TlsSession require none ensure none is
+            return c.tls
+        end tls_session
+
+        function connect(host: String, port: Port) return Result(TcpConnection, NetError)
+            require none ensure none is
+            return connect(host, port, NONE)
+        end connect
+
+        function connect(host: String, port: Port, deadline: @Instant) return Result(TcpConnection, NetError)
+            require none ensure none is
+            return open_connection(host, port, deadline, NONE)
+        end connect
+
+        function connect_until(host: String, port: Port, deadline: @Instant) return Result(TcpConnection, NetError)
+            require none ensure none is
+            return connect(host, port, deadline)
+        end connect_until
+
+        function connect_bounded(host: String, port: Port, deadline: Instant) return Result(TcpConnection, NetError)
+            require none ensure none is
+            return open_connection(host, port, deadline, deadline)
+        end connect_bounded
+
+        function take_output(c: TcpConnection) return Result(Sender(ByteChunk), NetError)
+            require none ensure none is
+            return claim_tcp_output(c.channels)
+        end take_output
+
+        function take_events(c: TcpConnection) return Result(Receiver(ConnectionEvent), NetError)
+            require none ensure none is
+            return claim_tcp_events(c.channels)
+        end take_events
+
+        function send(c: TcpConnection, data: List(Byte))
+            return Result(ByteCount, NetError)
+            require none ensure none is
+            return send_until(c, data, NONE)
+        end send
+
+        function send_until(c: TcpConnection, data: List(Byte), deadline: @Instant)
+            return Result(ByteCount, NetError)
+            require none ensure none is
+            if tcp_uses_channels(c.channels)
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            sent: Result(SocketTransferCount, TransferStatus) = send_stream_until(c.socket, data,
+                transfer_deadline(c.deadline, deadline))
+            case sent is
+                when Ok
+                    return Result.Ok(value = ByteCount(sent.value * Octet))
+                when Err
+                    return Result.Err(error = transfer_error(sent.error))
+            end case
+        end send_until
+
+        function receive(c: TcpConnection, max_bytes: ByteCount)
+            return Result(List(Byte), NetError)
+            require none ensure none is
+            return receive_until(c, max_bytes, NONE)
+        end receive
+
+        function receive_until(c: TcpConnection, max_bytes: ByteCount, deadline: @Instant)
+            return Result(List(Byte), NetError)
+            require none ensure none is
+            if tcp_uses_channels(c.channels)
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            limit: SocketTransferCount = transfer_limit(max_bytes)
+            received: Result(List(Byte), TransferStatus) = receive_stream_until(c.socket, limit,
+                transfer_deadline(c.deadline, deadline))
+            case received is
+                when Ok
+                    return Result.Ok(value = received.value)
+                when Err
+                    return Result.Err(error = transfer_error(received.error))
+            end case
+        end receive_until
+        function read_bytes(mutable source: TcpConnection, limit: ReadLimit)
+            return Result(ReadStep, StreamError)
+            require none ensure none is
+            received: Result(List(Byte), NetError) = Net.receive(source, ByteCount(limit))
+            case received is
+                when Err
+                    if received.error.reason == TIMED_OUT
+                        return Err(error = StreamError(kind = StreamTimedOut))
+                    end if
+                    return Err(error = StreamError(kind = IoFailure, message = received.error.reason))
+                when Ok
+                    if count(received.value) == 0
+                        return Ok(value = EndOfStream)
+                    end if
+                    if count(received.value) > limit
+                        return Err(error = StreamError(kind = InvalidProgress))
+                    end if
+                    return Ok(value = Data(bytes = received.value))
+            end case
+        end read_bytes
+
+        function write_bytes(mutable target: TcpConnection, bytes: List(Byte))
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            if count(bytes) == 0
+                return Ok(value = 0)
+            end if
+            sent: Result(ByteCount, NetError) = Net.send(target, bytes)
+            case sent is
+                when Err
+                    if sent.error.reason == TIMED_OUT
+                        return Err(error = StreamError(kind = StreamTimedOut))
+                    end if
+                    return Err(error = StreamError(kind = IoFailure, message = sent.error.reason))
+                when Ok
+                    moved: ByteCount = sent.value
+                    if (moved == 0) or (moved > count(bytes)) or (moved > MAX_CHUNK_BYTES)
+                        return Err(error = StreamError(kind = InvalidProgress))
+                    end if
+                    return Ok(value = WriteCount(moved))
+            end case
+        end write_bytes
+
+        function release(c: TcpConnection)
+            require none ensure none is
+            pending: Boolean = stop_tcp_output(c.channels)
+            release(c.channels)
+            if pending
+                reset_stream_on_close(c.socket)
+            end if
+            NetSystem.release(c.socket)
+        end release
+        function open_connection(host: String, port: Port, startup: @Instant, transfer: @Instant)
+            return Result(TcpConnection, NetError) require none ensure none is
+            if port == Port'first
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            with lease: SocketLease = dial(host, SocketPort(port), startup)
+                with channels: TcpChannels = build_tcp_channels(lease)
+                    with connection: TcpConnection = TcpConnection(lease, AdoptTcpLease, transfer, channels, NONE)
+                        return Result.Ok(value = connection)
+                    end with
+                when Err(failure)
+                    return Result.Err(error = failure)
+                end with
+            when Err(failure)
+                return Result.Err(error = dial_error(failure))
+            end with
+        end open_connection
+
+    private
+        socket: SocketLease
+        deadline: @Instant
+        channels: TcpChannels
+        tls: @Net.TlsSession
+    end TcpConnection
+
+    class TcpListener is Releasable
+    public
+        function listen(port: Port)
+            return Result(TcpListener, NetError)
+            require none ensure none is
+            with lease: SocketLease = preferred_socket(StreamSocket, port)
+                with listener: TcpListener = TcpListener(lease)
+                    return Result.Ok(value = listener)
+                end with
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        end listen
+        # Listens on 127.0.0.1 only: no other host can connect.
+        function listen_loopback(port: Port)
+            return Result(TcpListener, NetError)
+            require none ensure none is
+            if port == Port'first
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            with lease: SocketLease = acquire(SocketIpv4, StreamSocket)
+                loopback: SocketIp = Ipv4(address = IpWord(first = 127, second = 0, third = 0, fourth = 1))
+                outcome: SocketStatus = bind_address(lease, SocketEndpoint(address = loopback, port = SocketPort(port)))
+                if outcome == SocketReady
+                    outcome = begin_listening(lease)
+                end if
+                if outcome <> SocketReady
+                    return Result.Err(error = socket_error(outcome))
+                end if
+                with listener: TcpListener = TcpListener(lease)
+                    return Result.Ok(value = listener)
+                end with
+            when Err(failure)
+                return Result.Err(error = socket_error(failure))
+            end with
+        end listen_loopback
+        function accept(listener: TcpListener)
+            return Result(TcpConnection, NetError)
+            require none ensure none is
+            return accept(listener, NONE)
+        end accept
+        function accept(listener: TcpListener, deadline: @Instant)
+            return Result(TcpConnection, NetError)
+            require none ensure none is
+            with lease: SocketLease = accept_connection(listener.socket, deadline)
+                with channels: TcpChannels = build_tcp_channels(lease)
+                    with connection: TcpConnection = TcpConnection(lease, AdoptTcpLease, NONE, channels, NONE)
+                        return Result.Ok(value = connection)
+                    end with
+                when Err(failure)
+                    return Result.Err(error = failure)
+                end with
+            when Err(failure)
+                case failure is
+                    when AcceptExpired
+                        return Result.Err(error = NetError(reason = TIMED_OUT))
+                    when AcceptFailed
+                        return Result.Err(error = socket_error(failure.status))
+                end case
+            end with
+        end accept
+        # Accept one connection and complete a TLS 1.3 server handshake on it
+        # (R-17-NET-16, R-17-NET-17). The deadline covers both. Settings with
+        # no identity are an invalid argument; every handshake failure is
+        # "TLS failure" and the client never reaches the program; the
+        # deadline is "timed out".
+        function accept_tls(listener: TcpListener, settings: TlsServerSettings, deadline: Instant)
+            return Result(TcpConnection, NetError)
+            require none ensure none is
+            credentials: List(ServerCredential) = tls_credentials(settings, ReadCredential)
+            if count(credentials) == 0
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            protocols: List(List(Byte)) = tls_protocols(settings, ReadCredential)
+            with lease: SocketLease = accept_connection(listener.socket, deadline)
+                handshake: Result(ServerHandshake, ServerHandshakeFailure) =
+                    accept_handshake(lease, credentials, protocols, deadline)
+                case handshake is
+                    when Err
+                        if handshake.error == ServerTimedOut
+                            return Result.Err(error = NetError(reason = TIMED_OUT))
+                        end if
+                        return Result.Err(error = NetError(reason = "TLS failure"))
+                    when Ok
+                        decided: ServerHandshake = handshake.value
+                        with channels: TcpChannels = build_tls_channels(lease, decided)
+                            with connection: TcpConnection = TcpConnection(lease, AdoptTcpLease, NONE, channels,
+                                                                           reported_session(settings, decided))
+                                return Result.Ok(value = connection)
+                            end with
+                        when Err(failure)
+                            return Result.Err(error = failure)
+                        end with
+                end case
+            when Err(failure)
+                case failure is
+                    when AcceptExpired
+                        return Result.Err(error = NetError(reason = TIMED_OUT))
+                    when AcceptFailed
+                        return Result.Err(error = socket_error(failure.status))
+                end case
+            end with
+        end accept_tls
+
+        # The connection accept_link runs its handshakes on (R-17-NET-11).
+        # Only package Net can name CredentialAccess.
+        function accept_link_lease(listener: TcpListener, deadline: Instant, access: CredentialAccess)
+            return Result(SocketLease, AcceptError) require none ensure none is
+            return accept_connection(listener.socket, deadline)
+        end accept_link_lease
+
+        function release(listener: TcpListener) require none ensure none is
+            NetSystem.release(listener.socket)
+        end release
+    private
+        constructor TcpListener(bound: SocketLease)
+            require none
+        is
+            socket = bound
+        end TcpListener
+
+        socket: SocketLease
+    end TcpListener
+
+    # UDP
+
+    group UdpDatagram is Formattable
+        data: List(Byte)
+        sender_host: String
+        sender_port: Port
+    end UdpDatagram
+
+    class UdpSocket is Releasable
+    public
+        # Create an unbound UDP socket.
+        function open() return Result(UdpSocket, NetError)
+            require none ensure none is
+            return udp_socket(NONE)
+        end open
+
+        # Create a UDP socket bound to a local port (for receiving).
+        function bind(port: Port) return Result(UdpSocket, NetError)
+            require none ensure none is
+            return udp_socket(port)
+        end bind
+
+        function take_outgoing(s: UdpSocket) return Result(Sender(Datagram), NetError)
+            require none ensure none is
+            return claim_udp_outgoing(s.channels)
+        end take_outgoing
+
+        function take_incoming(s: UdpSocket, max_bytes: ByteCount)
+            return Result(Receiver(DatagramEvent), NetError)
+            require none ensure none is
+            return claim_udp_incoming(s.channels, max_bytes)
+        end take_incoming
+
+        # Send data to a remote host:port.
+        # Returns the number of bytes sent.
+        function send_to(s: UdpSocket,
+                         host: String,
+                         port: Port,
+                         data: List(Byte))
+            return Result(ByteCount, NetError)
+            require none ensure none is
+            if udp_uses_channels(s.channels) or port == Port'first
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            addresses: Result(List(IpLiteral), ResolveFailure) = lookup(host, NONE)
+            case addresses is
+                when Err
+                    return Result.Err(error = resolver_error(addresses.error))
+                when Ok
+                    for address in addresses.value
+                        ip: @SocketIp = socket_address(address)
+                        if ip? and supports_datagram(s.socket, ip)
+                            destination: SocketEndpoint = SocketEndpoint(address = ip, port = SocketPort(port))
+                            outcome: Result(SocketTransferCount, TransferStatus) = send_datagram(s.socket, destination, data)
+                            case outcome is
+                                when Ok
+                                    return Result.Ok(value = ByteCount(outcome.value * Octet))
+                                when Err
+                                    return Result.Err(error = transfer_error(outcome.error))
+                            end case
+                        end if
+                    end for
+            end case
+            return Result.Err(error = NetError(reason = "unreachable"))
+        end send_to
+
+        # Receive one datagram and its sender, or return an error if
+        # the datagram exceeds max_bytes.
+        function receive_from(s: UdpSocket, max_bytes: ByteCount)
+            return Result(UdpDatagram, NetError)
+            require none ensure none is
+            if udp_uses_channels(s.channels)
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            end if
+            limit: SocketTransferCount = transfer_limit(max_bytes)
+            received: Result(SocketDatagram, TransferStatus) = receive_datagram(s.socket, limit)
+            case received is
+                when Ok
+                    datagram: SocketDatagram = received.value
+                    return Result.Ok(value = UdpDatagram(data = datagram.data, sender_host = format_ip(datagram.sender.address),
+                                                        sender_port = Port(datagram.sender.port)))
+                when Err
+                    return Result.Err(error = transfer_error(received.error))
+            end case
+        end receive_from
+
+        function release(s: UdpSocket) require none ensure none is
+            release(s.channels)
+            NetSystem.release(s.socket)
+        end release
+    private
+        constructor UdpSocket(bound: SocketLease, service: UdpChannels)
+            require none
+        is
+            socket = bound
+            channels = service
+        end UdpSocket
+
+        socket: SocketLease
+        channels: UdpChannels
+
+        function udp_socket(port: @Port) return Result(UdpSocket, NetError)
+            require none ensure none is
+            with lease: SocketLease = preferred_socket(DatagramSocket, port)
+                with channels: UdpChannels = build_udp_channels(lease, port?)
+                    with receiver: UdpSocket = UdpSocket(lease, channels)
+                        return Result.Ok(value = receiver)
+                    end with
+                when Err(failure)
+                    return Result.Err(error = failure)
+                end with
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        end udp_socket
+    end UdpSocket
+
+    # DNS
+
+    function resolve(hostname: String)
+        return Result(List(String), NetError)
+        require none ensure none is
+        addresses: Result(List(IpLiteral), ResolveFailure) = lookup(hostname, NONE)
+        case addresses is
+            when Err
+                return Result.Err(error = resolver_error(addresses.error))
+            when Ok
+                names: List(String) = List()
+                for address in addresses.value
+                    names = append(names, format_literal(address))
+                end for
+                return Result.Ok(value = names)
+        end case
+    end resolve
+
+internal
+    DATAGRAM_HOST_CAPACITY = 255
+
+    INVALID_ARGUMENT: String = "invalid argument"
+
+    HTTP_DEADLINE: Duration = Time.seconds(60)
+
+    function http_without_body(method: HttpMethod, url: String, headers: Map(String, String))
+        return Result(HttpResponse, NetError) require none ensure none is
+        body: List(Byte) = List()
+        return request_http(method, url, headers, body)
+    end http_without_body
+
+    function request_http(method: HttpMethod, url: String, headers: Map(String, String), body: List(Byte))
+        return Result(HttpResponse, NetError) require none ensure none is
+        deadline: Instant = Clock.mark() + HTTP_DEADLINE
+        prepared: Result(HttpRequest, HttpPrepareFailure) = prepare(method, url, headers, body)
+        case prepared is
+            when Err
+                if prepared.error == HttpRequestTooLarge
+                    return Result.Err(error = NetError(reason = "limit exceeded"))
+                end if
+                return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+            when Ok
+                return exchange_request(prepared.value, deadline)
+        end case
+    end request_http
+
+    function exchange_request(request: HttpRequest, deadline: Instant)
+        return Result(HttpResponse, NetError) require none ensure none is
+        with lease: SocketLease = dial(request.target.host, SocketPort(request.target.port), deadline)
+            result: Result(WireHttpResponse, HttpExchangeFailure) = exchange_http(lease, request, deadline)
+            case result is
+                when Err
+                    return Result.Err(error = http_error(result.error))
+                when Ok
+                    response: WireHttpResponse = result.value
+                    return Result.Ok(value = HttpResponse(status = HttpStatus(response.head.status),
+                                                          headers = response.head.headers, body = response.body))
+            end case
+        when Err(failure)
+            return Result.Err(error = dial_error(failure))
+        end with
+    end exchange_request
+
+    function http_error(failure: HttpExchangeFailure) return NetError require none ensure none is
+        case failure is
+            when HttpIoFailure
+                return NetError(reason = "unreachable")
+            when HttpTimeout
+                return NetError(reason = TIMED_OUT)
+            when HttpProtocolViolation
+                return NetError(reason = "protocol violation")
+            when HttpResponseLimit
+                return NetError(reason = "limit exceeded")
+            when HttpTlsFailure
+                return NetError(reason = "TLS failure")
+            when HttpCertificateRejected
+                return NetError(reason = "certificate rejected")
+        end case
+    end http_error
+
+    function dial_error(failure: DialFailure) return NetError require none ensure none is
+        case failure is
+            when ResolutionFailed
+                return resolver_error(failure.resolve_cause)
+            when DialFailed
+                return connect_error(failure.connect_cause)
+        end case
+    end dial_error
+
+
+    function preferred_socket(kind: SocketKind, port: @Port) return Result(SocketLease, NetError)
+        require none ensure none is
+        if port? and port == Port'first
+            return Result.Err(error = NetError(reason = INVALID_ARGUMENT))
+        end if
+
+        preferred_families: List(SocketFamily) = List(SocketIpv6, SocketIpv4)
+        for family in preferred_families
+            outcome: SocketStatus = FamilyUnavailable
+            with lease: SocketLease = acquire(family, kind)
+                outcome = SocketReady
+                if port?
+                    outcome = bind_wildcard(lease, SocketPort(port))
+                    if outcome == SocketReady and kind == StreamSocket
+                        outcome = begin_listening(lease)
+                    end if
+                end if
+                if outcome == SocketReady
+                    return Result.Ok(value = lease)
+                end if
+            when Err(failure)
+                outcome = failure
+            end with
+            if outcome <> FamilyUnavailable
+                return Result.Err(error = socket_error(outcome))
+            end if
+        end for
+        return Result.Err(error = socket_error(FamilyUnavailable))
+    end preferred_socket
+
+    function transfer_error(status: TransferStatus) return NetError require none ensure none is
+        case status is
+            when TransferClosed
+                return NetError(reason = "closed by peer")
+            when TransferExhausted
+                return NetError(reason = "resource exhausted")
+            when TransferTruncated
+                return NetError(reason = "limit exceeded")
+            when TransferTimedOut
+                return NetError(reason = TIMED_OUT)
+            when TransferFailed
+                return NetError(reason = "unreachable")
+            when TransferProgress | TransferPending
+                return NetError(reason = "protocol violation")
+        end case
+    end transfer_error
+
+    function transfer_limit(max_bytes: ByteCount) return SocketTransferCount
+        require none ensure none is
+        if max_bytes / Octet >= MAX_SOCKET_TRANSFER_BYTES
+            return MAX_SOCKET_TRANSFER_BYTES
+        end if
+        return SocketTransferCount(max_bytes / Octet)
+    end transfer_limit
+
+    function resolver_error(failure: ResolveFailure) return NetError require none ensure none is
+        return NetError(reason = to_string(resolution_reason(failure)))
+    end resolver_error
+
+    function connect_error(failure: ConnectStatus) return NetError require none ensure none is
+        case failure is
+            when ConnectRefused
+                return NetError(reason = "refused")
+            when ConnectUnreachable | ConnectFailed
+                return NetError(reason = "unreachable")
+            when ConnectTimedOut
+                return NetError(reason = TIMED_OUT)
+            when ConnectExhausted
+                return NetError(reason = "resource exhausted")
+            when ConnectReady | ConnectPending
+                return NetError(reason = "protocol violation")
+        end case
+    end connect_error
+
+
+    function socket_error(status: SocketStatus) return NetError require none ensure none is
+        case status is
+            when SocketAddressInUse
+                return NetError(reason = "address in use")
+            when SocketExhausted
+                return NetError(reason = "resource exhausted")
+            when FamilyUnavailable | SocketFailed
+                return NetError(reason = "unreachable")
+            when SocketReady | SocketPending
+                return NetError(reason = "protocol violation")
+        end case
+    end socket_error
+private
+    TIMED_OUT: String = "timed out"
+    type TcpLeaseKey is (AdoptTcpLease)
+
+    function transfer_deadline(bound: @Instant, operation: @Instant) return @Instant require none ensure none is
+        if bound? and (not operation? or bound < operation)
+            return bound
+        end if
+        return operation
+    end transfer_deadline
+end Net

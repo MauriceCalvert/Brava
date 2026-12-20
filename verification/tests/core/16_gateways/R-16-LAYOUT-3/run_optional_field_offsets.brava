@@ -1,0 +1,82 @@
+#@test_id:           T-16-LAYOUT-3-run_optional_field_offsets
+#@spec:              R-16-LAYOUT-3, R-16-LAYOUT-9, R-16-LAYOUT-11
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     optional fields and alignment offsets passed
+#@requires-backend:  llvm
+
+use Io
+use Layout
+use Memory
+
+type Gain is 0..7
+type Level is 0..200
+type Offset is -32..31
+
+group Probe is
+    gain: @Gain
+    level: @Level
+    shift: Offset
+end Probe
+
+layout Probe is big_endian
+    present(gain): 1 bit
+    gain: 3 bits
+    present(level): unless 0xFF
+    level: 8 bits
+    shift: 6 bits signed
+    align 8
+end Probe
+
+function decoded(bytes: List(Byte), want_gain: Integral, want_level: Integral) return Boolean require none ensure none is
+    answer: Result(Probe, LayoutDecodeError) = Layout.decode(Probe, bytes)
+    case answer is
+        when Ok
+            gain: @Gain = answer.value.gain
+            level: @Level = answer.value.level
+            gain_ok: Boolean = want_gain == -1
+            level_ok: Boolean = want_level == -1
+            if gain?
+                gain_ok = gain == want_gain
+            end if
+            if level?
+                level_ok = level == want_level
+            end if
+            return gain_ok and level_ok and answer.value.shift == -3
+        when Err
+            return FALSE
+    end case
+end decoded
+
+function failed(bytes: List(Byte), reason: LayoutFailure, at: Integral, path: String) return Boolean require none ensure none is
+    answer: Result(Probe, LayoutDecodeError) = Layout.decode(Probe, bytes)
+    case answer is
+        when Ok
+            return FALSE
+        when Err
+            return answer.error.reason == reason and answer.error.bit_offset == at and answer.error.field_path == path
+    end case
+end failed
+
+function main() require none ensure none is
+    absent: List(Byte) = Layout.encode(Probe(gain = NONE, level = NONE, shift = -3))
+    present_gain: List(Byte) = Layout.encode(Probe(gain = 5, level = NONE, shift = -3))
+    present_both: List(Byte) = Layout.encode(Probe(gain = 5, level = 19, shift = -3))
+    exact_wire: Boolean = absent == List(0x7F, 0xFA) and decoded(absent, -1, -1)
+        and present_gain == List(0xDF, 0xFF, 0x40) and decoded(present_gain, 5, -1)
+        and present_both == List(0xD1, 0x3F, 0x40) and decoded(present_both, 5, 19)
+    missing: Boolean = failed(List(), Truncated, 0, "Probe.gain")
+        and failed(List(0x7F), Truncated, 1, "Probe.level")
+        and failed(List(0xDF), Truncated, 4, "Probe.level")
+        and failed(List(0xDF, 0xFF), Truncated, 12, "Probe.shift")
+    out_of_range: Boolean = failed(List(0x64, 0x80, 0), OutOfRange, 1, "Probe.level")
+    padding: Boolean = failed(List(0x7F, 0xFB), ReservedNotZero, 15, "Probe")
+        and failed(List(0xDF, 0xFF, 0x41), ReservedNotZero, 18, "Probe")
+    trailing: Boolean = failed(List(0x7F, 0xFA, 0), SizeMismatch, 16, "Probe")
+    if exact_wire and missing and out_of_range and padding and trailing
+        Io.print_line("optional fields and alignment offsets passed")
+    end if
+end main

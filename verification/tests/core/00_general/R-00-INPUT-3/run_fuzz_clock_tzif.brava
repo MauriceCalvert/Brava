@@ -1,0 +1,238 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-clock-tzif
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     tzif: 2000 mutated zone blobs decoded
+#@expect-stdout:     posix: 2000 mutated footers decoded
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over ClockTzif: a
+# fixed-seed generator mutates a valid TZif version-2 blob (flip a byte,
+# truncate, splice, rotate) and a POSIX footer string. decode_zone and
+# decode_posix answer Ok or Err for every mutant with no panic; a zone that
+# decodes answers offset and is_dst for dates across its range.
+
+use Bits
+use Clock
+use Time
+use ClockTzif
+use Collections
+use Io
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# A hostile byte: a boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 6)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+DQ: String = """"
+ALPHABET: String = "{}[]<>=&;:,/ -0aeE.+MJ,%#*?()" & DQ & "'"
+
+function piece_text(source: String, from: Integral, stop: Integral) return String
+    require none
+    ensure none
+is
+    out: String = ""
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = out & source[walk]
+        walk = walk + 1
+    end while
+    return out
+end piece_text
+
+# One mutation of text, chosen and placed by the state.
+function mutate_text(text: String, state: Seed) return String require none ensure none is
+    if count(text) == 0 or count(text) > 1_000_000
+        return text
+    end if
+    at: Place = place_in(state, count(text))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            glyph: Place = place_in(next_seed(next_seed(state)), count(ALPHABET))
+            return piece_text(text, 1, at) & piece_text(ALPHABET, glyph, glyph + 1) & piece_text(text, at + 1, count(text) + 1)
+        when 2
+            return piece_text(text, 1, at)
+        when 3
+            return piece_text(text, 1, at) & piece_text(text, 1, count(text) + 1) & piece_text(text, at, count(text) + 1)
+        when 4
+            return piece_text(text, at, count(text) + 1) & piece_text(text, 1, at)
+    end case
+end mutate_text
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant_text(corpus: String, state: Seed) return String require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: String = mutate_text(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: String = mutate_text(once, second_state)
+    return mutate_text(twice, next_seed(second_state))
+end mutant_text
+
+function probe(zone_value: Zone) return Boolean require none ensure none is
+    early: Date = Date(year = 1901, month = 1, day = 15)
+    late: Date = Date(year = 2099, month = 7, day = 15)
+    middle: Date = Date(year = 2025, month = 3, day = 30)
+    first: Boolean = offset(zone_value, early) >= offset(zone_value, late)
+    second: Boolean = is_dst(zone_value, middle) or is_dst(zone_value, early) or is_dst(zone_value, late)
+    return first or not first or second
+end probe
+
+function fuzz_tzif(seed: Seed) return Tally require none ensure none is
+    corpus: List(Byte) = List(
+        Byte(84), Byte(90), Byte(105), Byte(102), Byte(50), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0),
+        Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0),
+        Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(1),
+        Byte(0), Byte(0), Byte(0), Byte(2), Byte(0), Byte(0), Byte(0), Byte(8), Byte(103), Byte(232), Byte(151), Byte(144),
+        Byte(1), Byte(0), Byte(0), Byte(14), Byte(16), Byte(0), Byte(0), Byte(0), Byte(0), Byte(28), Byte(32), Byte(1),
+        Byte(4), Byte(67), Byte(69), Byte(84), Byte(0), Byte(67), Byte(69), Byte(83), Byte(84), Byte(84), Byte(90), Byte(105),
+        Byte(102), Byte(50), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0),
+        Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0),
+        Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(1), Byte(0), Byte(0), Byte(0),
+        Byte(2), Byte(0), Byte(0), Byte(0), Byte(8), Byte(0), Byte(0), Byte(0), Byte(0), Byte(103), Byte(232), Byte(151),
+        Byte(144), Byte(1), Byte(0), Byte(0), Byte(14), Byte(16), Byte(0), Byte(0), Byte(0), Byte(0), Byte(28), Byte(32),
+        Byte(1), Byte(4), Byte(67), Byte(69), Byte(84), Byte(0), Byte(67), Byte(69), Byte(83), Byte(84), Byte(10), Byte(67),
+        Byte(69), Byte(84), Byte(45), Byte(49), Byte(67), Byte(69), Byte(83), Byte(84), Byte(44), Byte(77), Byte(51), Byte(46),
+        Byte(53), Byte(46), Byte(48), Byte(44), Byte(77), Byte(49), Byte(48), Byte(46), Byte(53), Byte(46), Byte(48), Byte(47),
+        Byte(51), Byte(10))
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        blob: List(Byte) = mutant(corpus, state)
+        decoded: Result(Zone, String) = decode_zone("Fuzz/Zone", "fuzz", blob)
+        case decoded is
+            when Ok
+                if not probe(decoded.value)
+                    panic "unreachable"
+                end if
+            when Err
+                if decoded.error == ""
+                    panic "empty TZif error text"
+                end if
+        end case
+        done = done + 1
+    end for
+    return done
+end fuzz_tzif
+
+function fuzz_posix(seed: Seed) return Tally require none ensure none is
+    corpus: String = "CET-1CEST,M3.5.0,M10.5.0/3"
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        footer: String = mutant_text(corpus, state)
+        decoded: Result(Zone, String) = decode_posix(footer)
+        case decoded is
+            when Ok
+                if not probe(decoded.value)
+                    panic "unreachable"
+                end if
+            when Err
+                if decoded.error == ""
+                    panic "empty POSIX footer error text"
+                end if
+        end case
+        done = done + 1
+    end for
+    return done
+end fuzz_posix
+
+function main() require none ensure none is
+    Io.print_line(f"tzif: {fuzz_tzif(20261214)} mutated zone blobs decoded")
+    Io.print_line(f"posix: {fuzz_posix(20261214)} mutated footers decoded")
+end main

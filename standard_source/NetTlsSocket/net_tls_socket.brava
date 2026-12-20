@@ -1,0 +1,254 @@
+# TLS 1.3 record transport over a borrowed connected socket.
+package NetTlsSocket is
+    use Clock
+    use Time
+    use Collections
+    use Memory
+    use NetSystem
+    use NetTlsProtection
+    use NetTlsRecord
+
+public
+    type TlsRecordRead is (RecordReceived(value: TlsRecord), RecordInputStopped, RecordAlertFailure(reason: RecordAlert))
+
+    group TlsRecord is
+        plaintext: InnerRecord
+        next: @RecordProtector
+    end TlsRecord
+
+    function send_plain_handshake(lease: SocketLease, message: List(Byte), deadline: Instant)
+        return Boolean require none ensure none is
+        return send_plain_record(lease, HandshakeRecord, message, deadline)
+    end send_plain_handshake
+
+    # The write side of a connection while it reads: its current record
+    # protection (NONE: still plaintext) and whether the handshake runs.
+    group WriteSide is
+        sending: @RecordProtector
+        during_handshake: Boolean
+    end WriteSide
+
+    function receive_tls_record(lease: SocketLease, protector: @RecordProtector, deadline: Instant)
+        return TlsRecordRead require none ensure none is
+        return receive_record(lease, protector, NONE, deadline)
+    end receive_tls_record
+
+    # Receive one record and fail the connection closed when the read stops
+    # without an alert to send: the deadline passed, the peer stopped, or the
+    # task is cancelled while it waits. A wait is a point where the write
+    # side sits between records, so abandon_connection can send the closing
+    # alerts RFC 8446 section 6.1 requires before it shuts the transport
+    # down; a cancellation then continues to unwind unchanged (read_field).
+    function receive_or_abandon(lease: SocketLease, receiving: @RecordProtector, side: WriteSide,
+                                deadline: Instant) return TlsRecordRead require none ensure none is
+        received: TlsRecordRead = receive_record(lease, receiving, side, deadline)
+        case received is
+            when RecordInputStopped
+                # user_canceled announces only the client's own decision to
+                # give up the handshake, its deadline; a peer that stopped
+                # sending gets close_notify alone.
+                gave_up: Boolean = side.during_handshake and Clock.remaining(deadline) == Time.ZERO_DURATION
+                abandon_connection(lease, WriteSide(sending = side.sending, during_handshake = gave_up))
+            when RecordReceived | RecordAlertFailure
+        end case
+        return received
+    end receive_or_abandon
+
+    # End a connection that failed without an error alert. Each party sends
+    # close_notify before it closes its write side (RFC 8446 section 6.1);
+    # a handshake abandoned for a reason other than a protocol error is
+    # announced first with user_canceled. The alerts have their own short
+    # bound, because the operation's deadline may already have passed, and
+    # the transport is shut down after them; a write that panics has shut
+    # it down already (write_record).
+    function abandon_connection(lease: SocketLease, side: WriteSide) require none ensure none is
+        send_closing_alerts(lease, side, Clock.mark() + CLOSING_SPAN)
+        shut_down(lease)
+    end abandon_connection
+
+    function send_record_alert(lease: SocketLease, protector: @RecordProtector,
+                               alert: RecordAlert, deadline: Instant) require none ensure none is
+        send_fatal_alert(lease, protector, alert_description(alert), deadline)
+    end send_record_alert
+
+    function send_fatal_alert(lease: SocketLease, protector: @RecordProtector,
+                              description: Byte, deadline: Instant) require none ensure none is
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return
+        end if
+        message: List(Byte) = List(FATAL_ALERT_LEVEL, description)
+        if protector?
+            _ = send_tls_record(lease, protector, AlertRecord, message, deadline)
+        else
+            _ = send_plain_record(lease, AlertRecord, message, deadline)
+        end if
+    end send_fatal_alert
+
+    function send_tls_record(lease: SocketLease, protector: RecordProtector, kind: RecordContent,
+                             payload: List(Byte), deadline: Instant) return @RecordProtector
+        require none ensure none is
+        record: Result(ProtectedRecord, RecordError) = protect_record(protector, kind, payload, NO_PADDING)
+        case record is
+            when Err
+                return NONE
+            when Ok
+                if not write_record(lease, record.value.wire, deadline)
+                    return NONE
+                end if
+                return record.value.next
+        end case
+    end send_tls_record
+
+private
+    FATAL_ALERT_LEVEL: Byte = 2
+    UNEXPECTED_MESSAGE: Byte = 10
+    BAD_RECORD_MAC: Byte = 20
+    RECORD_OVERFLOW: Byte = 22
+    ILLEGAL_PARAMETER: Byte = 47
+    DECODE_ERROR: Byte = 50
+
+    NO_PADDING: PaddingLength = 0
+    COMPATIBILITY_CCS: List(Byte) = List(1)
+    WARNING_LEVEL: Byte = 1
+    CLOSE_NOTIFY: Byte = 0
+    USER_CANCELED: Byte = 90
+    CLOSING_SPAN: Duration = Time.milliseconds(250)
+
+    function receive_record(lease: SocketLease, protector: @RecordProtector, side: @WriteSide, deadline: Instant)
+        return TlsRecordRead require none ensure none is
+        prefix: @List(Byte) = read_field(lease, TLS_HEADER_SIZE, side, deadline)
+        if not prefix?
+            return RecordInputStopped
+        end if
+        parsed: Result(RecordHeader, RecordAlert) = decode_header(prefix)
+        case parsed is
+            when Err
+                return RecordAlertFailure(reason = parsed.error)
+            when Ok
+                return receive_record_body(lease, protector, parsed.value, side, deadline)
+        end case
+    end receive_record
+
+    # A wait whose panic, a task cancellation among them, abandons the
+    # connection and then goes on unchanged (R-15-TRY-10). Without a write
+    # side the read is a plain one.
+    function read_field(lease: SocketLease, size: SocketTransferCount, side: @WriteSide, deadline: Instant)
+        return @List(Byte) require none ensure none is
+        if not side?
+            return read_exactly(lease, size, deadline)
+        end if
+        writer: WriteSide = side
+        try
+            return read_exactly(lease, size, deadline)
+        when panic(failure)
+            abandon_connection(lease, writer)
+            panic failure
+        end try
+    end read_field
+
+    function send_closing_alerts(lease: SocketLease, side: WriteSide, deadline: Instant)
+        require none ensure none is
+        cancel: List(Byte) = List(WARNING_LEVEL, USER_CANCELED)
+        close: List(Byte) = List(WARNING_LEVEL, CLOSE_NOTIFY)
+        during_handshake: Boolean = side.during_handshake
+        sending: @RecordProtector = side.sending
+        if not sending?
+            if during_handshake and not send_plain_record(lease, AlertRecord, cancel, deadline)
+                return
+            end if
+            _ = send_plain_record(lease, AlertRecord, close, deadline)
+            return
+        end if
+        current: RecordProtector = sending
+        if during_handshake
+            advanced: @RecordProtector = send_tls_record(lease, current, AlertRecord, cancel, deadline)
+            if not advanced?
+                return
+            end if
+            current = advanced
+        end if
+        _ = send_tls_record(lease, current, AlertRecord, close, deadline)
+    end send_closing_alerts
+
+    function send_plain_record(lease: SocketLease, kind: RecordContent, message: List(Byte), deadline: Instant)
+        return Boolean require none ensure none is
+        size: @RecordLength = RecordLength'try(count(message))
+        if not size?
+            return FALSE
+        end if
+        header: @List(Byte) = encode_header(kind, size)
+        if not header?
+            return FALSE
+        end if
+        return write_record(lease, header & message, deadline)
+    end send_plain_record
+
+    # A write cancelled while it waits may leave a record partly sent, after
+    # which no alert can follow: the transport is shut down and the panic
+    # goes on unchanged (R-15-TRY-10).
+    function write_record(lease: SocketLease, wire: List(Byte), deadline: Instant) return Boolean
+        require none ensure none is
+        try
+            return write_all(lease, wire, deadline)
+        when panic(failure)
+            shut_down(lease)
+            panic failure
+        end try
+    end write_record
+
+    function receive_record_body(lease: SocketLease, protector: @RecordProtector, header: RecordHeader,
+                                 side: @WriteSide, deadline: Instant) return TlsRecordRead require none ensure none is
+        if (protector? and header.content <> ApplicationRecord and header.content <> ChangeCipherSpec) or
+           (not protector? and header.content == ApplicationRecord)
+            return RecordAlertFailure(reason = RecordUnexpectedMessage)
+        end if
+        payload: @List(Byte) = read_field(lease, SocketTransferCount(header.size), side, deadline)
+        if not payload?
+            return RecordInputStopped
+        end if
+        # RFC 8446 section 5.1 allows dummy CCS during the handshake.
+        # A handshake reader decides whether it is still in that window.
+        if header.content == ChangeCipherSpec and payload <> COMPATIBILITY_CCS
+            return RecordAlertFailure(reason = RecordUnexpectedMessage)
+        end if
+        if protector? and header.content <> ChangeCipherSpec
+            decoded: Result(PlainRecord, RecordError) = open_protected(protector, header.associated_data, payload)
+            case decoded is
+                when Err
+                    return read_failure(decoded.error)
+                when Ok
+                    return RecordReceived(value = TlsRecord(plaintext = decoded.value.plaintext, next = decoded.value.next))
+            end case
+        end if
+        inner: InnerRecord = InnerRecord(content = header.content, message = payload)
+        return RecordReceived(value = TlsRecord(plaintext = inner, next = protector))
+    end receive_record_body
+
+    function read_failure(error: RecordError) return TlsRecordRead require none ensure none is
+        case error is
+            when RecordLimitReached
+                return RecordInputStopped
+            when AuthenticationFailed
+                return RecordAlertFailure(reason = RecordBadMac)
+            when InnerRecordOverflow
+                return RecordAlertFailure(reason = RecordOverflow)
+            when InvalidRecord | InvalidInnerRecord
+                return RecordAlertFailure(reason = RecordUnexpectedMessage)
+        end case
+    end read_failure
+
+    function alert_description(alert: RecordAlert) return Byte require none ensure none is
+        case alert is
+            when RecordUnexpectedMessage
+                return UNEXPECTED_MESSAGE
+            when RecordBadMac
+                return BAD_RECORD_MAC
+            when RecordOverflow
+                return RECORD_OVERFLOW
+            when RecordDecodeError
+                return DECODE_ERROR
+            when RecordIllegalParameter
+                return ILLEGAL_PARAMETER
+        end case
+    end alert_description
+end NetTlsSocket

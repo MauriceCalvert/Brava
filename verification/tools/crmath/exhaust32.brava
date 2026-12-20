@@ -1,0 +1,151 @@
+# Exhaustive binary32 evidence harness (R-17-MATH-15): runs one
+# one-argument binary32 kernel of Math (a `digits 6` instance) on every
+# binary32 value of a range of blocks of 2^16 bit patterns, in bit-pattern
+# order, and prints per block two position-weighted hashes modulo 2^31 - 1
+# of the results' codes (mantissa field + 1, and 2 * exponent field + sign
+# + 1); an input outside the function's domain contributes nothing.
+# exhaust32.py computes the same hashes from a high-precision reference.
+#
+#   exhaust32.exe FN FIRST LAST [dump]
+#
+# FN: 0 sin, 1 cos, 2 tan, 3 asin, 4 acos, 5 atan, 6 exp, 7 ln, 8 log2,
+# 9 log10, 10 cbrt. Blocks FIRST..LAST (0..65535). With `dump`, every
+# input prints "pattern mantissa exponent sign" instead of the hashes.
+# Built with --prove=false: a qualification tool, not a library unit.
+use Discrete
+use Args
+use File
+use Io
+use Math
+use Memory
+
+type Single is digits 6 -3.402_823_47e38..3.402_823_47e38
+type Word is 0..4_611_686_018_427_387_903
+type Small is 0..16_777_216
+type Wide is digits 15 -1.797_693_134_862_315_7e308..1.797_693_134_862_315_7e308
+
+PRIME: Word = 2147483647
+WEIGHT: Word = 48271
+
+function number(position: Integral) return Integral require none ensure none is
+    if position < 1 or position > arg_count()
+        panic "exhaust32: a missing argument"
+    end if
+    text: @String = to_string(arg(position))
+    if not text?
+        panic "exhaust32: an argument that is not text"
+    end if
+    mutable total: Word = 0
+    for glyph in text
+        total = total * 10 + (Discrete.code(glyph) - 48)
+    end for
+    return total
+end number
+
+# 2^k for k = -149..127, as Wide (exact).
+function powers() return List(Wide) require none ensure none is
+    mutable table: List(Wide) = List()
+    mutable step: Wide = 1.0
+    for i in 1..149
+        step = step * 0.5
+    end for
+    for k in -149..127
+        table = append(table, step)
+        step = step * 2.0
+    end for
+    done: List(Wide) = table
+    return done
+end powers
+
+function apply(fn: Word, x: Single) return Single require none ensure none is
+    if fn == 0 return Math.sin(x) end if
+    if fn == 1 return Math.cos(x) end if
+    if fn == 2 return Math.tan(x) end if
+    if fn == 3 return Math.asin(x) end if
+    if fn == 4 return Math.acos(x) end if
+    if fn == 5 return Math.atan(x) end if
+    if fn == 6 return Math.exp(x) end if
+    if fn == 7 return Math.ln(x) end if
+    if fn == 8 return Math.log2(x) end if
+    if fn == 9 return Math.log10(x) end if
+    return Math.cbrt(x)
+end apply
+
+function in_domain(fn: Word, v: Wide) return Boolean require none ensure none is
+    if fn == 2 return v >= -1.5707963267948966 and v <= 1.5707963267948966 end if
+    if fn == 3 or fn == 4 return v >= -1.0 and v <= 1.0 end if
+    if fn == 6 return v <= 88.72283172607421875 end if
+    if fn >= 7 and fn <= 9 return v > 0.0 end if
+    return TRUE
+end in_domain
+
+function main() require none ensure none is
+    fn: Word = number(1)
+    first: Word = number(2)
+    last: Word = number(3)
+    dump: Boolean = arg_count() > 3
+    table: List(Wide) = powers()
+    two23: Wide = 8388608.0
+    for block in first..last
+        mutable h1: Word = 0
+        mutable h2: Word = 0
+        mutable weight: Word = 1
+        for i in 0..65535
+            pattern: Word = block * 65536 + i
+            sign: Word = quotient(pattern, 2147483648)
+            low: Word = remainder(pattern, 2147483648)
+            biased: Word = quotient(low, 8388608)
+            mantissa: Small = Small(remainder(low, 8388608))
+            if biased < 255
+                mutable value: Wide = Wide(mantissa)
+                if biased == 0
+                    value = value * table[1]
+                else
+                    value = (value + two23) * table[biased]
+                end if
+                if sign == 1 value = 0.0 - value end if
+                if in_domain(fn, value) and not (sign == 1 and mantissa == 0 and biased == 0)
+                    arg32: Single = round(value, to = Single, mode = HalfEven)
+                    res: Wide = Wide(apply(fn, arg32))
+                    mutable mag: Wide = res
+                    mutable rs: Word = 0
+                    if res < 0.0
+                        mag = 0.0 - res
+                        rs = 1
+                    end if
+                    mutable re: Word = 0
+                    mutable rm: Word = 0
+                    if mag > 0.0
+                        # largest k with 2^k <= a (table index k + 150)
+                        mutable lo: Word = 1
+                        mutable hi: Word = 277
+                        while lo < hi
+                            mid: Word = quotient(lo + hi + 1, 2)
+                            if table[mid] <= mag
+                                lo = mid
+                            else
+                                hi = mid - 1
+                            end if
+                        end while
+                        if lo >= 24
+                            re = lo - 23
+                            rm = round(mag * table[173] * table[300 - lo], mode = HalfEven) - 8388608
+                        else
+                            rm = round(mag * table[277] * table[172], mode = HalfEven)
+                        end if
+                    end if
+                    if dump
+                        Io.print_line(f"{pattern} {rm} {re} {rs}")
+                    else
+                        h1 = remainder(h1 + remainder((rm + 1) * weight, PRIME), PRIME)
+                        h2 = remainder(h2 + remainder((2 * re + rs + 1) * weight, PRIME), PRIME)
+                    end if
+                end if
+            end if
+            weight = remainder(weight * WEIGHT, PRIME)
+        end for
+        if not dump
+            Io.print_line(f"{block} {h1} {h2}")
+        end if
+    end for
+end main

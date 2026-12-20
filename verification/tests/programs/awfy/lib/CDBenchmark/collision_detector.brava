@@ -1,0 +1,332 @@
+# Port of cd/CollisionDetector.java and Simulator.java (Are-We-Fast-Yet).
+#
+# The detector's tree is one group lent `mutable` to handleNewFrame.
+# Java's lambdas over Vectors and trees are `for` loops; the recursion
+# that fills the voxel map and its `seen` tree carries both in one group
+# lent `mutable`.
+
+package CDBenchmark is
+
+    use Collections
+    use Math
+    use Memory
+    use Som
+
+internal
+
+    group CollisionDetector is
+        state: RedBlackTree(CallSign, Vector3D)
+    end CollisionDetector
+
+    function new_collision_detector() return CollisionDetector
+        require none
+        ensure  none
+    is
+        state: RedBlackTree(CallSign, Vector3D) = RedBlackTree()
+        return CollisionDetector(state = state)
+    end new_collision_detector
+
+    function handle_new_frame(mutable detector: CollisionDetector,
+                              frame: Vector(Aircraft)) return Vector(Collision)
+        require none
+        ensure  none
+    is
+        motions: Vector(Motion) = Vector()
+        seen: RedBlackTree(CallSign, Boolean) = RedBlackTree()
+        state: RedBlackTree(CallSign, Vector3D) = detector.state
+        empty: RedBlackTree(CallSign, Vector3D) = RedBlackTree()
+        detector = CollisionDetector(from detector, state = empty)
+        for aircraft in elements(frame)
+            # Vector3D oldPosition = state.put(aircraft.callsign, aircraft.position)
+            old: @Vector3D = get(state, aircraft.callsign)
+            state = put(state, aircraft.callsign, aircraft.position)
+            new_position: Vector3D = aircraft.position
+            seen = put(seen, aircraft.callsign, TRUE)
+            old_position: Vector3D = new_position
+            if old?
+                old_position = old
+            end if
+            motions = append(motions, Motion(callsign = aircraft.callsign, pos_one = old_position,
+                                             pos_two = new_position))
+        end for
+        to_remove: Vector(CallSign) = Vector()
+        for e in entries(state)
+            was_seen: @Boolean = get(seen, e.key)
+            if not was_seen?
+                panic "NullPointerException: seen.get(e.key) is null"
+            end if
+            if not was_seen
+                to_remove = append(to_remove, e.key)
+            end if
+        end for
+        for e in elements(to_remove)
+            state = remove(state, e)
+        end for
+        detector = CollisionDetector(from detector, state = state)
+        all_reduced: Vector(Vector(Motion)) = reduce_collision_set(motions)
+        collisions: Vector(Collision) = Vector()
+        for reduced in elements(all_reduced)
+            # A bound read into a named range first: the loop variable of
+            # `for i in 0..size(reduced) - 1` has no known range (PORTING.md, CD).
+            last: LoopIndex = size(reduced) - 1
+            for i in 0..last
+                motion1: Motion = motion_in(reduced, i)
+                for j in i + 1..last
+                    motion2: Motion = motion_in(reduced, j)
+                    collision: @Vector3D = find_intersection(motion1, motion2)
+                    if collision?
+                        collisions = append(collisions,
+                                            Collision(aircraft_a = motion1.callsign,
+                                                      aircraft_b = motion2.callsign,
+                                                      position = collision))
+                    end if
+                end for
+            end for
+        end for
+        return collisions
+    end handle_new_frame
+
+    group Simulator is
+        aircraft: Vector(CallSign)
+    end Simulator
+
+    function new_simulator(num_aircraft: Iterations) return Simulator
+        require none
+        ensure  none
+    is
+        aircraft: Vector(CallSign) = Vector()
+        for i in 0..num_aircraft - 1
+            aircraft = append(aircraft, CallSign(value = i))
+        end for
+        return Simulator(aircraft = aircraft)
+    end new_simulator
+
+    function simulate(simulator: Simulator, time: Coord) return Vector(Aircraft)
+        require none
+        ensure  none
+    is
+        frame: Vector(Aircraft) = Vector()
+        aircraft: Vector(CallSign) = simulator.aircraft
+        last: LoopIndex = size(aircraft) - 1
+        for i in 0..last step 2
+            offset: Coord = coord(3.0 * Wide(i))
+            frame = append(frame, Aircraft(callsign = callsign_in(aircraft, i),
+                                           position = Vector3D(x_coord = time,
+                                                               y_coord = coord(Wide(cos(time) * 2.0 + offset)),
+                                                               z_coord = 10.0)))
+            frame = append(frame, Aircraft(callsign = callsign_in(aircraft, i + 1),
+                                           position = Vector3D(x_coord = time,
+                                                               y_coord = coord(Wide(sin(time) * 2.0 + offset)),
+                                                               z_coord = 10.0)))
+        end for
+        return frame
+    end simulate
+
+private
+
+    HORIZONTAL: Vector2D = Vector2D(x_coord = GOOD_VOXEL_SIZE, y_coord = 0.0)
+    VERTICAL: Vector2D = Vector2D(x_coord = 0.0, y_coord = GOOD_VOXEL_SIZE)
+
+    type JavaInt is -2_147_483_648..2_147_483_647
+
+    # A `for` index over a Vector: 0..size - 1 reaches -1 when empty.
+    type LoopIndex is -1..2**32
+
+    function motion_in(motions: Vector(Motion), i: LoopIndex) return Motion
+        require none
+        ensure  none
+    is
+        index: @VectorIndex = VectorIndex'try(i)
+        if index?
+            motion: @Motion = at(motions, index)
+            if motion?
+                return motion
+            end if
+        end if
+        panic "motion index out of range"
+    end motion_in
+
+    function callsign_in(aircraft: Vector(CallSign), i: LoopIndex) return CallSign
+        require none
+        ensure  none
+    is
+        index: @VectorIndex = VectorIndex'try(i)
+        if index?
+            callsign: @CallSign = at(aircraft, index)
+            if callsign?
+                return callsign
+            end if
+        end if
+        panic "NullPointerException: aircraft index out of range"
+    end callsign_in
+
+    function is_in_voxel(voxel: Vector2D, motion: Motion) return Boolean
+        require none
+        ensure  none
+    is
+        if voxel.x_coord > MAX_X or voxel.x_coord < MIN_X or voxel.y_coord > MAX_Y or voxel.y_coord < MIN_Y
+            return FALSE
+        end if
+        init: Vector3D = motion.pos_one
+        fin: Vector3D = motion.pos_two
+        v_s: Coord = GOOD_VOXEL_SIZE
+        half_radius: Coord = PROXIMITY_RADIUS / 2.0
+        v_x: Coord = voxel.x_coord
+        x0: Coord = init.x_coord
+        xv: Coord = coord(Wide(fin.x_coord - init.x_coord))
+        v_y: Coord = voxel.y_coord
+        y0: Coord = init.y_coord
+        yv: Coord = coord(Wide(fin.y_coord - init.y_coord))
+        # Java divides by xv and yv even when they are 0.0 and gets an
+        # infinity or NaN; each such quotient is read only where the
+        # zero test before it has already decided (PORTING.md, CD).
+        x_still: Boolean = not (xv < 0.0) and not (0.0 < xv)
+        y_still: Boolean = not (yv < 0.0) and not (0.0 < yv)
+        low_x: Ratio = 0.0
+        high_x: Ratio = 0.0
+        if not x_still
+            low_x = divide(Wide(v_x - half_radius - x0), Wide(xv))
+            high_x = divide(Wide(v_x + v_s + half_radius - x0), Wide(xv))
+            if xv < 0.0
+                tmp: Ratio = low_x
+                low_x = high_x
+                high_x = tmp
+            end if
+        end if
+        low_y: Ratio = 0.0
+        high_y: Ratio = 0.0
+        if not y_still
+            low_y = divide(Wide(v_y - half_radius - y0), Wide(yv))
+            high_y = divide(Wide(v_y + v_s + half_radius - y0), Wide(yv))
+            if yv < 0.0
+                tmp: Ratio = low_y
+                low_y = high_y
+                high_y = tmp
+            end if
+        end if
+        # Java: (v_x - r - x0) / 0.0 is -Infinity and (v_x + v_s + r - x0) / 0.0
+        # +Infinity exactly when these numerators are < 0 and > 0 (0/0 is NaN: false).
+        x_ok: Boolean = x_still and Wide(v_x - half_radius - x0) < 0.0
+                       and Wide(v_x + v_s + half_radius - x0) > 0.0
+        if not x_still
+            x_ok = (low_x <= 1.0 and 1.0 <= high_x) or (low_x <= 0.0 and 0.0 <= high_x)
+                   or (0.0 <= low_x and high_x <= 1.0)
+        end if
+        # Java: (v_y - r - y0) / 0.0 is -Infinity and (v_y + v_s + r - y0) / 0.0
+        # +Infinity exactly when these numerators are < 0 and > 0 (0/0 is NaN: false).
+        y_ok: Boolean = y_still and Wide(v_y - half_radius - y0) < 0.0
+                       and Wide(v_y + v_s + half_radius - y0) > 0.0
+        if not y_still
+            y_ok = (low_y <= 1.0 and 1.0 <= high_y) or (low_y <= 0.0 and 0.0 <= high_y)
+                   or (0.0 <= low_y and high_y <= 1.0)
+        end if
+        overlap: Boolean = x_still or y_still
+        if not overlap
+            overlap = (low_y <= high_x and high_x <= high_y) or (low_y <= low_x and low_x <= high_y)
+                      or (low_x <= low_y and high_y <= high_x)
+        end if
+        return x_ok and y_ok and overlap
+    end is_in_voxel
+
+    # The voxel map and the voxels one motion has visited.
+    group Drawing is
+        voxel_map: RedBlackTree(Vector2D, Vector(Motion))
+        seen: RedBlackTree(Vector2D, Boolean)
+    end Drawing
+
+    # putIntoMap.
+    function put_into_map(voxel_map: RedBlackTree(Vector2D, Vector(Motion)), voxel: Vector2D,
+                          motion: Motion) return RedBlackTree(Vector2D, Vector(Motion))
+        require none
+        ensure  none
+    is
+        array: Vector(Motion) = Vector()
+        existing: @Vector(Motion) = get(voxel_map, voxel)
+        if existing?
+            array = existing
+        end if
+        array = append(array, motion)
+        return put(voxel_map, voxel, array)
+    end put_into_map
+
+    function recurse(mutable drawing: Drawing, next_voxel: Vector2D, motion: Motion)
+        require none
+        ensure  none
+    is
+        if is_in_voxel(next_voxel, motion)
+            seen: RedBlackTree(Vector2D, Boolean) = drawing.seen
+            # seen.put(nextVoxel, true) == Boolean.TRUE
+            was_seen: @Boolean = get(seen, next_voxel)
+            seen = put(seen, next_voxel, TRUE)
+            drawing = Drawing(from drawing, seen = seen)
+            already: Boolean = FALSE
+            if was_seen?
+                already = was_seen
+            end if
+            if not already
+                drawing = Drawing(from drawing,
+                                  voxel_map = put_into_map(drawing.voxel_map, next_voxel, motion))
+                recurse(mutable drawing, minus(next_voxel, HORIZONTAL), motion)
+                recurse(mutable drawing, plus(next_voxel, HORIZONTAL), motion)
+                recurse(mutable drawing, minus(next_voxel, VERTICAL), motion)
+                recurse(mutable drawing, plus(next_voxel, VERTICAL), motion)
+                recurse(mutable drawing, minus(minus(next_voxel, HORIZONTAL), VERTICAL), motion)
+                recurse(mutable drawing, plus(minus(next_voxel, HORIZONTAL), VERTICAL), motion)
+                recurse(mutable drawing, minus(plus(next_voxel, HORIZONTAL), VERTICAL), motion)
+                recurse(mutable drawing, plus(plus(next_voxel, HORIZONTAL), VERTICAL), motion)
+            end if
+        end if
+    end recurse
+
+    function reduce_collision_set(motions: Vector(Motion)) return Vector(Vector(Motion))
+        require none
+        ensure  none
+    is
+        voxel_map: RedBlackTree(Vector2D, Vector(Motion)) = RedBlackTree()
+        for motion in elements(motions)
+            voxel_map = draw_motion_on_voxel_map(voxel_map, motion)
+        end for
+        result: Vector(Vector(Motion)) = Vector()
+        for e in entries(voxel_map)
+            if size(e.value) > 1
+                result = append(result, e.value)
+            end if
+        end for
+        return result
+    end reduce_collision_set
+
+    function voxel_hash(position: Vector3D) return Vector2D
+        require none
+        ensure  none
+    is
+        # (int) (position.x_coord / GOOD_VOXEL_SIZE)
+        x_div: @JavaInt = JavaInt'try(round(position.x_coord / GOOD_VOXEL_SIZE, TowardZero))
+        y_div: @JavaInt = JavaInt'try(round(position.y_coord / GOOD_VOXEL_SIZE, TowardZero))
+        if not x_div? or not y_div?
+            panic "voxel index overflows a Java int"
+        end if
+        x_coord: Coord = coord(Wide(GOOD_VOXEL_SIZE * Coord(x_div)))
+        y_coord: Coord = coord(Wide(GOOD_VOXEL_SIZE * Coord(y_div)))
+        if position.x_coord < 0.0
+            x_coord = coord(Wide(x_coord - GOOD_VOXEL_SIZE))
+        end if
+        if position.y_coord < 0.0
+            y_coord = coord(Wide(y_coord - GOOD_VOXEL_SIZE))
+        end if
+        return Vector2D(x_coord = x_coord, y_coord = y_coord)
+    end voxel_hash
+
+    # Returns the voxel map Java's call fills.
+    function draw_motion_on_voxel_map(voxel_map: RedBlackTree(Vector2D, Vector(Motion)),
+                                      motion: Motion) return RedBlackTree(Vector2D, Vector(Motion))
+        require none
+        ensure  none
+    is
+        seen: RedBlackTree(Vector2D, Boolean) = RedBlackTree()
+        mutable drawing: Drawing = Drawing(voxel_map = voxel_map, seen = seen)
+        recurse(mutable drawing, voxel_hash(motion.pos_one), motion)
+        result: RedBlackTree(Vector2D, Vector(Motion)) = drawing.voxel_map
+        return result
+    end draw_motion_on_voxel_map
+
+end CDBenchmark

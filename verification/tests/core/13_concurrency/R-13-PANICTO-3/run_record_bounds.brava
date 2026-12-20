@@ -1,0 +1,103 @@
+#@test_id:           T-13-PANICTO-3-run-record-bounds
+#@spec:              R-13-PANICTO-3, R-13-SEND-6, R-15-SINK-5, R-15-SINK-6
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     sink image 256 type 6 annotations 16 key 256 value 256
+#@expect-stdout:     received image 256 type 6 annotations 16 key 256 value 256
+#@expect-stdout:     received frames 1 suppressed 0
+#@requires-backend:  llvm
+#@prove:             off
+
+# §13.2.4 R-13-PANICTO-3, §17.26 (finding #1295): the PanicRecord is a bounded
+# message. A String panic of 300 code points delivers its first 256 as
+# payload_image; two sinks that return 18 annotations in all, one with a 300
+# code point key and value, leave 16 in the record (later keys are dropped)
+# and the long key and value are cut at 256. The record received on panic_to carries
+# the same bounded fields, read after the task ended.
+use Io
+use Panic
+use Channel
+use Concurrent
+use Task
+
+class NoterA is
+public
+    function deliver(s: NoterA, r: PanicRecord) return SinkResult require none ensure none is
+        long: String = ""
+        for i in 1..300
+            long = long & "a"
+        end for
+        extra: Map(String, String) = Map()
+        extra = put(extra, long, long)
+        for n in 1..14
+            extra = put(extra, f"key{n}", "value")
+        end for
+        return SinkResult(outcome = Continue, annotations = extra)
+    end deliver
+end NoterA
+
+class NoterB is
+public
+    function deliver(s: NoterB, r: PanicRecord) return SinkResult require none ensure none is
+        long: String = ""
+        for i in 1..300
+            long = long & "a"
+        end for
+        extra: Map(String, String) = Map()
+        extra = put(extra, long, long)
+        for n in 1..3
+            extra = put(extra, f"late{n}", "value")
+        end for
+        return SinkResult(outcome = Continue, annotations = extra)
+    end deliver
+end NoterB
+
+function describe(label: String, r: PanicRecord) require none ensure none is
+    longest_key: Count = 0
+    longest_value: Count = 0
+    for k, v in r.annotations
+        if count(k) > longest_key
+            longest_key = count(k)
+        end if
+        if count(v) > longest_value
+            longest_value = count(v)
+        end if
+    end for
+    Io.print_line(f"{label} image {count(r.payload_image)} type {count(r.payload_type)} annotations {count(r.annotations)} key {longest_key} value {longest_value}")
+end describe
+
+class Reader is
+public
+    function deliver(s: Reader, r: PanicRecord) return SinkResult require none ensure none is
+        describe("sink", r)
+        return SinkResult(outcome = Continue)
+    end deliver
+end Reader
+
+function raise_long() require none ensure none is
+    text: String = ""
+    for i in 1..300
+        text = text & "a"
+    end for
+    panic text
+end raise_long
+
+function main() require none ensure none is
+    with errors_out: Sender(PanicRecord), errors: Receiver(PanicRecord) = Channel.channel(capacity = 2)
+        with reader: SinkHandle = register(Reader())
+            with noter_b: SinkHandle = register(NoterB())
+                with noter_a: SinkHandle = register(NoterA())
+                    with root: TaskScope = Task.scope()
+                        Concurrent.detach(root, raise_long, panic_to = errors_out)
+                        rec: PanicRecord = receive(errors)
+                        describe("received", rec)
+                        Io.print_line(f"received frames {count(rec.info.stack)} suppressed {count(rec.info.suppressed)}")
+                    end with
+                end with
+            end with
+        end with
+    end with
+end main

@@ -1,0 +1,87 @@
+#@test_id:           T-17-HTTPD-5-pool_503_queue_deadline
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-17
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     next deadline 1100
+#@expect-stdout:     before the deadline: nothing
+#@expect-stdout:     at the deadline: answer ticket 2 503 queue_deadline
+#@expect-stdout:     late reply frees the worker: nothing
+#@expect-stdout:     queue empty
+# R-17-HTTPD-5: a request still queued at its queue deadline gets 503; the
+# deadline counts from its arrival, and is reached exactly at it.
+use Collections
+use HttpServerPool
+use Io
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+function main() require none ensure none is
+    pool: Pool = ready_pool(1, 4, 1_000, 5_000)
+    first: Arrival = arrive(pool, 0)
+    second: Arrival = arrive(first.pool, 100)
+    next: @PoolMilliseconds = next_deadline(second.pool)
+    if next?
+        print_line(f"next deadline {next}")
+    end if
+    before: PoolStep = advance(second.pool, 1_099)
+    report("before the deadline", before.events)
+    at: PoolStep = advance(before.pool, 1_100)
+    report("at the deadline", at.events)
+    replied: PoolStep = worker_replied(at.pool, 1, 1, first.ticket, 1_200, NONE)
+    report("late reply frees the worker", replied.events)
+    if count(replied.pool.queue) == 0
+        print_line("queue empty")
+    end if
+end main

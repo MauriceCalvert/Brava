@@ -1,0 +1,102 @@
+#@test_id:           T-13-SCOPE-3-run_token_outlives_scope
+#@spec:              R-13-SCOPE-3, R-13-START-2, R-13-JOIN-2
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     150
+#@expect-stdout:     returned token: join raised TaskCancelled
+#@expect-stdout:     returned token: is_complete raised TaskCancelled
+#@expect-stdout:     returned token: kill raised TaskCancelled
+#@expect-stdout:     kept tokens: 200 of 200 raised TaskCancelled
+#@expect-stdout:     done
+#@prove:             off
+
+# §13.2.1 R-13-SCOPE-3 (phase P9, docs/implement/rc_migration_plan.md 6.2): a Task(T)
+# token is a counted reference to its task's record, so a token that
+# outlives its scope never reads freed memory. A token returned from the
+# function that owned the `with`, and tokens kept in a List outside the
+# scope, name reclaimed tasks: join, is_complete and kill raise
+# TaskCancelled. The records are freed when the last token goes: the
+# debug heap finds them gone at exit.
+use Io
+use Panic
+use Task
+use Collections
+use Concurrent
+
+type Acc is 0..1_000_000
+
+function six(x: Acc) return Acc require none ensure none is
+    return 6
+end six
+
+function started() return Task(Acc) require none ensure none is
+    with root: TaskScope = Task.scope()
+        handle: Task(Acc) = Task.start(root, six, Acc(1))
+        return handle
+    end with
+end started
+
+
+function main() require none ensure none is
+    token: Task(Acc) = started()
+    try
+        value_v: Acc = Task.join(token)
+        Io.print_line(f"returned token: joined {value_v}")
+    when panic(e)
+        case e is
+            when TaskCancelled
+                Io.print_line("returned token: join raised TaskCancelled")
+            when others
+                Io.print_line("returned token: join raised something else")
+        end case
+    end try
+    try
+        done_now: Boolean = Concurrent.is_complete(token)
+        Io.print_line(f"returned token: is_complete {done_now}")
+    when panic(e)
+        case e is
+            when TaskCancelled
+                Io.print_line("returned token: is_complete raised TaskCancelled")
+            when others
+                Io.print_line("returned token: is_complete raised something else")
+        end case
+    end try
+    try
+        Concurrent.kill(token)
+        Io.print_line("returned token: kill returned")
+    when panic(e)
+        case e is
+            when TaskCancelled
+                Io.print_line("returned token: kill raised TaskCancelled")
+            when others
+                Io.print_line("returned token: kill raised something else")
+        end case
+    end try
+    mutable kept: List(Task(Acc)) = List()
+    for i in 1..200
+        with root: TaskScope = Task.scope()
+            kept = append(kept, Task.start(root, six, Acc(i)))
+        end with
+    end for
+    raised: Acc = 0
+    for handle in kept
+        try
+            value_k: Acc = Task.join(handle)
+            if value_k == 99
+                Io.print_line("unreachable")
+            end if
+        when panic(e)
+            case e is
+                when TaskCancelled
+                    raised = raised + 1
+                when others
+                    Io.print_line("kept token raised something else")
+            end case
+        end try
+    end for
+    Io.print_line(f"kept tokens: {raised} of 200 raised TaskCancelled")
+    Io.print_line("done")
+end main

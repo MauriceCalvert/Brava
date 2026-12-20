@@ -1,0 +1,137 @@
+#@test_id:           T-17-PARSE-28-run-except-grammar
+#@spec:              R-17-PARSE-28, R-17-GRAMMAR-6, R-17-PARSEERR-4, R-17-SAMPLE-1
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@prove:             off
+
+# R-17-PARSE-28 (§17.22.1): an exclusion inside a grammar. A name is a
+# word that is not a keyword; the grammar's neighbouring tokens fix the
+# word's extent, so `end` and `if` are never names while `ending` is.
+# The first operand may itself be a grammar, the value passes through,
+# the error position reads inside the first operand, and sample keeps
+# only texts the exclusion allows.
+
+use Memory
+use Parse
+
+type Letter is "a".."z"
+type Digit is "0".."9"
+type Num is 0..1_000_000
+
+KEYWORDS: Parser(Match) = choice(List(text("if"), text("then"), text("end")))
+
+function name() return Parser(Match) require none ensure none is
+    return except(one_or_more(member_of(Letter)), KEYWORDS)
+end name
+
+function stmt() return Parser(Match) require none ensure none is
+    return either(rule(name) & char("=") & rule(name),
+                  text("if ") & rule(name) & text(" then ") & rule(stmts) & text(" end"))
+end stmt
+
+function stmts() return Parser(Match) require none ensure none is
+    return rule(stmt) & zero_or_more(char(" ") & rule(stmt))
+end stmts
+
+PROGRAM: Parser(Match) = rule(stmts)
+
+# A digit string that is not exactly "0": the first operand is a
+# right-recursive grammar.
+function digits() return Parser(Match) require none ensure none is
+    return either(member_of(Digit) & rule(digits), member_of(Digit))
+end digits
+
+NONZERO: Parser(Match) = except(rule(digits), text("0"))
+
+# Typed: the sum of the lengths of names, a keyword never a name.
+function length_of(m: Match) return Num require none ensure none is
+    total_len: Num = 0
+    for c in matched(m)
+        _ = c
+        if total_len < Num'last
+            total_len = total_len + 1
+        end if
+    end for
+    return total_len
+end length_of
+
+function add(left: Num, right: Num) return Num require none ensure none is
+    if left > Num'last - right
+        return Num'last
+    end if
+    return left + right
+end add
+
+function item() return Parser(Num) require none ensure none is
+    return except(map(one_or_more(member_of(Letter)), length_of), KEYWORDS)
+end item
+
+function lengths() return Parser(Num) require none ensure none is
+    return either(combine(rule(lengths), skip_left(char("+"), rule(item)), add), rule(item))
+end lengths
+
+LENGTHS: Parser(Num) = rule(lengths)
+
+function error_of(got: Result(Match, ParseError)) return String require none ensure none is
+    case got is
+        when Ok
+            return "ok"
+        when Err
+            return format_error(got.error)
+    end case
+end error_of
+
+function main() require none ensure none is
+    if not matches("a=b", PROGRAM)
+        panic "an assignment"
+    end if
+    if not matches("if x then a=b c=d end", PROGRAM)
+        panic "a nested block"
+    end if
+    if not matches("if ending then thenx=b end", PROGRAM)
+        panic "words that only begin with a keyword are names"
+    end if
+    if matches("if=b", PROGRAM)
+        panic "a keyword is not a name"
+    end if
+    if matches("if x then end=b end", PROGRAM)
+        panic "end is not a name"
+    end if
+    if not (error_of(Parse.parse("end=b", PROGRAM)) == "1:4: Error: unexpected character U+003D ""=""")
+        panic "the prefix read inside the name is viable; the = is the error"
+    end if
+    if not matches("10", NONZERO)
+        panic "10 is not 0"
+    end if
+    if matches("0", NONZERO)
+        panic "0 is excluded"
+    end if
+    total: Result(Num, ParseError) = Parse.parse("ab+cde", LENGTHS)
+    case total is
+        when Ok
+            if not (total.value == 5)
+                panic "the lengths add"
+            end if
+        when Err
+            panic "the lengths parse"
+    end case
+    bad: Result(Num, ParseError) = Parse.parse("ab+end", LENGTHS)
+    case bad is
+        when Ok
+            panic "end is not an item"
+        when Err
+            _ = bad
+    end case
+    drawn: List(String) = sample(PROGRAM, 20, 7, 12)
+    if count(drawn) == 0
+        panic "the program language has short texts"
+    end if
+    for s in drawn
+        if not matches(s, PROGRAM)
+            panic "every sample is in the language"
+        end if
+    end for
+end main

@@ -1,0 +1,175 @@
+# AudioTypes package — pure audio vocabulary (see ../audio.brava).
+
+package AudioTypes is
+
+    use Collections
+
+public
+
+    # Sample rate in Hz.
+    type SampleRate is 8_000..192_000
+
+    # Common rates.
+    RATE_44100: SampleRate = 44_100
+    RATE_48000: SampleRate = 48_000
+    RATE_96000: SampleRate = 96_000
+
+    # Sample value. digits 6 is IEEE binary32 (Float32), the standard
+    # for audio processing, normalised so full scale is -1.0..+1.0.
+    # The range leaves headroom above full scale for mixing; clip()
+    # brings a signal back to -1.0..+1.0 before output.
+    type Sample is digits 6 -16.0..16.0
+
+    # The working precision of the effects, the synthesiser and the PCM
+    # conversion (digits 15, IEEE binary64): wide enough for a product
+    # or a sum of samples, a phase step or a 16-bit level, before the
+    # result is rounded back to Sample.
+    type Wide is digits 15 -1.0e6..1.0e6
+
+    # Number of samples in one buffer.
+    type SampleCount is 0..8_192
+
+    # A single audio buffer: a fixed number of samples for one
+    # channel. Mono. For stereo, use two buffers (see Frame).
+    group AudioBuffer is
+        samples: List(Sample)
+        length: SampleCount
+    end AudioBuffer
+
+    # A frame: one buffer per channel, all the same length.
+    # Stereo = 2 channels. Mono = 1.
+    group Frame is
+        channels: List(AudioBuffer)
+    end Frame
+
+    # Channel messages. A buffer travelling through a channel is a
+    # message (R-13-SEND-6): its lists are bounded, sized for the largest
+    # buffer (SampleCount'last samples), the most channels (8) and 16-bit
+    # PCM (2 bytes a sample). The processing types above keep their
+    # growable lists; frame_message / frame_of convert at the channel.
+    SAMPLE_CAPACITY = 8_192
+    CHANNEL_CAPACITY = 8
+    PCM_CAPACITY = 131_072
+    type SampleBuffer is BoundedList(Sample, SAMPLE_CAPACITY)
+    type PcmBytes is BoundedList(Byte, PCM_CAPACITY)
+
+    group BufferMessage is
+        samples: SampleBuffer
+        length: SampleCount
+    end BufferMessage
+
+    type ChannelBuffers is BoundedList(BufferMessage, CHANNEL_CAPACITY)
+
+    group FrameMessage is
+        channels: ChannelBuffers
+    end FrameMessage
+
+    # Channel count of a stream.
+    type ChannelCount is 1..8
+
+    MONO: ChannelCount = 1
+    STEREO: ChannelCount = 2
+
+    # Channel capacity a device reports (0 = none of that kind).
+    type DeviceChannels is 0..1_024
+
+    # Buffer size in samples.
+    type BufferSize is 32..8_192
+
+    # Common buffer sizes.
+    # Smaller = lower latency, higher CPU load.
+    # Larger = higher latency, lower CPU load.
+    BUFFER_64: BufferSize = 64        # 1.5 ms at 44100
+    BUFFER_128: BufferSize = 128      # 2.9 ms at 44100
+    BUFFER_256: BufferSize = 256      # 5.8 ms at 44100
+    BUFFER_512: BufferSize = 512      # 11.6 ms at 44100
+    BUFFER_1024: BufferSize = 1_024   # 23.2 ms at 44100
+
+    # Audio device identity and count.
+    type DeviceId is 0..999
+    type DeviceCount is 0..1_000
+
+    # Audio device description.
+    group DeviceInfo is
+        id: DeviceId
+        name: String
+        max_input_channels: DeviceChannels
+        max_output_channels: DeviceChannels
+        default_sample_rate: SampleRate
+    end DeviceInfo
+
+    # Stream configuration.
+    group StreamConfig is
+        device_id: DeviceId
+        sample_rate: SampleRate
+        buffer_size: BufferSize
+        input_channels: ChannelCount
+        output_channels: ChannelCount
+    end StreamConfig
+
+    # Silence: a buffer of zeros.
+    function silence(length: SampleCount) return AudioBuffer is
+        return AudioBuffer(
+            samples = List(Sample).fill(length, Sample(0.0)),
+            length = length)
+    end silence
+
+    # Silence frame: all channels silent.
+    function silence_frame(channels: ChannelCount,
+                           length: SampleCount) return Frame is
+        bufs: List(AudioBuffer) = List()
+        for _ in 1..channels
+            bufs = append(bufs, silence(length))
+        end for
+        return Frame(channels = bufs)
+    end silence_frame
+
+    # A PCM byte list as a message (a longer one keeps its first
+    # PCM_CAPACITY bytes).
+    function pcm_bytes(raw: List(Byte)) return PcmBytes
+        require none ensure none
+    is
+        mutable out: PcmBytes = BoundedList()
+        for b in raw
+            if count(out) < PCM_CAPACITY
+                out = append(out, b)
+            end if
+        end for
+        result: PcmBytes = out
+        return result
+    end pcm_bytes
+
+    # A Frame as a message (extra samples and channels beyond the
+    # capacities are dropped).
+    function frame_message(frame: Frame) return FrameMessage
+        require none ensure none
+    is
+        mutable bufs: ChannelBuffers = BoundedList()
+        for buf in frame.channels
+            mutable kept: SampleBuffer = BoundedList()
+            for sample in buf.samples
+                if count(kept) < SAMPLE_CAPACITY
+                    kept = append(kept, sample)
+                end if
+            end for
+            samples_msg: SampleBuffer = kept
+            if count(bufs) < CHANNEL_CAPACITY
+                bufs = append(bufs, BufferMessage(samples = samples_msg, length = buf.length))
+            end if
+        end for
+        result: ChannelBuffers = bufs
+        return FrameMessage(channels = result)
+    end frame_message
+
+    # The Frame a message carries.
+    function frame_of(message: FrameMessage) return Frame
+        require none ensure none
+    is
+        bufs: List(AudioBuffer) = List()
+        for buf in message.channels
+            bufs = append(bufs, AudioBuffer(samples = to_list(buf.samples), length = buf.length))
+        end for
+        return Frame(channels = bufs)
+    end frame_of
+
+end AudioTypes

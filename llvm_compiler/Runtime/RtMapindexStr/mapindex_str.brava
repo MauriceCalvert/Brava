@@ -1,0 +1,131 @@
+-- runtime/mapindex_str.brava — the Patricia trie index of a large Map with
+-- String (List-of-scalar) keys (finding #1834), the String counterpart of
+-- mapindex.brava's B+ tree: the same tree mode (the flat seq of pairs stays
+-- the Map's one list of pairs, order free while the trie serves; the tail
+-- field reads TREE_CLEAN / TREE_DIRTY; the header block sits in the seq's
+-- last spare capacity slot), with a compressed radix trie in place of the
+-- tree. A lookup reads each code point of the key once: O(k).
+--
+-- A node is 7 words:
+--   [7] parent (the walk climbs by it: a release may not allocate)  [8] walk cursor
+--   [0] n children  [1] children capacity  [2] label key (a reference of
+--   its own) [3] label start  [4] label length  [5] pair slot, -1 when no
+--   key ends here  [6] children: n entries of (first code point, node) in
+--   ascending code-point order
+-- The edge into a node is the label: code points [start, start + length)
+-- of the label key. A remove clears the node's slot and leaves the node;
+-- the header block's word 3 counts them, and a Map whose dead nodes
+-- outnumber its pairs is flattened (and rebuilt at its next out-of-order
+-- put). An in-order walk (a node's own key before its children) is key
+-- order, the order flattening lays the pairs out in.
+
+package Runtime.RtMapindexStr is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMapindexStrL0
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+public
+
+    function tr_new(lkey: Count, lstart: Count, llen: Count, slot: Count) return @Byte is
+        nd: @Byte = acquire(STORE_UNDESCRIBED, TN_WORDS)
+        tr_set(nd, 0, 0)
+        tr_set(nd, 1, 0)
+        tr_set(nd, 2, lkey)
+        tr_set(nd, 3, lstart)
+        tr_set(nd, 4, llen)
+        tr_set(nd, 5, slot)
+        store_ptr(ptr_add(nd, 48), NONE)
+        store_ptr(ptr_add(nd, 56), NONE)
+        tr_set(nd, 8, 0)
+        return nd
+    end tr_new
+
+    -- child ch, entered by code point c, inserted at index i
+    function tr_add(nd: @Byte, i: Count, c: Count, ch: @Byte) is
+        n: Count = tr_word(nd, 0)
+        cap: Count = tr_word(nd, 1)
+        arr: @Byte = load_ptr(ptr_add(nd, 48))
+        if n == cap
+            ncap: Count = raw_shift_left(cap, 1)
+            if ncap < 2
+                ncap = 2
+            end if
+            narr: @Byte = acquire(STORE_UNDESCRIBED, raw_shift_left(ncap, 4))
+            if n > 0
+                Kernel32.rtl_move_memory(narr, arr, raw_shift_left(n, 4))
+                free(arr)
+            end if
+            arr = narr
+            store_ptr(ptr_add(nd, 48), arr)
+            tr_set(nd, 1, ncap)
+        end if
+        if i < n
+            Kernel32.rtl_move_memory(ptr_add(arr, raw_shift_left(raw_add(i, 1), 4)), ptr_add(arr, raw_shift_left(i, 4)), raw_shift_left(raw_sub(n, i), 4))
+        end if
+        store_i64(ptr_add(arr, raw_shift_left(i, 4)), c)
+        store_ptr(ptr_add(arr, raw_add(raw_shift_left(i, 4), 8)), ch)
+        store_ptr(ptr_add(ch, 56), nd)
+        tr_set(nd, 0, raw_add(n, 1))
+    end tr_add
+
+    -- key (absent) now ends at pair slot slot
+    function trie_insert(coll: @Byte, aux: @Byte, key: Count, slot: Count) is
+        kp: @Byte = int_to_ptr(key)
+        klen: Count = seq_length(kp)
+        nd: @Byte = load_ptr(aux)
+        pos: Count = 0
+        while pos < klen
+            c: Count = seq_slot(kp, pos)
+            i: Count = tr_pos(nd, c)
+            if i >= tr_word(nd, 0) or tr_ccp(nd, i) <> c
+                seq_dup_slot(coll, 0, key)
+                tr_add(nd, i, c, tr_new(key, pos, raw_sub(klen, pos), slot))
+                store_i64(ptr_add(aux, 8), raw_add(load_i64(ptr_add(aux, 8)), 1))
+                return
+            end if
+            ch: @Byte = tr_child(nd, i)
+            l: Count = tr_common(ch, kp, pos)
+            if l == tr_word(ch, 4)
+                pos = raw_add(pos, l)
+                nd = ch
+            else
+                -- the edge splits after l code points
+                seq_dup_slot(coll, 0, tr_word(ch, 2))
+                mid: @Byte = tr_new(tr_word(ch, 2), tr_word(ch, 3), l, -1)
+                tr_set(ch, 3, raw_add(tr_word(ch, 3), l))
+                tr_set(ch, 4, raw_sub(tr_word(ch, 4), l))
+                tr_add(mid, 0, seq_slot(int_to_ptr(tr_word(ch, 2)), tr_word(ch, 3)), ch)
+                tr_child_set(nd, i, mid)
+                pos = raw_add(pos, l)
+                nd = mid
+            end if
+        end while
+        tr_set(nd, 5, slot)
+        store_i64(ptr_add(aux, 8), raw_add(load_i64(ptr_add(aux, 8)), 1))
+    end trie_insert
+
+    -- the trie of the ascending Map coll, built by inserting its keys
+    function trie_build(coll: @Byte) return @Byte is
+        aux: @Byte = acquire(STORE_UNDESCRIBED, 32)
+        store_ptr(aux, tr_new(0, 0, 0, -1))
+        store_i64(ptr_add(aux, 8), 0)
+        store_ptr(ptr_add(aux, 16), NONE)
+        store_i64(ptr_add(aux, 24), 0)
+        n: Count = seq_length(coll)
+        i: Count = 0
+        while i < n
+            trie_insert(coll, aux, seq_slot(coll, i), i)
+            i = raw_add(i, 2)
+        end while
+        return aux
+    end trie_build
+
+end Runtime.RtMapindexStr

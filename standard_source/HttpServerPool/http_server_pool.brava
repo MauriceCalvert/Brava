@@ -1,0 +1,593 @@
+# HttpServerPool (§17.50.2, R-17-HTTPD-5): one service's worker pool as a
+# pure state machine, shared by the front end over processes (HttpServer)
+# and the scripted front end (HttpServerScript, R-17-HTTPD-18).
+#
+# The caller owns the clock, the worker processes and their links. It
+# tells the pool what happened (a request arrived, a worker is ready, a
+# worker replied, panicked or ended, time passed) and carries out the
+# events the pool returns: start or end a worker's process, send a request
+# on a worker's link, answer a request with the front end's 500, 502, 503
+# or 504, end an event stream.
+#
+# The rules it keeps:
+#   - one request at a time per link: a request is sent only to an idle
+#     worker, which is busy with that one ticket until its reply arrives,
+#     so a reply can only belong to the request before it, and a reply
+#     whose worker and ticket do not match the busy state is discarded;
+#   - a request is never sent twice: a ticket leaves the queue when it is
+#     sent or refused, and a worker that fails while holding it answers it
+#     502 or 504 and is never handed it again;
+#   - the queue bound and the queue deadline (503);
+#   - restarts with backoff from 100 ms doubling to 30 s, reset by a
+#     success;
+#   - the degraded state: more failures than successes over the last 32
+#     outcomes refuses new requests at once with 503, letting one in 32
+#     through to test recovery.
+#
+# Each worker slot has a life number that grows at each start. Every
+# report names the life it is about, so a report from a process the pool
+# has already given up (a worker ended for 504 whose end is reported
+# later) changes nothing.
+package HttpServerPool is
+    use Collections
+    use Math
+    use Memory
+public
+
+    WINDOW = 32                         # outcomes the degraded state looks at
+    FIRST_BACKOFF_MILLISECONDS = 100
+    LAST_BACKOFF_MILLISECONDS = 30_000
+    HALF_LAST_BACKOFF_MILLISECONDS = 15_000
+    MAX_WORKERS = 1_024
+    MAX_QUEUE = 65_536
+    MAX_WAIT_MILLISECONDS = 600_000     # the longest queue or reply deadline
+    MAX_POOL_MILLISECONDS = 4_611_686_018_427_387_903
+
+    type PoolMilliseconds is 0..MAX_POOL_MILLISECONDS
+    type WorkerNumber is 1..MAX_WORKERS
+    type QueueLimit is 0..MAX_QUEUE
+    type WaitMilliseconds is 1..MAX_WAIT_MILLISECONDS
+    type TicketNumber is 1..MAX_POOL_MILLISECONDS
+    type LifeNumber is 1..MAX_POOL_MILLISECONDS
+    type BackoffMilliseconds is FIRST_BACKOFF_MILLISECONDS..LAST_BACKOFF_MILLISECONDS
+    type ProbeCount is 0..WINDOW - 1
+
+    type WorkerState is
+        (WorkerStarting,                                        # its process is being started
+         WorkerIdle,                                            # ready for the next request
+         WorkerBusy(ticket: TicketNumber, deadline: PoolMilliseconds),
+         WorkerStreaming(ticket: TicketNumber, until: PoolMilliseconds),
+         WorkerWaiting(restart: PoolMilliseconds))              # ended; started again at restart
+
+    group WorkerSlot is
+        life: LifeNumber
+        state: WorkerState
+    end WorkerSlot
+
+    group Waiter is
+        ticket: TicketNumber
+        deadline: PoolMilliseconds
+    end Waiter
+
+    # Why the front end answers a request itself (R-17-HTTPD-17).
+    type FailureCause is (QueueFull, QueueDeadline, Degraded, WorkerEnded, ReplyDeadline, HandlerPanicked)
+
+    type PoolEvent is
+        (StartWorker(worker: WorkerNumber, life: LifeNumber),   # start this life's process
+         EndWorker(worker: WorkerNumber, life: LifeNumber),     # end this life's process
+         SendRequest(ticket: TicketNumber, worker: WorkerNumber, life: LifeNumber,
+                     deadline: PoolMilliseconds),               # send the request on its link
+         Refuse(ticket: TicketNumber, cause: FailureCause),     # answer it with failure_status(cause)
+         EndStream(ticket: TicketNumber))                       # the request's event stream ends
+
+    group Pool is
+        slots: List(WorkerSlot)
+        queue: List(Waiter)                 # oldest first
+        bound: QueueLimit
+        queue_milliseconds: WaitMilliseconds
+        reply_milliseconds: WaitMilliseconds
+        outcomes: List(Boolean)             # the last WINDOW outcomes, oldest first; TRUE a success
+        backoff: BackoffMilliseconds        # the next failed worker's restart delay
+        probes: ProbeCount                  # requests refused since the last one let through
+        last_ticket: PoolMilliseconds
+        last_life: PoolMilliseconds
+    end Pool
+
+    group PoolStep is
+        pool: Pool
+        events: List(PoolEvent)
+        accepted: Boolean = TRUE            # the report matched the worker's state
+    end PoolStep
+
+    group Arrival is
+        pool: Pool
+        events: List(PoolEvent)
+        ticket: TicketNumber
+    end Arrival
+
+    # The status the front end answers a refused request with.
+    function failure_status(cause: FailureCause) return FailureStatus require none ensure none is
+        case cause is
+            when QueueFull | QueueDeadline | Degraded
+                return 503
+            when WorkerEnded
+                return 502
+            when ReplyDeadline
+                return 504
+            when HandlerPanicked
+                return 500
+        end case
+    end failure_status
+
+    type FailureStatus is 500..504
+
+    # The record's name for a cause (R-17-HTTPD-15).
+    function cause_name(cause: FailureCause) return String require none ensure none is
+        case cause is
+            when QueueFull
+                return "queue_full"
+            when QueueDeadline
+                return "queue_deadline"
+            when Degraded
+                return "degraded"
+            when WorkerEnded
+                return "worker_ended"
+            when ReplyDeadline
+                return "reply_deadline"
+            when HandlerPanicked
+                return "handler_panic"
+        end case
+    end cause_name
+
+    # A pool of workers, every one being started.
+    function start_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                        reply_milliseconds: WaitMilliseconds) return PoolStep require none ensure none is
+        mutable slots: List(WorkerSlot) = List()
+        mutable events: List(PoolEvent) = List()
+        mutable life: PoolMilliseconds = 0
+        for worker in 1..workers
+            life = PoolMilliseconds(worker)
+            slots = append(slots, WorkerSlot(life = LifeNumber(worker), state = WorkerStarting))
+            events = append(events, StartWorker(worker = WorkerNumber(worker), life = LifeNumber(worker)))
+        end for
+        pool: Pool = Pool(slots = slots, queue = List(), bound = bound, queue_milliseconds = queue_milliseconds,
+                          reply_milliseconds = reply_milliseconds, outcomes = List(),
+                          backoff = FIRST_BACKOFF_MILLISECONDS, probes = 0, last_ticket = 0, last_life = life)
+        started: List(PoolEvent) = events
+        return PoolStep(pool = pool, events = started)
+    end start_pool
+
+    # More failures than successes over the last WINDOW outcomes.
+    function degraded(pool: Pool) return Boolean require none ensure none is
+        failures: ElementCount = 0
+        successes: ElementCount = 0
+        for outcome in pool.outcomes
+            if outcome
+                successes = ElementCount(successes + 1)
+            else
+                failures = ElementCount(failures + 1)
+            end if
+        end for
+        return failures > successes
+    end degraded
+
+    # Whether the request with ticket is waiting in the queue.
+    function queued(pool: Pool, ticket: TicketNumber) return Boolean require none ensure none is
+        for waiter in pool.queue
+            if waiter.ticket == ticket
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end queued
+
+    # The state of a worker slot, NONE when there is no such worker.
+    function worker_state(pool: Pool, worker: WorkerNumber) return @WorkerState require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return NONE
+        end if
+        return slot.state
+    end worker_state
+
+    # A request arrives at now. It takes a new ticket and is sent to the
+    # first idle worker, queued, or refused (R-17-HTTPD-5): a degraded
+    # service refuses it at once, unless it is the one in WINDOW let
+    # through; a full queue refuses it.
+    function arrive(pool: Pool, now: PoolMilliseconds) return Arrival require none ensure none is
+        ticket: TicketNumber = following(pool.last_ticket)
+        mutable current: Pool = Pool(from pool, last_ticket = ticket)
+        expired: PoolStep = expire_queue(current, now)
+        current = expired.pool
+        mutable events: List(PoolEvent) = expired.events
+        if degraded(current)
+            if current.probes < WINDOW - 1
+                current = Pool(from current, probes = ProbeCount(current.probes + 1))
+                events = append(events, Refuse(ticket = ticket, cause = Degraded))
+                return Arrival(pool = current, events = events, ticket = ticket)
+            end if
+            current = Pool(from current, probes = 0)
+        else
+            current = Pool(from current, probes = 0)
+        end if
+        idle: @WorkerNumber = first_idle(current)
+        if idle?
+            sent: PoolStep = send_to(current, idle, ticket, now)
+            return Arrival(pool = sent.pool, events = events & sent.events, ticket = ticket)
+        end if
+        if count(current.queue) >= current.bound
+            events = append(events, Refuse(ticket = ticket, cause = QueueFull))
+            return Arrival(pool = current, events = events, ticket = ticket)
+        end if
+        waiter: Waiter = Waiter(ticket = ticket, deadline = later(now, current.queue_milliseconds))
+        current = Pool(from current, queue = append(current.queue, waiter))
+        return Arrival(pool = current, events = events, ticket = ticket)
+    end arrive
+
+    # The worker's process of life is ready: it takes the oldest request
+    # in the queue that is still within its deadline.
+    function worker_ready(pool: Pool, worker: WorkerNumber, life: LifeNumber, now: PoolMilliseconds)
+        return PoolStep require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        if slot.life <> life
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        state: WorkerState = slot.state
+        case state is
+            when WorkerStarting
+                ready: Pool = with_state(pool, worker, life, WorkerIdle)
+                return dispatch(ready, now)
+            when WorkerIdle | WorkerBusy | WorkerStreaming | WorkerWaiting
+                return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end case
+    end worker_ready
+
+    # The worker's reply to ticket arrived. It is accepted only from the
+    # worker busy with that ticket; any other reply is discarded, so a
+    # reply never reaches another request. With stream_until the reply
+    # opened an event stream (R-17-HTTPD-9), which holds the worker until
+    # it ends or until stream_until passes.
+    function worker_replied(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber,
+                            now: PoolMilliseconds, stream_until: @PoolMilliseconds)
+        return PoolStep require none ensure none is
+        if not busy_with(pool, worker, life, ticket)
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        succeeded: Pool = Pool(from pool, outcomes = recorded(pool.outcomes, TRUE),
+                               backoff = FIRST_BACKOFF_MILLISECONDS)
+        if stream_until?
+            streaming: Pool = with_state(succeeded, worker, life,
+                                         WorkerStreaming(ticket = ticket, until = stream_until))
+            return PoolStep(pool = streaming, events = List())
+        end if
+        return dispatch(with_state(succeeded, worker, life, WorkerIdle), now)
+    end worker_replied
+
+    # The worker's handler panicked on ticket (R-17-HTTPD-6): the front end
+    # answers 500 and the worker, which ends, is replaced after the backoff.
+    function worker_panicked(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber,
+                             now: PoolMilliseconds) return PoolStep require none ensure none is
+        if not busy_with(pool, worker, life, ticket)
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        failed: PoolStep = fail_worker(pool, worker, life, now)
+        events: List(PoolEvent) = List(Refuse(ticket = ticket, cause = HandlerPanicked),
+                                       EndWorker(worker = worker, life = life)) & failed.events
+        return PoolStep(pool = failed.pool, events = events)
+    end worker_panicked
+
+    # The worker's process ended, or its link was lost. A request it held
+    # gets 502, an event stream it held ends; it is replaced after the
+    # backoff. A worker the pool already ended is not reported again.
+    function worker_ended(pool: Pool, worker: WorkerNumber, life: LifeNumber, now: PoolMilliseconds)
+        return PoolStep require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        if slot.life <> life
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        state: WorkerState = slot.state
+        mutable events: List(PoolEvent) = List()
+        case state is
+            when WorkerWaiting
+                return PoolStep(pool = pool, events = List(), accepted = FALSE)
+            when WorkerBusy
+                events = append(events, Refuse(ticket = state.ticket, cause = WorkerEnded))
+            when WorkerStreaming
+                events = append(events, EndStream(ticket = state.ticket))
+            when WorkerStarting | WorkerIdle
+        end case
+        failed: PoolStep = fail_worker(pool, worker, life, now)
+        return PoolStep(pool = failed.pool, events = events & failed.events)
+    end worker_ended
+
+    # The worker sent the empty event that ends its stream: it is idle
+    # again.
+    function stream_finished(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber,
+                             now: PoolMilliseconds) return PoolStep require none ensure none is
+        if not streaming_with(pool, worker, life, ticket)
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        return dispatch(with_state(pool, worker, life, WorkerIdle), now)
+    end stream_finished
+
+    # The front end ends a stream the worker has not ended (the client
+    # disconnected, the response is to HEAD, or an event failed its check):
+    # a worker cannot be told to stop its stream, so it is ended and started
+    # again at once. This is not a failure of the service.
+    function cut_stream(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber,
+                        now: PoolMilliseconds) return PoolStep require none ensure none is
+        if not streaming_with(pool, worker, life, ticket)
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        ended: Pool = with_state(pool, worker, life, WorkerWaiting(restart = now))
+        restarted: PoolStep = advance(ended, now)
+        return PoolStep(pool = restarted.pool,
+                        events = List(EndWorker(worker = worker, life = life)) & restarted.events)
+    end cut_stream
+
+    # Time passes to now: queue deadlines refuse their requests (503),
+    # reply deadlines answer theirs (504) and end their workers, stream
+    # lifetimes end their streams, and waiting workers start again.
+    function advance(pool: Pool, now: PoolMilliseconds) return PoolStep require none ensure none is
+        expired: PoolStep = expire_queue(pool, now)
+        mutable current: Pool = expired.pool
+        mutable events: List(PoolEvent) = expired.events
+        position: ElementCount = 0
+        for slot in pool.slots
+            position = ElementCount(position + 1)
+            worker: @WorkerNumber = WorkerNumber'try(position)
+            if worker?
+                state: WorkerState = slot.state
+                case state is
+                    when WorkerBusy
+                        if state.deadline <= now
+                            events = append(events, Refuse(ticket = state.ticket, cause = ReplyDeadline))
+                            events = append(events, EndWorker(worker = worker, life = slot.life))
+                            failed: PoolStep = fail_worker(current, worker, slot.life, now)
+                            current = failed.pool
+                        end if
+                    when WorkerStreaming
+                        if state.until <= now
+                            events = append(events, EndStream(ticket = state.ticket))
+                            events = append(events, EndWorker(worker = worker, life = slot.life))
+                            current = with_state(current, worker, slot.life, WorkerWaiting(restart = now))
+                        end if
+                    when WorkerStarting | WorkerIdle | WorkerWaiting
+                end case
+            end if
+        end for
+        position = 0
+        for slot in current.slots
+            position = ElementCount(position + 1)
+            worker: @WorkerNumber = WorkerNumber'try(position)
+            if worker?
+                state: WorkerState = slot.state
+                case state is
+                    when WorkerWaiting
+                        if state.restart <= now
+                            life: LifeNumber = following_life(current.last_life)
+                            current = Pool(from current, last_life = life)
+                            current = with_state(current, worker, life, WorkerStarting)
+                            events = append(events, StartWorker(worker = worker, life = life))
+                        end if
+                    when WorkerStarting | WorkerIdle | WorkerBusy | WorkerStreaming
+                end case
+            end if
+        end for
+        result: List(PoolEvent) = events
+        return PoolStep(pool = current, events = result)
+    end advance
+
+    # The earliest time at which advance has something to do; NONE when
+    # nothing waits on the clock.
+    function next_deadline(pool: Pool) return @PoolMilliseconds require none ensure none is
+        mutable earliest: @PoolMilliseconds = NONE
+        for waiter in pool.queue
+            earliest = earlier(earliest, waiter.deadline)
+        end for
+        for slot in pool.slots
+            state: WorkerState = slot.state
+            case state is
+                when WorkerBusy
+                    earliest = earlier(earliest, state.deadline)
+                when WorkerStreaming
+                    earliest = earlier(earliest, state.until)
+                when WorkerWaiting
+                    earliest = earlier(earliest, state.restart)
+                when WorkerStarting | WorkerIdle
+            end case
+        end for
+        result: @PoolMilliseconds = earliest
+        return result
+    end next_deadline
+
+    # The current restart delay in whole seconds, at least 1: the
+    # Retry-After of a degraded service's 503.
+    function backoff_seconds(pool: Pool) return RetrySeconds require none ensure none is
+        return RetrySeconds(quotient(pool.backoff + 999, 1_000))
+    end backoff_seconds
+
+    type RetrySeconds is 1..30
+
+    # now plus wait, held at the clock's end.
+    function later(now: PoolMilliseconds, wait: WaitMilliseconds) return PoolMilliseconds
+        require none ensure none is
+        if now >= MAX_POOL_MILLISECONDS - MAX_WAIT_MILLISECONDS
+            return MAX_POOL_MILLISECONDS
+        end if
+        return PoolMilliseconds(now + wait)
+    end later
+
+private
+    # The number after last, from 1 again at the end (a ticket or a life
+    # only has to differ from the few in flight).
+    function following(last: PoolMilliseconds) return TicketNumber require none ensure none is
+        if last >= MAX_POOL_MILLISECONDS
+            return 1
+        end if
+        return TicketNumber(last + 1)
+    end following
+
+    function following_life(last: PoolMilliseconds) return LifeNumber require none ensure none is
+        if last >= MAX_POOL_MILLISECONDS
+            return 1
+        end if
+        return LifeNumber(last + 1)
+    end following_life
+
+    function earlier(earliest: @PoolMilliseconds, candidate: PoolMilliseconds) return @PoolMilliseconds
+        require none ensure none is
+        if earliest?
+            if earliest <= candidate
+                return earliest
+            end if
+        end if
+        return candidate
+    end earlier
+
+    function recorded(outcomes: List(Boolean), outcome: Boolean) return List(Boolean) require none ensure none is
+        added: List(Boolean) = append(outcomes, outcome)
+        if count(added) > WINDOW
+            return right(added, WINDOW)
+        end if
+        return added
+    end recorded
+
+    function next_backoff(backoff: BackoffMilliseconds) return BackoffMilliseconds require none ensure none is
+        if backoff >= HALF_LAST_BACKOFF_MILLISECONDS
+            return LAST_BACKOFF_MILLISECONDS
+        end if
+        return BackoffMilliseconds(backoff * 2)
+    end next_backoff
+
+    # The worker's life failed: a failure outcome, and a restart after the
+    # backoff, which then doubles.
+    function fail_worker(pool: Pool, worker: WorkerNumber, life: LifeNumber, now: PoolMilliseconds)
+        return PoolStep require none ensure none is
+        restart: PoolMilliseconds = later(now, WaitMilliseconds(pool.backoff))
+        failed: Pool = Pool(from pool, outcomes = recorded(pool.outcomes, FALSE),
+                            backoff = next_backoff(pool.backoff))
+        return PoolStep(pool = with_state(failed, worker, life, WorkerWaiting(restart = restart)), events = List())
+    end fail_worker
+
+    function busy_with(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber) return Boolean
+        require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return FALSE
+        end if
+        if slot.life <> life
+            return FALSE
+        end if
+        state: WorkerState = slot.state
+        case state is
+            when WorkerBusy
+                return state.ticket == ticket
+            when WorkerStarting | WorkerIdle | WorkerStreaming | WorkerWaiting
+                return FALSE
+        end case
+    end busy_with
+
+    function streaming_with(pool: Pool, worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber)
+        return Boolean require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return FALSE
+        end if
+        if slot.life <> life
+            return FALSE
+        end if
+        state: WorkerState = slot.state
+        case state is
+            when WorkerStreaming
+                return state.ticket == ticket
+            when WorkerStarting | WorkerIdle | WorkerBusy | WorkerWaiting
+                return FALSE
+        end case
+    end streaming_with
+
+    function first_idle(pool: Pool) return @WorkerNumber require none ensure none is
+        position: ElementCount = 0
+        for slot in pool.slots
+            position = ElementCount(position + 1)
+            state: WorkerState = slot.state
+            case state is
+                when WorkerIdle
+                    return WorkerNumber'try(position)
+                when WorkerStarting | WorkerBusy | WorkerStreaming | WorkerWaiting
+            end case
+        end for
+        return NONE
+    end first_idle
+
+    function with_state(pool: Pool, worker: WorkerNumber, life: LifeNumber, state: WorkerState) return Pool
+        require none ensure none is
+        mutable slots: List(WorkerSlot) = List()
+        position: ElementCount = 0
+        for slot in pool.slots
+            position = ElementCount(position + 1)
+            if position == worker
+                slots = append(slots, WorkerSlot(life = life, state = state))
+            else
+                slots = append(slots, slot)
+            end if
+        end for
+        changed: List(WorkerSlot) = slots
+        return Pool(from pool, slots = changed)
+    end with_state
+
+    function send_to(pool: Pool, worker: WorkerNumber, ticket: TicketNumber, now: PoolMilliseconds)
+        return PoolStep require none ensure none is
+        slot: @WorkerSlot = get(pool.slots, worker)
+        if not slot?
+            return PoolStep(pool = pool, events = List(), accepted = FALSE)
+        end if
+        deadline: PoolMilliseconds = later(now, pool.reply_milliseconds)
+        busy: Pool = with_state(pool, worker, slot.life, WorkerBusy(ticket = ticket, deadline = deadline))
+        return PoolStep(pool = busy, events = List(SendRequest(ticket = ticket, worker = worker, life = slot.life,
+                                                               deadline = deadline)))
+    end send_to
+
+    # Requests whose queue deadline has come are refused (503).
+    function expire_queue(pool: Pool, now: PoolMilliseconds) return PoolStep require none ensure none is
+        mutable kept: List(Waiter) = List()
+        mutable events: List(PoolEvent) = List()
+        for waiter in pool.queue
+            if waiter.deadline <= now
+                events = append(events, Refuse(ticket = waiter.ticket, cause = QueueDeadline))
+            else
+                kept = append(kept, waiter)
+            end if
+        end for
+        remaining: List(Waiter) = kept
+        refused: List(PoolEvent) = events
+        return PoolStep(pool = Pool(from pool, queue = remaining), events = refused)
+    end expire_queue
+
+    # Each idle worker takes the oldest waiting request.
+    function dispatch(pool: Pool, now: PoolMilliseconds) return PoolStep require none ensure none is
+        expired: PoolStep = expire_queue(pool, now)
+        mutable current: Pool = expired.pool
+        mutable events: List(PoolEvent) = expired.events
+        for _ in pool.slots
+            if count(current.queue) > 0
+                idle: @WorkerNumber = first_idle(current)
+                if idle?
+                    waiter: Waiter = first(current.queue)
+                    current = Pool(from current, queue = right(current.queue, count(current.queue) - 1))
+                    sent: PoolStep = send_to(current, idle, waiter.ticket, now)
+                    current = sent.pool
+                    events = events & sent.events
+                end if
+            end if
+        end for
+        result: List(PoolEvent) = events
+        return PoolStep(pool = current, events = result)
+    end dispatch
+end HttpServerPool

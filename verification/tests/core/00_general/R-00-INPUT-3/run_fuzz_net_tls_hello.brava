@@ -1,0 +1,359 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-tls-hello
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ServerHello: 20000 mutants, 1286 hello, 0 retry, 18714 rejected
+#@run-seconds:       75
+#@expect-stdout:     HelloRetryRequest: 20000 mutants, 0 hello, 338 retry, 19662 rejected
+#@expect-stdout:     EncryptedExtensions: 20000 mutants, 452 accepted, 19548 rejected
+#@expect-stdout:     handshake framing: 20000 mutants, 24104 messages, 12347 invalid
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the TLS 1.3
+# client's ServerHello, HelloRetryRequest and EncryptedExtensions decoders
+# and its handshake-message reader (finding #2218, gate B3): 20,000 mutants
+# per family (flip a byte to a hostile value, truncate, splice, rotate; one
+# to three in a row) of a captured server flight. decode_server_choice and
+# check_encrypted_extensions are the functions the client calls; every
+# mutant answers a choice or a failure with no panic, and an accepted one
+# keeps the offer's constraints (RFC 8446 sections 4.1.3, 4.1.4, 4.2.8,
+# 4.3.1). The reader receives each flight mutant in fragments of 1 to 64
+# octets and keeps every completed message's framing.
+
+use Bits
+use Collections
+use Discrete
+use Io
+use Memory
+use NetTlsHandshakeWire
+use NetTlsHello
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 20_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+
+# The seeds: verification/scenarios/net_tls/fuzz_flight_seeds.py (deterministic, reproducible).
+CLIENT_RANDOM_HEX: String = "d2695ebee01c71cfba830afec49263eff91b079f5eff29f38ed4dae93e694590"
+SESSION_ID_HEX: String = "792414e63982dfbf1ec31d70f20ffef759149eadfc7b17ce7443af7d0bbe73bf"
+CLIENT_SHARE_HEX: String = "9d75bc28d5e9f879f7874ca747ace7cf001a75fa2a986dbf0e1b98e5841e8220"
+SERVER_HELLO_HEX: String = "0303bffcb420a4a2c9e4d4a421cc4bfbd4a0ee13f7804a8a5982142a660cb6e14ee820792414e63982dfbf1ec31d70f20ffef759149eadfc7b17ce7443af7d0bbe73bf130100002e002b0002030400330024001d0020c29b4f0f1f4dcc674c4dca5c19c49bb1a7e97dea0bea5a39fcc6d77cf5ef6e0a"
+HELLO_RETRY_HEX: String = "0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c20792414e63982dfbf1ec31d70f20ffef759149eadfc7b17ce7443af7d0bbe73bf1301000022002b00020304003300020017002c00120010a88f35ecefefcbedf00257664232c9d9"
+ENCRYPTED_EXTENSIONS_HEX: String = "001d000000000010000b000908687474702f312e31000a00060004001d0017"
+CERTIFICATE_HEX: String = "000001350001303082012c3081dfa00302010202020b7b300506032b6570301e311c301a06035504030c13427261766120544c532066757a7a20726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301c311a301806035504030c117365727665722e62726176612e74657374302a300506032b65700321006fbe35211b0f0bf637c85401fb6a2fe95e58b927aedd2f2d0744ad56dc1240a7a3433041300c0603551d130101ff04023000301c0603551d110415301382117365727665722e62726176612e7465737430130603551d25040c300a06082b06010505070301300506032b6570034100f0498737f68e98d49dae49a595625a7378df5e09d5999a593de295c316037558c4e5fcdfa3cb14f9f2e13a2040370719af3e2778fcd4a8bf39cc10bc29a468050000"
+CERTIFICATE_VERIFY_HEX: String = "08070040c51b6c2cfb95a78316ac54f278f0f7fa27fc1f7ed423b08c216dddb50ea0f0e9b2d19f98675edeaaae7e8307e5665801ca3b56c8ad00f2ccb49bcf9f47f1fa06"
+FINISHED_HEX: String = "14000020e86bb174ed7ca753047bd384b266f61957369b61fc867ef9528f7da5b03c077a"
+
+# A hostile byte: a TLS boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 8)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when 5
+            return Byte(0x16)
+        when 6
+            return Byte(0x2B)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+function offer() return ClientOffer require none ensure none is
+    share: KeyShare = KeyShare(named = X25519, public_key = from_hex(CLIENT_SHARE_HEX))
+    return ClientOffer(random = from_hex(CLIENT_RANDOM_HEX), session_id = from_hex(SESSION_ID_HEX),
+                       server_name = "server.brava.test", application_protocol = "http/1.1",
+                       shares = List(share))
+end offer
+
+function bump(tally: Tally) return Tally require none ensure none is
+    if tally < Tally'last
+        return tally + 1
+    end if
+    return tally
+end bump
+
+group HelloTally is
+    hellos: Tally
+    retries: Tally
+    rejected: Tally
+end HelloTally
+
+# Every ServerHello mutant decodes to a choice the offer permits or to a
+# failure: a ServerHello keeps the offered X25519 group and a 32-octet
+# share, a HelloRetryRequest never asks for the group already shared.
+function fuzz_hello(corpus: List(Byte), seed: Seed) return HelloTally require none ensure none is
+    choices: ClientOffer = offer()
+    mutable state: Seed = seed
+    mutable hellos: Tally = 0
+    mutable retries: Tally = 0
+    mutable rejected: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        decoded: Result(HelloChoice, HelloFailure) = decode_server_choice(wire, choices)
+        case decoded is
+            when Err
+                rejected = bump(rejected)
+            when Ok
+                choice: HelloChoice = decoded.value
+                case choice is
+                    when ServerHello
+                        if choice.share.named <> X25519 or count(choice.share.public_key) <> 32
+                            panic "a ServerHello mutant chose an unoffered share"
+                        end if
+                        hellos = bump(hellos)
+                    when HelloRetry
+                        requested: @KeyGroup = choice.requested_group
+                        if requested? and requested == X25519
+                            panic "a HelloRetryRequest mutant asked for the shared group"
+                        end if
+                        if not requested? and not choice.cookie?
+                            panic "a HelloRetryRequest mutant changes nothing"
+                        end if
+                        retries = bump(retries)
+                end case
+        end case
+    end for
+    return HelloTally(hellos = hellos, retries = retries, rejected = rejected)
+end fuzz_hello
+
+# An accepted EncryptedExtensions mutant holds only server_name, ALPN and
+# supported_groups, each at most once.
+function fuzz_extensions(corpus: List(Byte), seed: Seed) return Tally, Tally require none ensure none is
+    choices: ClientOffer = offer()
+    mutable state: Seed = seed
+    mutable accepted: Tally = 0
+    mutable rejected: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        failure: @HelloFailure = check_encrypted_extensions(wire, choices)
+        if failure?
+            rejected = bump(rejected)
+        else
+            parsed: @List(TlsExtension) = parse_extensions(wire)
+            if not parsed?
+                panic "accepted EncryptedExtensions do not parse"
+            end if
+            items: List(TlsExtension) = parsed
+            if not unique_extension_types(items)
+                panic "accepted EncryptedExtensions repeat an extension"
+            end if
+            for item in items
+                if item.kind <> SERVER_NAME_EXTENSION and item.kind <> ALPN_EXTENSION and
+                   item.kind <> SUPPORTED_GROUPS_EXTENSION
+                    panic "accepted EncryptedExtensions carry an unsolicited extension"
+                end if
+            end for
+            accepted = bump(accepted)
+        end if
+    end for
+    return accepted, rejected
+end fuzz_extensions
+
+function framed(kind: Byte, body: List(Byte)) return List(Byte) require none ensure none is
+    message: @List(Byte) = handshake_message(kind, body)
+    if not message?
+        panic "a seed handshake message does not frame"
+    end if
+    return message
+end framed
+
+# The handshake reader over mutants of the whole plaintext flight, cut into
+# fragments of 1 to 64 octets: every message it completes has the length
+# its header announced, and it never completes more bytes than it was given.
+function fuzz_framing(corpus: List(Byte), seed: Seed) return Tally, Tally require none ensure none is
+    mutable state: Seed = seed
+    mutable messages: Tally = 0
+    mutable invalid: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        reader: HandshakeReader = start_handshake()
+        position: Place = 1
+        cut: Seed = state
+        consumed: Tally = 0
+        while position <= count(wire)
+            cut = next_seed(cut)
+            size: Place = place_in(cut, 64)
+            after: @Place = Place'try(position + size)
+            if not after?
+                panic "a fragment passed the end of the place range"
+            end if
+            fragment: List(Byte) = piece(wire, position, after)
+            position = after
+            pending: List(Byte) = fragment
+            mutable steps: Tally = 0
+            while count(pending) > 0 and steps < 64
+                steps = steps + 1
+                step: HandshakeStep = read_handshake(reader, pending)
+                case step is
+                    when InvalidHandshakeFrame
+                        invalid = bump(invalid)
+                        position = Place(count(wire) + 1)
+                        pending = List()
+                    when HandshakeMore
+                        reader = step.next
+                        pending = List()
+                    when HandshakeReady
+                        if count(step.message.encoded) <> count(step.message.body) + 4
+                            panic "a completed message lost its framing"
+                        end if
+                        total: @Tally = Tally'try(consumed + count(step.message.encoded))
+                        if not total? or total > count(wire)
+                            panic "the reader completed more bytes than it was given"
+                        end if
+                        consumed = total
+                        messages = bump(messages)
+                        reader = start_handshake()
+                        pending = step.remainder
+                end case
+            end while
+        end while
+    end for
+    return messages, invalid
+end fuzz_framing
+
+function main() require none ensure none is
+    hello_seed: List(Byte) = from_hex(SERVER_HELLO_HEX)
+    retry_seed: List(Byte) = from_hex(HELLO_RETRY_HEX)
+    extensions_seed: List(Byte) = from_hex(ENCRYPTED_EXTENSIONS_HEX)
+    choices: ClientOffer = offer()
+    if not server_choice(hello_seed, choices)? or not server_choice(retry_seed, choices)? or
+       check_encrypted_extensions(extensions_seed, choices)?
+        panic "a seed message is not accepted"
+    end if
+    hellos: HelloTally = fuzz_hello(hello_seed, 20261217)
+    Io.print_line(f"ServerHello: {ROUNDS} mutants, {hellos.hellos} hello, {hellos.retries} retry, {hellos.rejected} rejected")
+    retries: HelloTally = fuzz_hello(retry_seed, 20261218)
+    Io.print_line(f"HelloRetryRequest: {ROUNDS} mutants, {retries.hellos} hello, {retries.retries} retry, {retries.rejected} rejected")
+    accepted: Tally, rejected: Tally = fuzz_extensions(extensions_seed, 20261219)
+    Io.print_line(f"EncryptedExtensions: {ROUNDS} mutants, {accepted} accepted, {rejected} rejected")
+    flight: List(Byte) = framed(ENCRYPTED_EXTENSIONS, extensions_seed) & framed(CERTIFICATE, from_hex(CERTIFICATE_HEX)) &
+                         framed(CERTIFICATE_VERIFY, from_hex(CERTIFICATE_VERIFY_HEX)) & from_hex(FINISHED_HEX)
+    messages: Tally, invalid: Tally = fuzz_framing(flight, 20261220)
+    Io.print_line(f"handshake framing: {ROUNDS} mutants, {messages} messages, {invalid} invalid")
+end main

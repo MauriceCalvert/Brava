@@ -1,0 +1,1490 @@
+# image.brava
+#
+# §17.44 Image: the in-memory image, `Raster`, and the pure operations
+# on it (docs/graphics/02_image.md, D-GFX-2, D-GFX-8, D-GFX-9).
+#
+# A Raster holds 8-bit sRGB red, green, blue and straight alpha. Pixel
+# (1, 1) is the top-left pixel; pixel (column, row) covers
+# [column - 1, column] x [row - 1, row] of the plane, y down.
+#
+# Realisation (02 §9): a raster is stored as tiles of 64 x 64 pixels
+# (16 KiB of RGBA) behind a tile table, a List of tiles. Rasters are
+# values; changing a pixel of a shared raster copies the tile table
+# and the one tile, the other tiles stay shared. Tiles are numbered in
+# row-major order of the tile grid; a tile at the right or bottom edge
+# holds only the pixels inside the raster. Program code never sees
+# tiles. The bulk operations work on the row-major RGBA bytes
+# (`to_rgba` / `from_rgba`), each O(n).
+#
+# Every pure function here is total over the inputs its `require`
+# admits and gives the same bytes on every target.
+
+package Image is
+    use Collections
+    use Math
+    use Memory
+public
+
+    # ---- Limits (D-GFX-9) --------------------------------------------
+
+    MAX_SIDE   = 65_535
+    MAX_PIXELS = 2 ** 28
+
+    # A raster's storage is tiles of TILE_SIDE x TILE_SIDE pixels
+    # (R-17-IMAGE-19): tile_rgba and from_tiles move tiles as they
+    # are stored.
+    TILE_SIDE = 64
+
+    type Side       is 1..MAX_SIDE          # a width or a height
+    type PixelIndex is 1..MAX_SIDE          # a column or a row number
+    type PixelTotal is 1..MAX_PIXELS
+
+    # ---- Pixels ------------------------------------------------------
+
+    # 8-bit sRGB-encoded colour with straight (not premultiplied)
+    # alpha (D-GFX-2). Alpha 0 is fully transparent, 255 opaque.
+    group Pixel is Equatable, Formattable
+        red:   Byte
+        green: Byte
+        blue:  Byte
+        alpha: Byte = 255
+    end Pixel
+
+    TRANSPARENT: Pixel = Pixel(red = 0, green = 0, blue = 0, alpha = 0)
+    BLACK:       Pixel = Pixel(red = 0, green = 0, blue = 0)
+    WHITE:       Pixel = Pixel(red = 255, green = 255, blue = 255)
+
+    # ---- Places ------------------------------------------------------
+
+    group Extent is Equatable, Formattable
+        width:  Side
+        height: Side
+    end Extent
+
+    # Pixel (column, row) covers [column - 1, column] x [row - 1, row]
+    # of the plane whose origin is the top-left corner, y down
+    # (D-GFX-8). Ordered by row, then column.
+    group PixelPoint is Equatable, Comparable(row, column), Formattable
+        column: PixelIndex
+        row:    PixelIndex
+    end PixelPoint
+
+    # A rectangle of whole pixels, inclusive of both corners.
+    group Region is Equatable, Formattable
+        first: PixelPoint                     # top-left pixel
+        last:  PixelPoint                     # bottom-right pixel
+    end Region
+
+    # A placement may be partly or wholly outside the canvas.
+    type PlacementCoordinate is -MAX_SIDE..MAX_SIDE
+
+    group Placement is Equatable, Formattable
+        column: PlacementCoordinate
+        row:    PlacementCoordinate
+    end Placement
+
+    group PlacedPixel is Equatable
+        at:    PixelPoint
+        value: Pixel
+    end PlacedPixel
+
+    function pixel_count(size: Extent) return Integral
+        require none
+        ensure  pixel_count'result == size.width * size.height
+    is
+        return size.width * size.height
+    end pixel_count
+
+    function well_formed(area: Region) return Boolean
+        require none
+        ensure  none
+    is
+        return area.first.column <= area.last.column and area.first.row <= area.last.row
+    end well_formed
+
+    # ---- The Raster class (G-IMAGE-1..6) ------------------------------
+
+    class Raster is Equatable, Formattable
+    public
+
+        function blank(size: Extent, fill: Pixel) return Raster
+            require size.width * size.height <= MAX_PIXELS
+            ensure  extent(blank'result) == size
+        is
+            mutable tiles: List(List(Byte)) = List()
+            across: TileGridSide = tiles_across(size)
+            down: TileGridSide = tiles_down(size)
+            for tile_row in 1..down
+                for tile_column in 1..across
+                    tile_width: TileSide = tile_span(size.width, tile_column)
+                    tile_height: TileSide = tile_span(size.height, tile_row)
+                    tile: List(Byte) = repeat(List(fill.red, fill.green, fill.blue, fill.alpha),
+                                              tile_width * tile_height)
+                    done: List(Byte) = tile
+                    tiles = append(tiles, done)
+                end for
+            end for
+            table: List(List(Byte)) = tiles
+            return Raster(size, table)
+        end blank
+
+        # Bytes are red, green, blue, alpha per pixel, rows top to
+        # bottom, pixels left to right within a row.
+        function from_rgba(size: Extent, bytes: List(Byte)) return Raster
+            require size.width * size.height <= MAX_PIXELS
+            require count(bytes) == 4 * size.width * size.height
+            ensure  extent(from_rgba'result) == size
+        is
+            mutable tiles: List(List(Byte)) = List()
+            across: TileGridSide = tiles_across(size)
+            down: TileGridSide = tiles_down(size)
+            for tile_row in 1..down
+                for tile_column in 1..across
+                    tile_width: TileSide = tile_span(size.width, tile_column)
+                    tile_height: TileSide = tile_span(size.height, tile_row)
+                    first_column: TileOrigin = (tile_column - 1) * TILE
+                    first_row: TileOrigin = (tile_row - 1) * TILE
+                    # each tile row one block copy, appended in place
+                    # (R-03-OPS_BUILDER-1)
+                    mutable tile: List(Byte) = List()
+                    row_bytes: Wide = 4 * tile_width
+                    for y in 1..tile_height
+                        start: Wide = ((first_row + y - 1) * size.width + first_column) * 4
+                        tile = tile & slice(bytes, start + 1..start + row_bytes)
+                    end for
+                    done: List(Byte) = tile
+                    tiles = append(tiles, done)
+                end for
+            end for
+            table: List(List(Byte)) = tiles
+            return Raster(size, table)
+        end from_rgba
+
+        function to_rgba(image: Raster) return List(Byte)
+            require none
+            ensure  count(to_rgba'result) == 4 * pixel_count(extent(image))
+        is
+            size: Extent = image.size
+            across: TileGridSide = tiles_across(size)
+            down: TileGridSide = tiles_down(size)
+            # each pixel row the tiles' lines in turn, each one block
+            # copy appended in place (R-03-OPS_BUILDER-1)
+            mutable bytes: List(Byte) = List()
+            for tile_row in 1..down
+                tile_height: TileSide = tile_span(size.height, tile_row)
+                for line in 1..tile_height
+                    for tile_column in 1..across
+                        tile_width: TileSide = tile_span(size.width, tile_column)
+                        number: TileNumber = (tile_row - 1) * across + tile_column
+                        if number <= count(image.tiles)
+                            row_bytes: Wide = 4 * tile_width
+                            source: Wide = (line - 1) * row_bytes
+                            bytes = bytes & slice(image.tiles[number], source + 1..source + row_bytes)
+                        end if
+                    end for
+                end for
+            end for
+            result: List(Byte) = bytes
+            if count(result) <> 4 * pixel_count(size)
+                # Unreachable: the tile table holds every pixel.
+                return padded(result, 4 * pixel_count(size))
+            end if
+            return result
+        end to_rgba
+
+        # The RGBA bytes of the tile at (`tile_column`, `tile_row`),
+        # counted from 1, row by row: TILE_SIDE pixels across and down,
+        # fewer at the right and bottom edges (R-17-IMAGE-19). The
+        # stored tile itself, shared, not copied; the empty list for a
+        # tile outside the raster.
+        function tile_rgba(image: Raster, tile_column: Integral, tile_row: Integral) return List(Byte)
+            require none
+            ensure  none
+        is
+            across: TileGridSide = tiles_across(image.size)
+            down: TileGridSide = tiles_down(image.size)
+            if tile_column < 1 or tile_column > across or tile_row < 1 or tile_row > down
+                return List()
+            end if
+            number: TileNumber = (tile_row - 1) * across + tile_column
+            if number > count(image.tiles)
+                return List()
+            end if
+            return image.tiles[number]
+        end tile_rgba
+
+        # The raster of `size` whose tiles, in row-major order, are
+        # `tiles`, each as tile_rgba gives it; NONE when their number or
+        # a tile's length does not fit `size` (R-17-IMAGE-20). The
+        # tiles are shared, not copied.
+        function from_tiles(size: Extent, tiles: List(List(Byte))) return @Raster
+            require none
+            ensure  none
+        is
+            if pixel_count(size) > MAX_PIXELS
+                return NONE
+            end if
+            across: TileGridSide = tiles_across(size)
+            down: TileGridSide = tiles_down(size)
+            if count(tiles) <> across * down
+                return NONE
+            end if
+            for tile_row in 1..down
+                tile_height: TileSide = tile_span(size.height, tile_row)
+                for tile_column in 1..across
+                    number: TileNumber = (tile_row - 1) * across + tile_column
+                    if count(tiles[number]) <> 4 * tile_span(size.width, tile_column) * tile_height
+                        return NONE
+                    end if
+                end for
+            end for
+            return Raster(size, tiles)
+        end from_tiles
+
+        function extent(image: Raster) return Extent
+            require none
+            ensure  none
+        is
+            return image.size
+        end extent
+
+        function pixel(image: Raster, at: PixelPoint) return Pixel
+            require holds(image, at)
+            ensure  none
+        is
+            number: TileNumber = tile_number(image.size, at)
+            if number > count(image.tiles)
+                return TRANSPARENT
+            end if
+            tile: List(Byte) = image.tiles[number]
+            first: TileByte = tile_offset(image.size, at)
+            if first + 3 > count(tile)
+                return TRANSPARENT
+            end if
+            return Pixel(red = tile[first], green = tile[first + 1],
+                         blue = tile[first + 2], alpha = tile[first + 3])
+        end pixel
+
+        function with_pixel(image: Raster, at: PixelPoint, value: Pixel) return Raster
+            require holds(image, at)
+            ensure  extent(with_pixel'result) == extent(image)
+            ensure  pixel(with_pixel'result, at) == value
+        is
+            number: TileNumber = tile_number(image.size, at)
+            mutable tiles: List(List(Byte)) = image.tiles
+            if number <= count(tiles)
+                mutable tile: List(Byte) = tiles[number]
+                first: TileByte = tile_offset(image.size, at)
+                if first + 3 <= count(tile)
+                    tile[first] = value.red
+                    tile[first + 1] = value.green
+                    tile[first + 2] = value.blue
+                    tile[first + 3] = value.alpha
+                end if
+                done: List(Byte) = tile
+                tiles[number] = done
+            end if
+            table: List(List(Byte)) = tiles
+            return Raster(image.size, table)
+        end with_pixel
+
+        # The pixel at `at` set to `value` in place: the loan form of
+        # `with_pixel` for a `mutable` binding (G-IMAGE-4). The table
+        # and the tile are taken out of the raster before they change,
+        # so a raster that is its tiles' only holder changes in place.
+        function set_pixel(mutable image: Raster, at: PixelPoint, value: Pixel)
+            require holds(image, at)
+            ensure  none
+        is
+            size: Extent = image.size
+            number: TileNumber = tile_number(size, at)
+            first: TileByte = tile_offset(size, at)
+            mutable tiles: List(List(Byte)) = image.tiles
+            released: List(List(Byte)) = List()
+            image = Raster(size, released)
+            if number <= count(tiles)
+                mutable tile: List(Byte) = tiles[number]
+                hole: List(Byte) = List()
+                tiles[number] = hole
+                if first + 3 <= count(tile)
+                    tile[first] = value.red
+                    tile[first + 1] = value.green
+                    tile[first + 2] = value.blue
+                    tile[first + 3] = value.alpha
+                end if
+                done: List(Byte) = tile
+                tiles[number] = done
+            end if
+            table: List(List(Byte)) = tiles
+            image = Raster(size, table)
+        end set_pixel
+
+        # (G-IMAGE-5) never prints pixels.
+        function to_string(image: Raster) return String
+            require none
+            ensure  none
+        is
+            return f"Raster(width = {image.size.width}, height = {image.size.height})"
+        end to_string
+
+        # (G-IMAGE-4) equal extents and equal pixels; the tile layout is
+        # a function of the extent, so equal tiles are equal pixels.
+        function equality_key(image: Raster) return RasterContent
+            require none
+            ensure  none
+        is
+            return RasterContent(size = image.size, tiles = image.tiles)
+        end equality_key
+
+    private
+        constructor Raster(size_of: Extent, table: List(List(Byte)))
+            require none
+        is
+            size = size_of
+            tiles = table
+        end Raster
+
+        size:  Extent
+        tiles: List(List(Byte))
+    end Raster
+
+    group RasterContent is Equatable
+        size:  Extent
+        tiles: List(List(Byte))
+    end RasterContent
+
+    function width(image: Raster) return Side
+        require none
+        ensure  width'result == extent(image).width
+    is
+        return extent(image).width
+    end width
+
+    function height(image: Raster) return Side
+        require none
+        ensure  height'result == extent(image).height
+    is
+        return extent(image).height
+    end height
+
+    # (`holds` and `with_pixel` are named so as not to meet
+    # Collections' `contains` and `put`, R-12-COLL-2.)
+    function holds(image: Raster, at: PixelPoint) return Boolean
+        require none
+        ensure  none
+    is
+        return at.column <= width(image) and at.row <= height(image)
+    end holds
+
+    function inside(image: Raster, area: Region) return Boolean
+        require none
+        ensure  none
+    is
+        return holds(image, area.last)
+    end inside
+
+    # The pixel at the place inside the raster nearest to (column, row):
+    # total, for filters and kernels (07 §4).
+    function pixel_clamped(image: Raster, column: PlacementCoordinate,
+                           row: PlacementCoordinate) return Pixel
+        require none
+        ensure  none
+    is
+        at: PixelPoint = PixelPoint(column = clamp_index(column, width(image)),
+                                    row = clamp_index(row, height(image)))
+        return pixel(image, at)
+    end pixel_clamped
+
+    # Every pixel in row-major order (G-IMAGE-2), with its place.
+    function pixels(image: Raster) yield PlacedPixel
+        require none
+        ensure  none
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        upto_2: Side = size.height
+        for row in 1..upto_2
+            upto_3: Side = size.width
+            for column in 1..upto_3
+                yield PlacedPixel(at = PixelPoint(column = column, row = row),
+                                  value = flat_pixel(bytes, size, column, row))
+            end for
+        end for
+    end pixels
+
+    # ---- Per-pixel functions (G-IMAGE-7) -------------------------------
+
+    # f applied to every pixel.
+    function map_pixels(image: Raster, change: function(Pixel) return Pixel) return Raster
+        require none
+        ensure  extent(map_pixels'result) == extent(image)
+    is
+        bytes: List(Byte) = to_rgba(image)
+        mutable out: List(Byte) = List()
+        size: Extent = extent(image)
+        upto_4: Wide = pixel_count(size)
+        for k in 1..upto_4
+            first: FlatByte = (k - 1) * 4 + 1
+            source: Pixel = TRANSPARENT
+            if first + 3 <= count(bytes)
+                source = Pixel(red = bytes[first], green = bytes[first + 1],
+                               blue = bytes[first + 2], alpha = bytes[first + 3])
+            end if
+            changed: Pixel = change(source)
+            pushed_1: Pixel = changed
+            out = append(out, pushed_1.red)
+            out = append(out, pushed_1.green)
+            out = append(out, pushed_1.blue)
+            out = append(out, pushed_1.alpha)
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end map_pixels
+
+    # A new raster whose pixel at p is shade(p, input).
+    function render(size: Extent, shade: function(PixelPoint, K) return Pixel, input: K)
+        return Raster
+        require size.width * size.height <= MAX_PIXELS
+        # The result's extent is `size` (G-IMAGE-7); a generic body is
+        # proven in its caller's unit, where the reference prover holds
+        # no fact about a class's accessors, so the property is the
+        # rule's and its fixtures', not an `ensure`.
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        upto_5: Side = size.height
+        for row in 1..upto_5
+            upto_6: Side = size.width
+            for column in 1..upto_6
+                value: Pixel = shade(PixelPoint(column = column, row = row), input)
+                pushed_2: Pixel = value
+                out = append(out, pushed_2.red)
+                out = append(out, pushed_2.green)
+                out = append(out, pushed_2.blue)
+                out = append(out, pushed_2.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end render
+
+    # ---- Neighbourhoods ------------------------------------------------
+
+    MAX_RADIUS = 16
+
+    type Radius is 1..MAX_RADIUS
+    type Offset is -MAX_RADIUS..MAX_RADIUS
+
+    type EdgePolicy is (Clamp, Mirror, Fill(outside: Pixel))
+
+    # Whether (dx, dy) lies within the neighbourhood's reach: the
+    # condition `near` requires, named so a shade function can test it.
+    function reaches(around: Neighbourhood, dx: Offset, dy: Offset) return Boolean
+        require none
+        ensure  none
+    is
+        # (Written without `abs`: a generic call keeps the prover from
+        # modelling this predicate, finding 2207.)
+        reach: Radius = around_radius(around)
+        return dx <= reach and 0 - dx <= reach and dy <= reach and 0 - dy <= reach
+    end reaches
+
+    class Neighbourhood is
+    public
+        function around_centre(around: Neighbourhood) return PixelPoint
+            require none
+            ensure  none
+        is
+            return around.centre
+        end around_centre
+
+        function around_radius(around: Neighbourhood) return Radius
+            require none
+            ensure  none
+        is
+            return around.reach
+        end around_radius
+
+        # The pixel at the centre + (dx, dy), resolved by the edge
+        # policy (G-IMAGE-8).
+        function near(around: Neighbourhood, dx: Offset, dy: Offset) return Pixel
+            require reaches(around, dx, dy)
+            ensure  none
+        is
+            column: PlacementCoordinate = around.centre.column + dx
+            row: PlacementCoordinate = around.centre.row + dy
+            if column >= 1 and column <= around.size.width and row >= 1 and row <= around.size.height
+                return flat_pixel(around.source, around.size, column, row)
+            end if
+            case around.edge is
+                when EdgeKind.Nearest
+                    return flat_pixel(around.source, around.size,
+                                      clamp_index(column, around.size.width),
+                                      clamp_index(row, around.size.height))
+                when EdgeKind.Reflected
+                    return flat_pixel(around.source, around.size,
+                                      mirror_index(column, around.size.width),
+                                      mirror_index(row, around.size.height))
+                when EdgeKind.Constant
+                    return around.outside
+            end case
+        end near
+
+        function filter(image: Raster, reach: Radius, edges: EdgePolicy,
+                        shade: function(Neighbourhood, K) return Pixel, input: K)
+            return Raster
+            require none
+            # The result's extent is the image's (G-IMAGE-7; see render).
+            ensure  none
+        is
+            source: List(Byte) = to_rgba(image)
+            size: Extent = extent(image)
+            mutable out: List(Byte) = List()
+            upto_7: Side = size.height
+            for row in 1..upto_7
+                upto_8: Side = size.width
+                for column in 1..upto_8
+                    around: Neighbourhood = Neighbourhood(source, size,
+                        PixelPoint(column = column, row = row), reach, edges)
+                    value: Pixel = shade(around, input)
+                    pushed_3: Pixel = value
+                    out = append(out, pushed_3.red)
+                    out = append(out, pushed_3.green)
+                    out = append(out, pushed_3.blue)
+                    out = append(out, pushed_3.alpha)
+                end for
+            end for
+            result: List(Byte) = out
+            return from_flat(size, result)
+        end filter
+
+    private
+        constructor Neighbourhood(bytes: List(Byte), extent_of: Extent, at: PixelPoint,
+                                  radius: Radius, policy: EdgePolicy)
+            require none
+        is
+            source = bytes
+            size = extent_of
+            centre = at
+            reach = radius
+            kind: EdgeKind = EdgeKind.Nearest
+            fill: Pixel = TRANSPARENT
+            case policy is
+                when Clamp
+                    kind = EdgeKind.Nearest
+                when Mirror
+                    kind = EdgeKind.Reflected
+                when Fill
+                    kind = EdgeKind.Constant
+                    fill = policy.outside
+            end case
+            edge = kind
+            outside = fill
+        end Neighbourhood
+
+        # The policy is held as a plain enum and a pixel, not as the
+        # EdgePolicy union: the prover models a function only when its
+        # parameter types hold no union with payloads, and `reaches`,
+        # the guard of `near`, must be modelled (finding 2207).
+        source:  List(Byte)
+        size:    Extent
+        centre:  PixelPoint
+        reach:   Radius
+        edge:    EdgeKind
+        outside: Pixel
+    end Neighbourhood
+
+    type EdgeKind is (Nearest, Reflected, Constant)
+
+    # ---- Geometry operations (G-IMAGE-9) -------------------------------
+
+    function crop(image: Raster, area: Region) return Raster
+        require well_formed(area) and inside(image, area)
+        ensure  width(crop'result)  == area.last.column - area.first.column + 1
+        ensure  height(crop'result) == area.last.row - area.first.row + 1
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        from_9: PixelIndex = area.first.row
+        upto_10: PixelIndex = area.last.row
+        for row in from_9..upto_10
+            from_11: PixelIndex = area.first.column
+            upto_12: PixelIndex = area.last.column
+            for column in from_11..upto_12
+                pushed_4: Pixel = flat_pixel(bytes, size, column, row)
+                out = append(out, pushed_4.red)
+                out = append(out, pushed_4.green)
+                out = append(out, pushed_4.blue)
+                out = append(out, pushed_4.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        cut: Extent = Extent(width = side_of(area.last.column - area.first.column + 1),
+                             height = side_of(area.last.row - area.first.row + 1))
+        return from_flat(cut, result)
+    end crop
+
+    type Turn is (Quarter, Half, ThreeQuarters)     # clockwise
+
+    # rotate(r, Quarter) turns 90 degrees clockwise: the pixel at (c, r)
+    # of a W x H raster lands at (H - r + 1, c) of the H x W result.
+    function rotate(image: Raster, turn: Turn) return Raster
+        require none
+        ensure  none
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        case turn is
+            when Quarter
+                # result (c', r') of H x W takes source (r', H - c' + 1)
+                upto_13: Side = size.width
+                for row in 1..upto_13
+                    upto_14: Side = size.height
+                    for column in 1..upto_14
+                        pushed_5: Pixel = flat_pixel(bytes, size, row, size.height - column + 1)
+                        out = append(out, pushed_5.red)
+                        out = append(out, pushed_5.green)
+                        out = append(out, pushed_5.blue)
+                        out = append(out, pushed_5.alpha)
+                    end for
+                end for
+                result: List(Byte) = out
+                return from_flat(Extent(width = size.height, height = size.width), result)
+            when Half
+                upto_15: Side = size.height
+                for row in 1..upto_15
+                    upto_16: Side = size.width
+                    for column in 1..upto_16
+                        half_pixel: Pixel = flat_pixel(bytes, size, size.width - column + 1, size.height - row + 1)
+                        out = append(out, half_pixel.red)
+                        out = append(out, half_pixel.green)
+                        out = append(out, half_pixel.blue)
+                        out = append(out, half_pixel.alpha)
+                    end for
+                end for
+                result: List(Byte) = out
+                return from_flat(size, result)
+            when ThreeQuarters
+                # result (c', r') of H x W takes source (W - r' + 1, c')
+                upto_17: Side = size.width
+                for row in 1..upto_17
+                    upto_18: Side = size.height
+                    for column in 1..upto_18
+                        pushed_6: Pixel = flat_pixel(bytes, size, size.width - row + 1, column)
+                        out = append(out, pushed_6.red)
+                        out = append(out, pushed_6.green)
+                        out = append(out, pushed_6.blue)
+                        out = append(out, pushed_6.alpha)
+                    end for
+                end for
+                result: List(Byte) = out
+                return from_flat(Extent(width = size.height, height = size.width), result)
+        end case
+    end rotate
+
+    function flip_horizontal(image: Raster) return Raster
+        require none
+        ensure  extent(flip_horizontal'result) == extent(image)
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        upto_19: Side = size.height
+        for row in 1..upto_19
+            upto_20: Side = size.width
+            for column in 1..upto_20
+                pushed_7: Pixel = flat_pixel(bytes, size, size.width - column + 1, row)
+                out = append(out, pushed_7.red)
+                out = append(out, pushed_7.green)
+                out = append(out, pushed_7.blue)
+                out = append(out, pushed_7.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end flip_horizontal
+
+    function flip_vertical(image: Raster) return Raster
+        require none
+        ensure  extent(flip_vertical'result) == extent(image)
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        upto_21: Side = size.height
+        for row in 1..upto_21
+            upto_22: Side = size.width
+            for column in 1..upto_22
+                pushed_8: Pixel = flat_pixel(bytes, size, column, size.height - row + 1)
+                out = append(out, pushed_8.red)
+                out = append(out, pushed_8.green)
+                out = append(out, pushed_8.blue)
+                out = append(out, pushed_8.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end flip_vertical
+
+    # The raster placed on a canvas of the given extent filled with
+    # `fill`, its pixel (1, 1) landing on (at.column, at.row) of the
+    # canvas. Parts outside are cut. Pixels are copied, not blended.
+    function place(image: Raster, canvas: Extent, at: Placement, fill: Pixel) return Raster
+        require canvas.width * canvas.height <= MAX_PIXELS
+        ensure  extent(place'result) == canvas
+    is
+        bytes: List(Byte) = to_rgba(image)
+        size: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        upto_23: Side = canvas.height
+        for row in 1..upto_23
+            upto_24: Side = canvas.width
+            for column in 1..upto_24
+                source_column: Wide = column - at.column + 1
+                source_row: Wide = row - at.row + 1
+                value: Pixel = fill
+                if source_column >= 1 and source_column <= size.width and
+                   source_row >= 1 and source_row <= size.height
+                    value = flat_pixel(bytes, size, source_column, source_row)
+                end if
+                pushed_9: Pixel = value
+                out = append(out, pushed_9.red)
+                out = append(out, pushed_9.green)
+                out = append(out, pushed_9.blue)
+                out = append(out, pushed_9.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(canvas, result)
+    end place
+
+    # ---- Compositing (G-IMAGE-10, G-IMAGE-11) ---------------------------
+
+    type BlendMode is (Source, SourceOver, DestinationIn, DestinationOut, Multiply)
+
+    function blend(below: Pixel, above: Pixel, mode: BlendMode) return Pixel
+        require none
+        ensure  none
+    is
+        alpha_above: Byte = above.alpha
+        alpha_below: Byte = below.alpha
+        case mode is
+            when Source
+                return above
+            when SourceOver
+                weight: Wide = alpha_above * 255 + alpha_below * (255 - alpha_above)
+                out_alpha: Byte = byte_of(divide_half_even(weight, 255))
+                if weight == 0 or out_alpha == 0
+                    return TRANSPARENT
+                end if
+                return Pixel(red = over_channel(below.red, above.red, alpha_below, alpha_above, weight),
+                             green = over_channel(below.green, above.green, alpha_below, alpha_above, weight),
+                             blue = over_channel(below.blue, above.blue, alpha_below, alpha_above, weight),
+                             alpha = out_alpha)
+            when DestinationIn
+                out_alpha: Byte = byte_of(divide_half_even(alpha_below * alpha_above, 255))
+                if out_alpha == 0
+                    return TRANSPARENT
+                end if
+                return Pixel(from below, alpha = out_alpha)
+            when DestinationOut
+                out_alpha: Byte = byte_of(divide_half_even(alpha_below * (255 - alpha_above), 255))
+                if out_alpha == 0
+                    return TRANSPARENT
+                end if
+                return Pixel(from below, alpha = out_alpha)
+            when Multiply
+                weight: Wide = alpha_above * 255 + alpha_below * (255 - alpha_above)
+                out_alpha: Byte = byte_of(divide_half_even(weight, 255))
+                if weight == 0 or out_alpha == 0
+                    return TRANSPARENT
+                end if
+                return Pixel(red = multiply_channel(below.red, above.red, alpha_below, alpha_above, weight),
+                             green = multiply_channel(below.green, above.green, alpha_below, alpha_above, weight),
+                             blue = multiply_channel(below.blue, above.blue, alpha_below, alpha_above, weight),
+                             alpha = out_alpha)
+        end case
+    end blend
+
+    # Every pixel of `above` blended onto `below`, the pixel (1, 1) of
+    # `above` landing on (at.column, at.row) of `below`. Pixels of
+    # `above` outside `below` are dropped.
+    function composite(below: Raster, above: Raster, at: Placement, mode: BlendMode)
+        return Raster
+        require none
+        ensure  extent(composite'result) == extent(below)
+    is
+        lower: List(Byte) = to_rgba(below)
+        upper: List(Byte) = to_rgba(above)
+        size: Extent = extent(below)
+        upper_size: Extent = extent(above)
+        # Pixels outside the placed raster keep `below`; only the overlap
+        # is blended, in place, one row at a time (finding 2210).
+        mutable out: List(Byte) = lower
+        width: Wide = Wide(size.width)
+        upper_width: Wide = Wide(upper_size.width)
+        first_column: Wide = Math.max(Wide(1), Wide(at.column))
+        last_column: Wide = Math.min(width, Wide(at.column) + upper_width - 1)
+        first_row: Wide = Math.max(Wide(1), Wide(at.row))
+        last_row: Wide = Math.min(Wide(size.height), Wide(at.row) + Wide(upper_size.height) - 1)
+        over: Boolean = mode == SourceOver
+        if first_column <= last_column
+            for row in first_row..last_row
+                target: Wide = ((row - 1) * width + first_column - 1) * 4 + 1
+                source: Wide = ((row - at.row) * upper_width + first_column - at.column) * 4 + 1
+                for step in 0..last_column - first_column
+                    place: Wide = target + 4 * step
+                    origin: Wide = source + 4 * step
+                    alpha_above: Byte = upper[origin + 3]
+                    if over and alpha_above == 255
+                        # SourceOver of an opaque pixel is that pixel
+                        out[place] = upper[origin]
+                        out[place + 1] = upper[origin + 1]
+                        out[place + 2] = upper[origin + 2]
+                        out[place + 3] = 255
+                    elsif over and alpha_above == 0
+                        # ... and of a transparent one the pixel below,
+                        # TRANSPARENT where that is transparent too
+                        if out[place + 3] == 0
+                            out[place] = 0
+                            out[place + 1] = 0
+                            out[place + 2] = 0
+                        end if
+                    elsif over
+                        # SourceOver as `blend` computes it, in 64-bit words
+                        # (every numerator is below 2^26)
+                        alpha_below: Wide = Wide(out[place + 3])
+                        above_alpha: Wide = Wide(alpha_above)
+                        weight: Wide = above_alpha * 255 + alpha_below * (255 - above_alpha)
+                        out_alpha: Wide = halved_even(weight, 255)
+                        if out_alpha == 0
+                            out[place] = 0
+                            out[place + 1] = 0
+                            out[place + 2] = 0
+                            out[place + 3] = 0
+                        else
+                            lower_share: Wide = alpha_below * (255 - above_alpha)
+                            upper_share: Wide = above_alpha * 255
+                            out[place] = Byte(halved_even(Wide(upper[origin]) * upper_share +
+                                                          Wide(out[place]) * lower_share, weight))
+                            out[place + 1] = Byte(halved_even(Wide(upper[origin + 1]) * upper_share +
+                                                              Wide(out[place + 1]) * lower_share, weight))
+                            out[place + 2] = Byte(halved_even(Wide(upper[origin + 2]) * upper_share +
+                                                              Wide(out[place + 2]) * lower_share, weight))
+                            out[place + 3] = Byte(out_alpha)
+                        end if
+                    else
+                        mixed: Pixel = blend(Pixel(red = out[place], green = out[place + 1], blue = out[place + 2],
+                                                   alpha = out[place + 3]),
+                                             Pixel(red = upper[origin], green = upper[origin + 1], blue = upper[origin + 2],
+                                                   alpha = alpha_above), mode)
+                        out[place] = mixed.red
+                        out[place + 1] = mixed.green
+                        out[place + 2] = mixed.blue
+                        out[place + 3] = mixed.alpha
+                    end if
+                end for
+            end for
+        end if
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end composite
+
+    # ---- Resizing and conversion (G-IMAGE-12..15) -----------------------
+
+    type ResampleFilter is (Nearest, Box, BoxLinear)
+
+    function resize(image: Raster, size: Extent, method: ResampleFilter) return Raster
+        require size.width * size.height <= MAX_PIXELS
+        ensure  extent(resize'result) == size
+    is
+        case method is
+            when Nearest
+                return resize_nearest(image, size)
+            when Box
+                return resize_box(image, size, FALSE)
+            when BoxLinear
+                return resize_box(image, size, TRUE)
+        end case
+    end resize
+
+    # Rec. 709 luma on the encoded values, alpha kept.
+    function to_gray(image: Raster) return Raster
+        require none
+        ensure  extent(to_gray'result) == extent(image)
+    is
+        return map_pixels(image, gray_pixel)
+    end to_gray
+
+    function gray_pixel(value: Pixel) return Pixel
+        require none
+        ensure  none
+    is
+        luma: Byte = byte_of(divide_half_even(54 * value.red + 183 * value.green + 19 * value.blue, 256))
+        return Pixel(red = luma, green = luma, blue = luma, alpha = value.alpha)
+    end gray_pixel
+
+    # ---- sRGB tables (G-IMAGE-16) ---------------------------------------
+
+    type Linear16 is 0..65_535
+
+    # SRGB_TO_LINEAR[v + 1] is the linear light of encoded value v,
+    # scaled to 0..65_535 (G-IMAGE-16).
+    SRGB_TO_LINEAR: BoundedList(Linear16, 256) = BoundedList(
+        0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313,
+        340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898,
+        947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
+        1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
+        3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124,
+        5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
+        7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417,
+        10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909,
+        14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
+        18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721,
+        23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094,
+        28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
+        34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891,
+        41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359,
+        48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
+        57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535)
+
+    # The encoded value whose table entry is nearest to `value`, the
+    # smaller one on a tie (G-IMAGE-16).
+    function linear_to_srgb(value: Linear16) return Byte
+        require none
+        ensure  none
+    is
+        # Binary search for the first entry >= value.
+        low: TableIndex = 1
+        high: TableIndex = 256
+        while low < high
+            middle: TableIndex = Math.quotient(low + high, 2)
+            if srgb_entry(middle) < value
+                low = middle + 1
+            else
+                high = middle
+            end if
+        end while
+        if low == 1
+            return 0
+        end if
+        above: Linear16 = srgb_entry(low)
+        below: Linear16 = srgb_entry(low - 1)
+        if value - below <= above - value
+            return byte_of(low - 2)
+        end if
+        return byte_of(low - 1)
+    end linear_to_srgb
+
+    # ---- Errors (G-IMAGE-17) ---------------------------------------------
+
+    type ImageErrorKind is (TooLarge, BadDimensions)
+
+    group ImageError is Equatable, Formattable
+        kind:   ImageErrorKind
+        detail: String
+    end ImageError
+
+    # The checked way to build an Extent from untrusted numbers.
+    function checked_extent(columns: Integral, rows: Integral) return Result(Extent, ImageError)
+        require none
+        ensure  none
+    is
+        if columns < 1 or columns > MAX_SIDE or rows < 1 or rows > MAX_SIDE
+            return Result.Err(error = ImageError(kind = ImageErrorKind.BadDimensions,
+                detail = "a width and a height must each be in 1..65535"))
+        end if
+        if columns * rows > MAX_PIXELS
+            return Result.Err(error = ImageError(kind = ImageErrorKind.TooLarge,
+                detail = "a raster holds at most 268435456 pixels"))
+        end if
+        return Result.Ok(value = Extent(width = side_of(columns), height = side_of(rows)))
+    end checked_extent
+
+private
+
+    # ---- Tile geometry (realisation) -------------------------------------
+
+    TILE = TILE_SIDE
+
+    type TileSide     is 1..TILE
+    type TileGridSide is 1..1_024
+    type TileOrigin   is 0..MAX_SIDE
+    type TileNumber   is 1..1_048_576
+    type TileByte     is 0..16_384
+    type ByteOffset   is 0..4 * MAX_PIXELS
+    type FlatByte     is 1..4 * MAX_PIXELS
+    type TableIndex   is 1..256
+    type Wide         is -2 ** 62..2 ** 62
+    type Sum          is 0..2 ** 90
+    type Weight       is 0..2 ** 17
+    # A first-pass sum: at most 2^16 overlaps of 2^16 * 255 * 65_535.
+    type PassSum      is 0..2 ** 62
+
+    function tiles_across(size: Extent) return TileGridSide
+        require none
+        ensure  none
+    is
+        return Math.quotient(size.width + TILE - 1, TILE)
+    end tiles_across
+
+    function tiles_down(size: Extent) return TileGridSide
+        require none
+        ensure  none
+    is
+        return Math.quotient(size.height + TILE - 1, TILE)
+    end tiles_down
+
+    # The pixels a tile spans along one axis: TILE, or what remains at
+    # the right or bottom edge.
+    function tile_span(side: Side, tile: TileGridSide) return TileSide
+        require none
+        ensure  none
+    is
+        remaining: Wide = side - (tile - 1) * TILE
+        if remaining >= TILE
+            return TILE
+        end if
+        if remaining < 1
+            return 1
+        end if
+        return TileSide(remaining)
+    end tile_span
+
+    function tile_number(size: Extent, at: PixelPoint) return TileNumber
+        require none
+        ensure  none
+    is
+        tile_column: TileGridSide = Math.quotient(at.column - 1, TILE) + 1
+        tile_row: TileGridSide = Math.quotient(at.row - 1, TILE) + 1
+        return (tile_row - 1) * tiles_across(size) + tile_column
+    end tile_number
+
+    # The 1-based offset of the red byte of `at` within its tile.
+    function tile_offset(size: Extent, at: PixelPoint) return TileByte
+        require none
+        ensure  none
+    is
+        tile_column: TileGridSide = Math.quotient(at.column - 1, TILE) + 1
+        tile_width: TileSide = tile_span(size.width, tile_column)
+        across_in_tile: Wide = Math.remainder(at.column - 1, TILE)
+        down_in_tile: Wide = Math.remainder(at.row - 1, TILE)
+        offset: Wide = (down_in_tile * tile_width + across_in_tile) * 4 + 1
+        if offset < 1 or offset > 16_381
+            return 1
+        end if
+        return TileByte(offset)
+    end tile_offset
+
+    # ---- Row-major RGBA helpers -------------------------------------------
+
+    function from_flat(size: Extent, bytes: List(Byte)) return Raster
+        require none
+        ensure  extent(from_flat'result) == size
+    is
+        if pixel_count(size) > MAX_PIXELS
+            # Unreachable for the callers: each builds a raster whose
+            # extent the caller's require or the source already bounds.
+            return blank(Extent(width = 1, height = 1), TRANSPARENT)
+        end if
+        if count(bytes) <> 4 * pixel_count(size)
+            return from_rgba(size, padded(bytes, 4 * pixel_count(size)))
+        end if
+        return from_rgba(size, bytes)
+    end from_flat
+
+    # `bytes` cut or zero-filled to `length`.
+    function padded(bytes: List(Byte), length: Integral) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        for k in 1..length
+            value: Byte = 0
+            if k <= count(bytes)
+                value = bytes[k]
+            end if
+            out = append(out, value)
+        end for
+        result: List(Byte) = out
+        return result
+    end padded
+
+    function flat_pixel(bytes: List(Byte), size: Extent, column: Integral, row: Integral) return Pixel
+        require none
+        ensure  none
+    is
+        first: Wide = ((row - 1) * size.width + column - 1) * 4 + 1
+        if first < 1 or first + 3 > count(bytes)
+            return TRANSPARENT
+        end if
+        return Pixel(red = bytes[first], green = bytes[first + 1],
+                     blue = bytes[first + 2], alpha = bytes[first + 3])
+    end flat_pixel
+
+    # ---- Small integer helpers ----------------------------------------------
+
+    function byte_of(value: Integral) return Byte
+        require none
+        ensure  none
+    is
+        if value < 0
+            return 0
+        end if
+        if value > 255
+            return 255
+        end if
+        return value
+    end byte_of
+
+    function side_of(value: Integral) return Side
+        require none
+        ensure  none
+    is
+        if value < 1
+            return 1
+        end if
+        if value > MAX_SIDE
+            return MAX_SIDE
+        end if
+        return value
+    end side_of
+
+    function clamp_index(value: Integral, side: Side) return PixelIndex
+        require none
+        ensure  none
+    is
+        if value < 1
+            return 1
+        end if
+        if value > side
+            return PixelIndex(side)
+        end if
+        return value
+    end clamp_index
+
+    # Symmetric extension about the outer sides of the edge pixels,
+    # repeated with period 2 * side: 0 -> 1, -1 -> 2, side + 1 -> side
+    # (G-IMAGE-8).
+    function mirror_index(value: Integral, side: Side) return PixelIndex
+        require none
+        ensure  none
+    is
+        period: Wide = 2 * side
+        folded: Wide = Math.remainder(value - 1, period)
+        if folded < side
+            return clamp_index(folded + 1, side)
+        end if
+        return clamp_index(period - folded, side)
+    end mirror_index
+
+    # round(numerator / denominator), ties to even, for a non-negative
+    # numerator and a positive denominator; 0 for a denominator <= 0.
+    # `numerator / denominator` rounded half to even, both positive and
+    # within 64 bits: divide_half_even for the hot loops.
+    function halved_even(numerator: Wide, denominator: Wide) return Wide
+        require none
+        ensure  none
+    is
+        whole: Wide = Math.quotient(numerator, denominator)
+        rest: Wide = numerator - whole * denominator
+        if 2 * rest > denominator or (2 * rest == denominator and Math.remainder(whole, 2) == 1)
+            return whole + 1
+        end if
+        return whole
+    end halved_even
+
+    function divide_half_even(numerator: Integral, denominator: Integral) return Integral
+        require none
+        ensure  none
+    is
+        if denominator <= 0 or numerator < 0
+            return 0
+        end if
+        whole: Sum = Math.quotient(numerator, denominator)
+        rest: Sum = numerator - whole * denominator
+        if 2 * rest > denominator
+            return whole + 1
+        end if
+        if 2 * rest == denominator and Math.remainder(whole, 2) == 1
+            return whole + 1
+        end if
+        return whole
+    end divide_half_even
+
+    function over_channel(below: Byte, above: Byte, alpha_below: Byte, alpha_above: Byte,
+                          weight: Integral) return Byte
+        require none
+        ensure  none
+    is
+        numerator: Sum = above * alpha_above * 255 + below * alpha_below * (255 - alpha_above)
+        return byte_of(divide_half_even(numerator, weight))
+    end over_channel
+
+    function multiply_channel(below: Byte, above: Byte, alpha_below: Byte, alpha_above: Byte,
+                              weight: Integral) return Byte
+        require none
+        ensure  none
+    is
+        numerator: Sum = above * below * alpha_above * alpha_below +
+                         above * alpha_above * 255 * (255 - alpha_below) +
+                         below * alpha_below * 255 * (255 - alpha_above)
+        return byte_of(divide_half_even(numerator, 255 * weight))
+    end multiply_channel
+
+    function srgb_entry(index: TableIndex) return Linear16
+        require none
+        ensure  none
+    is
+        if index > count(SRGB_TO_LINEAR)
+            return 65_535
+        end if
+        return SRGB_TO_LINEAR[index]
+    end srgb_entry
+
+    # ---- Resampling (G-IMAGE-12..14) ------------------------------------
+
+    function resize_nearest(image: Raster, size: Extent) return Raster
+        require size.width * size.height <= MAX_PIXELS
+        ensure  extent(resize_nearest'result) == size
+    is
+        bytes: List(Byte) = to_rgba(image)
+        source: Extent = extent(image)
+        mutable out: List(Byte) = List()
+        upto_27: Side = size.height
+        for row in 1..upto_27
+            source_row: Wide = Math.quotient((2 * row - 1) * source.height, 2 * size.height) + 1
+            upto_28: Side = size.width
+            for column in 1..upto_28
+                source_column: Wide = Math.quotient((2 * column - 1) * source.width, 2 * size.width) + 1
+                pushed_11: Pixel = flat_pixel(bytes, source, source_column, source_row)
+                out = append(out, pushed_11.red)
+                out = append(out, pushed_11.green)
+                out = append(out, pushed_11.blue)
+                out = append(out, pushed_11.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end resize_nearest
+
+    # The overlap, in units of 1 / destination, of destination cell
+    # `target` with source cell `origin` along one axis of source length
+    # `from_side` and destination length `to_side`.
+    function overlap(origin: Integral, target: Integral, from_side: Integral, to_side: Integral)
+        return Integral
+        require none
+        ensure  none
+    is
+        start: Wide = (target - 1) * from_side
+        finish: Wide = target * from_side
+        source_start: Wide = (origin - 1) * to_side
+        source_finish: Wide = origin * to_side
+        low: Wide = start
+        if source_start > low
+            low = source_start
+        end if
+        high: Wide = finish
+        if source_finish < high
+            high = source_finish
+        end if
+        if high <= low
+            return 0
+        end if
+        return high - low
+    end overlap
+
+    # Per destination cell along one axis, the first and last source
+    # cells that overlap it.
+    function first_source(target: Integral, from_side: Integral, to_side: Integral) return Integral
+        require none
+        ensure  none
+    is
+        if to_side <= 0
+            return 1
+        end if
+        return Math.quotient((target - 1) * from_side, to_side) + 1
+    end first_source
+
+    function last_source(target: Integral, from_side: Integral, to_side: Integral) return Integral
+        require none
+        ensure  none
+    is
+        if to_side <= 0
+            return 1
+        end if
+        return Math.quotient(target * from_side + to_side - 1, to_side)
+    end last_source
+
+    # Box and BoxLinear (G-IMAGE-13, G-IMAGE-14). Each destination pixel
+    # is the area-weighted mean over the source pixels it overlaps,
+    # colour weighted by area * alpha. Sums are exact; each result is
+    # rounded once, HalfEven. Separable: a first pass sums along the
+    # axis whose intermediate is smaller, a second pass along the other.
+    function resize_box(image: Raster, size: Extent, linear: Boolean) return Raster
+        require size.width * size.height <= MAX_PIXELS
+        ensure  extent(resize_box'result) == size
+    is
+        bytes: List(Byte) = to_rgba(image)
+        source: Extent = extent(image)
+        # Weighted sums per channel: alpha, then colour * alpha for red,
+        # green, blue. A cell of the intermediate grid holds four sums.
+        horizontal_first: Boolean = size.width * source.height <= source.width * size.height
+        mutable middle: List(PassSum) = List()
+        middle_width: Side = size.width
+        middle_height: Side = source.height
+        if horizontal_first
+            upto_29: Side = source.height
+            for row in 1..upto_29
+                upto_30: Side = size.width
+                for column in 1..upto_30
+                    first_cell: Wide = first_source(column, source.width, size.width)
+                    last_cell: Wide = last_source(column, source.width, size.width)
+                    alpha_sum: PassSum = 0
+                    red_sum: PassSum = 0
+                    green_sum: PassSum = 0
+                    blue_sum: PassSum = 0
+                    for origin in first_cell..last_cell
+                        weight: Weight = overlap(origin, column, source.width, size.width)
+                        value: Pixel = flat_pixel(bytes, source, origin, row)
+                        alpha_sum = alpha_sum + weight * value.alpha
+                        red_sum = red_sum + weight * value.alpha * channel_light(value.red, linear)
+                        green_sum = green_sum + weight * value.alpha * channel_light(value.green, linear)
+                        blue_sum = blue_sum + weight * value.alpha * channel_light(value.blue, linear)
+                    end for
+                    middle = append(middle, alpha_sum)
+                    middle = append(middle, red_sum)
+                    middle = append(middle, green_sum)
+                    middle = append(middle, blue_sum)
+                end for
+            end for
+        else
+            middle_width = source.width
+            middle_height = size.height
+            upto_31: Side = size.height
+            for row in 1..upto_31
+                first_cell: Wide = first_source(row, source.height, size.height)
+                last_cell: Wide = last_source(row, source.height, size.height)
+                upto_32: Side = source.width
+                for column in 1..upto_32
+                    alpha_sum: PassSum = 0
+                    red_sum: PassSum = 0
+                    green_sum: PassSum = 0
+                    blue_sum: PassSum = 0
+                    for origin in first_cell..last_cell
+                        weight: Weight = overlap(origin, row, source.height, size.height)
+                        value: Pixel = flat_pixel(bytes, source, column, origin)
+                        alpha_sum = alpha_sum + weight * value.alpha
+                        red_sum = red_sum + weight * value.alpha * channel_light(value.red, linear)
+                        green_sum = green_sum + weight * value.alpha * channel_light(value.green, linear)
+                        blue_sum = blue_sum + weight * value.alpha * channel_light(value.blue, linear)
+                    end for
+                    middle = append(middle, alpha_sum)
+                    middle = append(middle, red_sum)
+                    middle = append(middle, green_sum)
+                    middle = append(middle, blue_sum)
+                end for
+            end for
+        end if
+        sums: List(PassSum) = middle
+        # The total area of one destination cell, in the units of the
+        # two overlaps: source.width * source.height.
+        area: Sum = source.width * source.height
+        mutable out: List(Byte) = List()
+        upto_33: Side = size.height
+        for row in 1..upto_33
+            upto_34: Side = size.width
+            for column in 1..upto_34
+                alpha_sum: Sum = 0
+                red_sum: Sum = 0
+                green_sum: Sum = 0
+                blue_sum: Sum = 0
+                if horizontal_first
+                    first_cell: Wide = first_source(row, source.height, size.height)
+                    last_cell: Wide = last_source(row, source.height, size.height)
+                    for origin in first_cell..last_cell
+                        weight: Weight = overlap(origin, row, source.height, size.height)
+                        cell: Wide = ((origin - 1) * middle_width + column - 1) * 4 + 1
+                        alpha_sum = alpha_sum + weight * sum_at(sums, cell)
+                        red_sum = red_sum + weight * sum_at(sums, cell + 1)
+                        green_sum = green_sum + weight * sum_at(sums, cell + 2)
+                        blue_sum = blue_sum + weight * sum_at(sums, cell + 3)
+                    end for
+                else
+                    first_cell: Wide = first_source(column, source.width, size.width)
+                    last_cell: Wide = last_source(column, source.width, size.width)
+                    for origin in first_cell..last_cell
+                        weight: Weight = overlap(origin, column, source.width, size.width)
+                        cell: Wide = ((row - 1) * middle_width + origin - 1) * 4 + 1
+                        alpha_sum = alpha_sum + weight * sum_at(sums, cell)
+                        red_sum = red_sum + weight * sum_at(sums, cell + 1)
+                        green_sum = green_sum + weight * sum_at(sums, cell + 2)
+                        blue_sum = blue_sum + weight * sum_at(sums, cell + 3)
+                    end for
+                end if
+                value: Pixel = TRANSPARENT
+                if alpha_sum > 0
+                    value = Pixel(red = channel_mean(red_sum, alpha_sum, linear),
+                                  green = channel_mean(green_sum, alpha_sum, linear),
+                                  blue = channel_mean(blue_sum, alpha_sum, linear),
+                                  alpha = byte_of(divide_half_even(alpha_sum, area)))
+                end if
+                pushed_12: Pixel = value
+                out = append(out, pushed_12.red)
+                out = append(out, pushed_12.green)
+                out = append(out, pushed_12.blue)
+                out = append(out, pushed_12.alpha)
+            end for
+        end for
+        result: List(Byte) = out
+        return from_flat(size, result)
+    end resize_box
+
+    function linear_of(value: Integral) return Linear16
+        require none
+        ensure  none
+    is
+        if value < 0
+            return 0
+        end if
+        if value > 65_535
+            return 65_535
+        end if
+        return value
+    end linear_of
+
+    function sum_at(sums: List(PassSum), at: Integral) return PassSum
+        require none
+        ensure  none
+    is
+        if at < 1 or at > count(sums)
+            return 0
+        end if
+        return sums[at]
+    end sum_at
+
+    # The value a colour channel is averaged in: the encoded value, or
+    # its linear light (G-IMAGE-14).
+    function channel_light(value: Byte, linear: Boolean) return Linear16
+        require none
+        ensure  none
+    is
+        if linear
+            return srgb_entry(value + 1)
+        end if
+        return Linear16(value)
+    end channel_light
+
+    function channel_mean(colour_sum: Integral, alpha_sum: Integral, linear: Boolean) return Byte
+        require none
+        ensure  none
+    is
+        mean: Wide = divide_half_even(colour_sum, alpha_sum)
+        if linear
+            return linear_to_srgb(linear_of(mean))
+        end if
+        return byte_of(mean)
+    end channel_mean
+end Image

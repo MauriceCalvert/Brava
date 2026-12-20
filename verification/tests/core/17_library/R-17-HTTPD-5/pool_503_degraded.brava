@@ -1,0 +1,123 @@
+#@test_id:           T-17-HTTPD-5-pool_503_degraded
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-17
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     worker ends: answer ticket 1 502 worker_ended
+#@expect-stdout:     degraded after one failure
+#@expect-stdout:     refused while degraded: 31
+#@expect-stdout:     the 32nd: nothing
+#@expect-stdout:     the 32nd queued
+#@expect-stdout:     restart: start worker 1 life 2
+#@expect-stdout:     ready: send ticket 33 to worker 1 life 2 until 5150
+#@expect-stdout:     recovered: one failure, one success
+#@expect-stdout:     next request: send ticket 34 to worker 1 life 2 until 5300
+#@expect-stdout:     one more failure: degraded
+#@expect-stdout:     retry after 1
+# R-17-HTTPD-5: while a service has had more failures than successes over
+# its last 32 outcomes, new requests get 503 at once, and one in 32 is let
+# through to test recovery; a success that evens the count ends it.
+use Collections
+use HttpServerPool
+use Io
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+function main() require none ensure none is
+    pool: Pool = ready_pool(1, 4, 1_000, 5_000)
+    first: Arrival = arrive(pool, 0)
+    ended: PoolStep = worker_ended(first.pool, 1, 1, 50)
+    report("worker ends", ended.events)
+    if degraded(ended.pool)
+        print_line("degraded after one failure")
+    end if
+    current: Pool = ended.pool
+    refusals: List(PoolEvent) = List()
+    for _ in 1..31
+        arrival: Arrival = arrive(current, 60)
+        for event in arrival.events
+            case event is
+                when Refuse
+                    if event.cause == Degraded and failure_status(event.cause) == 503
+                        refusals = append(refusals, event)
+                    end if
+                when StartWorker | EndWorker | SendRequest | EndStream
+                    panic "a degraded service did more than refuse"
+            end case
+        end for
+        current = arrival.pool
+    end for
+    print_line(f"refused while degraded: {count(refusals)}")
+    probe: Arrival = arrive(current, 70)
+    report("the 32nd", probe.events)
+    if queued(probe.pool, probe.ticket)
+        print_line("the 32nd queued")
+    end if
+    restarted: PoolStep = advance(probe.pool, 150)
+    report("restart", restarted.events)
+    ready: PoolStep = worker_ready(restarted.pool, 1, 2, 150)
+    report("ready", ready.events)
+    answered: PoolStep = worker_replied(ready.pool, 1, 2, probe.ticket, 300, NONE)
+    if not degraded(answered.pool)
+        print_line("recovered: one failure, one success")
+    end if
+    next: Arrival = arrive(answered.pool, 300)
+    report("next request", next.events)
+    late: PoolStep = advance(next.pool, 5_300)
+    if not degraded(late.pool)
+        panic "one more failure than successes is degraded"
+    end if
+    print_line("one more failure: degraded")
+    print_line(f"retry after {backoff_seconds(late.pool)}")
+end main

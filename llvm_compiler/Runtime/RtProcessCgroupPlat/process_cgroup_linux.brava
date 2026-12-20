@@ -1,0 +1,337 @@
+package Runtime.RtProcessCgroupPlat is
+    use Runtime.RtDos
+    use Runtime.RtDosPlat
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProbePlat
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtStaticBlock
+    use Runtime.RtStrings
+    use Memory
+
+public
+    CG_PARENT: Count = 0
+    CG_DIRECTORY: Count = 8
+    CG_KILL: Count = 16
+    CG_EVENTS: Count = 24
+    CG_NAME: Count = 32
+    CG_MOUNT: String = "/sys/fs/cgroup"
+    CG_MOUNT_LINE: String = " /sys/fs/cgroup cgroup2 "
+    CG_NSDELEGATE: String = ",nsdelegate"
+    CG_BUFFER_BYTES: Count = 65_536
+    CG_PATH_BYTES: Count = 4096
+    CG_EVENTS_BYTES: Count = 128
+    CG_AT_FDCWD: Count = -100
+    CG_AT_REMOVEDIR: Count = 0x200
+    CG_OPENAT: Count = 257
+    CG_MKDIRAT: Count = 258
+    CG_UNLINKAT: Count = 263
+    CG_UNSHARE: Count = 272
+    CG_FSTATFS: Count = 138
+    CGROUP2_MAGIC: Count = 0x63677270
+    CG_PRCTL: Count = 157
+    CG_NEWCGROUP: Count = 0x02000000
+    CG_NO_NEW_PRIVS: Count = 38
+    CG_LSEEK: Count = 8
+    CG_DIRECTORY_FLAGS: Count = O_DIRECTORY + O_CLOEXEC + 0x20000  -- O_NOFOLLOW
+
+    function process_cgroup_read_all(fd: Count, output: @Byte, limit: Count) return Count is
+        used: Count = 0
+        while used < limit
+            got: Count = syscall3(SYS_READ, fd, ptr_to_int(ptr_add(output, used)), raw_sub(limit, used))
+            if got == 0
+                return used
+            end if
+            if got > 0
+                used = raw_add(used, got)
+            elsif got <> EINTR_ERR
+                return -1
+            else
+            end if
+        end while
+        return -1
+    end process_cgroup_read_all
+
+    function process_cgroup_read(file: String, output: @Byte, limit: Count) return Count is
+        path: @Byte = text_utf8_block(file)
+        fd: Count = syscall3(CG_OPENAT, CG_AT_FDCWD, ptr_to_int(path), O_CLOEXEC)
+        free(path)
+        if fd < 0
+            return -1
+        end if
+        size: Count = process_cgroup_read_all(fd, output, limit)
+        dos_close(fd)
+        return size
+    end process_cgroup_read
+
+    function process_cgroup_find(buffer: @Byte, first: Count, end_at: Count, needle: @Byte, width: Count) return Count is
+        start: Count = first
+        while raw_add(start, width) <= end_at
+            i: Count = 0
+            while i < width and load_byte(ptr_add(buffer, raw_add(start, i))) == load_byte(ptr_add(needle, i))
+                i = raw_add(i, 1)
+            end while
+            if i == width
+                return start
+            end if
+            start = raw_add(start, 1)
+        end while
+        return -1
+    end process_cgroup_find
+
+    function process_cgroup_delegates() return Boolean is
+        mounts: @Byte = heap_new(CG_BUFFER_BYTES)
+        size: Count = process_cgroup_read("/proc/mounts", mounts, CG_BUFFER_BYTES)
+        prefix: @Byte = text_utf8_block(CG_MOUNT_LINE)
+        marker: @Byte = text_utf8_block(CG_NSDELEGATE)
+        prefix_width: Count = c_length(prefix)
+        marker_width: Count = c_length(marker)
+        line: Count = process_cgroup_find(mounts, 0, size, prefix, prefix_width)
+        ok: Boolean = FALSE
+        if line >= 0
+            options: Count = raw_add(line, prefix_width)
+            option_end: Count = options
+            while option_end < size and load_byte(ptr_add(mounts, option_end)) <> 32
+                option_end = raw_add(option_end, 1)
+            end while
+            flag: Count = process_cgroup_find(mounts, options, option_end, marker, marker_width)
+            if flag >= 0
+                after: Count = raw_add(flag, marker_width)
+                ok = after == option_end or load_byte(ptr_add(mounts, after)) == 44
+            end if
+        end if
+        free(prefix)
+        free(marker)
+        free(mounts)
+        return ok
+    end process_cgroup_delegates
+
+    function process_cgroup_parent() return Count is
+        if not process_cgroup_delegates()
+            return -1
+        end if
+        membership: @Byte = heap_new(CG_PATH_BYTES)
+        n: Count = process_cgroup_read("/proc/self/cgroup", membership, CG_PATH_BYTES)
+        root: Count = -1
+        if n >= 5 and load_byte(membership) == 48 and load_byte(ptr_add(membership, 1)) == 58 and
+            load_byte(ptr_add(membership, 2)) == 58 and load_byte(ptr_add(membership, 3)) == 47 and
+            load_byte(ptr_add(membership, raw_sub(n, 1))) == 10
+            mount: @Byte = text_utf8_block(CG_MOUNT)
+            prefix: Count = c_length(mount)
+            length: Count = raw_add(prefix, raw_sub(n, 4))
+            path: @Byte = heap_new(raw_add(length, 1))
+            Kernel32.rtl_move_memory(path, mount, prefix)
+            Kernel32.rtl_move_memory(ptr_add(path, prefix), ptr_add(membership, 3), raw_sub(n, 4))
+            store_byte(ptr_add(path, length), 0)
+            root = syscall3(CG_OPENAT, CG_AT_FDCWD, ptr_to_int(path), CG_DIRECTORY_FLAGS)
+            if root >= 0
+                stat: @Byte = dos_zeroed(128)
+                valid: Boolean = syscall2(CG_FSTATFS, root, ptr_to_int(stat)) == 0 and load_i64(stat) == CGROUP2_MAGIC
+                free(stat)
+                if not valid
+                    dos_close(root)
+                    root = -1
+                end if
+            end if
+            free(path)
+            free(mount)
+        end if
+        free(membership)
+        return root
+    end process_cgroup_parent
+
+    function process_cgroup_decimal(out: @Byte, value: Count) return @Byte is
+        v: Count = value
+        place: Count = 1
+        while raw_quotient(v, place) >= 10
+            place = raw_mul(place, 10)
+        end while
+        cursor: @Byte = out
+        while place > 0
+            store_byte(cursor, Byte(raw_bit_and(raw_add(48, raw_quotient(v, place)), 255)))
+            v = raw_remainder(v, place)
+            place = raw_quotient(place, 10)
+            cursor = ptr_add(cursor, 1)
+        end while
+        return cursor
+    end process_cgroup_decimal
+
+    function process_cgroup_name() return @Byte is
+        name: @Byte = heap_new(64)
+        prefix: @Byte = text_utf8_block("brava-")
+        Kernel32.rtl_move_memory(name, prefix, 6)
+        free(prefix)
+        pid: Count = syscall0(SYS_GETPID)
+        after_pid: @Byte = process_cgroup_decimal(ptr_add(name, 6), pid)
+        store_byte(after_pid, 45)
+        serial: Count = atomic_add(ptr_add(static_block(), STATIC_PROCESS_PIPE), 1)
+        after_serial: @Byte = process_cgroup_decimal(ptr_add(after_pid, 1), serial)
+        store_byte(after_serial, 0)
+        return name
+    end process_cgroup_name
+
+    function process_cgroup_open(dir: Count, file: String, flags: Count) return Count is
+        path: @Byte = text_utf8_block(file)
+        fd: Count = syscall3(CG_OPENAT, dir, ptr_to_int(path), raw_bit_or(flags, O_CLOEXEC))
+        free(path)
+        return fd
+    end process_cgroup_open
+
+    function process_cgroup_write(fd: Count, buffer: @Byte, length: Count) return Boolean is
+        outcome: Count = syscall3(SYS_WRITE, fd, ptr_to_int(buffer), length)
+        while outcome == EINTR_ERR
+            outcome = syscall3(SYS_WRITE, fd, ptr_to_int(buffer), length)
+        end while
+        return outcome == length
+    end process_cgroup_write
+
+    function process_cgroup_set(dir: Count, file: String, value: @Byte, length: Count) return Boolean is
+        fd: Count = process_cgroup_open(dir, file, O_WRONLY)
+        if fd < 0
+            return FALSE
+        end if
+        ok: Boolean = process_cgroup_write(fd, value, length)
+        dos_close(fd)
+        return ok
+    end process_cgroup_set
+
+    function process_cgroup_create() return @Byte is
+        ancestor: Count = process_cgroup_parent()
+        if ancestor < 0
+            return NONE
+        end if
+        name: @Byte = process_cgroup_name()
+        if syscall3(CG_MKDIRAT, ancestor, ptr_to_int(name), 448) <> 0  -- 0700
+            free(name)
+            dos_close(ancestor)
+            return NONE
+        end if
+        state: @Byte = dos_zeroed(40)
+        store_i64(state, ancestor)
+        store_ptr(ptr_add(state, CG_NAME), name)
+        directory: Count = syscall3(CG_OPENAT, ancestor, ptr_to_int(name), CG_DIRECTORY_FLAGS)
+        store_i64(ptr_add(state, CG_DIRECTORY), directory)
+        kill_fd: Count = -1
+        events: Count = -1
+        if directory >= 0
+            kill_fd = process_cgroup_open(directory, "cgroup.kill", O_WRONLY)
+            events = process_cgroup_open(directory, "cgroup.events", 0)
+        end if
+        store_i64(ptr_add(state, CG_KILL), kill_fd)
+        store_i64(ptr_add(state, CG_EVENTS), events)
+        depth: @Byte = text_utf8_block("0")
+        ready: Boolean = directory >= 0 and kill_fd >= 0 and events >= 0 and
+            process_cgroup_set(directory, "cgroup.max.depth", depth, 1)
+        free(depth)
+        if ready
+            return state
+        end if
+        process_cgroup_remove(state)
+        return NONE
+    end process_cgroup_create
+
+    function process_cgroup_remove(state: @Byte) is
+        for slot in 1..3
+            process_close_slot(state, raw_mul(slot, 8))
+        end for
+        ancestor: Count = load_i64(state)
+        name: @Byte = load_ptr(ptr_add(state, CG_NAME))
+        removed: Count = syscall3(CG_UNLINKAT, ancestor, ptr_to_int(name), CG_AT_REMOVEDIR)
+        -- The kernel may still be detaching a task after populated reached 0.
+        for retry in 1..500
+            if removed <> -16
+                exit
+            end if
+            Kernel32.sleep(1)
+            removed = syscall3(CG_UNLINKAT, ancestor, ptr_to_int(name), CG_AT_REMOVEDIR)
+        end for
+        dos_close(ancestor)
+        free(name)
+        free(state)
+        if removed <> 0 and removed <> -2
+            _ = fault_filter(NONE)
+        end if
+    end process_cgroup_remove
+
+    function process_cgroup_empty(fd: Count, buffer: @Byte, prefix: @Byte) return Count is
+        if syscall3(CG_LSEEK, fd, 0, 0) < 0
+            return -1
+        end if
+        size: Count = process_cgroup_read_all(fd, buffer, CG_EVENTS_BYTES)
+        width: Count = c_length(prefix)
+        key: Count = process_cgroup_find(buffer, 0, size, prefix, width)
+        if key < 0 or raw_add(key, width) >= size
+            return -1
+        end if
+        return raw_sub(load_byte(ptr_add(buffer, raw_add(key, width))), 48)
+    end process_cgroup_empty
+
+    function process_cgroup_terminate(state: @Byte) return Boolean is
+        command: @Byte = text_utf8_block("1")
+        requested: Boolean = process_cgroup_write(load_i64(ptr_add(state, CG_KILL)), command, 1)
+        free(command)
+        if not requested
+            return FALSE
+        end if
+        buffer: @Byte = heap_new(CG_EVENTS_BYTES)
+        prefix: @Byte = text_utf8_block("populated ")
+        fd: Count = load_i64(ptr_add(state, CG_EVENTS))
+        populated: Count = process_cgroup_empty(fd, buffer, prefix)
+        while populated == 1
+            Kernel32.sleep(1)
+            populated = process_cgroup_empty(fd, buffer, prefix)
+        end while
+        free(prefix)
+        free(buffer)
+        return populated == 0
+    end process_cgroup_terminate
+
+    function process_cgroup_map_ids(pid: Count, uid: Count, gid: Count) return Boolean is
+        proc: Count = process_cgroup_open(CG_AT_FDCWD, "/proc", CG_DIRECTORY_FLAGS)
+        if proc < 0
+            return FALSE
+        end if
+        temp: @Byte = heap_new(64)
+        pid_end: @Byte = process_cgroup_decimal(temp, pid)
+        store_byte(pid_end, 0)
+        child: Count = syscall3(CG_OPENAT, proc, ptr_to_int(temp), CG_DIRECTORY_FLAGS)
+        dos_close(proc)
+        if child < 0
+            free(temp)
+            return FALSE
+        end if
+        deny: @Byte = text_utf8_block("deny")
+        ok: Boolean = process_cgroup_set(child, "setgroups", deny, 4) and
+            process_cgroup_id_map(child, "uid_map", uid, temp) and process_cgroup_id_map(child, "gid_map", gid, temp)
+        free(deny)
+        free(temp)
+        dos_close(child)
+        return ok
+    end process_cgroup_map_ids
+
+    function process_cgroup_id_map(child: Count, file: String, id: Count, buffer: @Byte) return Boolean is
+        first: @Byte = process_cgroup_decimal(buffer, id)
+        store_byte(first, 32)
+        second: @Byte = process_cgroup_decimal(ptr_add(first, 1), id)
+        store_byte(second, 32)
+        store_byte(ptr_add(second, 1), 49)
+        store_byte(ptr_add(second, 2), 10)
+        length: Count = raw_add(raw_sub(ptr_to_int(second), ptr_to_int(buffer)), 3)
+        return process_cgroup_set(child, file, buffer, length)
+    end process_cgroup_id_map
+
+    function process_cgroup_admit_child(gate_read: Count, gate_write: Count, scratch: @Byte) return Boolean is
+        dos_close(gate_write)
+        got: Count = syscall3(SYS_READ, gate_read, ptr_to_int(scratch), 1)
+        while got == EINTR_ERR
+            got = syscall3(SYS_READ, gate_read, ptr_to_int(scratch), 1)
+        end while
+        dos_close(gate_read)
+        return got == 1 and syscall1(CG_UNSHARE, CG_NEWCGROUP) == 0 and
+            syscall6(CG_PRCTL, CG_NO_NEW_PRIVS, 1, 0, 0, 0, 0) == 0
+    end process_cgroup_admit_child
+end Runtime.RtProcessCgroupPlat

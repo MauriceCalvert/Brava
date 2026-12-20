@@ -1,0 +1,98 @@
+#@test_id:           T-15-WITH-29-run_p6_resolve_panics
+#@spec:              R-15-WITH-29, R-15-WITH-20, R-15-WITH-14
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     0
+#@expect-stdout:     rel-a1
+#@expect-stdout:     rel-a2
+#@expect-stdout:     rel-b2
+#@expect-stdout:     rel-b3
+#@expect-stdout:     caught
+#@expect-stdout:     caught 30
+#@prove:             off
+
+# R-15-WITH-29 with R-15-WITH-20 under propagation by return (D-RC-14):
+# `merge` takes both maps; its resolver panics at the key both hold
+# ("k2"), before anything of that key moved. The merge releases every
+# value it still holds, kept aside from the panic: the partial result's
+# ("a1" under k1), then a's not yet merged ("a2"), then b's ("b2", "b3");
+# then the panic propagates to the `try`, thirty more times with quiet
+# handles: each released handle's storage is given back (#1135), so the
+# rounds leave nothing live.
+use Collections
+use Io
+
+type Round is 0..40
+
+group Broken is Formattable
+    key: String
+end Broken
+
+class Handle is Releasable
+public
+    function make_handle(n: String, quiet: Boolean) return Handle require none ensure none is
+        return Handle(n, quiet)
+    end make_handle
+    function label(h: Handle) return String require none ensure none is
+        return h.name
+    end label
+    function release(h: Handle) require none ensure none is
+        if not h.quiet
+            Io.print_line("rel-" & h.name)
+        end if
+    end release
+private
+    constructor Handle(name_value: String, quiet_value: Boolean)
+        require none
+    is
+        name = name_value
+        quiet = quiet_value
+    end Handle
+
+    name: String
+    quiet: Boolean
+end Handle
+
+function put_one(mutable m: Map(String, Handle), k: String, n: String, quiet: Boolean) require none ensure none is
+    with h: Handle = make_handle(n, quiet)
+        m = put(m, k, h)
+    end with
+end put_one
+
+function failing(key: String, older: Handle, newer: Handle) return Handle require none ensure none is
+    panic Broken(key = key)
+end failing
+
+function round(quiet: Boolean) require none ensure none is
+    with mutable m: Map(String, Handle) = Map()
+        put_one(mutable m, "k1", "a1", quiet)
+        put_one(mutable m, "k2", "a2", quiet)
+        with mutable o: Map(String, Handle) = Map()
+            put_one(mutable o, "k2", "b2", quiet)
+            put_one(mutable o, "k3", "b3", quiet)
+            with r: Map(String, Handle) = merge(m, o, resolve = failing)
+                Io.print_line("merged")
+            end with
+        end with
+    end with
+end round
+
+function main() require none ensure none is
+    try
+        round(FALSE)
+    when panic(e)
+        Io.print_line("caught")
+    end try
+    caught: Round = 0
+    for i in 1..30
+        try
+            round(TRUE)
+        when panic(e)
+            caught = caught + 1
+        end try
+    end for
+    Io.print_line("caught " & to_string(caught))
+end main

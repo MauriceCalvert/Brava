@@ -1,0 +1,1329 @@
+# The front end's HTTP/1.1 wire format, server direction (§17.50.3,
+# §17.50.4): the request parser of R-17-HTTPD-7 and the response writer
+# of R-17-HTTPD-9.
+#
+# The parser rejects every ambiguity instead of repairing it (R-17-HTTPD-7):
+# each failure is a status, and the connection closes after it. It reads a
+# prefix of the connection's bytes and answers in one of three ways: the
+# head is not complete yet, the head is refused with a status, or the head
+# is parsed and these many bytes belong to it. A refusal depends only on the
+# bytes read so far, so feeding the bytes in pieces gives the same answer as
+# feeding them at once.
+#
+# Pure and deterministic: no clock (the writer takes the date as an
+# argument), no socket, no file.
+package HttpServerWire is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+    use NetAddress
+    use NetDns
+    use Utf8
+public
+
+    # Limits of R-17-HTTPD-7. The request line holds a method of at most
+    # MAX_METHOD_BYTES octets (a longer token names no method this server
+    # knows: 501), a target of at most MAX_TARGET_BYTES (414) and the
+    # version. The header section, which follows the request line and ends
+    # with the empty line, is at most MAX_HEADER_BYTES octets and
+    # MAX_HEADER_FIELDS field lines (431).
+    MAX_METHOD_BYTES = 32
+    MAX_TARGET_BYTES = 8_192
+    MAX_VERSION_BYTES = 8
+    MAX_HEADER_BYTES = 65_536
+    MAX_HEADER_FIELDS = 100
+    # The largest content a request may declare (HttpServer.MAX_CONTENT).
+    MAX_DECLARED_CONTENT = 16_777_216
+    # A chunk-size line: at most 16 hexadecimal digits, and at most
+    # MAX_CHUNK_LINE_BYTES octets with its extensions.
+    MAX_CHUNK_SIZE_DIGITS = 16
+    MAX_CHUNK_LINE_BYTES = 1_024
+    # The last second an IMF-fixdate can name: 9999-12-31T23:59:59Z.
+    MAX_UNIX_SECONDS = 253_402_300_799
+
+    type WireStatus is 100..599
+    type UnixSeconds is 0..MAX_UNIX_SECONDS
+    type RequestMethod is (MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete,
+                           MethodOptions, MethodPatch)
+    # A declared length; MAX_DECLARED_CONTENT + 1 stands for every larger
+    # value, which is over every limit.
+    type ContentSize is 0..MAX_DECLARED_CONTENT + 1
+    type ContentLimit is 0..MAX_DECLARED_CONTENT
+    type RequestFraming is (NoContent, LengthContent(size: ContentSize), ChunkedContent)
+
+    # A field as received: the name in lower case, the value with the
+    # optional whitespace around it removed and one code point per octet
+    # (U+0000 .. U+00FF), so no octet is lost.
+    group HeaderField is
+        name: String
+        value: String
+    end HeaderField
+
+    group RequestHead is
+        method: RequestMethod
+        asterisk: Boolean           # the target is `*` (OPTIONS only)
+        path: String                # the absolute path as sent, still encoded; "" for `*`
+        query: @String              # the text after `?`, NONE when the target has none
+        host: String                # the Host field's host, canonical (lower case, no port)
+        fields: List(HeaderField)   # every field line, in order
+        framing: RequestFraming
+        close: Boolean              # the client sent `Connection: close`
+    end RequestHead
+
+    type HeadOutcome is
+        (HeadIncomplete,
+         HeadRefused(status: WireStatus),
+         HeadParsed(head: RequestHead, size: ElementCount))
+
+    type ContentOutcome is
+        (ContentIncomplete,
+         ContentRefused(status: WireStatus),
+         ContentRead(content: List(Byte), size: ElementCount))
+
+    type PathOutcome is
+        (PathRefused(status: WireStatus),
+         PathSegments(segments: List(String)))
+
+    # -------------------------------------------------------------------
+    # The request head (RFC 9112 sections 2 to 6, as R-17-HTTPD-7 narrows them)
+    # -------------------------------------------------------------------
+
+    function read_head(input: List(Byte)) return HeadOutcome require none ensure none is
+        stage: HeadStage = InMethod
+        mutable method_bytes: List(Byte) = List()
+        mutable target_bytes: List(Byte) = List()
+        mutable version_bytes: List(Byte) = List()
+        mutable name_bytes: List(Byte) = List()
+        mutable value_bytes: List(Byte) = List()
+        mutable fields: List(HeaderField) = List()
+        method: RequestMethod = MethodGet
+        field_lines: FieldLineCount = 0
+        header_bytes: HeaderByteCount = 0
+        consumed: ElementCount = 0
+        for octet in input
+            consumed = ElementCount(consumed + 1)
+            case stage is
+                when InMethod | InTarget | InVersion | RequestLineEnd
+                    # The request line is bounded by its three parts' limits.
+                when FieldStart | FieldName | FieldValue | FieldEnd | HeadEnd
+                    if header_bytes == MAX_HEADER_BYTES
+                        return HeadRefused(status = TOO_LARGE_HEADERS)
+                    end if
+                    header_bytes = HeaderByteCount(header_bytes + 1)
+            end case
+            case stage is
+                when InMethod
+                    if octet == SPACE
+                        if count(method_bytes) == 0
+                            return HeadRefused(status = BAD_REQUEST)
+                        end if
+                        stage = InTarget
+                    elsif token_octet(octet)
+                        if count(method_bytes) == MAX_METHOD_BYTES
+                            return HeadRefused(status = NOT_IMPLEMENTED)
+                        end if
+                        method_bytes = append(method_bytes, octet)
+                    else
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when InTarget
+                    if octet == SPACE
+                        if count(target_bytes) == 0
+                            return HeadRefused(status = BAD_REQUEST)
+                        end if
+                        stage = InVersion
+                    elsif visible_octet(octet)
+                        if count(target_bytes) == MAX_TARGET_BYTES
+                            return HeadRefused(status = URI_TOO_LONG)
+                        end if
+                        target_bytes = append(target_bytes, octet)
+                    else
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when InVersion
+                    if octet == CR
+                        stage = RequestLineEnd
+                    elsif visible_octet(octet) and count(version_bytes) < MAX_VERSION_BYTES
+                        version_bytes = append(version_bytes, octet)
+                    else
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when RequestLineEnd
+                    if octet <> LF
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                    version_status: @WireStatus = version_refusal(version_bytes)
+                    if version_status?
+                        return HeadRefused(status = version_status)
+                    end if
+                    known: @RequestMethod = method_of(method_bytes)
+                    if not known?
+                        return HeadRefused(status = NOT_IMPLEMENTED)
+                    end if
+                    method = known
+                    if not valid_target(method, octet_text(target_bytes))
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                    stage = FieldStart
+                when FieldStart
+                    if octet == CR
+                        stage = HeadEnd
+                    elsif token_octet(octet)
+                        if field_lines == MAX_HEADER_FIELDS
+                            return HeadRefused(status = TOO_LARGE_HEADERS)
+                        end if
+                        field_lines = FieldLineCount(field_lines + 1)
+                        name_bytes = List(octet)
+                        value_bytes = List()
+                        stage = FieldName
+                    else
+                        # Whitespace here is obsolete line folding, or a
+                        # line folded onto the request line: both 400.
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when FieldName
+                    if octet == COLON
+                        stage = FieldValue
+                    elsif token_octet(octet)
+                        name_bytes = append(name_bytes, octet)
+                    else
+                        # Whitespace before the colon among the rest.
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when FieldValue
+                    if octet == CR
+                        stage = FieldEnd
+                    elsif value_octet(octet)
+                        value_bytes = append(value_bytes, octet)
+                    else
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                when FieldEnd
+                    if octet <> LF
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                    field: HeaderField = HeaderField(name = lower_text(name_bytes),
+                                                     value = trim_whitespace(octet_text(value_bytes)))
+                    fields = append(fields, field)
+                    stage = FieldStart
+                when HeadEnd
+                    if octet <> LF
+                        return HeadRefused(status = BAD_REQUEST)
+                    end if
+                    received: List(HeaderField) = fields
+                    return finish_head(method, octet_text(target_bytes), received, consumed)
+            end case
+        end for
+        return HeadIncomplete
+    end read_head
+
+    # -------------------------------------------------------------------
+    # The content, framed as the head says
+    # -------------------------------------------------------------------
+
+    # Reads the content from the bytes after the head. Content beyond
+    # limit is 413: from the declared length before any content is read,
+    # or from the running count while reading chunks. Malformed chunks are
+    # 400. The trailer section is read and discarded.
+    function read_content(framing: RequestFraming, limit: ContentLimit, input: List(Byte))
+        return ContentOutcome require none ensure none is
+        case framing is
+            when NoContent
+                return ContentRead(content = List(), size = 0)
+            when LengthContent
+                if framing.size > limit
+                    return ContentRefused(status = CONTENT_TOO_LARGE)
+                end if
+                if count(input) < framing.size
+                    return ContentIncomplete
+                end if
+                return ContentRead(content = left(input, framing.size), size = framing.size)
+            when ChunkedContent
+                return read_chunks(limit, input)
+        end case
+    end read_content
+
+    # -------------------------------------------------------------------
+    # The path, split for routing and then decoded (R-17-HTTPD-7)
+    # -------------------------------------------------------------------
+
+    # The segments of an absolute path, each percent-decoded once after
+    # the split. An encoded `/` or NUL in a segment is 400, as are an
+    # encoding that is not UTF-8 and a dot segment (`.` or `..`, encoded or
+    # not), which would name another path than the one routed.
+    function path_segments(path: String) return PathOutcome require none ensure none is
+        if not starts_with(path, "/")
+            return PathRefused(status = BAD_REQUEST)
+        end if
+        raw: List(String) = split(right(path, count(path) - 1), "/")
+        mutable segments: List(String) = List()
+        for part in raw
+            decoded: @String = decode_segment(part)
+            if not decoded?
+                return PathRefused(status = BAD_REQUEST)
+            end if
+            if decoded == "." or decoded == ".."
+                return PathRefused(status = BAD_REQUEST)
+            end if
+            segments = append(segments, decoded)
+        end for
+        result: List(String) = segments
+        return PathSegments(segments = result)
+    end path_segments
+
+    # -------------------------------------------------------------------
+    # Responses (R-17-HTTPD-9, R-17-HTTPD-17)
+    # -------------------------------------------------------------------
+
+    function method_name(method: RequestMethod) return String require none ensure none is
+        case method is
+            when MethodGet
+                return "GET"
+            when MethodHead
+                return "HEAD"
+            when MethodPost
+                return "POST"
+            when MethodPut
+                return "PUT"
+            when MethodDelete
+                return "DELETE"
+            when MethodOptions
+                return "OPTIONS"
+            when MethodPatch
+                return "PATCH"
+        end case
+    end method_name
+
+    # The upper-case token of a method, as requests and the configuration
+    # spell it; NONE for any other text.
+    function method_of_name(name: String) return @RequestMethod require none ensure none is
+        for method in RequestMethod'range
+            if method_name(method) == name
+                return method
+            end if
+        end for
+        return NONE
+    end method_of_name
+
+    # The reason phrase of every status the server sends (R-17-HTTPD-17),
+    # as RFC 9110 section 15 names it; "Status" for a code it does not send.
+    function status_reason(status: WireStatus) return String require none ensure none is
+        case status is
+            when 200
+                return "OK"
+            when 201
+                return "Created"
+            when 202
+                return "Accepted"
+            when 204
+                return "No Content"
+            when 205
+                return "Reset Content"
+            when 301
+                return "Moved Permanently"
+            when 302
+                return "Found"
+            when 303
+                return "See Other"
+            when 304
+                return "Not Modified"
+            when 307
+                return "Temporary Redirect"
+            when 308
+                return "Permanent Redirect"
+            when 400
+                return "Bad Request"
+            when 401
+                return "Unauthorized"
+            when 403
+                return "Forbidden"
+            when 404
+                return "Not Found"
+            when 405
+                return "Method Not Allowed"
+            when 408
+                return "Request Timeout"
+            when 409
+                return "Conflict"
+            when 410
+                return "Gone"
+            when 412
+                return "Precondition Failed"
+            when 413
+                return "Content Too Large"
+            when 414
+                return "URI Too Long"
+            when 415
+                return "Unsupported Media Type"
+            when 417
+                return "Expectation Failed"
+            when 421
+                return "Misdirected Request"
+            when 422
+                return "Unprocessable Content"
+            when 428
+                return "Precondition Required"
+            when 429
+                return "Too Many Requests"
+            when 431
+                return "Request Header Fields Too Large"
+            when 451
+                return "Unavailable For Legal Reasons"
+            when 500
+                return "Internal Server Error"
+            when 501
+                return "Not Implemented"
+            when 502
+                return "Bad Gateway"
+            when 503
+                return "Service Unavailable"
+            when 504
+                return "Gateway Timeout"
+            when 505
+                return "HTTP Version Not Supported"
+            when others
+                return "Status"
+        end case
+    end status_reason
+
+    # The IMF-fixdate of RFC 9110 section 5.6.7 for seconds since
+    # 1970-01-01T00:00:00Z: `Thu, 01 Jan 2026 00:00:00 GMT`.
+    function http_date(seconds: UnixSeconds) return String require none ensure none is
+        days: DayNumber = DayNumber(Math.quotient(seconds, SECONDS_PER_DAY))
+        of_day: DaySecond = DaySecond(Math.remainder(seconds, SECONDS_PER_DAY))
+        weekday: WeekdayIndex = WeekdayIndex(Math.remainder(days + THURSDAY, DAYS_PER_WEEK))
+        # Days to the civil calendar (proleptic Gregorian, March-based years).
+        shifted: ShiftedDay = ShiftedDay(days + DAYS_TO_MARCH_ERA)
+        era: EraNumber = EraNumber(Math.quotient(shifted, DAYS_PER_ERA))
+        day_of_era: EraDay = EraDay(shifted - era * DAYS_PER_ERA)
+        year_of_era: EraYear = EraYear(Math.quotient(day_of_era - Math.quotient(day_of_era, 1_460) +
+                                                     Math.quotient(day_of_era, 36_524) -
+                                                     Math.quotient(day_of_era, 146_096), 365))
+        day_of_year: YearDay = YearDay(day_of_era - (365 * year_of_era + Math.quotient(year_of_era, 4) -
+                                                     Math.quotient(year_of_era, 100)))
+        month_index: MonthIndex = MonthIndex(Math.quotient(5 * day_of_year + 2, 153))
+        day: MonthDay = MonthDay(day_of_year - Math.quotient(153 * month_index + 2, 5) + 1)
+        month: MonthNumber = 1
+        year: YearNumber = YearNumber(year_of_era + era * 400)
+        if month_index < 10
+            month = MonthNumber(month_index + 3)
+        else
+            month = MonthNumber(month_index - 9)
+            year = YearNumber(year + 1)
+        end if
+        hour: HourNumber = HourNumber(Math.quotient(of_day, 3_600))
+        minute: MinuteNumber = MinuteNumber(Math.quotient(Math.remainder(of_day, 3_600), 60))
+        second: MinuteNumber = MinuteNumber(Math.remainder(of_day, 60))
+        return weekday_name(weekday) & ", " & two_digits(day) & " " & month_name(month) & " " &
+               four_digits(year) & " " & two_digits(hour) & ":" & two_digits(minute) & ":" &
+               two_digits(second) & " GMT"
+    end http_date
+
+    # A field name is a token; a value has no CR, LF, NUL or other control
+    # octet but HTAB, no code point above U+00FF, and no whitespace at
+    # either end (R-17-HTTPD-9).
+    function valid_field_name(name: String) return Boolean require none ensure none is
+        if count(name) == 0
+            return FALSE
+        end if
+        for glyph in name
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet? or not token_octet(octet)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_field_name
+
+    function valid_field_value(value: String) return Boolean require none ensure none is
+        for glyph in value
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet? or not value_octet(octet)
+                return FALSE
+            end if
+        end for
+        return trim_whitespace(value) == value
+    end valid_field_value
+
+    # A whole response: the status line, Date, the fields given (written
+    # as given, so the caller chooses their case), Content-Length,
+    # Connection: close when close, the empty line and the content. A
+    # 1xx, 204 or 304 response has no Content-Length and no content; a
+    # response to HEAD has the Content-Length of its content and none of
+    # it (R-17-HTTPD-9). A field that is not valid replaces the whole
+    # response by the front end's 500, so no bytes the check did not pass
+    # reach the client.
+    function write_response(status: WireStatus, fields: List(HeaderField), content: List(Byte),
+                            head_only: Boolean, close: Boolean, date: UnixSeconds)
+        return List(Byte) require none ensure none is
+        for field in fields
+            if not valid_field_name(field.name) or not valid_field_value(field.value)
+                return front_end_response(INTERNAL_ERROR, List(), head_only, date)
+            end if
+        end for
+        mutable text: String = "HTTP/1.1 " & f"{status}" & " " & status_reason(status) & CRLF &
+                               "Date: " & http_date(date) & CRLF
+        for field in fields
+            text = text & field.name & ": " & field.value & CRLF
+        end for
+        has_content: Boolean = status >= OK_STATUS and status <> NO_CONTENT and status <> NOT_MODIFIED
+        if has_content
+            text = text & "Content-Length: " & f"{count(content)}" & CRLF
+        end if
+        if close
+            text = text & "Connection: close" & CRLF
+        end if
+        text = text & CRLF
+        head: String = text
+        mutable bytes: List(Byte) = octets_of(head)
+        if has_content and not head_only
+            bytes = bytes & content
+        end if
+        result: List(Byte) = bytes
+        return result
+    end write_response
+
+    # A front-end response (R-17-HTTPD-9, R-17-HTTPD-17): a fixed text/plain
+    # body naming the status and nothing taken from the request, the extra
+    # fields given (Allow, Retry-After, WWW-Authenticate), and
+    # `Connection: close`, since a front-end error ends the connection
+    # (R-17-HTTPD-13).
+    function front_end_response(status: WireStatus, extra: List(HeaderField), head_only: Boolean,
+                                date: UnixSeconds)
+        return List(Byte) require none ensure none is
+        body: String = f"{status}" & " " & status_reason(status) & CRLF
+        fields: List(HeaderField) = List(HeaderField(name = "Content-Type",
+                                                     value = "text/plain; charset=utf-8")) & extra
+        return write_response(status, fields, octets_of(body), head_only, TRUE, date)
+    end front_end_response
+
+    # Whether target is RFC 3986 `absolute-path [ "?" query ]` with
+    # well-formed percent-encoding, as a request target (R-17-HTTPD-7) and a
+    # reply's `Location` path (R-17-HTTPD-9) must be.
+    function origin_form(target: String) return Boolean require none ensure none is
+        return valid_origin_form(target)
+    end origin_form
+
+    # Bytes as one code point per octet (U+0000 .. U+00FF), and back.
+    function octet_text(bytes: List(Byte)) return String require none ensure none is
+        mutable text: String = ""
+        for octet in bytes
+            text = text & octet_point(octet)
+        end for
+        result: String = text
+        return result
+    end octet_text
+
+    function octets_of(text: String) return List(Byte) require none ensure none is
+        mutable bytes: List(Byte) = List()
+        for glyph in text
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if octet?
+                bytes = append(bytes, octet)
+            else
+                bytes = append(bytes, QUESTION_MARK)
+            end if
+        end for
+        result: List(Byte) = bytes
+        return result
+    end octets_of
+
+    # The text of a field list's elements (RFC 9110 section 5.6.1): the
+    # values of every field named name, split at commas, each element
+    # with its whitespace removed, in order.
+    function list_elements(fields: List(HeaderField), name: String) return List(String)
+        require none ensure none is
+        mutable elements: List(String) = List()
+        for field in fields
+            if field.name == name
+                for part in split(field.value, ",")
+                    elements = append(elements, trim_whitespace(part))
+                end for
+            end if
+        end for
+        result: List(String) = elements
+        return result
+    end list_elements
+
+    # Whether items holds wanted (written as loops, which every backend lowers).
+    function has_text(items: List(String), wanted: String) return Boolean require none ensure none is
+        for item in items
+            if item == wanted
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_text
+
+    function has_method(methods: List(RequestMethod), wanted: RequestMethod) return Boolean
+        require none ensure none is
+        for method in methods
+            if method == wanted
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end has_method
+
+    # text without the spaces and tabs at either end.
+    function trim_whitespace(text: String) return String require none ensure none is
+        first: ElementCount = 0
+        last: ElementCount = 0
+        at: ElementCount = 0
+        for glyph in text
+            at = ElementCount(at + 1)
+            if glyph <> Tab and glyph <> Space
+                if first == 0
+                    first = at
+                end if
+                last = at
+            end if
+        end for
+        if first == 0
+            return ""
+        end if
+        return slice(text, first..last)
+    end trim_whitespace
+
+    function lower_ascii(text: String) return String require none ensure none is
+        mutable lowered: String = ""
+        for glyph in text
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if octet? and octet >= UPPER_A and octet <= UPPER_Z
+                lowered = lowered & octet_point(Byte(octet + CASE_DISTANCE))
+            else
+                lowered = lowered & glyph
+            end if
+        end for
+        result: String = lowered
+        return result
+    end lower_ascii
+
+private
+    type HeadStage is (InMethod, InTarget, InVersion, RequestLineEnd, FieldStart, FieldName,
+                       FieldValue, FieldEnd, HeadEnd)
+    type ChunkStage is (SizeDigits, SizeExtension, SizeEnd, ChunkData, DataCr, DataLf,
+                        TrailerStart, TrailerName, TrailerValue, TrailerEnd, TrailersEnd)
+    type ExtensionStage is (BeforeSeparator, BeforeName, InName, AfterName, BeforeValue,
+                            InToken, InQuotes, EscapedOctet, AfterValue)
+    type FieldLineCount is 0..MAX_HEADER_FIELDS
+    type HeaderByteCount is 0..MAX_HEADER_BYTES
+    type ChunkDigitCount is 0..MAX_CHUNK_SIZE_DIGITS
+    type ChunkLineCount is 0..MAX_CHUNK_LINE_BYTES
+    type HexDigit is 0..15
+    type DecimalDigit is 0..9
+    type PortNumber is 0..99_999
+
+    type DayNumber is 0..2_932_896
+    type DaySecond is 0..86_399
+    type WeekdayIndex is 0..6
+    type ShiftedDay is 0..3_652_364
+    type EraNumber is 0..25
+    type EraDay is 0..146_096
+    type EraYear is 0..399
+    type YearDay is 0..365
+    type MonthIndex is 0..11
+    type MonthDay is 1..31
+    type MonthNumber is 1..12
+    type YearNumber is 0..10_000
+    type HourNumber is 0..23
+    type MinuteNumber is 0..59
+
+    SECONDS_PER_DAY = 86_400
+    DAYS_PER_WEEK = 7
+    THURSDAY = 4                       # 1970-01-01 was a Thursday
+    DAYS_TO_MARCH_ERA = 719_468        # 0000-03-01 to 1970-01-01
+    DAYS_PER_ERA = 146_097             # 400 Gregorian years
+
+    BAD_REQUEST: WireStatus = 400
+    CONTENT_TOO_LARGE: WireStatus = 413
+    URI_TOO_LONG: WireStatus = 414
+    EXPECTATION_FAILED: WireStatus = 417
+    TOO_LARGE_HEADERS: WireStatus = 431
+    INTERNAL_ERROR: WireStatus = 500
+    NOT_IMPLEMENTED: WireStatus = 501
+    VERSION_NOT_SUPPORTED: WireStatus = 505
+    OK_STATUS: WireStatus = 200
+    NO_CONTENT: WireStatus = 204
+    NOT_MODIFIED: WireStatus = 304
+
+    NUL: Byte = 0x00
+    HTAB: Byte = 0x09
+    LF: Byte = 0x0A
+    CR: Byte = 0x0D
+    SPACE: Byte = 0x20
+    QUOTE: Byte = 0x22
+    PERCENT: Byte = 0x25
+    SLASH: Byte = 0x2F
+    COLON: Byte = 0x3A
+    SEMICOLON: Byte = 0x3B
+    EQUALS: Byte = 0x3D
+    QUESTION_MARK: Byte = 0x3F
+    BACKSLASH: Byte = 0x5C
+    TILDE: Byte = 0x7E
+    DEL: Byte = 0x7F
+    DIGIT_ZERO: Byte = 0x30
+    DIGIT_NINE: Byte = 0x39
+    UPPER_A: Byte = 0x41
+    UPPER_F: Byte = 0x46
+    UPPER_Z: Byte = 0x5A
+    LOWER_A: Byte = 0x61
+    LOWER_F: Byte = 0x66
+    CASE_DISTANCE = 32
+    FIRST_HEX_LETTER: HexDigit = 10
+    HEX_RADIX = 16
+    DECIMAL_RADIX = 10
+    MAX_PORT = 65_535
+    CRLF: String = "" & CarriageReturn & LineFeed
+
+    # The request line, once its CRLF has arrived, is checked in this
+    # order: the version (a version that is not `HTTP/` DIGIT `.` DIGIT is
+    # 400, another version than HTTP/1.1 is 505), the method (a token
+    # outside Method is 501), then the target (neither origin-form nor `*`
+    # with OPTIONS is 400). NONE when the version is acceptable.
+    function version_refusal(version: List(Byte)) return @WireStatus require none ensure none is
+        text: String = octet_text(version)
+        if count(text) <> MAX_VERSION_BYTES or not starts_with(text, "HTTP/") or
+           not decimal_point(text[6]) or text[7] <> "." or not decimal_point(text[8])
+            return BAD_REQUEST
+        end if
+        if text <> "HTTP/1.1"
+            return VERSION_NOT_SUPPORTED
+        end if
+        return NONE
+    end version_refusal
+
+    function valid_target(method: RequestMethod, target: String) return Boolean require none ensure none is
+        if target == "*"
+            return method == MethodOptions
+        end if
+        return valid_origin_form(target)
+    end valid_target
+
+    function method_of(bytes: List(Byte)) return @RequestMethod require none ensure none is
+        return method_of_name(octet_text(bytes))
+    end method_of
+
+    # origin-form = absolute-path [ "?" query ] (RFC 9112 section 3.2.1,
+    # RFC 3986 section 3.3 and 3.4); every `%` starts two hex digits.
+    function valid_origin_form(target: String) return Boolean require none ensure none is
+        if not starts_with(target, "/")
+            return FALSE
+        end if
+        escape_digits: EscapeCount = 0
+        for glyph in target
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet?
+                return FALSE
+            end if
+            if escape_digits > 0
+                if not hex_value(octet)?
+                    return FALSE
+                end if
+                escape_digits = EscapeCount(escape_digits - 1)
+            elsif octet == PERCENT
+                escape_digits = 2
+            else
+                if not path_octet(octet) and octet <> SLASH and octet <> QUESTION_MARK
+                    return FALSE
+                end if
+            end if
+        end for
+        return escape_digits == 0
+    end valid_origin_form
+
+    type EscapeCount is 0..2
+
+    # pchar without pct-encoded: unreserved, sub-delims, ":" and "@".
+    function path_octet(octet: Byte) return Boolean require none ensure none is
+        case octet is
+            when 0x30..0x39 | 0x41..0x5A | 0x61..0x7A | 0x2D | 0x2E | 0x5F | 0x7E |
+                 0x21 | 0x24 | 0x26..0x2C | 0x3B | 0x3D | 0x3A | 0x40
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end path_octet
+
+    # tchar of RFC 9110 section 5.6.2.
+    function token_octet(octet: Byte) return Boolean require none ensure none is
+        case octet is
+            when 0x30..0x39 | 0x41..0x5A | 0x61..0x7A | 0x21 | 0x23..0x27 | 0x2A | 0x2B | 0x2D |
+                 0x2E | 0x5E..0x60 | 0x7C | 0x7E
+                return TRUE
+            when others
+                return FALSE
+        end case
+    end token_octet
+
+    function visible_octet(octet: Byte) return Boolean require none ensure none is
+        return octet > SPACE and octet < DEL
+    end visible_octet
+
+    # field-vchar, SP and HTAB (RFC 9110 section 5.5): every control octet
+    # but HTAB is refused, NUL, CR and LF among them, and DEL.
+    function value_octet(octet: Byte) return Boolean require none ensure none is
+        return octet == HTAB or (octet >= SPACE and octet <> DEL)
+    end value_octet
+
+    function decimal_point(glyph: CodePoint) return Boolean require none ensure none is
+        return Discrete.code(glyph) >= DIGIT_ZERO and Discrete.code(glyph) <= DIGIT_NINE
+    end decimal_point
+
+    function hex_value(octet: Byte) return @HexDigit require none ensure none is
+        if octet >= DIGIT_ZERO and octet <= DIGIT_NINE
+            return HexDigit(octet - DIGIT_ZERO)
+        end if
+        if octet >= UPPER_A and octet <= UPPER_F
+            return HexDigit(octet - UPPER_A + FIRST_HEX_LETTER)
+        end if
+        if octet >= LOWER_A and octet <= LOWER_F
+            return HexDigit(octet - LOWER_A + FIRST_HEX_LETTER)
+        end if
+        return NONE
+    end hex_value
+
+    function octet_point(octet: Byte) return CodePoint require none ensure none is
+        point: @CodePoint = CodePoint'code(octet)
+        if point?
+            return point
+        end if
+        return Replacement
+    end octet_point
+
+    function lower_text(bytes: List(Byte)) return String require none ensure none is
+        return lower_ascii(octet_text(bytes))
+    end lower_text
+
+
+    # The checks after the empty line: exactly one valid Host (400), the
+    # framing (400 for both framings, differing lengths, a malformed list;
+    # 501 for a transfer coding other than chunked), the expectation (417)
+    # and the connection options.
+    function finish_head(method: RequestMethod, target: String, fields: List(HeaderField),
+                         size: ElementCount)
+        return HeadOutcome require none ensure none is
+        hosts: List(String) = List()
+        for field in fields
+            if field.name == "host"
+                hosts = append(hosts, field.value)
+            end if
+        end for
+        if count(hosts) <> 1
+            return HeadRefused(status = BAD_REQUEST)
+        end if
+        host: @String = host_name(hosts[1])
+        if not host?
+            return HeadRefused(status = BAD_REQUEST)
+        end if
+
+        lengths: List(String) = list_elements(fields, "content-length")
+        codings: List(String) = list_elements(fields, "transfer-encoding")
+        has_length: Boolean = FALSE
+        has_coding: Boolean = FALSE
+        for field in fields
+            if field.name == "content-length"
+                has_length = TRUE
+            end if
+            if field.name == "transfer-encoding"
+                has_coding = TRUE
+            end if
+        end for
+        framing: RequestFraming = NoContent
+        if has_length and has_coding
+            return HeadRefused(status = BAD_REQUEST)
+        end if
+        if has_coding
+            for coding in codings
+                if not token_text(coding)
+                    return HeadRefused(status = BAD_REQUEST)
+                end if
+            end for
+            for coding in codings
+                if lower_ascii(coding) <> "chunked"
+                    return HeadRefused(status = NOT_IMPLEMENTED)
+                end if
+            end for
+            if count(codings) <> 1
+                return HeadRefused(status = BAD_REQUEST)
+            end if
+            framing = ChunkedContent
+        end if
+        if has_length
+            declared: @ContentSize = declared_length(lengths)
+            if not declared?
+                return HeadRefused(status = BAD_REQUEST)
+            end if
+            framing = LengthContent(size = declared)
+        end if
+
+        for expectation in list_elements(fields, "expect")
+            if lower_ascii(expectation) <> "100-continue"
+                return HeadRefused(status = EXPECTATION_FAILED)
+            end if
+        end for
+
+        close: Boolean = FALSE
+        for option in list_elements(fields, "connection")
+            if not token_text(option)
+                return HeadRefused(status = BAD_REQUEST)
+            end if
+            if lower_ascii(option) == "close"
+                close = TRUE
+            end if
+        end for
+
+        asterisk: Boolean = target == "*"
+        path: String = ""
+        query: @String = NONE
+        if not asterisk
+            mark: ElementCount = position_of(target, "?")
+            if mark > 0
+                path = left(target, mark - 1)
+                query = right(target, count(target) - mark)
+            else
+                path = target
+            end if
+        end if
+        return HeadParsed(head = RequestHead(method = method, asterisk = asterisk, path = path,
+                                             query = query, host = host, fields = fields,
+                                             framing = framing, close = close),
+                          size = size)
+    end finish_head
+
+    # The position of the first glyph of text equal to glyph; 0 when none is.
+    function position_of(text: String, glyph: CodePoint) return ElementCount require none ensure none is
+        at: ElementCount = 0
+        for each in text
+            at = ElementCount(at + 1)
+            if each == glyph
+                return at
+            end if
+        end for
+        return 0
+    end position_of
+
+    function token_text(text: String) return Boolean require none ensure none is
+        return valid_field_name(text)
+    end token_text
+
+    # Content-Length = 1*DIGIT; a list of them (or repeated fields) is
+    # accepted only when every element is the same text (RFC 9110 section
+    # 8.6), anything else is NONE (400). Values above MAX_DECLARED_CONTENT
+    # are MAX_DECLARED_CONTENT + 1.
+    function declared_length(elements: List(String)) return @ContentSize require none ensure none is
+        if count(elements) == 0
+            return NONE
+        end if
+        first: String = elements[1]
+        if count(first) == 0
+            return NONE
+        end if
+        for element in elements
+            if element <> first
+                return NONE
+            end if
+        end for
+        size: ContentSize = 0
+        for glyph in first
+            if not decimal_point(glyph)
+                return NONE
+            end if
+            digit: DecimalDigit = DecimalDigit(Discrete.code(glyph) - DIGIT_ZERO)
+            next: @ContentSize = ContentSize'try(size * DECIMAL_RADIX + digit)
+            if next?
+                size = next
+            else
+                size = ContentSize'last
+            end if
+        end for
+        return size
+    end declared_length
+
+    # Host = uri-host [ ":" port ] (RFC 9110 section 7.2): a DNS name, an
+    # IPv4 address or a bracketed IPv6 address, and an optional port of
+    # one to five digits, 0 .. 65535. The canonical host name (lower case,
+    # no trailing dot), or the IP literal as written; NONE when malformed.
+    function host_name(value: String) return @String require none ensure none is
+        host: String = value
+        port: String = ""
+        if starts_with(value, "[")
+            closing: ElementCount = position_of(value, "]")
+            if closing < 2
+                return NONE
+            end if
+            inside: String = slice(value, 2..closing - 1)
+            literal: @IpLiteral = parse_ip(inside)
+            if not literal? or address_family(literal.address) <> SocketIpv6 or literal.zone?
+                return NONE
+            end if
+            host = left(value, closing)
+            port = right(value, count(value) - closing)
+            if count(port) > 0
+                if not starts_with(port, ":")
+                    return NONE
+                end if
+                port = right(port, count(port) - 1)
+                if not valid_port(port)
+                    return NONE
+                end if
+            end if
+            return host
+        end if
+        separator: ElementCount = position_of(value, ":")
+        if separator > 0
+            host = left(value, separator - 1)
+            port = right(value, count(value) - separator)
+            if not valid_port(port)
+                return NONE
+            end if
+        end if
+        name: @String = canonical_host(host)
+        if not name?
+            return NONE
+        end if
+        return lower_ascii(name)
+    end host_name
+
+    function valid_port(text: String) return Boolean require none ensure none is
+        if count(text) < 1 or count(text) > 5
+            return FALSE
+        end if
+        value: PortNumber = 0
+        for glyph in text
+            if not decimal_point(glyph)
+                return FALSE
+            end if
+            value = PortNumber(value * DECIMAL_RADIX + Discrete.code(glyph) - DIGIT_ZERO)
+        end for
+        return value <= MAX_PORT
+    end valid_port
+
+    # A path segment decoded: every `%` HEXDIG HEXDIG becomes its octet,
+    # once; the octets are UTF-8. NONE for an encoded `/` or NUL, a `%` not
+    # followed by two hex digits, or octets that are not UTF-8.
+    function decode_segment(segment: String) return @String require none ensure none is
+        mutable octets: List(Byte) = List()
+        pending: EscapeCount = 0
+        high: HexDigit = 0
+        for glyph in segment
+            octet: @Byte = Byte'try(Discrete.code(glyph))
+            if not octet?
+                return NONE
+            end if
+            if pending == 2
+                digit: @HexDigit = hex_value(octet)
+                if not digit?
+                    return NONE
+                end if
+                high = digit
+                pending = 1
+            elsif pending == 1
+                digit: @HexDigit = hex_value(octet)
+                if not digit?
+                    return NONE
+                end if
+                value: Byte = Byte(high * HEX_RADIX + digit)
+                if value == SLASH or value == NUL
+                    return NONE
+                end if
+                octets = append(octets, value)
+                pending = 0
+            elsif octet == PERCENT
+                pending = 2
+            else
+                octets = append(octets, octet)
+            end if
+        end for
+        if pending <> 0
+            return NONE
+        end if
+        bytes: List(Byte) = octets
+        text: Result(String, Utf8.DecodeError) = Utf8.decode(bytes)
+        case text is
+            when Ok
+                decoded: String = text.value
+                return decoded
+            when Err
+                return NONE
+        end case
+    end decode_segment
+
+    # The chunked coding (RFC 9112 section 7.1): chunk-size lines of at
+    # most MAX_CHUNK_SIZE_DIGITS hex digits with optional extensions, each
+    # chunk's data followed by CRLF, the last chunk, the trailer section.
+    function read_chunks(limit: ContentLimit, input: List(Byte)) return ContentOutcome
+        require none ensure none is
+        stage: ChunkStage = SizeDigits
+        mutable content: List(Byte) = List()
+        mutable extension: List(Byte) = List()
+        size: ContentSize = 0
+        remaining: ContentSize = 0
+        digits: ChunkDigitCount = 0
+        line_bytes: ChunkLineCount = 0
+        trailer_lines: FieldLineCount = 0
+        trailer_bytes: HeaderByteCount = 0
+        consumed: ElementCount = 0
+        for octet in input
+            consumed = ElementCount(consumed + 1)
+            case stage is
+                when SizeDigits | SizeExtension | SizeEnd
+                    if line_bytes == MAX_CHUNK_LINE_BYTES
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    line_bytes = ChunkLineCount(line_bytes + 1)
+                when TrailerStart | TrailerName | TrailerValue | TrailerEnd | TrailersEnd
+                    if trailer_bytes == MAX_HEADER_BYTES
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    trailer_bytes = HeaderByteCount(trailer_bytes + 1)
+                when ChunkData | DataCr | DataLf
+            end case
+            case stage is
+                when SizeDigits
+                    digit: @HexDigit = hex_value(octet)
+                    if digit?
+                        if digits == MAX_CHUNK_SIZE_DIGITS
+                            return ContentRefused(status = BAD_REQUEST)
+                        end if
+                        digits = ChunkDigitCount(digits + 1)
+                        next: @ContentSize = ContentSize'try(size * HEX_RADIX + digit)
+                        if next?
+                            size = next
+                        else
+                            size = ContentSize'last
+                        end if
+                    elsif digits == 0
+                        return ContentRefused(status = BAD_REQUEST)
+                    elsif octet == CR
+                        stage = SizeEnd
+                    elsif octet == SEMICOLON or octet == SPACE or octet == HTAB
+                        extension = List(octet)
+                        stage = SizeExtension
+                    else
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                when SizeExtension
+                    if octet == CR
+                        parts: List(Byte) = extension
+                        if not valid_extensions(parts)
+                            return ContentRefused(status = BAD_REQUEST)
+                        end if
+                        stage = SizeEnd
+                    else
+                        extension = append(extension, octet)
+                    end if
+                when SizeEnd
+                    if octet <> LF
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    if size == 0
+                        stage = TrailerStart
+                    else
+                        if count(content) + size > limit
+                            return ContentRefused(status = CONTENT_TOO_LARGE)
+                        end if
+                        remaining = size
+                        stage = ChunkData
+                    end if
+                    size = 0
+                    digits = 0
+                    line_bytes = 0
+                when ChunkData
+                    content = append(content, octet)
+                    remaining = ContentSize(remaining - 1)
+                    if remaining == 0
+                        stage = DataCr
+                    end if
+                when DataCr
+                    if octet <> CR
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    stage = DataLf
+                when DataLf
+                    if octet <> LF
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    stage = SizeDigits
+                when TrailerStart
+                    if octet == CR
+                        stage = TrailersEnd
+                    elsif token_octet(octet)
+                        if trailer_lines == MAX_HEADER_FIELDS
+                            return ContentRefused(status = BAD_REQUEST)
+                        end if
+                        trailer_lines = FieldLineCount(trailer_lines + 1)
+                        stage = TrailerName
+                    else
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                when TrailerName
+                    if octet == COLON
+                        stage = TrailerValue
+                    else
+                        if not token_octet(octet)
+                            return ContentRefused(status = BAD_REQUEST)
+                        end if
+                    end if
+                when TrailerValue
+                    if octet == CR
+                        stage = TrailerEnd
+                    else
+                        if not value_octet(octet)
+                            return ContentRefused(status = BAD_REQUEST)
+                        end if
+                    end if
+                when TrailerEnd
+                    if octet <> LF
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    stage = TrailerStart
+                when TrailersEnd
+                    if octet <> LF
+                        return ContentRefused(status = BAD_REQUEST)
+                    end if
+                    read: List(Byte) = content
+                    return ContentRead(content = read, size = consumed)
+            end case
+        end for
+        return ContentIncomplete
+    end read_chunks
+
+    # chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+    # with chunk-ext-val = token / quoted-string (RFC 9112 section 7.1.1).
+    function valid_extensions(suffix: List(Byte)) return Boolean require none ensure none is
+        stage: ExtensionStage = BeforeSeparator
+        for octet in suffix
+            white: Boolean = octet == SPACE or octet == HTAB
+            token: Boolean = token_octet(octet)
+            case stage is
+                when BeforeSeparator | AfterValue
+                    if octet == SEMICOLON
+                        stage = BeforeName
+                    elsif white
+                        stage = BeforeSeparator
+                    else
+                        return FALSE
+                    end if
+                when BeforeName
+                    if token
+                        stage = InName
+                    else
+                        if not white
+                            return FALSE
+                        end if
+                    end if
+                when InName | AfterName
+                    if octet == EQUALS
+                        stage = BeforeValue
+                    elsif octet == SEMICOLON
+                        stage = BeforeName
+                    elsif white
+                        stage = AfterName
+                    elsif token and stage == InName
+                        stage = InName
+                    else
+                        return FALSE
+                    end if
+                when BeforeValue
+                    if octet == QUOTE
+                        stage = InQuotes
+                    elsif token
+                        stage = InToken
+                    else
+                        if not white
+                            return FALSE
+                        end if
+                    end if
+                when InToken
+                    if octet == SEMICOLON
+                        stage = BeforeName
+                    elsif white
+                        stage = BeforeSeparator
+                    else
+                        if not token
+                            return FALSE
+                        end if
+                    end if
+                when InQuotes
+                    case octet is
+                        when QUOTE
+                            stage = AfterValue
+                        when BACKSLASH
+                            stage = EscapedOctet
+                        when others
+                            if not value_octet(octet)
+                                return FALSE
+                            end if
+                    end case
+                when EscapedOctet
+                    if not value_octet(octet)
+                        return FALSE
+                    end if
+                    stage = InQuotes
+            end case
+        end for
+        return stage == InName or stage == AfterName or stage == InToken or stage == AfterValue
+    end valid_extensions
+
+    function weekday_name(day: WeekdayIndex) return String require none ensure none is
+        case day is
+            when 0
+                return "Sun"
+            when 1
+                return "Mon"
+            when 2
+                return "Tue"
+            when 3
+                return "Wed"
+            when 4
+                return "Thu"
+            when 5
+                return "Fri"
+            when 6
+                return "Sat"
+        end case
+    end weekday_name
+
+    function month_name(month: MonthNumber) return String require none ensure none is
+        case month is
+            when 1
+                return "Jan"
+            when 2
+                return "Feb"
+            when 3
+                return "Mar"
+            when 4
+                return "Apr"
+            when 5
+                return "May"
+            when 6
+                return "Jun"
+            when 7
+                return "Jul"
+            when 8
+                return "Aug"
+            when 9
+                return "Sep"
+            when 10
+                return "Oct"
+            when 11
+                return "Nov"
+            when 12
+                return "Dec"
+        end case
+    end month_name
+
+    function two_digits(value: Integral) return String require none ensure none is
+        if value < DECIMAL_RADIX
+            return "0" & f"{value}"
+        end if
+        return f"{value}"
+    end two_digits
+
+    function four_digits(value: YearNumber) return String require none ensure none is
+        text: String = f"{value}"
+        return pad_left(text, 4, "0")
+    end four_digits
+end HttpServerWire

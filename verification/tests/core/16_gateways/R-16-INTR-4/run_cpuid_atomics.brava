@@ -1,0 +1,88 @@
+#@test_id:           T-16-INTR-4-run_cpuid_atomics
+#@spec:              R-16-INTR-2, R-16-INTR-3, R-16-INTR-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     cpuid leaf 0: vendor bytes 12
+#@expect-stdout:     fetch_add 5 -> 7
+#@expect-stdout:     volatile 4294967295
+#@requires-backend:  llvm
+#@prove:             off
+
+# Gateway `is intrinsic` bindings lower to the instruction they name
+# (finding #709): cpuid's four results are destructured (R-16-INTR-4),
+# the atomic read-modify-write returns the old value, a volatile 32-bit
+# load reads an unsigned word, and the fences and pause run in user
+# mode. The privileged ones are R-16-INTR-5/compile_privileged.
+use Io
+
+gateway Cpu is
+    use Hardware
+
+    function cpuid(leaf: Hardware.Uint32)
+        return Hardware.Uint32, Hardware.Uint32, Hardware.Uint32, Hardware.Uint32
+        is intrinsic "llvm.x86.cpuid"
+    function mfence() is intrinsic "llvm.x86.mfence"
+    function lfence() is intrinsic "llvm.x86.lfence"
+    function pause()  is intrinsic "llvm.x86.sse2.pause"
+    function fence()  is intrinsic "llvm.fence"
+    function address_of_u64(val: Hardware.Uint64) return Hardware.Pointer
+        is intrinsic "brava.mem.address_of.i64"
+    function atomic_fetch_add_i32(ptr: Hardware.Pointer,
+                                  increment: Hardware.Int32) return Hardware.Int32
+        is intrinsic "llvm.atomic.load.add.i32.p0"
+    function atomic_load_i32(ptr: Hardware.Pointer) return Hardware.Int32
+        is intrinsic "llvm.atomic.load.acquire.i32.p0"
+    function volatile_store_u32(ptr: Hardware.Pointer, val: Hardware.Uint32)
+        is intrinsic "brava.mem.volatile.store.i32"
+    function volatile_load_u32(ptr: Hardware.Pointer) return Hardware.Uint32
+        is intrinsic "brava.mem.volatile.load.i32"
+
+    type VendorLength is 0..64
+    type Small is -100..100
+    type Word is 0..4_294_967_295
+
+    # The vendor string of leaf 0 is spread over EBX, EDX, ECX: twelve
+    # ASCII bytes, all non-zero on every x86 processor.
+    function vendor_length() return VendorLength require none ensure none is
+        eax: Hardware.Uint32, ebx: Hardware.Uint32, ecx: Hardware.Uint32, edx: Hardware.Uint32 = cpuid(Hardware.Uint32(0))
+        return nonzero_bytes(ebx) + nonzero_bytes(edx) + nonzero_bytes(ecx)
+    end vendor_length
+
+    function nonzero_bytes(word: Hardware.Uint32) return VendorLength require none ensure none is
+        value_n: VendorLength = 0
+        value_w: Hardware.Uint32 = word
+        for b in 1..4
+            if Hardware.bit_and(value_w, Hardware.Uint32(255)) <> Hardware.Uint32(0)
+                value_n = value_n + 1
+            end if
+            value_w = Hardware.shift_right(value_w, 8)
+        end for
+        return value_n
+    end nonzero_bytes
+
+    function fetch_add() return Small require none ensure none is
+        cell: Hardware.Pointer = address_of_u64(Hardware.Uint64(5))
+        mfence()
+        old: Hardware.Int32 = atomic_fetch_add_i32(cell, Hardware.Int32(2))
+        lfence()
+        pause()
+        fence()
+        # old is 5 and the cell now holds 7.
+        return Small(atomic_load_i32(cell)) + Small(old) - Small(5)
+    end fetch_add
+
+    function volatile_word() return Word require none ensure none is
+        cell: Hardware.Pointer = address_of_u64(Hardware.Uint64(0))
+        volatile_store_u32(cell, Hardware.Uint32(4_294_967_295))
+        return Word(volatile_load_u32(cell))
+    end volatile_word
+end Cpu
+
+function main() require none ensure none is
+    Io.print_line(f"cpuid leaf 0: vendor bytes {Cpu.vendor_length()}")
+    Io.print_line(f"fetch_add 5 -> {Cpu.fetch_add()}")
+    Io.print_line(f"volatile {Cpu.volatile_word()}")
+end main

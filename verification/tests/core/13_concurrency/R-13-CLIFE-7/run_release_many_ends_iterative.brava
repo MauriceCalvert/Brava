@@ -1,0 +1,81 @@
+#@test_id:           T-13-CLIFE-7-run_release_many_ends_iterative
+#@spec:              R-13-CLIFE-7, R-00-PERF-4, R-13-CLIFE-2
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     first send: ChannelClosed
+#@expect-stdout:     middle send: ChannelClosed
+#@expect-stdout:     last send: ChannelClosed
+#@expect-stdout:     nested send: ChannelClosed
+#@expect-stdout:     done
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 0.4 R-00-PERF-4 (finding #1311): releasing a value that holds
+# channel ends is linear in the number of ends it holds, closes every end
+# at the drop (R-13-CLIFE-2) and walks the value iteratively, so a List of
+# 100000 receive ends is released without growing the stack. Each channel's
+# only receive end sits in the List; dropping the List closes all
+# of the channels, which the held send ends observe as ChannelClosed. The
+# second case nests the ends one List deep per level (a chain 20000
+# levels long) and drops the head.
+use Io
+use Panic
+use Collections
+use Concurrent
+
+type Item is 0..9
+type Pairs is 1..100_000
+type Depth is 1..20_000
+
+group Chain is
+    inp: SharedReceiver(Item)
+    rest: List(Chain)
+end Chain
+
+function attempt(out: SharedSender(Item), label: String) require none ensure none is
+    try
+        send(out, Item(1))
+        Io.print_line(label & " sent")
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(label & " send: ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end attempt
+
+function many() return List(SharedSender(Item)) require none ensure none is
+    mutable senders: List(SharedSender(Item)) = List()
+    mutable receivers: List(SharedReceiver(Item)) = List()
+    for k in 1..Pairs'last
+        out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+        senders = append(senders, out)
+        receivers = append(receivers, inp)
+    end for
+    result: List(SharedSender(Item)) = senders
+    return result
+end many
+
+function chain(depth: Depth) return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    mutable head: Chain = Chain(inp = inp, rest = List())
+    for k in 1..depth
+        o: SharedSender(Item), i: SharedReceiver(Item) = channel()
+        head = Chain(inp = i, rest = List(head))
+    end for
+    return out
+end chain
+
+function main() require none ensure none is
+    senders: List(SharedSender(Item)) = many()
+    attempt(senders[1], "first")
+    attempt(senders[50_000], "middle")
+    attempt(senders[100_000], "last")
+    attempt(chain(Depth'last), "nested")
+    Io.print_line("done")
+end main

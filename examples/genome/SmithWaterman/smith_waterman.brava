@@ -1,0 +1,233 @@
+# SmithWaterman package — pure dynamic programming: matrix fill and
+# traceback. See ../genome.brava.
+#
+# Every function here is pure. No I/O. No randomness. Given two
+# sequences and scoring parameters, the algorithm is fully
+# deterministic.
+
+package SmithWaterman is
+
+    use NucleotideTypes
+    use AlignmentTypes
+
+public
+
+    # Align two sequences using Smith-Waterman local alignment.
+    # Returns the best local alignment.
+    # Pure: sequences in, alignment out.
+    function align(query: List(Nucleotide),
+                   reference: List(Nucleotide),
+                   params: ScoringParams) return Alignment is
+        rows: Index = count(query)
+        cols: Index = count(reference)
+
+        # Build the scoring matrix. Brava lists are 1-based, so the
+        # cell for prefix lengths (i, j) — the best score ending at
+        # query[i], reference[j] — is matrix[i + 1][j + 1]; row and
+        # column 1 hold the empty-prefix Origin cells.
+        matrix: List(List(Cell)) = List()
+        best_score: Score = Score(0)
+        best_row: Index = 0
+        best_col: Index = 0
+        # Initialise the empty-prefix row: all Origin cells.
+        row_zero: List(Cell) = List()
+        for j in 0..cols
+            row_zero = append(row_zero, Cell.Origin)
+        end for
+        matrix = append(matrix, row_zero)
+
+        # Fill the matrix row by row; prev_row is row i - 1.
+        prev_row: List(Cell) = row_zero
+        for i in 1..count(query)
+            row: List(Cell) = List()
+            row = append(row, Cell.Origin)   # column 0 is always Origin
+            query_base: Nucleotide = query[i]
+
+            for j in 1..count(reference)
+                # Score for match/mismatch (diagonal).
+                diag_score: Score = add_score(
+                    cell_score(cell_at(prev_row, j)),
+                    substitution(query_base, reference[j], params))
+
+                # Score for gap in query (from above).
+                up_score: Score = add_score(
+                    cell_score(cell_at(prev_row, j + 1)),
+                    gap_penalty(cell_at(prev_row, j + 1), params))
+
+                # Score for gap in reference (from left).
+                left_score: Score = add_score(
+                    cell_score(cell_at(row, j)),
+                    gap_penalty(cell_at(row, j), params))
+
+                # Smith-Waterman: score cannot go below zero.
+                # Choose the best of: diagonal, up, left, or 0.
+                cell: Cell = best_cell(
+                    diag_score, up_score, left_score,
+                    i, j)
+
+                row = append(row, cell)
+
+                # Track the global maximum for traceback start.
+                if cell_score(cell) > best_score
+                    best_score = cell_score(cell)
+                    best_row = i
+                    best_col = j
+                end if
+            end for
+
+            matrix = append(matrix, row)
+            prev_row = row
+        end for
+
+        # Traceback from the highest-scoring cell.
+        if best_score <= Score(0)
+            return EMPTY_ALIGNMENT
+        end if
+
+        return traceback(matrix, query, reference,
+                         best_row, best_col, best_score)
+    end align
+
+private
+
+    # The cell at column k of a matrix row. Every row the fill
+    # builds holds cols + 1 cells, and a list of lists carries no
+    # length of its rows: a column past the row is a broken matrix,
+    # an explicit panic.
+    function cell_at(cells: List(Cell), k: Integral) return Cell is
+        if k < 1 or k > count(cells)
+            panic f"smith_waterman: column {k} outside a row of {count(cells)} cells"
+        end if
+        return cells[k]
+    end cell_at
+
+    # a + b as a Score: the score of an alignment grows with its
+    # length, and sequences long enough could pass Score's bounds,
+    # an explicit panic.
+    function add_score(a: Score, b: Score) return Score is
+        if a + b > Score'last or a + b < Score'first
+            panic f"smith_waterman: score {a} + {b} outside Score"
+        end if
+        return a + b
+    end add_score
+
+    # k + 1 as an Index. The walk stops at an Origin cell, at
+    # most at a sequence's length, so k < MAX_LENGTH: k at the
+    # bound is a broken walk, an explicit panic.
+    function next_index(k: Index) return Index is
+        if k >= Index'last
+            panic f"smith_waterman: position {k} past MAX_LENGTH"
+        end if
+        return k + 1
+    end next_index
+
+    # Row k of the matrix; a row past the matrix is a broken walk,
+    # an explicit panic (as for cell_at).
+    function row_at(rows: List(List(Cell)), k: Integral) return List(Cell) is
+        if k < 1 or k > count(rows)
+            panic f"smith_waterman: row {k} outside a matrix of {count(rows)} rows"
+        end if
+        return rows[k]
+    end row_at
+
+    # Gap penalty: open or extend depending on whether the
+    # previous cell was already a gap.
+    function gap_penalty(prev: Cell,
+                         params: ScoringParams) return Score is
+        case prev is
+            when GapQuery
+                return params.gap_extend
+            when GapReference
+                return params.gap_extend
+            when MatchCell
+                return params.gap_open
+            when Origin
+                return params.gap_open
+        end case
+    end gap_penalty
+
+    # Choose the best cell from three candidates, or Origin if
+    # all are negative (Smith-Waterman floor at zero).
+    function best_cell(diag: Score,
+                       up: Score,
+                       left: Score,
+                       row: Index,
+                       col: Index) return Cell is
+        if diag >= up and diag >= left and diag > Score(0)
+            return MatchCell(score = diag, row = row, col = col)
+        end if
+        if up >= left and up > Score(0)
+            return GapQuery(score = up, row = row, col = col)
+        end if
+        if left > Score(0)
+            return GapReference(score = left, row = row, col = col)
+        end if
+        return Cell.Origin
+    end best_cell
+
+    # Traceback: walk from the highest-scoring cell back to an
+    # Origin cell, collecting aligned pairs.
+    function traceback(matrix: List(List(Cell)),
+                       query: List(Nucleotide),
+                       reference: List(Nucleotide),
+                       start_row: Index,
+                       start_col: Index,
+                       total_score: Score) return Alignment is
+        pairs: List(AlignedPair) = List()
+        value_i: Index = start_row
+        value_j: Index = start_col
+        done: Boolean = FALSE
+        # A cell the fill reached always names positions of both
+        # sequences; one that does not is a broken matrix, an
+        # explicit panic.
+        while not done
+            cell: Cell = cell_at(row_at(matrix, value_i + 1), value_j + 1)
+            case cell is
+                when Origin
+                    done = TRUE
+                when MatchCell
+                    if value_i >= 1 and value_i <= count(query) and value_j >= 1 and value_j <= count(reference)
+                        pairs = append(pairs, Aligned(
+                            query = query[value_i],
+                            reference = reference[value_j]))
+                        value_i = value_i - 1
+                        value_j = value_j - 1
+                    else
+                        panic "smith_waterman: a traceback cell outside the sequences"
+                    end if
+                when GapQuery
+                    if value_i >= 1 and value_i <= count(query)
+                        pairs = append(pairs, ReferenceGap(
+                            query = query[value_i]))
+                        value_i = value_i - 1
+                    else
+                        panic "smith_waterman: a traceback cell outside the sequences"
+                    end if
+                when GapReference
+                    if value_j >= 1 and value_j <= count(reference)
+                        pairs = append(pairs, QueryGap(
+                            reference = reference[value_j]))
+                        value_j = value_j - 1
+                    else
+                        panic "smith_waterman: a traceback cell outside the sequences"
+                    end if
+            end case
+        end while
+
+        # Reverse: traceback built the alignment backwards. A negative
+        # step walks the range from its upper end (R-10-STEP-2).
+        reversed: List(AlignedPair) = List()
+        for k in 1..count(pairs) step -1
+            reversed = append(reversed, pairs[k])
+        end for
+
+        return Alignment(
+            pairs = reversed,
+            score = total_score,
+            query_start = next_index(value_i),
+            query_end = start_row,
+            ref_start = next_index(value_j),
+            ref_end = start_col)
+    end traceback
+
+end SmithWaterman

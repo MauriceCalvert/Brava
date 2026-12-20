@@ -1,0 +1,109 @@
+package Runtime.RtProcessScript is
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL1
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessScriptL0
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+    function process_script_reset() is
+        queue: @Byte = ptr_add(static_block(), STATIC_PROCESS_SCRIPT)
+        Kernel32.acquire_srw_lock_exclusive(queue)
+        pending: @Byte = load_ptr(ptr_add(queue, SCRIPT_HEAD))
+        store_ptr(ptr_add(queue, SCRIPT_HEAD), NONE)
+        store_ptr(ptr_add(queue, SCRIPT_TAIL), NONE)
+        Kernel32.release_srw_lock_exclusive(queue)
+        while pending?
+            next: @Byte = load_ptr(ptr_add(pending, SCRIPT_NEXT))
+            process_script_drop(pending)
+            pending = next
+        end while
+    end process_script_reset
+
+    function process_script_expect(program: @Byte, argv: @Byte, directory: @Byte, entries: @Byte,
+                                   stdin_bytes: @Byte, stdout_bytes: @Byte, stderr_bytes: @Byte,
+                                   status: Count, duration: Count) is
+        step: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, SCRIPT_ENTRY_BYTES)
+        if not step?
+            panic_allocation_failure()
+            return
+        end if
+        process_script_hold(step, SCRIPT_PROGRAM, program)
+        process_script_hold(step, SCRIPT_ARGS, argv)
+        process_script_hold(step, SCRIPT_DIRECTORY, directory)
+        process_script_hold(step, SCRIPT_ENV, entries)
+        process_script_hold(step, SCRIPT_INPUT, stdin_bytes)
+        process_script_hold(step, SCRIPT_STDOUT, stdout_bytes)
+        process_script_hold(step, SCRIPT_STDERR, stderr_bytes)
+        store_i64(ptr_add(step, SCRIPT_STATUS), status)
+        store_i64(ptr_add(step, SCRIPT_DURATION), duration)
+        queue: @Byte = ptr_add(static_block(), STATIC_PROCESS_SCRIPT)
+        Kernel32.acquire_srw_lock_exclusive(queue)
+        tail: @Byte = load_ptr(ptr_add(queue, SCRIPT_TAIL))
+        if tail?
+            store_ptr(ptr_add(tail, SCRIPT_NEXT), step)
+        else
+            store_ptr(ptr_add(queue, SCRIPT_HEAD), step)
+        end if
+        store_ptr(ptr_add(queue, SCRIPT_TAIL), step)
+        Kernel32.release_srw_lock_exclusive(queue)
+    end process_script_expect
+
+    function process_script_drop(step: @Byte) is
+        if drop(step)
+            for slot in 1..7
+                offset: Count = raw_mul(slot, 8)
+                value: @Byte = load_ptr(ptr_add(step, offset))
+                if offset == SCRIPT_PROGRAM or offset == SCRIPT_DIRECTORY
+                    if value? and drop(value)
+                        os_name_drop(value)
+                    end if
+                else
+                    store_release(value)
+                end if
+            end for
+            free(step)
+        end if
+    end process_script_drop
+
+    function process_script_read(step: @Byte, owner: @Byte, limit: Count) return Count is
+        stream: Count = load_i64(owner)
+        source: @Byte = load_ptr(ptr_add(step, SCRIPT_STDOUT))
+        if stream == 2
+            source = load_ptr(ptr_add(step, SCRIPT_STDERR))
+        end if
+        cursor: @Byte = ptr_add(owner, PROCESS_PIPE_OFFSET)
+        position: Count = load_i64(cursor)
+        offset: Count = position
+        available: Count = seq_length(source)
+        if stream == 1 and offset >= available and raw_bit_and(load_i64(ptr_add(step, SCRIPT_MODES)), SCRIPT_MERGE) <> 0
+            offset = raw_sub(offset, available)
+            source = load_ptr(ptr_add(step, SCRIPT_STDERR))
+            available = seq_length(source)
+        end if
+        n: Count = raw_sub(available, offset)
+        if n <= 0
+            return 0
+        end if
+        if n > limit
+            n = limit
+        end if
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, n, SEQ_TAG_BYTES)
+        i: Count = 0
+        while i < n
+            seq_append(bytes, seq_slot(source, raw_add(offset, i)))
+            i = raw_add(i, 1)
+        end while
+        store_i64(cursor, raw_add(position, n))
+        return ptr_to_int(bytes)
+    end process_script_read
+end Runtime.RtProcessScript

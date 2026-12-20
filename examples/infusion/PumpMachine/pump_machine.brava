@@ -1,0 +1,108 @@
+# PumpMachine package — pure, exhaustive pump state machine
+# (see ../infusion.brava, section 6).
+#
+# Every state is handled. Every branch returns a valid PumpStatus.
+# Adding a new PumpState without a branch is a compile error.
+
+package PumpMachine is
+
+    use Collections
+    use DrugLibrary
+    use AlarmTypes
+    use PumpTypes
+    use AlarmMonitor
+
+public
+
+    # Seconds per simulation step.
+    type StepSeconds is 0..3_600
+
+    # Initial pump status.
+    function initial_status(settings: InfusionSettings)
+        return PumpStatus is
+        return PumpStatus(
+            state = Idle,
+            settings = settings,
+            sensors = SensorData(
+                line_pressure = Pressure(0),
+                air_detected = AirVolume(0),
+                volume_delivered = Volume(0),
+                battery_percent = Percent(100),
+                door_closed = TRUE),
+            active_alarms = List(),
+            elapsed_seconds = Elapsed(0))
+    end initial_status
+
+    # Advance the state machine by one step.
+    # Takes the current status and new sensor data.
+    # Returns the next status.
+    function advance(status: PumpStatus,
+                     sensors: SensorData,
+                     dt_seconds: StepSeconds) return PumpStatus is
+        alarms: List(Alarm) = check_alarms(
+            status.settings, sensors)
+        next_state: PumpState = next_state_for(
+            status.state, sensors, alarms, status.settings)
+        # The elapsed clock saturates at Elapsed'last.
+        new_elapsed: Elapsed = Elapsed'last
+        if status.elapsed_seconds <= Elapsed'last - dt_seconds
+            new_elapsed = Elapsed(status.elapsed_seconds + dt_seconds)
+        end if
+        return PumpStatus(
+            state = next_state,
+            settings = status.settings,
+            sensors = sensors,
+            active_alarms = alarms,
+            elapsed_seconds = new_elapsed)
+    end advance
+
+    # Determine the next state. Exhaustive case.
+    function next_state_for(current: PumpState,
+                            sensors: SensorData,
+                            alarms: List(Alarm),
+                            settings: InfusionSettings)
+        return PumpState is
+        HAS_CRITICAL: Boolean = highest_severity(alarms) == Critical
+        case current is
+            when Idle
+                return Idle
+
+            when Priming
+                if HAS_CRITICAL
+                    return Alarming
+                end if
+                # Priming complete when some fluid has been
+                # delivered (sensor detects flow).
+                if sensors.volume_delivered > Volume(0)
+                    return Infusing
+                end if
+                return Priming
+
+            when Infusing
+                if HAS_CRITICAL
+                    return Alarming
+                end if
+                if sensors.volume_delivered >= settings.vtbi
+                    return Completed
+                end if
+                return Infusing
+
+            when Paused
+                if HAS_CRITICAL
+                    return Alarming
+                end if
+                return Paused
+
+            when Alarming
+                # Stay in alarming until all critical alarms clear.
+                if not HAS_CRITICAL
+                    return Paused
+                end if
+                return Alarming
+
+            when Completed
+                return Completed
+        end case
+    end next_state_for
+
+end PumpMachine

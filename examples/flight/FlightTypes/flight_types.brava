@@ -1,0 +1,158 @@
+# FlightTypes package — physical constraints as types, pure
+# (see ../flight.brava, section 3).
+#
+# Each type encodes the physical limits of the quantity it
+# represents. If an altitude value exceeds FL600 (60_000 feet),
+# it's a type error. The compiler catches it. The runtime
+# catches values that slip past (range check on assignment).
+#
+# These types are the vocabulary of the flight monitoring system.
+# They appear in function signatures, group fields, and state
+# machine inputs. A function that takes an Altitude cannot be
+# called with an Airspeed — the compiler forbids it.
+
+package FlightTypes is
+
+    use Math       # Math.quotient(), Math.remainder()
+    use Memory     # @Altitude and the other decoded optionals
+    use A429
+
+public
+
+    # Altitude in feet. Commercial aviation range: -2000 to 60000.
+    # Negative values: below sea level (Dead Sea departures,
+    # altimeter errors).
+    type Altitude is -2000..60_000
+
+    # Indicated airspeed in knots. 0 to 500 covers all
+    # commercial aircraft.
+    type Airspeed is 0..500
+
+    # Magnetic heading in degrees. 0 = north, 90 = east.
+    type Heading is 0..359
+
+    # Vertical speed in feet per minute. Positive = climb.
+    type VerticalSpeed is -10_000..10_000
+
+    # Gear position: discrete, not BNR.
+    type GearState is (Up, InTransit, Down)
+
+    # Flap position in degrees.
+    type FlapAngle is 0..40
+
+    # Number of phase changes since power-up.
+    type TransitionCount is 0..999_999
+
+    # Flight phase — the state machine states.
+    #
+    # The 'case' statement on this enumeration is exhaustive:
+    # the compiler forces every branch to be handled. You cannot
+    # add a new phase without updating every state machine that
+    # processes it.
+    type FlightPhase is (OnGround,
+                         TakeoffRoll,
+                         Climb,
+                         Cruise,
+                         Descent,
+                         Approach,
+                         Landing)
+
+    # Thresholds for phase transitions.
+    # These are simplified. Real systems use hysteresis and
+    # multiple confirming parameters.
+    LIFTOFF_SPEED: Airspeed = 80
+    CLIMB_ALTITUDE: Altitude = 1500
+    CRUISE_ALTITUDE: Altitude = 10_000
+    DESCENT_THRESHOLD: VerticalSpeed = -500
+    APPROACH_ALTITUDE: Altitude = 3000
+    LANDING_ALTITUDE: Altitude = 200
+    GROUND_SPEED: Airspeed = 30
+
+    # A snapshot of current flight parameters.
+    # Pure data — constructed from decoded ARINC 429 words.
+    group FlightParams is Equatable, Formattable
+        altitude: Altitude
+        airspeed: Airspeed
+        heading: Heading
+        vertical_speed: VerticalSpeed
+        gear: GearState
+        flaps: FlapAngle
+    end FlightParams
+
+    # A flight state: current phase plus how we got there.
+    group FlightState is Equatable, Formattable
+        phase: FlightPhase
+        params: FlightParams
+        transition_count: TransitionCount
+    end FlightState
+
+    # Convert a valid ARINC 429 altitude word to Altitude.
+    # BNR resolution: 1 foot per bit. A word whose value lies outside
+    # the physical range carries no usable altitude: NONE.
+    function decode_altitude(w: Word) return @Altitude
+        require none ensure none
+    is
+        return Altitude'try(w.data)
+    end decode_altitude
+
+    # Convert a valid ARINC 429 airspeed word to Airspeed.
+    # BNR resolution: 0.0625 knots per bit. We truncate to
+    # integer knots — sufficient for phase detection. NONE outside
+    # the physical range.
+    function decode_airspeed(w: Word) return @Airspeed
+        require none ensure none
+    is
+        # Dividing by 16 is the 0.0625 scale.
+        return Airspeed'try(Math.quotient(w.data, 16))
+    end decode_airspeed
+
+    # Convert a valid ARINC 429 heading word to Heading.
+    # BNR resolution: 180 / 2**18 degrees per bit, covering
+    # -180..+180 degrees; normalised to 0..359.
+    function decode_heading(w: Word) return Heading
+        require none ensure none
+    is
+        signed_degrees: SignedDegrees = SignedDegrees(Math.quotient(w.data * 180, 262_144))
+        return Heading(Math.remainder(signed_degrees + 360, 360))
+    end decode_heading
+
+    # Convert a valid ARINC 429 vertical speed word.
+    # BNR resolution: 1 fpm per bit. NONE outside the physical range.
+    function decode_vertical_speed(w: Word) return @VerticalSpeed
+        require none ensure none
+    is
+        return VerticalSpeed'try(w.data)
+    end decode_vertical_speed
+
+    # Decode gear position from discrete bits.
+    # Bit 0: weight on wheels. Bit 1: gear locked. The two low bits
+    # of the two's-complement data are its Euclidean remainder by 4.
+    function decode_gear(w: Word) return GearState
+        require none ensure none
+    is
+        gear_bits: GearBits = GearBits(Math.remainder(w.data, 4))
+        case gear_bits is
+            when 3
+                return Down
+            when 0
+                return Up
+            when others
+                return InTransit
+        end case
+    end decode_gear
+
+    # Decode flap angle.
+    # BNR resolution: 0.1 degrees per bit. Truncated to integer.
+    # NONE outside the physical range.
+    function decode_flaps(w: Word) return @FlapAngle
+        require none ensure none
+    is
+        return FlapAngle'try(Math.quotient(w.data, 10))
+    end decode_flaps
+
+private
+
+    type GearBits is 0..3
+    type SignedDegrees is -180..180
+
+end FlightTypes

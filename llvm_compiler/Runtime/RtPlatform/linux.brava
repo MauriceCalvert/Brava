@@ -1,0 +1,80 @@
+-- runtime/linux.brava -- the Linux platform layer (x86-64, no C library).
+--
+-- The runtime's platform file for a Linux target (R-16-INTR-16, "One
+-- platform file per operating system"): bravac compiles this file in
+-- place of kernel32.brava when the target triple names Linux. It
+-- provides the gateway `Kernel32` under the names kernel32.brava
+-- declares, so the rest of the runtime is the same source on both
+-- platforms; each function reaches the kernel through the runtime-only
+-- `brava.syscall` intrinsic (the x86-64 System V kernel convention).
+--
+-- Phase 1 (hello world): memory (mmap), standard handles, write, read,
+-- exit and the spin locks are real. Every other function is a loud stop
+-- (`unsupported`: a message on standard error, exit status 70): threads,
+-- fibers and thread-local slots, condition variables and events, timers,
+-- clocks, files, environment, command line, processes and pipes,
+-- stack capture and function lookup, the unhandled-exception filter's
+-- signals. They are listed in TODO.md, "Linux port".
+--
+-- A handle is the file descriptor plus one, so that standard input
+-- (descriptor 0) is not the null pointer.
+
+package Runtime.RtPlatform is
+    use Runtime.RtDos
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    -- Only CLONE_PIDFD: the child gets its own address space, as with
+    -- fork, and the kernel publishes the new process's descriptor.
+    function process_clone_with_pidfd(pidfd_slot: @Byte) return Count is
+        args: @Byte = dos_zeroed(88)
+        store_i64(args, 4096)  -- CLONE_PIDFD
+        store_i64(ptr_add(args, 8), ptr_to_int(pidfd_slot))
+        store_i64(ptr_add(args, 32), 17)  -- SIGCHLD
+        pid: Count = syscall2(435, ptr_to_int(args), 88)  -- clone3
+        if pid <> 0
+            free(args)
+        end if
+        return pid
+    end process_clone_with_pidfd
+
+    function process_clone_contained(pidfd_slot: @Byte, group_fd: Count) return Count is
+        CLONE_PIDFD: Count = 4096
+        CLONE_NEWUSER: Count = 0x10000000
+        CLONE_NEWPID: Count = 0x20000000
+        CLONE_INTO_CGROUP: Count = 0x200000000
+        args: @Byte = dos_zeroed(88)
+        store_i64(args, CLONE_PIDFD + CLONE_NEWUSER + CLONE_NEWPID + CLONE_INTO_CGROUP)
+        store_i64(ptr_add(args, 8), ptr_to_int(pidfd_slot))
+        store_i64(ptr_add(args, 32), 17)  -- SIGCHLD
+        store_i64(ptr_add(args, 80), group_fd)
+        pid: Count = syscall2(435, ptr_to_int(args), 88)
+        if pid <> 0
+            free(args)
+        end if
+        return pid
+    end process_clone_contained
+
+    -- linux_fault_handler(signal, info, context): the signal's handler.
+    function linux_fault_handler(signal: Count, info: @Byte, context: @Byte) is
+        code: Count = 3221225477       -- 0xC0000005 access violation
+        if signal == 8
+            code = 3221225620          -- 0xC0000094 integer divide by zero
+        elsif signal == 4
+            code = 3221225501          -- 0xC000001D illegal instruction
+        end if
+        record: @Byte = ptr_add(static_block(), STATIC_LX_FAULT_REC)
+        store_i64(record, code)
+        store_i64(ptr_add(record, 16), load_i64(ptr_add(info, 16)))
+        pointers: @Byte = ptr_add(static_block(), STATIC_LX_FAULT_PTRS)
+        store_ptr(pointers, record)
+        _ = fault_filter(pointers)
+    end linux_fault_handler
+
+end Runtime.RtPlatform

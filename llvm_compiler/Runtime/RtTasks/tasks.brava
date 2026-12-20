@@ -1,0 +1,479 @@
+-- runtime/tasks.brava — tasks, task tokens and scopes (§13.2, §13.5,
+-- R-13-SCOPE-3; D-RC-19: ported from runtime_sched.ll by R9). The task
+-- record's layout is sched.brava's.
+
+package Runtime.RtTasks is
+    use Runtime.RtChannels
+    use Runtime.RtChannelsL0
+    use Runtime.RtChannelsL1
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPanicStateL1
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRelease
+    use Runtime.RtSched
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL2
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Runtime.RtTaskSlotsL0
+    use Runtime.RtTasksL0
+    use Memory
+
+public
+
+    -- A finished task's fiber leaves for good (the lock is held). Never
+    -- returns: the next task's fiber gives this one's block back
+    -- (sched_reap). The
+    -- next task is the first ready after this one, round robin
+    -- (sched_pick); the fiber's share of the record goes before the switch.
+    -- With nothing ready, the share goes at once and the worker's stand-in
+    -- record is its current task while it waits, so nothing reads the
+    -- record again (its reclaim may run during the wait).
+    function sched_exit() is
+        self: @Byte = sched_cur()
+        fiber: @Byte = rdp(self, T_FIBER)
+        t: @Byte = sched_pick()
+        wr(self, T_ACTIVE, 0)
+        if not t?
+            sched_set_cur(sched_standin())
+        end if
+        task_drop_locked(self)
+        while not t?
+            sched_idle()
+            t = sched_pick()
+        end while
+        wr(t, TASK_STATE, TASK_READY)
+        sched_ctx_load(t)
+        wr(t, T_ACTIVE, 1)
+        -- Record the worker t now runs on, as sched_switch_to does: a
+        -- hand-off wake-up for t aims at this worker (finding #726).
+        wrp(t, T_ON_WORKER, sched_w())
+        sched_set_cur(t)
+        s: @Sched = sched_s()
+        s.zombie = fiber
+        Kernel32.switch_to_fiber(fiber, rdp(t, T_FIBER))
+    end sched_exit
+
+    -- Send the record, waiting while the channel is full; a kill or a
+    -- deadlock while waiting drops it (the task is ending anyway: the
+    -- record's reference is given back). A drained channel (no Receiver
+    -- left, R-13-CLIFE-7) drops it as it accepts it. The lock is held.
+    function sched_send_record(ch: @Byte, rec: @Byte) is
+        v: Count = ptr_to_int(rec)
+        while TRUE
+            put: Count = chan_put_tagged(ch, v, 0)
+            if put <> 0
+                _ = chan_accepted(ch, v, put)
+                return
+            end if
+            cur: @Byte = sched_wait(WAIT_SEND, ch)
+            wr(cur, TASK_STATE, TASK_READY)
+            wr(cur, T_WAIT_KIND, 0)
+            stop: Boolean = raw_bit_or(rd(cur, T_KILL), rd(cur, T_CLOSED)) <> 0
+            wr(cur, T_KILL, 0)
+            wr(cur, T_CLOSED, 0)
+            if stop
+                chan_drop_value(ch, v)
+                return
+            end if
+        end while
+    end sched_send_record
+
+    -- The lock is held: the record a token names, or TaskCancelled (the
+    -- lock is released first) when its scope was released: the token names
+    -- a reclaimed task (R-13-SCOPE-3), as joining a task the scope killed
+    -- does. The token keeps the record itself (it is counted).
+    function sched_token_raw(tok: @Byte) return @Byte is
+        if same(rdp(tok, T_SCOPE), sched_dead())
+            sched_unlock_quiet()
+            panic("TaskCancelled", 0)
+            return NONE
+        end if
+        return tok
+    end sched_token_raw
+
+    -- A task fiber (the platform's fiber start routine): run the task's
+    -- function at its panic boundary (§15.8). It starts on whichever
+    -- worker first picks it, holding the lock. Never returns (sched_exit).
+    function task_fiber(t: @Byte) is
+        sched_reap()
+        sched_unlock_quiet()
+        sched_lock()
+        wr(t, T_STARTED, 1)
+        -- the entry's result goes to the record's result word (zero until
+        -- the task ends: nothing reads it before TASK_ENDED)
+        res_cell: @Byte = ptr_add(t, T_RESULT)
+        panicked: Boolean = FALSE
+        if rd(t, T_KILL) <> 0
+            sched_mark_cancelled(t)
+            sched_unlock_quiet()
+            -- killed before it ran: f is never called, its pack is given
+            -- back (the entry with the pack's address tagged in bit 0,
+            -- lower/concurrency.go taskThunk), and the task ends in
+            -- TaskCancelled, stored into its state
+            _ = call_status_word1(rdp(t, T_THUNK), res_cell, int_to_ptr(raw_bit_or(ptr_to_int(rdp(t, T_PACK)), 1)))
+            panic_store("TaskCancelled", NONE)
+            panicked = TRUE
+        else
+            sched_unlock_quiet()
+            panicked = call_status_word1(rdp(t, T_THUNK), res_cell, rdp(t, T_PACK))
+        end if
+        res: Count = load_i64(res_cell)
+        -- the task's function returned the status of a panic (D-RC-14):
+        -- its frames have released what they held
+        if panicked
+            pv: @Byte = load_ptr(wp(PS_VALUE))
+            pk: Count = load_i64(wp(PS_KIND))
+            sched_lock()
+            wrp(t, T_P_VALUE, pv)
+            wrp(t, T_P_INFO, load_ptr(wp(PS_INFO)))
+            wrp(t, T_P_TYPE, load_ptr(wp(PS_TYPE)))
+            wr(t, T_P_KIND, pk)
+            wr(t, T_PANICKED, 1)
+            -- the record takes the state's reference to the payload (#1136):
+            -- a join gives the joiner a reference of its own, the record's
+            -- reclaim gives this one back
+            if state_owned()
+                wr(t, T_P_OWNED, 1)
+                set_state_owned(FALSE)
+            end if
+            sched_unlock_quiet()
+            set_walk_active()
+            outcome: Count = panic_walk_task(pv, pk)
+            clear_walk_active()
+            -- the walk is over: the snapshot's references go back
+            site_release_live()
+            sched_lock()
+            to: @Byte = rdp(t, T_PANIC_TO)
+            if to? and outcome <> 2
+                sched_send_record(to, sched_panic_record(t))
+            end if
+            sched_unlock_quiet()
+        end if
+        -- the record's reference to its panic_to end is given back (it took
+        -- it at Task.start), without the lock: the drop may close the side
+        panic_to: @Byte = rdp(t, T_PANIC_TO)
+        if panic_to?
+            wrp(t, T_PANIC_TO, NONE)
+            chan_release(panic_to, 0)
+        end if
+        -- the sinks the task inherited (its copy of the stack, which every
+        -- `with` of the task has unwound back to) give their references
+        -- back; the live snapshot of a panic it recovered goes too
+        site_release_live()
+        sinks_release(wp(PS_SINK_STACK), load_i64(wp(PS_SINK_COUNT)))
+        store_i64(wp(PS_SINK_COUNT), 0)
+        -- the task's end drains the thread's release queue (R-00-PERF-4,
+        -- release.brava): what the task dropped is given back before a
+        -- join sees it ended
+        task_slots_clear(t)
+        release_drain_all()
+        sched_lock()
+        wr(t, T_RESULT, res)
+        wr(t, TASK_STATE, TASK_ENDED)
+        watchdog_disarm(t)
+        wr(t, T_WAIT_KIND, 0)
+        sched_notify()
+        scope: @Byte = rdp(t, T_SCOPE)
+        if scope? and (not same(scope, sched_dead())) and rd(scope, SC_LINK_WORKERS) == 2
+            sched_free_scope(scope)
+        end if
+        sched_exit()
+    end task_fiber
+
+public
+
+    -- Task.start / Task.detach: a new task in scope, running thunk(pack),
+    -- with a snapshot of the parent's task-current state (R-13-TCS-3). The
+    -- record takes the caller's reference to panic_to (NONE: none); the
+    -- pack holds the task's arguments' references. It stays unrunnable
+    -- until task_go.
+    function task_start(scope: @Byte, thunk: @Byte, pack: @Byte, panic_to: @Byte) return @Byte is
+        sched_lock()
+        cur: @Byte = sched_init()
+        s: @Sched = sched_s()
+        if s.fibers == 0
+            wrp(cur, T_FIBER, Kernel32.fiber_adopt(sched_alloc(STORE_WORKER, FIBER_RECORD_BYTES)))
+            s.fibers = 1
+        end if
+        t: @Byte = try_acquire_zeroed(STORE_TASK, sched_task_bytes())
+        if not t?
+            sched_unlock_quiet()
+            chan_release(panic_to, 0)
+            panic_allocation_failure()
+            return NONE
+        end if
+        wr(t, TASK_STATE, TASK_NEW)
+        -- the reserved block and its delivery save area (panic_info.brava)
+        rsv: @Byte = try_acquire_zeroed(STORE_PANIC_BLOCK, raw_add(PANIC_BLOCK_BYTES, PANIC_SAVE_BYTES))
+        if not rsv?
+            free(t)
+            sched_unlock_quiet()
+            chan_release(panic_to, 0)
+            panic_allocation_failure()
+            return NONE
+        end if
+        wrp(t, TASK_PANIC_BLOCK, rsv)
+        -- a task that reports to panic_to gets its outgoing record now, so
+        -- sending it allocates nothing (sched_panic_record,
+        -- R-14-NOALLOC-7)
+        if panic_to?
+            prec: @Byte = panic_record_reserve()
+            if not prec?
+                free(rsv)
+                free(t)
+                sched_unlock_quiet()
+                chan_release(panic_to, 0)
+                panic_allocation_failure()
+                return NONE
+            end if
+            wrp(t, T_PANIC_RECORD, prec)
+        end if
+        wrp(t, T_THUNK, thunk)
+        wrp(t, T_PACK, pack)
+        wrp(t, T_SCOPE, scope)
+        wrp(t, T_PANIC_TO, panic_to)
+        c: @Byte = ptr_add(t, T_CTX)
+        wr(c, PS_SINK_COUNT, load_i64(wp(PS_SINK_COUNT)))
+        Kernel32.rtl_move_memory(ptr_add(c, PS_SINK_STACK), wp(PS_SINK_STACK), SINK_STACK_BYTES)
+        -- The task's fiber (R-13-FIBER-1): one Store block of FIBER_BYTES,
+        -- the stack and its record, not zeroed (the stack is written
+        -- before it is read). The Store charges the block to the memory
+        -- budget and takes it back at sched_reap.
+        f: @Byte = NONE
+        block: @Byte = acquire_or_none(STORE_WORKER, FIBER_BYTES, FALSE)
+        if block?
+            f = Kernel32.fiber_make(block, FIBER_BYTES, task_fiber_address(), t)
+        end if
+        if not f?
+            panic_record_discard(rdp(t, T_PANIC_RECORD))
+            free(rsv)
+            free(t)
+            sched_unlock_quiet()
+            chan_release(panic_to, 0)
+            panic_allocation_failure()
+            return NONE
+        end if
+        wrp(t, T_FIBER, f)
+        task_slots_snapshot(cur, t)
+        -- the task's copy of the sink stack owns a reference to each
+        -- registered instance (given back when the task ends, or at its
+        -- reclaim when it never started)
+        sinks_dup(ptr_add(c, PS_SINK_STACK), rd(c, PS_SINK_COUNT))
+        -- the record's count: its scope's membership (the acquire's) and
+        -- its fiber's share; Task.start's token adds one (task_token)
+        dup(t)
+        sched_link(t)
+        sched_unlock_quiet()
+        return t
+    end task_start
+
+    -- The new task t may run.
+    function task_go(t: @Byte) is
+        sched_lock()
+        wr(t, TASK_STATE, TASK_READY)
+        sched_unlock()
+    end task_go
+
+    function task_release(tok: @Byte) is
+        if tok? and drop(tok)
+            sched_lock()
+            sched_free_task(tok)
+            sched_unlock_quiet()
+        end if
+    end task_release
+
+    function task_is_complete(tok: @Byte) return Boolean is
+        sched_lock()
+        t: @Byte = sched_token_raw(tok)
+        done: Boolean = atomic_load(ptr_add(t, TASK_STATE)) == TASK_ENDED
+        sched_unlock_quiet()
+        return done
+    end task_is_complete
+
+    -- kill: idempotent and asynchronous (R-13-JOIN-2, R-13-KILL-1).
+    function task_kill(tok: @Byte) is
+        sched_lock()
+        t: @Byte = sched_token_raw(tok)
+        sched_kill(t)
+        sched_unlock()
+    end task_kill
+
+    -- join: wait for the task; its result, or its panic re-raised here
+    -- (R-13-JOIN-1).
+    function task_join(tok: @Byte) return Count is
+        sched_lock()
+        t: @Byte = sched_token_raw(tok)
+        while rd(t, TASK_STATE) <> TASK_ENDED
+            cur: @Byte = sched_wait(WAIT_JOIN, t)
+            sched_after_wait(cur, TRUE)
+        end while
+        -- joined: what it sent stays observable past its scope's release
+        wr(t, T_STARTED, raw_bit_or(rd(t, T_STARTED), T_JOINED_BIT))
+        if rd(t, T_PANICKED) == 0
+            -- (the record keeps its reference to a counted result: the
+            -- joiner takes its own, lower/oir_task.go)
+            r: Count = rd(t, T_RESULT)
+            sched_unlock_quiet()
+            return r
+        end if
+        pv: @Byte = rdp(t, T_P_VALUE)
+        pi0: @Byte = rdp(t, T_P_INFO)
+        pt: @Byte = rdp(t, T_P_TYPE)
+        pk: Count = rd(t, T_P_KIND)
+        -- The finished task's reserved block is freed with it: the joiner's
+        -- panic continues in its own reserve.
+        mine: @Byte = panic_info_of(sched_cur())
+        pi: @Byte = pi0
+        if pi0? and not same(pi0, mine)
+            Kernel32.rtl_move_memory(mine, pi0, PANIC_BLOCK_BYTES)
+            -- a suppressed entry kept in the block moved with it
+            if same(rdp(mine, PB_SUPPRESSED), ptr_add(pi0, PB_SUP_INTERIOR))
+                wrp(mine, PB_SUPPRESSED, ptr_add(mine, PB_SUP_INTERIOR))
+                wrp(mine, 808, ptr_add(mine, 816))
+                wrp(mine, 816, ptr_add(mine, PB_NESTED))
+                wrp(mine, 752, ptr_add(mine, 840))
+            end if
+            wrp(mine, PB_STACK, ptr_add(mine, PB_STACK_LIST))
+            -- the image's slots moved with the block
+            wrp(mine, raw_add(PB_IMAGE, 16), ptr_add(mine, PB_IMAGE_DATA))
+            -- the stack list's frame cells moved with the block
+            if rdp(mine, 424)?
+                wrp(mine, 424, ptr_add(mine, PB_NAMES))
+            end if
+            -- a 128-bit payload lives in the block (+720): it moved with
+            -- the copy
+            if same(pv, ptr_add(pi0, 720))
+                pv = ptr_add(mine, 720)
+            end if
+            pi = mine
+        end if
+        -- the joiner's state takes a reference of its own to a payload the
+        -- record holds (#1136); a payload inside the block was copied
+        owned: Boolean = rd(t, T_P_OWNED) <> 0 and same(pv, rdp(t, T_P_VALUE))
+        if owned
+            dup(pv)
+        end if
+        sched_unlock_quiet()
+        snapshot_sinks()
+        store_ptr(wp(PS_VALUE), pv)
+        store_ptr(wp(PS_INFO), pi)
+        store_ptr(wp(PS_TYPE), pt)
+        store_i64(wp(PS_KIND), pk)
+        set_state_owned(owned)
+        panic_resume()
+        return 0
+    end task_join
+
+    -- ── Scopes (R-13-SCOPE-3) ───────────────────────────────────────────
+
+    function scope_new() return @Byte is
+        _ = sched_init_locked()
+        return sched_alloc(STORE_SCOPE, SCOPE_BYTES)
+    end scope_new
+
+    -- Only the remote-link transport owns these scopes. Its workers
+    -- wait on the link's control block rather than task-owned channels.
+    -- Until ownership is transferred, releasing the scope cancels any
+    -- workers that were started during an incomplete acquisition.
+    function scope_keep_link_workers(s: @Byte) is
+        sched_lock()
+        wr(s, SC_LINK_WORKERS, 1)
+        sched_unlock()
+    end scope_keep_link_workers
+
+    -- A link can outlive the Link value while its ends are owned or a
+    -- peer is still sending. At program exit those transport workers
+    -- must unwind before the allocator is checked and the host exits.
+    function scope_release_link_workers() is
+        s: @Byte = scope_take_link_workers()
+        while s?
+            scope_release(s)
+            s = scope_take_link_workers()
+        end while
+    end scope_release_link_workers
+
+    function scope_take_link_workers() return @Byte is
+        sched_lock()
+        task: @Byte = sched_s().head
+        while task?
+            s: @Byte = rdp(task, T_SCOPE)
+            if s? and (not same(s, sched_dead())) and rd(s, SC_LINK_WORKERS) == 2
+                -- Take responsibility for freeing the scope. A worker
+                -- ending after the lock is dropped then leaves it to us.
+                wr(s, SC_LINK_WORKERS, 0)
+                sched_unlock_quiet()
+                return s
+            end if
+            task = rdp(task, T_NEXT)
+        end while
+        sched_unlock_quiet()
+        return NONE
+    end scope_take_link_workers
+
+    -- Release: kill every task of the scope still running, then wait until
+    -- each has unwound. A kill aimed at the releasing task itself stays
+    -- pending for its next wait.
+    function scope_release(s: @Byte) is
+        sched_lock()
+        if rd(s, SC_LINK_WORKERS) == 1
+            wr(s, SC_LINK_WORKERS, 2)
+            sched_free_scope(s)
+            sched_unlock()
+            return
+        end if
+        t: @Byte = sched_s().head
+        while t?
+            if same(rdp(t, T_SCOPE), s)
+                sched_kill(t)
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        waiting: Boolean = TRUE
+        while waiting and sched_scope_busy(s)
+            cur: @Byte = sched_init()
+            k0: Count = rd(cur, T_KILL)
+            wr(cur, T_KILL, 0)
+            c2: @Byte = sched_wait(WAIT_SCOPE, s)
+            wr(c2, TASK_STATE, TASK_READY)
+            wr(c2, T_WAIT_KIND, 0)
+            wrp(c2, T_WAIT_OBJ, NONE)
+            wr(c2, T_KILL, raw_bit_or(k0, rd(c2, T_KILL)))
+            gave_up: Boolean = rd(c2, T_CLOSED) <> 0
+            wr(c2, T_CLOSED, 0)
+            if gave_up
+                waiting = FALSE
+            end if
+        end while
+        -- R-13-SCOPE-5: every task of the scope has ended; what its
+        -- unjoined tasks sent and nobody received is discarded, so a
+        -- surviving end sees ChannelClosed on every schedule (finding
+        -- #1289). Giving the values back may take the lock: it is released.
+        chain: @Byte = NONE
+        if not sched_scope_busy(s)
+            chain = rdp(s, SC_CHANS)
+            wrp(s, SC_CHANS, NONE)
+        end if
+        if chain?
+            sched_unlock_quiet()
+            while chain?
+                nx: @Byte = rdp(chain, CH_SCOPE_NEXT)
+                chan_scope_sweep(chain, s)
+                chain = nx
+            end while
+            sched_lock()
+        end if
+        sched_free_scope(s)
+        sched_unlock()
+    end scope_release
+
+end Runtime.RtTasks

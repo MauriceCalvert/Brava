@@ -1,0 +1,179 @@
+#@test_id:           T-17-HTTPD-5-pool_504_worker_replaced
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-17
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     before the deadline: nothing
+#@expect-stdout:     at the deadline: answer ticket 3 504 reply_deadline
+#@expect-stdout:     at the deadline: end worker 1 life 1
+#@expect-stdout:     queued behind the replacement
+#@expect-stdout:     late reply discarded
+#@expect-stdout:     old life's end ignored
+#@expect-stdout:     after the backoff: start worker 1 life 2
+#@expect-stdout:     replacement ready: send ticket 4 to worker 1 life 2 until 10200
+#@expect-stdout:     replacement replies
+#@expect-stdout:     restart delays: 100 200 400 800 1600 3200 6400 12800 25600 30000 30000
+#@expect-stdout:     delay after a success: 100
+# R-17-HTTPD-5: a worker that has not replied by the reply deadline gives
+# 504; the front end ends it and starts a replacement after the backoff. A
+# reply or an end reported afterwards by the ended worker changes nothing,
+# and its request is not sent again. Failed workers restart after a backoff
+# from 100 ms doubling to 30 s, which a success resets.
+use Collections
+use HttpServerPool
+use Io
+use Memory
+
+function shown(event: PoolEvent) return String
+    require none
+    ensure  none
+is
+    case event is
+        when StartWorker
+            return f"start worker {event.worker} life {event.life}"
+        when EndWorker
+            return f"end worker {event.worker} life {event.life}"
+        when SendRequest
+            return f"send ticket {event.ticket} to worker {event.worker} life {event.life} until {event.deadline}"
+        when Refuse
+            return f"answer ticket {event.ticket} {failure_status(event.cause)} " & cause_name(event.cause)
+        when EndStream
+            return f"end stream of ticket {event.ticket}"
+    end case
+end shown
+
+function report(label: String, events: List(PoolEvent))
+    require none
+    ensure  none
+is
+    if count(events) == 0
+        print_line(label & ": nothing")
+    end if
+    for event in events
+        print_line(label & ": " & shown(event))
+    end for
+end report
+
+# A pool whose workers are all ready at time 0.
+function ready_pool(workers: WorkerNumber, bound: QueueLimit, queue_milliseconds: WaitMilliseconds,
+                    reply_milliseconds: WaitMilliseconds) return Pool
+    require none
+    ensure  none
+is
+    started: PoolStep = start_pool(workers, bound, queue_milliseconds, reply_milliseconds)
+    mutable pool: Pool = started.pool
+    for event in started.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(pool, event.worker, event.life, 0)
+                pool = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    result: Pool = pool
+    return result
+end ready_pool
+
+group Delayed is
+    pool: Pool
+    delay: PoolMilliseconds
+end Delayed
+
+# The idle worker 1 crashes at now: the delay before its restart, and the
+# pool once the restarted worker is ready.
+function crash_delay(pool: Pool, now: PoolMilliseconds) return Delayed
+    require none
+    ensure  none
+is
+    slot: @WorkerSlot = get(pool.slots, 1)
+    if not slot?
+        panic "the pool has no worker 1"
+    end if
+    ended: PoolStep = worker_ended(pool, 1, slot.life, now)
+    restart: PoolMilliseconds = now
+    state: @WorkerState = worker_state(ended.pool, 1)
+    if state?
+        case state is
+            when WorkerWaiting
+                restart = state.restart
+            when WorkerStarting | WorkerIdle | WorkerBusy | WorkerStreaming
+                panic "a crashed worker is not waiting"
+        end case
+    end if
+    restarted: PoolStep = advance(ended.pool, restart)
+    after: Pool = restarted.pool
+    for event in restarted.events
+        case event is
+            when StartWorker
+                ready: PoolStep = worker_ready(after, event.worker, event.life, restart)
+                after = ready.pool
+            when EndWorker | SendRequest | Refuse | EndStream
+        end case
+    end for
+    delay: PoolMilliseconds = 0
+    if restart >= now
+        delay = PoolMilliseconds(restart - now)
+    end if
+    return Delayed(pool = after, delay = delay)
+end crash_delay
+
+function main() require none ensure none is
+    pool: Pool = ready_pool(1, 4, 10_000, 5_000)
+    warm_one: Arrival = arrive(pool, 0)
+    replied_one: PoolStep = worker_replied(warm_one.pool, 1, 1, warm_one.ticket, 10, NONE)
+    warm_two: Arrival = arrive(replied_one.pool, 20)
+    replied_two: PoolStep = worker_replied(warm_two.pool, 1, 1, warm_two.ticket, 30, NONE)
+    first_arrival: Arrival = arrive(replied_two.pool, 100)
+    before: PoolStep = advance(first_arrival.pool, 5_099)
+    report("before the deadline", before.events)
+    at: PoolStep = advance(before.pool, 5_100)
+    report("at the deadline", at.events)
+    second: Arrival = arrive(at.pool, 5_100)
+    if queued(second.pool, second.ticket)
+        print_line("queued behind the replacement")
+    end if
+    stale: PoolStep = worker_replied(second.pool, 1, 1, first_arrival.ticket, 5_150, NONE)
+    if not stale.accepted and count(stale.events) == 0
+        print_line("late reply discarded")
+    end if
+    gone: PoolStep = worker_ended(stale.pool, 1, 1, 5_160)
+    if not gone.accepted and count(gone.events) == 0
+        print_line("old life's end ignored")
+    end if
+    restarted: PoolStep = advance(gone.pool, 5_200)
+    report("after the backoff", restarted.events)
+    ready: PoolStep = worker_ready(restarted.pool, 1, 2, 5_200)
+    report("replacement ready", ready.events)
+    answered: PoolStep = worker_replied(ready.pool, 1, 2, second.ticket, 5_300, NONE)
+    if answered.accepted
+        print_line("replacement replies")
+    end if
+
+    # Restart delays of consecutive failures, then after a success.
+    current: Pool = ready_pool(1, 4, 10_000, 1_000)
+    delays: String = "restart delays:"
+    for round in 0..10
+        delayed: Delayed = crash_delay(current, PoolMilliseconds(round * 100_000))
+        delays = delays & f" {delayed.delay}"
+        current = delayed.pool
+    end for
+    print_line(delays)
+    # The service is degraded; the 32nd request is let through and succeeds.
+    for _ in 1..31
+        refused: Arrival = arrive(current, 1_100_000)
+        current = refused.pool
+    end for
+    probe: Arrival = arrive(current, 1_100_000)
+    slot: @WorkerSlot = get(probe.pool.slots, 1)
+    if not slot?
+        panic "the pool has no worker 1"
+    end if
+    success: PoolStep = worker_replied(probe.pool, 1, slot.life, probe.ticket, 1_100_010, NONE)
+    if not success.accepted
+        panic "the probe was not sent to the ready worker"
+    end if
+    after: Delayed = crash_delay(success.pool, 1_100_020)
+    print_line(f"delay after a success: {after.delay}")
+end main

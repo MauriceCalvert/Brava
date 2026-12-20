@@ -1,0 +1,184 @@
+#@test_id:           T-07-COLL-4-ordered-runs-stress
+#@spec:              R-07-COLL-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ascending=TRUE count=TRUE
+#@expect-stdout:     lookups=TRUE
+#@expect-stdout:     views=TRUE
+#@expect-stdout:     removed=TRUE
+#@expect-stdout:     equal=TRUE merged=TRUE
+#@expect-stdout:     strings=TRUE
+#@requires-backend:  llvm
+#@prove:             off
+
+# Map insertion and lookup are not linear in the Map's size: the runtime
+# keeps a Map's pairs in an ascending main run plus a small ascending
+# pending run that every ordered reader merges at_start (Runtime/
+# collections.brava, coll_settle). This fixture puts 3000 scrambled keys
+# (many repeated, so some puts replace) and reads the Map every way:
+# iteration, keys, values, lookups, removal, equality against a Map built
+# in ascending order, merge, and String keys. A plain List indexed by key
+# is the oracle.
+use Collections
+use Io
+use Math
+use Memory
+
+type Key is 0..4999
+type Idx is 0..100_000
+type Big is 0..1_000_000_000_000_000
+
+function bool_text(b: Boolean) return String require none ensure none is
+    if b
+        return "TRUE"
+    end if
+    return "FALSE"
+end bool_text
+
+# the resolver of a key in both Maps: the second Map's value
+# (R-17-MAP-12)
+function keep_newer(key: Key, older: Idx, newer: Idx) return Idx require none ensure none is
+    return newer
+end keep_newer
+
+function main() require none ensure none is
+    mutable oracle: List(Idx) = List(0)
+    fill: Idx = 1
+    while fill < 5000
+        oracle = append(oracle, 0)
+        fill = fill + 1
+    end while
+    mutable tbl: Map(Key, Idx) = Map()
+    seed: Big = 99
+    round: Idx = 1
+    distinct: Idx = 0
+    while round <= 3000
+        seed = Math.remainder(seed * 1103515245 + 12345, 2147483648)
+        slot: Key = Key(Math.remainder(Math.quotient(seed, 16), 5000))
+        if oracle[slot + 1] == 0
+            distinct = distinct + 1
+        end if
+        oracle[slot + 1] = round
+        tbl = put(tbl, slot, round)
+        round = round + 1
+    end while
+    -- ascending iteration, one entry per distinct key
+    prev: Key = 0
+    at_start: Boolean = TRUE
+    asc: Boolean = TRUE
+    seen: Idx = 0
+    for k, v in tbl
+        if (not at_start) and k <= prev
+            asc = FALSE
+        end if
+        if oracle[k + 1] <> v
+            asc = FALSE
+        end if
+        prev = k
+        at_start = FALSE
+        seen = seen + 1
+    end for
+    Io.print_line(f"ascending={bool_text(asc)} count={bool_text(seen == distinct and count(tbl) == distinct)}")
+    -- lookups of every key, present and absent
+    ok: Boolean = TRUE
+    probe: Key = 0
+    while probe < 4999
+        have: Boolean = oracle[probe + 1] <> 0
+        if contains_key(tbl, probe) <> have
+            ok = FALSE
+        end if
+        if have
+            got: @Idx = get(tbl, probe)
+            if got?
+                if got <> oracle[probe + 1]
+                    ok = FALSE
+                end if
+            else
+                ok = FALSE
+            end if
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"lookups={bool_text(ok)}")
+    -- keys() and values() views are ascending by key
+    ks: List(Key) = keys(tbl)
+    vs: List(Idx) = values(tbl)
+    views: Boolean = count(ks) == distinct and count(vs) == distinct
+    pos: Idx = 1
+    while pos < count(ks)
+        if ks[pos] >= ks[pos + 1]
+            views = FALSE
+        end if
+        pos = pos + 1
+    end while
+    pos = 1
+    while pos <= count(ks)
+        if oracle[ks[pos] + 1] <> vs[pos]
+            views = FALSE
+        end if
+        pos = pos + 1
+    end while
+    Io.print_line(f"views={bool_text(views)}")
+    -- removal of every even key, in place
+    probe = 0
+    while probe < 4999
+        if Math.remainder(probe, 2) == 0 and oracle[probe + 1] <> 0
+            tbl = remove(tbl, probe)
+            oracle[probe + 1] = 0
+            distinct = distinct - 1
+        end if
+        probe = probe + 1
+    end while
+    removed: Boolean = count(tbl) == distinct
+    probe = 0
+    while probe < 4999
+        if contains_key(tbl, probe) <> (oracle[probe + 1] <> 0)
+            removed = FALSE
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"removed={bool_text(removed)}")
+    -- equality with a Map built in ascending key order
+    mutable rebuilt: Map(Key, Idx) = Map()
+    probe = 0
+    while probe < 4999
+        if oracle[probe + 1] <> 0
+            rebuilt = put(rebuilt, probe, oracle[probe + 1])
+        end if
+        probe = probe + 1
+    end while
+    same: Boolean = tbl == rebuilt
+    -- merge: the resolver keeps the second Map's value on a shared key
+    extra: Map(Key, Idx) = Map(1 = 7, 4998 = 8)
+    both: Map(Key, Idx) = merge(tbl, extra, resolve = keep_newer)
+    one: @Idx = get(both, 1)
+    last: @Idx = get(both, 4998)
+    merged: Boolean = FALSE
+    if one? and last?
+        merged = one == 7 and last == 8
+    end if
+    Io.print_line(f"equal={bool_text(same)} merged={bool_text(merged)}")
+    -- String keys, scrambled
+    mutable words: Map(String, Idx) = Map()
+    wn: Idx = 1
+    seed = 5
+    while wn <= 800
+        seed = Math.remainder(seed * 1103515245 + 12345, 2147483648)
+        words = put(words, f"w{Math.remainder(Math.quotient(seed, 16), 900)}", wn)
+        wn = wn + 1
+    end while
+    sorted: Boolean = TRUE
+    lastw: String = ""
+    at_start: Boolean = TRUE
+    for word, _ in words
+        if (not at_start) and (not (lastw < word))
+            sorted = FALSE
+        end if
+        lastw = word
+        at_start = FALSE
+    end for
+    Io.print_line(f"strings={bool_text(sorted)}")
+end main

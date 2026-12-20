@@ -1,0 +1,489 @@
+-- runtime/fixed.brava — `Format.fixed` (R-17-FORMAT-1, finding #463).
+--
+-- fixed(value, places, mode) writes a numeric value with exactly `places`
+-- decimal places, rounded once in the named Math.Rounding mode. The
+-- lowerer (lower/call_fixed.go) calls:
+--
+--   decimal_fixed(w3, w2, w1, w0, negative, natural_k, places, mode)
+--                                                   delta and integer values
+--   real_fixed(value, places, mode)                 digits values
+--
+-- A digits value is converted from its exact binary value m * 2^e, never
+-- through the shortest decimal form, so there is no double rounding: the
+-- exact product m * 10^places * 2^e is formed in a small bignum, the bits
+-- below the binary point classify the discarded part, and the quotient is
+-- rounded once.
+--
+-- `mode` is the Math.Rounding ordinal, in declaration order
+-- (standard_source/Math/math.brava): 0 HalfEven, 1 HalfUp, 2 HalfDown,
+-- 3 Floor, 4 Ceiling, 5 TowardZero, 6 AwayFromZero.
+--
+-- The bignum is BIG_LIMBS little-endian 32-bit limbs, one per i64 word.
+-- The largest magnitude is a binary64 integer m * 2^971 times 10^18:
+-- under 1100 bits, so 40 limbs (1280 bits) suffice.
+--
+-- Count is non-negative here (a store below zero panics RangeOverflow),
+-- so loops count upward and signed quantities are carried as a sign
+-- flag plus magnitude.
+
+package Runtime.RtFixed is
+    use Runtime.RtConvert
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtRyu64
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
+    use Runtime.RtStrings
+    use Memory
+
+public
+
+    BIG_LIMBS: Count = 40
+    BIG_MASK:  Count = 0xFFFF_FFFF
+
+    -- TRUE when the truncated magnitude must be incremented. `cls`
+    -- classifies the discarded part: 0 exact, 1 below half, 2 exactly
+    -- half, 3 above half. `q_odd` is the parity of the truncated
+    -- magnitude; `negative` the sign of the value.
+    function round_up_magnitude(q_odd: Boolean, negative: Boolean,
+                                cls: Count, mode: Count) return Boolean is
+        if cls == 0
+            return FALSE
+        end if
+        if mode == 0
+            -- HalfEven: above half, or a tie on an odd quotient.
+            if cls == 3
+                return TRUE
+            end if
+            return cls == 2 and q_odd
+        end if
+        if mode == 1
+            -- HalfUp: ties away from zero.
+            return cls >= 2
+        end if
+        if mode == 2
+            -- HalfDown: ties toward zero.
+            return cls == 3
+        end if
+        if mode == 3
+            -- Floor: toward -inf, so a negative magnitude grows.
+            return negative
+        end if
+        if mode == 4
+            -- Ceiling: toward +inf, so a positive magnitude grows.
+            return not negative
+        end if
+        if mode == 5
+            -- TowardZero: truncate.
+            return FALSE
+        end if
+        -- AwayFromZero: every inexact value grows.
+        return TRUE
+    end round_up_magnitude
+
+    -- The magnitude v with its last `shrink` decimal digits dropped,
+    -- rounded in `mode` for a value of sign `negative`. Digits are
+    -- dropped one at a time, tracking the first dropped digit and
+    -- whether any later one is non-zero, so nothing overflows.
+    function drop_digits(v: Count, shrink: Count, negative: Boolean,
+                         mode: Count) return Count is
+        q: Count = v
+        left: Count = shrink
+        first: Count = 0
+        sticky: Boolean = FALSE
+        while left > 0
+            if first <> 0
+                sticky = TRUE
+            end if
+            first = raw_remainder(q, 10)
+            q = raw_quotient(q, 10)
+            left = left - 1
+        end while
+        cls: Count = 0
+        if first > 5
+            cls = 3
+        elsif first == 5
+            cls = 2
+            if sticky
+                cls = 3
+            end if
+        elsif first > 0 or sticky
+            cls = 1
+        end if
+        if round_up_magnitude(raw_remainder(q, 2) == 1, negative, cls, mode)
+            q = q + 1
+        end if
+        return q
+    end drop_digits
+
+    function big_new() return @Byte is
+        b: @Byte = heap_new(BIG_LIMBS * 8)
+        i: Count = 0
+        while i < BIG_LIMBS
+            store_i64(ptr_add(b, i * 8), 0)
+            i = i + 1
+        end while
+        return b
+    end big_new
+
+    function big_get(b: @Byte, i: Count) return Count is
+        return load_i64(ptr_add(b, i * 8))
+    end big_get
+
+    function big_set(b: @Byte, i: Count, v: Count) is
+        store_i64(ptr_add(b, i * 8), v)
+    end big_set
+
+    -- Set b to the non-negative value v (< 2^63).
+    function big_from(b: @Byte, v: Count) is
+        big_set(b, 0, raw_bit_and(v, BIG_MASK))
+        big_set(b, 1, raw_shift_right(v, 32))
+    end big_from
+
+    -- b = b * k for 0 < k < 2^31.
+    function big_mul_small(b: @Byte, k: Count) is
+        carry: Count = 0
+        i: Count = 0
+        t: Count = 0
+        while i < BIG_LIMBS
+            t = raw_add(raw_mul(big_get(b, i), k), carry)
+            big_set(b, i, raw_bit_and(t, BIG_MASK))
+            carry = raw_shift_right(t, 32)
+            i = i + 1
+        end while
+    end big_mul_small
+
+    -- b = b + 1.
+    function big_add_one(b: @Byte) is
+        i: Count = 0
+        t: Count = 0
+        while i < BIG_LIMBS
+            t = big_get(b, i) + 1
+            if t <= BIG_MASK
+                big_set(b, i, t)
+                return
+            end if
+            big_set(b, i, 0)
+            i = i + 1
+        end while
+    end big_add_one
+
+    function big_is_zero(b: @Byte) return Boolean is
+        i: Count = 0
+        while i < BIG_LIMBS
+            if big_get(b, i) <> 0
+                return FALSE
+            end if
+            i = i + 1
+        end while
+        return TRUE
+    end big_is_zero
+
+    -- Bit n of b (bit 0 is the least significant).
+    function big_bit(b: @Byte, n: Count) return Boolean is
+        if n >= BIG_LIMBS * 32
+            return FALSE
+        end if
+        limb: Count = big_get(b, raw_quotient(n, 32))
+        return raw_bit_and(raw_shift_right(limb, raw_remainder(n, 32)), 1) == 1
+    end big_bit
+
+    -- TRUE when any bit strictly below bit n is set.
+    function big_any_below(b: @Byte, n: Count) return Boolean is
+        words: Count = raw_quotient(n, 32)
+        if words >= BIG_LIMBS
+            return not big_is_zero(b)
+        end if
+        i: Count = 0
+        while i < words
+            if big_get(b, i) <> 0
+                return TRUE
+            end if
+            i = i + 1
+        end while
+        bits: Count = raw_remainder(n, 32)
+        if bits == 0
+            return FALSE
+        end if
+        low_mask: Count = raw_sub(raw_shift_left(1, bits), 1)
+        return raw_bit_and(big_get(b, words), low_mask) <> 0
+    end big_any_below
+
+    -- b = b * 2^n. The caller keeps the result inside BIG_LIMBS.
+    function big_shift_left(b: @Byte, n: Count) is
+        ws: Count = raw_quotient(n, 32)
+        bs: Count = raw_remainder(n, 32)
+        turn: Count = 0
+        j: Count = 0
+        cur: Count = 0
+        prev: Count = 0
+        while turn < BIG_LIMBS
+            j = BIG_LIMBS - 1 - turn
+            cur = 0
+            prev = 0
+            if j >= ws
+                cur = big_get(b, j - ws)
+            end if
+            if j >= ws + 1
+                prev = big_get(b, j - ws - 1)
+            end if
+            if bs == 0
+                big_set(b, j, cur)
+            else
+                big_set(b, j, raw_bit_and(
+                    raw_bit_or(raw_shift_left(cur, bs), raw_shift_right(prev, 32 - bs)),
+                    BIG_MASK))
+            end if
+            turn = turn + 1
+        end while
+    end big_shift_left
+
+    -- b = floor(b / 2^n).
+    function big_shift_right(b: @Byte, n: Count) is
+        ws: Count = raw_quotient(n, 32)
+        bs: Count = raw_remainder(n, 32)
+        j: Count = 0
+        src: Count = 0
+        lo: Count = 0
+        hi: Count = 0
+        while j < BIG_LIMBS
+            src = j + ws
+            lo = 0
+            hi = 0
+            if src < BIG_LIMBS
+                lo = big_get(b, src)
+            end if
+            if src + 1 < BIG_LIMBS
+                hi = big_get(b, src + 1)
+            end if
+            if bs == 0
+                big_set(b, j, lo)
+            else
+                big_set(b, j, raw_bit_and(
+                    raw_bit_or(raw_shift_right(lo, bs), raw_shift_left(hi, 32 - bs)),
+                    BIG_MASK))
+            end if
+            j = j + 1
+        end while
+    end big_shift_right
+
+    -- b = floor(b / 10); returns b mod 10.
+    function big_divmod_ten(b: @Byte) return Count is
+        carry: Count = 0
+        turn: Count = 0
+        i: Count = 0
+        cur: Count = 0
+        while turn < BIG_LIMBS
+            i = BIG_LIMBS - 1 - turn
+            cur = raw_bit_or(raw_shift_left(carry, 32), big_get(b, i))
+            big_set(b, i, raw_quotient(cur, 10))
+            carry = raw_remainder(cur, 10)
+            turn = turn + 1
+        end while
+        return carry
+    end big_divmod_ten
+
+    -- The decimal string of the magnitude b scaled by 10^-places:
+    -- integer digits, then `.` and exactly `places` digits when
+    -- places > 0. A leading `-` only for a non-zero negative value, so
+    -- `-0` never appears (R-02-FLOAT-ZERO-2).
+    function big_format(b: @Byte, places: Count, negative: Boolean) return @Byte is
+        CAP: Count = 400
+        scratch: @Byte = heap_new(CAP)
+        n: Count = 0
+        zero: Boolean = big_is_zero(b)
+        while not big_is_zero(b)
+            masked: Count = raw_bit_and(raw_add(big_divmod_ten(b), 48), 255)
+            store_byte(ptr_add(scratch, CAP - 1 - n), Byte(masked))
+            n = n + 1
+        end while
+        while n < places + 1
+            store_byte(ptr_add(scratch, CAP - 1 - n), 48)
+            n = n + 1
+        end while
+        sign: Count = 0
+        if negative and not zero
+            sign = 1
+        end if
+        dot: Count = 0
+        if places > 0
+            dot = 1
+        end if
+        len: Count = sign + n + dot
+        s: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, len, SEQ_TAG_TEXT)
+        if sign == 1
+            seq_append(s, 45)
+        end if
+        int_digits: Count = n - places
+        k: Count = 0
+        while k < n
+            if k == int_digits
+                seq_append(s, 46)
+            end if
+            seq_append(s, Count(load_byte(ptr_add(scratch, CAP - n + k))))
+            k = k + 1
+        end while
+        free(scratch)
+        return s
+    end big_format
+
+public
+
+    -- A fixed-point magnitude (a value of at most 63 bits, w / 10^natural_k)
+    -- with exactly `places` decimals, rounded in `mode` for a value of sign
+    -- `negative`. Extra places are exact zeros; fewer places drop digits one
+    -- at a time, tracking the first dropped digit and whether any later
+    -- one is non-zero, so nothing overflows.
+    function decimal_fixed_word(magnitude: Count, negative: Boolean, natural_k: Count,
+                                places: Count, mode: Count) return @Byte is
+        v: Count = magnitude
+        if places >= natural_k
+            b: @Byte = big_new()
+            big_from(b, v)
+            extra: Count = places - natural_k
+            while extra > 0
+                big_mul_small(b, 10)
+                extra = extra - 1
+            end while
+            r: @Byte = big_format(b, places, negative)
+            free(b)
+            return r
+        end if
+        v = drop_digits(v, natural_k - places, negative, mode)
+        body: @Byte = exact_format_int(v, places)
+        if negative and v <> 0
+            return text_concat_release("-", body)
+        end if
+        return body
+    end decimal_fixed_word
+
+    -- A fixed-point value of any width up to 128 bits, formed in the
+    -- bignum: the magnitude of the scaled value (scaled / 10^natural_k; an
+    -- integer value passes natural_k = 0) as four 32-bit limbs w3 (most
+    -- significant) .. w0, the sign in `negative` (1 negative, else 0), with
+    -- exactly `places` decimals, rounded in `mode` (finding #1761). A
+    -- magnitude of 63 bits or less takes decimal_fixed_word.
+    function decimal_fixed(w3: Count, w2: Count, w1: Count, w0: Count, negative: Count,
+                           natural_k: Count, places: Count, mode: Count) return @Byte is
+        is_negative: Boolean = negative == 1
+        if w3 == 0 and w2 == 0 and w1 <= 0x7FFF_FFFF
+            return decimal_fixed_word(raw_bit_or(raw_shift_left(w1, 32), w0), is_negative,
+                                      natural_k, places, mode)
+        end if
+        b: @Byte = big_new()
+        big_set(b, 0, w0)
+        big_set(b, 1, w1)
+        big_set(b, 2, w2)
+        big_set(b, 3, w3)
+        cls: Count = 0
+        if places >= natural_k
+            extra: Count = places - natural_k
+            while extra > 0
+                big_mul_small(b, 10)
+                extra = extra - 1
+            end while
+        else
+            -- drop the digits one at a time, as drop_digits does
+            left: Count = natural_k - places
+            first: Count = 0
+            sticky: Boolean = FALSE
+            while left > 0
+                if first <> 0
+                    sticky = TRUE
+                end if
+                first = big_divmod_ten(b)
+                left = left - 1
+            end while
+            if first > 5
+                cls = 3
+            elsif first == 5
+                cls = 2
+                if sticky
+                    cls = 3
+                end if
+            elsif first > 0 or sticky
+                cls = 1
+            end if
+            if round_up_magnitude(big_bit(b, 0), is_negative, cls, mode)
+                big_add_one(b)
+            end if
+        end if
+        r: @Byte = big_format(b, places, is_negative)
+        free(b)
+        return r
+    end decimal_fixed
+
+    -- A binary64 value with exactly `places` decimals, rounded once from
+    -- its exact value in `mode`. A non-finite value (unreachable for a
+    -- proven `digits` value) falls back to the shortest form.
+    function real_fixed(value: Real64, places: Count, mode: Count) return @Byte is
+        bits: Count = real_bits(value)
+        negative: Boolean = raw_shift_right(bits, 63) == 1
+        biased: Count = raw_bit_and(raw_shift_right(bits, 52), 0x7FF)
+        frac: Count = raw_bit_and(bits, 0xF_FFFF_FFFF_FFFF)
+        if biased == 0x7FF
+            return ryu_format_f64(value)
+        end if
+        -- value = m * 2^up / 2^down, one of up and down zero.
+        m: Count = frac
+        up: Count = 0
+        down: Count = 1074
+        if biased <> 0
+            m = raw_bit_or(frac, 0x10_0000_0000_0000)
+            if biased >= 1075
+                up = biased - 1075
+                down = 0
+            else
+                down = 1075 - biased
+            end if
+        end if
+        b: @Byte = big_new()
+        big_from(b, m)
+        k: Count = places
+        while k > 0
+            big_mul_small(b, 10)
+            k = k - 1
+        end while
+        cls: Count = 0
+        if down == 0
+            big_shift_left(b, up)
+        else
+            s: Count = down
+            half: Boolean = big_bit(b, s - 1)
+            below: Boolean = big_any_below(b, s - 1)
+            if half
+                cls = 2
+                if below
+                    cls = 3
+                end if
+            elsif below
+                cls = 1
+            end if
+            big_shift_right(b, s)
+        end if
+        if round_up_magnitude(big_bit(b, 0), negative, cls, mode)
+            big_add_one(b)
+        end if
+        r: @Byte = big_format(b, places, negative)
+        free(b)
+        return r
+    end real_fixed
+
+    -- The rounding decision of Math.round on a delta value (findings #468,
+    -- #1671): 1 when the truncated magnitude grows by one unit, else 0.
+    -- The caller divides exactly in a wide integer (the lowerer's
+    -- emitRoundedDivision) and passes the parity of the truncated
+    -- magnitude, the sign of the value (1 negative), the class of the
+    -- discarded part (0 exact, 1 below half, 2 exactly half, 3 above half)
+    -- and the Math.Rounding ordinal.
+    function decimal_round_up(q_odd: Count, negative: Count, cls: Count, mode: Count) return Count is
+        if round_up_magnitude(q_odd == 1, negative == 1, cls, mode)
+            return 1
+        end if
+        return 0
+    end decimal_round_up
+
+end Runtime.RtFixed

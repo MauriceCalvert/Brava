@@ -1,0 +1,208 @@
+# Port of havlak/SimpleLoop.java and LoopStructureGraph.java
+# (Are-We-Fast-Yet).
+#
+# ID pattern (PORTING.md): a SimpleLoop reference is its counter, its
+# index in the graph's `loops` Vector (Java appends every loop there in
+# counter order). Java's null parent is NO_LOOP.
+
+package HavlakBenchmark is
+
+    use Collections
+    use Math
+    use Memory
+    use Som
+
+internal
+
+    type LoopId is VectorIndex 0..MAX_INT
+    type LoopRef is -1..MAX_INT
+    NO_LOOP = -1
+    type Level is 0..MAX_INT
+
+    group SimpleLoop is
+        basic_blocks: IdentitySet(BlockName)
+        children: IdentitySet(LoopId)
+        parent: LoopRef
+        header: BlockRef
+        is_reducible: Boolean
+        is_root: Boolean
+        nesting_level: Level
+        counter: LoopId
+        depth_level: Level
+    end SimpleLoop
+
+    group LoopStructureGraph is
+        root: LoopId
+        loops: Vector(SimpleLoop)
+        loop_counter: LoopId
+    end LoopStructureGraph
+
+    # new SimpleLoop(bb, isReducible); bb may be NO_BLOCK (Java null).
+    function new_simple_loop(bb: BlockRef, is_reducible: Boolean) return SimpleLoop
+        require none
+        ensure  none
+    is
+        basic_blocks: IdentitySet(BlockName) = IdentitySet()
+        children: IdentitySet(LoopId) = IdentitySet()
+        block: @BlockName = BlockName'try(bb)
+        if block?
+            basic_blocks = add(basic_blocks, block)
+        end if
+        return SimpleLoop(basic_blocks = basic_blocks, children = children, parent = NO_LOOP,
+                          header = bb, is_reducible = is_reducible, is_root = FALSE,
+                          nesting_level = 0, counter = 0, depth_level = 0)
+    end new_simple_loop
+
+    # SimpleLoop.setNestingLevel.
+    function set_nesting_level(the_loop: SimpleLoop, level: Level) return SimpleLoop
+        require none
+        ensure  none
+    is
+        if level == 0
+            # setIsRoot
+            return SimpleLoop(from the_loop, nesting_level = level, is_root = TRUE)
+        end if
+        return SimpleLoop(from the_loop, nesting_level = level)
+    end set_nesting_level
+
+    # new LoopStructureGraph().
+    function new_loop_structure_graph() return LoopStructureGraph
+        require none
+        ensure  none
+    is
+        root: SimpleLoop = new_simple_loop(NO_BLOCK, TRUE)
+        root = set_nesting_level(root, 0)
+        root = SimpleLoop(from root, counter = 0)
+        loops: Vector(SimpleLoop) = Vector()
+        loops = append(loops, root)
+        return LoopStructureGraph(root = 0, loops = loops, loop_counter = 1)
+    end new_loop_structure_graph
+
+    function create_new_loop(mutable lsg: LoopStructureGraph, bb: BlockName,
+                             is_reducible: Boolean) return LoopId
+        require none
+        ensure  none
+    is
+        the_loop: SimpleLoop = new_simple_loop(BlockRef(bb), is_reducible)
+        counter: LoopId = lsg.loop_counter
+        the_loop = SimpleLoop(from the_loop, counter = counter)
+        next_counter: @LoopId = LoopId'try(counter + 1)
+        if not next_counter?
+            panic "the_loop counter overflows a Java int"
+        end if
+        loops: Vector(SimpleLoop) = lsg.loops
+        empty: Vector(SimpleLoop) = Vector()
+        lsg = LoopStructureGraph(from lsg, loops = empty)
+        loops = append(loops, the_loop)
+        lsg = LoopStructureGraph(from lsg, loops = loops, loop_counter = next_counter)
+        return counter
+    end create_new_loop
+
+    # SimpleLoop.setParent: loop.parent = parent; parent.addChildLoop(loop).
+    function set_parent(mutable lsg: LoopStructureGraph, the_loop: LoopId, parent: LoopId)
+        require none
+        ensure  none
+    is
+        loops: Vector(SimpleLoop) = lsg.loops
+        empty: Vector(SimpleLoop) = Vector()
+        lsg = LoopStructureGraph(from lsg, loops = empty)
+        child: SimpleLoop = loop_in(loops, the_loop)
+        loops = at_put(loops, the_loop, SimpleLoop(from child, parent = parent))
+        parent_loop: SimpleLoop = loop_in(loops, parent)
+        loops = at_put(loops, parent,
+                       SimpleLoop(from parent_loop, children = add(parent_loop.children, the_loop)))
+        lsg = LoopStructureGraph(from lsg, loops = loops)
+    end set_parent
+
+    # SimpleLoop.addNode.
+    function add_node(mutable lsg: LoopStructureGraph, the_loop: LoopId, bb: BlockName)
+        require none
+        ensure  none
+    is
+        loops: Vector(SimpleLoop) = lsg.loops
+        empty: Vector(SimpleLoop) = Vector()
+        lsg = LoopStructureGraph(from lsg, loops = empty)
+        simple_loop: SimpleLoop = loop_in(loops, the_loop)
+        loops = at_put(loops, the_loop,
+                       SimpleLoop(from simple_loop, basic_blocks = add(simple_loop.basic_blocks, bb)))
+        lsg = LoopStructureGraph(from lsg, loops = loops)
+    end add_node
+
+    function calculate_nesting_level(mutable lsg: LoopStructureGraph)
+        require none
+        ensure  none
+    is
+        # loops.forEach: each loop is read afresh, as Java's objects are.
+        for index in 0..get_num_loops(lsg) - 1
+            liter: @LoopId = LoopId'try(index)
+            if not liter?
+                panic "loop counter overflows a Java int"
+            end if
+            loops: Vector(SimpleLoop) = lsg.loops
+            the_loop: SimpleLoop = loop_in(loops, liter)
+            if not the_loop.is_root
+                if the_loop.parent == NO_LOOP
+                    set_parent(mutable lsg, liter, lsg.root)
+                end if
+            end if
+        end for
+        calculate_nesting_level_rec(mutable lsg, lsg.root, 0)
+    end calculate_nesting_level
+
+    function get_num_loops(lsg: LoopStructureGraph) return VectorSize
+        require none
+        ensure  none
+    is
+        return size(lsg.loops)
+    end get_num_loops
+
+    # A loop of the graph's Vector.
+    function loop_in(loops: Vector(SimpleLoop), the_loop: LoopId) return SimpleLoop
+        require none
+        ensure  none
+    is
+        simple_loop: @SimpleLoop = at(loops, the_loop)
+        if not simple_loop?
+            panic "no the_loop of that counter"
+        end if
+        return simple_loop
+    end loop_in
+
+private
+
+    function calculate_nesting_level_rec(mutable lsg: LoopStructureGraph, the_loop: LoopId, depth: Level)
+        require none
+        ensure  none
+    is
+        loops: Vector(SimpleLoop) = lsg.loops
+        update_loop(mutable lsg, the_loop, SimpleLoop(from loop_in(loops, the_loop), depth_level = depth))
+        child_depth: @Level = Level'try(depth + 1)
+        if not child_depth?
+            panic "depth overflows a Java int"
+        end if
+        loops = lsg.loops
+        for liter in elements(loop_in(loops, the_loop).children)
+            calculate_nesting_level_rec(mutable lsg, liter, child_depth)
+            loops = lsg.loops
+            current: SimpleLoop = loop_in(loops, the_loop)
+            child_level: @Level = Level'try(1 + loop_in(loops, liter).nesting_level)
+            if not child_level?
+                panic "nesting level overflows a Java int"
+            end if
+            update_loop(mutable lsg, the_loop,
+                        set_nesting_level(current, max(current.nesting_level, child_level)))
+        end for
+    end calculate_nesting_level_rec
+
+    function update_loop(mutable lsg: LoopStructureGraph, the_loop: LoopId, simple_loop: SimpleLoop)
+        require none
+        ensure  none
+    is
+        loops: Vector(SimpleLoop) = lsg.loops
+        empty: Vector(SimpleLoop) = Vector()
+        lsg = LoopStructureGraph(from lsg, loops = empty)
+        loops = at_put(loops, the_loop, simple_loop)
+        lsg = LoopStructureGraph(from lsg, loops = loops)
+    end update_loop
+
+end HavlakBenchmark

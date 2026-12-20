@@ -1,0 +1,194 @@
+# AES-GCM with a 96-bit nonce and a 128-bit tag (NIST SP 800-38D).
+package AesGcmCore is
+    use Bits
+    use Collections
+    use Hash
+    use Memory
+    use AesCore
+
+public
+    GCM_NONCE_BYTES = 12
+    GCM_TAG_BYTES = AES_BLOCK_BYTES
+
+    function seal(key: AesKey, nonce: List(Byte), plaintext: List(Byte), associated: List(Byte))
+        return @List(Byte) require none ensure none is
+        if count(nonce) <> GCM_NONCE_BYTES or count(plaintext) > MAX_LENGTH - GCM_TAG_BYTES
+            return NONE
+        end if
+        return seal_fixed(key, nonce, plaintext, associated)
+    end seal
+
+    function seal_fixed(key: AesKey, nonce: List(Byte), plaintext: List(Byte), associated: List(Byte))
+        return List(Byte) require count(nonce) == GCM_NONCE_BYTES
+        require count(plaintext) <= MAX_LENGTH - GCM_TAG_BYTES ensure none is
+        ciphertext: List(Byte) = counter_transform(key, nonce, plaintext)
+        return ciphertext & authenticating_tag(key, nonce, associated, ciphertext)
+    end seal_fixed
+
+    function open_record(key: AesKey, nonce: List(Byte), sealed: List(Byte), associated: List(Byte))
+        return @List(Byte) require none ensure none is
+        if count(nonce) <> GCM_NONCE_BYTES or count(sealed) < GCM_TAG_BYTES
+            return NONE
+        end if
+        data: List(Byte) = left(sealed, count(sealed) - GCM_TAG_BYTES)
+        supplied: List(Byte) = right(sealed, GCM_TAG_BYTES)
+        tag: List(Byte) = authenticating_tag(key, nonce, associated, data)
+        if not constant_time_equal(Digest(bytes = supplied), Digest(bytes = tag))
+            return NONE
+        end if
+        return counter_transform(key, nonce, data)
+    end open_record
+
+private
+    OCTET_BITS = 8
+    OCTET_MASK: Word64 = 255
+    TOP_BIT = 63
+    WORD_OCTETS = 8
+    PAYLOAD_COUNTER_START: GcmCounter = 2
+    TAG_COUNTER: GcmCounter = 1
+    COUNTER_OCTETS = 4
+    TOP_CLEAR: Word64 = 0x7FFF_FFFF_FFFF_FFFF
+    LOW_BIT: Word64 = 1
+    GCM_REDUCTION: Word64 = 0xE100_0000_0000_0000
+    type GcmCounter is 1..4_294_967_295
+
+    group GcmBlock is
+        high: Word64
+        low: Word64
+    end GcmBlock
+
+    ZERO_BLOCK: GcmBlock = GcmBlock(high = 0, low = 0)
+
+    function counter_transform(key: AesKey, nonce: List(Byte), data: List(Byte))
+        return List(Byte) require count(nonce) == GCM_NONCE_BYTES
+        ensure count(counter_transform'result) == count(data) is
+        mutable output: List(Byte) = List()
+        mask: List(Byte) = List()
+        while count(output) < count(data)
+            invariant count(output) <= count(data)
+            offset: ElementCount = count(output)
+            position: Word64 = bit_and(Word64(offset), Word64(15))
+            if position == 0
+                # A 2^32-byte list occupies at most 2^28 AES blocks.
+                counter: GcmCounter = GcmCounter(PAYLOAD_COUNTER_START + shift_right(Word64(offset), 4))
+                mask = encrypt_block_fixed(key, counter_block(nonce, counter))
+            end if
+            output = append(output, bit_xor(data[offset + 1], octet_at(mask, ElementCount(position + 1))))
+        end while
+        finished: List(Byte) = output
+        return finished
+    end counter_transform
+
+    function authenticating_tag(key: AesKey, nonce: List(Byte), associated: List(Byte), ciphertext: List(Byte))
+        return List(Byte) require count(nonce) == GCM_NONCE_BYTES ensure none is
+        zeros: List(Byte) = List(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        hash_subkey: List(Byte) = encrypt_block_fixed(key, zeros)
+        tag_mask: List(Byte) = encrypt_block_fixed(key, counter_block(nonce, TAG_COUNTER))
+        hash_key: GcmBlock = read_block(hash_subkey)
+        state: GcmBlock = accumulate(hash_key, ZERO_BLOCK, associated)
+        state = accumulate(hash_key, state, ciphertext)
+        lengths: GcmBlock = GcmBlock(high = Word64(count(associated) * OCTET_BITS),
+                                     low = Word64(count(ciphertext) * OCTET_BITS))
+        final: GcmBlock = multiply_block(xor_block(state, lengths), hash_key)
+        tag: List(Byte) = word_bytes(final.high, WORD_OCTETS) & word_bytes(final.low, WORD_OCTETS)
+        return xor_bytes(tag, tag_mask)
+    end authenticating_tag
+
+    function octet_at(bytes: List(Byte), index: ElementCount) return Byte require none ensure none is
+        octet: @Byte = get(bytes, index)
+        if octet?
+            return octet
+        end if
+        return 0
+    end octet_at
+
+    function accumulate(hash_key: GcmBlock, initial: GcmBlock, data: List(Byte))
+        return GcmBlock require none ensure none is
+        state: GcmBlock = initial
+        read: ElementCount = 0
+        size: ElementCount = count(data)
+        while read < size invariant size == count(data) invariant read <= size
+            through: ElementCount = size
+            if size - read > AES_BLOCK_BYTES
+                through = ElementCount(read + AES_BLOCK_BYTES)
+            end if
+            fragment: List(Byte) = slice(data, read + 1..through)
+            block: GcmBlock = read_block(fragment)
+            state = multiply_block(xor_block(state, block), hash_key)
+            read = through
+        end while
+        return state
+    end accumulate
+
+    function multiply_block(input: GcmBlock, hash_key: GcmBlock) return GcmBlock require none ensure none is
+        high: Word64 = 0
+        low: Word64 = 0
+        rolling_high: Word64 = hash_key.high
+        rolling_low: Word64 = hash_key.low
+        for half in 1..2
+            bits: Word64 = input.high
+            if half == 2
+                bits = input.low
+            end if
+            for _ in 1..64
+                include: CarryBit = CarryBit(bit_and(shift_right(bits, TOP_BIT), LOW_BIT))
+                high = bit_xor(high, Word64(rolling_high * include))
+                low = bit_xor(low, Word64(rolling_low * include))
+                reduction: Word64 = Word64(GCM_REDUCTION * bit_and(rolling_low, LOW_BIT))
+                carried: Word64 = shift_left(bit_and(rolling_high, LOW_BIT), TOP_BIT)
+                rolling_low = bit_or(shift_right(rolling_low, 1), carried)
+                rolling_high = bit_xor(shift_right(rolling_high, 1), reduction)
+                bits = shift_left(bit_and(bits, TOP_CLEAR), 1)
+            end for
+        end for
+        return GcmBlock(high = high, low = low)
+    end multiply_block
+
+    function xor_block(left: GcmBlock, right: GcmBlock) return GcmBlock require none ensure none is
+        return GcmBlock(high = bit_xor(left.high, right.high), low = bit_xor(left.low, right.low))
+    end xor_block
+
+    function xor_bytes(message: List(Byte), mask: List(Byte)) return List(Byte)
+        require count(message) <= count(mask) ensure none is
+        mutable output: List(Byte) = List()
+        for i in 1..count(message)
+            output = append(output, bit_xor(message[i], mask[i]))
+        end for
+        finished: List(Byte) = output
+        return finished
+    end xor_bytes
+
+    function read_block(bytes: List(Byte)) return GcmBlock require none ensure none is
+        return GcmBlock(high = read_word(bytes, 0), low = read_word(bytes, WORD_OCTETS))
+    end read_block
+
+    type WordOffset is 0..WORD_OCTETS
+
+    function read_word(bytes: List(Byte), skip: WordOffset) return Word64 require none ensure none is
+        value: Word64 = 0
+        for i in 1..WORD_OCTETS
+            octet: @Byte = get(bytes, ElementCount(skip + i))
+            value = shift_left(bit_and(value, Word64(0x00FF_FFFF_FFFF_FFFF)), OCTET_BITS)
+            if octet?
+                value = bit_or(value, Word64(octet))
+            end if
+        end for
+        return value
+    end read_word
+
+    function counter_block(nonce: List(Byte), counter: GcmCounter) return List(Byte)
+        require count(nonce) == GCM_NONCE_BYTES ensure count(counter_block'result) == AES_BLOCK_BYTES is
+        return nonce & word_bytes(Word64(counter), COUNTER_OCTETS)
+    end counter_block
+
+    function word_bytes(word: Word64, octets: WordOffset) return List(Byte)
+        require none ensure count(word_bytes'result) == octets is
+        value: Word64 = word
+        bytes: List(Byte) = List()
+        while count(bytes) < octets invariant count(bytes) <= octets
+            bytes = prepend(bytes, Byte(bit_and(value, OCTET_MASK)))
+            value = shift_right(value, OCTET_BITS)
+        end while
+        return bytes
+    end word_bytes
+end AesGcmCore

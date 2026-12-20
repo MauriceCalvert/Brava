@@ -1,0 +1,183 @@
+# Graph package — weighted directed graph built on the ID + Map
+# pattern (see ../graph.brava for the walkthrough and the demo).
+
+package Graph is
+
+    use Collections
+    use Memory     # @Node from get
+
+public
+
+    # Node and edge identifiers.
+    type NodeId is 0..999_999
+    type EdgeWeight is 0..999_999
+    type NodeCount is 0..MAX_LENGTH
+
+    INVALID_NODE: NodeId = NodeId(999_999)
+    MAX_WEIGHT: EdgeWeight = EdgeWeight(999_999)
+
+    # An edge is just two IDs and a weight.
+    # No pointers. Trivially copyable. Trivially serialisable.
+    group Edge is Equatable, Formattable
+        source: NodeId
+        target: NodeId
+        weight: EdgeWeight
+    end Edge
+
+    # A node holds a value and its outgoing edge list.
+    # The edge list contains Edge values, not pointers.
+    group Node is Equatable, Formattable
+        id: NodeId
+        value: String
+        edges: List(Edge)
+    end Node
+
+    # The graph is a map from ID to Node, plus the next available
+    # ID for generating unique IDs. This IS the entire data
+    # structure. No separate edge list, no adjacency matrix, no
+    # pointer mesh.
+    #
+    # GraphState is a class (not a group) so that it can be lent to
+    # `mutable` parameters: `mutable` is legal on collections and
+    # classes, never on value types such as groups (§0.3.1). Class
+    # fields are immutable; an "update" rebinds the parameter to a
+    # copy built by a template constructor, which a `mutable` binding
+    # guarantees happens in place.
+    class GraphState is
+    public
+        # Create an empty graph.
+        constructor GraphState()
+            require none
+        is
+            nodes = Map()
+            next_id = NodeId(0)
+        end GraphState
+
+        # The same graph with a new node table.
+        constructor GraphState(from old: GraphState,
+                               nodes_value: Map(NodeId, Node))
+            require none
+        is
+            nodes = nodes_value
+        end GraphState
+
+        # The same graph with a new node table and next free ID.
+        constructor GraphState(from old: GraphState,
+                               nodes_value: Map(NodeId, Node),
+                               next_value: NodeId)
+            require none
+        is
+            nodes = nodes_value
+            next_id = next_value
+        end GraphState
+
+        # Add a node. Returns the assigned ID; g is updated in place.
+        function add_node(mutable g: GraphState,
+                          value: String) return NodeId is
+            id: NodeId = g.next_id
+            if id >= INVALID_NODE
+                panic "graph: every node id is in use"
+            end if
+            g = GraphState(from g,
+                           put(g.nodes, id,
+                               Node(id = id, value = value, edges = List())),
+                           id + 1)
+            return id
+        end add_node
+
+        # Add a directed edge. Panics if the source node doesn't exist.
+        function add_edge(mutable g: GraphState,
+                          source: NodeId,
+                          target: NodeId,
+                          weight: EdgeWeight) is
+            value_n: Node = graph_node(g, source)
+            edges: List(Edge) = append(value_n.edges,
+                Edge(source = source, target = target, weight = weight))
+            g = GraphState(from g, put(g.nodes, source, Node(from value_n, edges = edges)))
+        end add_edge
+
+        # Update a node's value. All edges pointing to this node
+        # are unaffected — they hold the ID, not a pointer.
+        # This is the whole point: one put, no cascade.
+        function set_value(mutable g: GraphState,
+                           id: NodeId,
+                           value: String) is
+            value_n: Node = graph_node(g, id)
+            g = GraphState(from g, put(g.nodes, id, Node(from value_n, value = value)))
+        end set_value
+
+        # Update an edge weight between two nodes.
+        function set_weight(mutable g: GraphState,
+                            source: NodeId,
+                            target: NodeId,
+                            weight: EdgeWeight) is
+            value_n: Node = graph_node(g, source)
+            mutable edges: List(Edge) = value_n.edges
+            for i in edges'range
+                if edges[i].target == target
+                    edges[i] = Edge(source = source, target = target,
+                                    weight = weight)
+                end if
+            end for
+            updated: List(Edge) = edges     # move out of the mutable
+            g = GraphState(from g, put(g.nodes, source, Node(from value_n, edges = updated)))
+        end set_weight
+
+        # Remove a node and all edges pointing to or from it.
+        function remove_node(mutable g: GraphState, id: NodeId) is
+            # Remove the node itself.
+            remaining: Map(NodeId, Node) = remove(g.nodes, id)
+            # Remove edges pointing to this node from all other nodes.
+            cleaned: Map(NodeId, Node) = remaining
+            for key, n in remaining
+                clean: List(Edge) = List()
+                for e in n.edges
+                    if e.target <> id
+                        clean = append(clean, e)
+                    end if
+                end for
+                if count(clean) <> count(n.edges)
+                    cleaned = put(cleaned, key, Node(from n, edges = clean))
+                end if
+            end for
+            g = GraphState(from g, cleaned)
+        end remove_node
+
+        # Look up a node by ID. Panics if it doesn't exist.
+        function graph_node(g: GraphState, id: NodeId) return Node is
+            found: @Node = get(g.nodes, id)
+            if found?
+                return found
+            end if
+            panic f"graph: no node {id}"
+        end graph_node
+
+        # Get all neighbours of a node (none for an unknown ID).
+        function neighbours(g: GraphState,
+                            id: NodeId) return List(NodeId) is
+            result: List(NodeId) = List()
+            found: @Node = get(g.nodes, id)
+            if found?
+                for e in found.edges
+                    result = append(result, e.target)
+                end for
+            end if
+            return result
+        end neighbours
+
+        # Node count.
+        function node_count(g: GraphState) return NodeCount is
+            return count(g.nodes)
+        end node_count
+
+    private
+        nodes: Map(NodeId, Node)
+        next_id: NodeId
+    end GraphState
+
+    # Create an empty graph.
+    function empty_graph() return GraphState is
+        return GraphState()
+    end empty_graph
+
+end Graph

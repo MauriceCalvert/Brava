@@ -1,0 +1,134 @@
+#@test_id:           T-00-MUTABLE-20-run_rebind_loan_panic_exit
+#@spec:              R-00-MUTABLE-20, R-00-MUTABLE-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     0
+#@alloc-count:       14 List(Small)
+#@expect-stdout:     caught 1
+#@expect-stdout:     3
+#@expect-stdout:     caught 2
+#@expect-stdout:     1
+#@expect-stdout:     caught 3
+#@expect-stdout:     0
+#@expect-stdout:     caught 4
+#@expect-stdout:     plain kept 4
+#@expect-stdout:     caught 4
+#@expect-stdout:     plain kept 4
+#@expect-stdout:     2
+#@prove:             off
+
+# R-00-MUTABLE-20 rule 10 with rule L of the ownership design
+# (docs/implement/ir_codegen_review.md 5.5, finding #2333): a `mutable`
+# parameter rebound through a call, `acc = push(acc, 1)`, is taken by the
+# call, not copied; at the function's panic exit the loan is given back
+# droppable, holding its value or null, and the caller that catches the
+# panic finds its binding dead (it reassigns it). Each panic path is run
+# under the guarded debug heap: nothing is freed twice or kept.
+#   1. push panics while it holds the loan's value (taken by the call);
+#   2. the same one frame further down (the loan lent on);
+#   3. the callee panics itself while the loan holds its value;
+#   4. an owned parameter updated in place at its last use (rule P's Core
+#      case, finding #2332), then a panic: a plain binding a handler reads
+#      keeps its value (its call is given a copy, L3).
+use Io
+
+type Small is 0..1000
+type Wide is 0..100000
+
+function push(xs: List(Small), v: Small) return List(Small)
+    require none
+    ensure  none
+is
+    mutable work: List(Small) = xs
+    work = append(work, v)
+    if count(work) == 7
+        panic "full in push"
+    end if
+    built: List(Small) = work
+    return built
+end push
+
+function grow_param(mutable acc: List(Small), n: Small)
+    require none
+    ensure  none
+is
+    for _ in 1..n
+        acc = push(acc, 1)
+    end for
+end grow_param
+
+function grow_outer(mutable acc: List(Small), n: Small)
+    require none
+    ensure  none
+is
+    grow_param(mutable acc, n)
+end grow_outer
+
+function grow_then_panic(mutable acc: List(Small))
+    require none
+    ensure  none
+is
+    acc = push(acc, 1)
+    acc = push(acc, 2)
+    panic "after two"
+end grow_then_panic
+
+function push_checked(xs: List(Small), v: Small) return List(Small)
+    require none
+    ensure  none
+is
+    ys: List(Small) = append(xs, v)
+    if count(ys) == 5
+        panic "five"
+    end if
+    return ys
+end push_checked
+
+function main() require none ensure none is
+    mutable ax: List(Small) = List()
+    try
+        grow_param(mutable ax, 10)
+    when panic(e)
+        Io.print_line("caught 1")
+    end try
+    ax = List()
+    grow_param(mutable ax, 3)
+    Io.print_line(to_string(count(ax)))
+
+    mutable bx: List(Small) = List()
+    try
+        grow_outer(mutable bx, 10)
+    when panic(e)
+        Io.print_line("caught 2")
+    end try
+    bx = List()
+    bx = append(bx, 5)
+    Io.print_line(to_string(count(bx)))
+
+    mutable cx: List(Small) = List()
+    try
+        grow_then_panic(mutable cx)
+    when panic(e)
+        Io.print_line("caught 3")
+    end try
+    cx = List()
+    Io.print_line(to_string(count(cx)))
+
+    plain: List(Small) = List()
+    for i in 1..6
+        try
+            plain = push_checked(plain, Small(i))
+        when panic(e)
+            Io.print_line("caught 4")
+            Io.print_line(f"plain kept {count(plain)}")
+        end try
+    end for
+
+    mutable dx: List(Small) = List()
+    dx = push_checked(dx, 1)
+    dx = push_checked(dx, 2)
+    Io.print_line(to_string(count(dx)))
+end main

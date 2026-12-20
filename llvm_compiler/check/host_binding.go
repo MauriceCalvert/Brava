@@ -1,0 +1,227 @@
+package check
+
+import (
+	"slices"
+	"strings"
+)
+
+// windowsHostEntries is the compiled policy for named operating-system
+// providers. It enumerates interfaces used by the shipped Windows
+// providers and the named interoperability fixtures. A manifest cannot
+// add entries.
+var windowsHostEntries = map[string][]string{
+	"advapi32.dll": {
+		"DeregisterEventSource",
+		"RegisterEventSourceW",
+		"ReportEventW",
+	},
+	"bcrypt.dll": {
+		"BCryptGenRandom",
+	},
+	"crypt32.dll": {
+		"CertAddEncodedCertificateToStore",
+		"CertCloseStore",
+		"CertEnumCertificatesInStore",
+		"CertFreeCertificateContext",
+		"CertGetCertificateContextProperty",
+		"CertOpenStore",
+		"CertSetCertificateContextProperty",
+	},
+	"gdi32.dll": {
+		"SetDIBitsToDevice",
+	},
+	"icu.dll": {
+		"ucal_close",
+		"ucal_get",
+		"ucal_getCanonicalTimeZoneID",
+		"ucal_getDefaultTimeZone",
+		"ucal_getTZDataVersion",
+		"ucal_getTimeZoneTransitionDate",
+		"ucal_open",
+		"ucal_setMillis",
+	},
+	"iphlpapi.dll": {
+		"ConvertInterfaceAliasToLuid",
+		"ConvertInterfaceLuidToIndex",
+		"ConvertInterfaceNameToLuidW",
+		"GetAdaptersAddresses",
+	},
+	"kernel32.dll": {
+		"AcquireSRWLockExclusive",
+		"AssignProcessToJobObject",
+		"Beep",
+		"CancelIoEx",
+		"CloseHandle",
+		"CloseThreadpoolWait",
+		"CompareStringOrdinal",
+		"CopyFileW",
+		"CreateDirectoryW",
+		"CreateEventW",
+		"CreateFileW",
+		"CreateJobObjectW",
+		"CreateNamedPipeW",
+		"CreatePipe",
+		"CreateProcessW",
+		"CreateThread",
+		"CreateThreadpoolWait",
+		"CreateTimerQueueTimer",
+		"DeleteFileW",
+		"DeleteProcThreadAttributeList",
+		"DeleteTimerQueueTimer",
+		"DuplicateHandle",
+		"EnumSystemCodePagesW",
+		"ExitProcess",
+		"FindClose",
+		"FindFirstFileW",
+		"FindNextFileW",
+		"FlsAlloc",
+		"FlsFree",
+		"FlsSetValue",
+		"FreeEnvironmentStringsW",
+		"GetActiveProcessorCount",
+		"GetBinaryTypeW",
+		"GetCommandLineW",
+		"GetConsoleMode",
+		"GetCurrentProcess",
+		"GetCurrentProcessId",
+		"GetCurrentThreadId",
+		"GetEnvironmentStringsW",
+		"GetEnvironmentVariableW",
+		"GetExitCodeProcess",
+		"GetExitCodeThread",
+		"GetFileAttributesExW",
+		"GetFileInformationByHandleEx",
+		"GetFileSizeEx",
+		"GetFileType",
+		"GetFinalPathNameByHandleW",
+		"GetFullPathNameW",
+		"GetHandleInformation",
+		"GetLastError",
+		"GetModuleFileNameW",
+		"GetModuleHandleW",
+		"GetNamedPipeClientProcessId",
+		"GetNumberOfConsoleInputEvents",
+		"GetOverlappedResult",
+		"GetStdHandle",
+		"GetSystemDirectoryW",
+		"GetSystemTimePreciseAsFileTime",
+		"GetTickCount",
+		"GetTickCount64",
+		"GetUserDefaultLocaleName",
+		"InitializeProcThreadAttributeList",
+		"MoveFileExW",
+		"MultiByteToWideChar",
+		"OpenProcess",
+		"PeekConsoleInputW",
+		"PeekNamedPipe",
+		"QueryInformationJobObject",
+		"QueryPerformanceCounter",
+		"QueryPerformanceFrequency",
+		"ReadFile",
+		"ReleaseSRWLockExclusive",
+		"ResumeThread",
+		"RtlCaptureStackBackTrace",
+		"RtlLookupFunctionEntry",
+		"SetEvent",
+		"SetFileInformationByHandle",
+		"SetFilePointerEx",
+		"SetHandleInformation",
+		"SetInformationJobObject",
+		"SetLastError",
+		"SetStdHandle",
+		"SetThreadStackGuarantee",
+		"SetThreadpoolWait",
+		"SetUnhandledExceptionFilter",
+		"Sleep",
+		"SleepConditionVariableSRW",
+		"TerminateJobObject",
+		"TerminateProcess",
+		"TlsAlloc",
+		"TlsGetValue",
+		"TlsSetValue",
+		"TrySubmitThreadpoolCallback",
+		"UpdateProcThreadAttribute",
+		// the runtime's two memory calls, an arena taken and given back
+		// (RtRegion, R-16-REGION-1); a program's own binding of either is
+		// refused first (E_FOREIGN_MEMORY_API, R-16-EXT-4)
+		"VirtualAlloc",
+		"VirtualFree",
+		"WaitForSingleObject",
+		"WaitForSingleObjectEx",
+		"WaitForThreadpoolWaitCallbacks",
+		"WakeAllConditionVariable",
+		"WakeConditionVariable",
+		"WideCharToMultiByte",
+		"WriteFile",
+	},
+	"ntdll.dll": {
+		"NtOpenFile",
+		"NtQueryInformationFile",
+		"NtQueryInformationProcess",
+		"RtlNtStatusToDosError",
+	},
+	"ucrtbase.dll": {
+		"sqrtf",
+	},
+	"user32.dll": {
+		"CreateWindowExW",
+		"DefWindowProcW",
+		"DestroyWindow",
+		"DispatchMessageW",
+		"GetClientRect",
+		"GetDC",
+		"GetDpiForWindow",
+		"LoadCursorW",
+		"MsgWaitForMultipleObjectsEx",
+		"PeekMessageW",
+		"PostMessageW",
+		"RegisterClassExW",
+		"ReleaseDC",
+		"SetProcessDpiAwarenessContext",
+		"SetWindowTextW",
+		"TranslateMessage",
+		"ValidateRect",
+	},
+	"ws2_32.dll": {
+		"WSACleanup",
+		"WSACloseEvent",
+		"WSACreateEvent",
+		"WSAEventSelect",
+		"WSAGetLastError",
+		"WSAPoll",
+		"WSASocketW",
+		"WSAStartup",
+		"accept",
+		"bind",
+		"closesocket",
+		"connect",
+		"getpeername",
+		"getsockname",
+		"getsockopt",
+		"ioctlsocket",
+		"listen",
+		"recv",
+		"recvfrom",
+		"send",
+		"sendto",
+		"setsockopt",
+		"shutdown",
+	},
+}
+
+// AllowedHostBinding applies the named-provider policy. Linux executables
+// are static and this implementation specifies no named Linux providers.
+// Source analysis without a selected build target checks known Windows
+// pairs without imposing the cross-target compatibility check.
+func AllowedHostBinding(triple, library, entry string) bool {
+	if triple != "" {
+		target := strings.Split(strings.ToLower(triple), "-")
+		windows := slices.Contains(target, "windows") || slices.Contains(target, "win32") ||
+			slices.Contains(target, "mingw32") || slices.Contains(target, "msvc")
+		if !windows || slices.Contains(target, "linux") {
+			return false
+		}
+	}
+	// DLL names are case-insensitive; export names are exact.
+	return slices.Contains(windowsHostEntries[strings.ToLower(library)], entry)
+}

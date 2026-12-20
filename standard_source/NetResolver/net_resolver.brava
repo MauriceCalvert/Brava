@@ -1,0 +1,318 @@
+# DNS resolution over the shared socket provider.
+package NetResolver is
+    use Clock
+    use Time
+    use Collections
+    use Math
+    use Memory
+    use NetAddress
+    use NetDns
+    use NetResolverConfig
+    use NetSystem
+    use Task
+
+public
+    type ResolveFailure is (InvalidHostname, NoHostAddress, ResolverUnavailable, ResolverTimedOut)
+
+    type DialFailure is (ResolutionFailed(resolve_cause: ResolveFailure), DialFailed(connect_cause: ConnectStatus))
+
+    function dial(host: String, port: SocketPort, deadline: @Instant) return Result(SocketLease, DialFailure)
+        require none ensure none is
+        addresses: Result(List(IpLiteral), ResolveFailure) = lookup(host, deadline)
+        case addresses is
+            when Err
+                return Result.Err(error = ResolutionFailed(resolve_cause = addresses.error))
+            when Ok
+                return connect_candidates(addresses.value, port, deadline)
+        end case
+    end dial
+
+
+    function lookup(hostname: String, deadline: @Instant) return Result(List(IpLiteral), ResolveFailure)
+        require none ensure none is
+        literal: @IpLiteral = parse_ip(hostname)
+        if literal?
+            return Result.Ok(value = List(literal))
+        end if
+        canonical: @String = canonical_host(hostname)
+        if not canonical?
+            return Result.Err(error = InvalidHostname)
+        end if
+        until: Instant = earlier(Clock.mark() + TOTAL_LOOKUP_TIME, deadline)
+        loaded: Result(ResolverSettings, ResolverSettingsFailure) = configured_resolver(until)
+        if Clock.remaining(until) == ZERO_DURATION
+            return Result.Err(error = ResolverTimedOut)
+        end if
+        case loaded is
+            when Err
+                if loaded.error == ResolverSettingsTimedOut
+                    return Result.Err(error = ResolverTimedOut)
+                end if
+                return Result.Err(error = ResolverUnavailable)
+            when Ok
+                return lookup_configured(loaded.value, canonical, until)
+        end case
+    end lookup
+
+    # Explicit server endpoints allow a local test peer to serve DNS on an unprivileged port.
+    function lookup_dns(hostname: String, servers: List(SocketEndpoint), deadline: @Instant)
+        return Result(List(IpLiteral), ResolveFailure)
+        require none ensure none is
+        canonical: @String = canonical_host(hostname)
+        if not canonical?
+            return Result.Err(error = InvalidHostname)
+        end if
+        if count(servers) == 0
+            return Result.Err(error = ResolverUnavailable)
+        end if
+        until: Instant = earlier(Clock.mark() + TOTAL_LOOKUP_TIME, deadline)
+        with lookups: TaskScope = Task.scope()
+            v6_lookup: Task(DnsSelection) = Task.start(lookups, query_type, canonical, AddressV6, servers, until)
+            v4_lookup: Task(DnsSelection) = Task.start(lookups, query_type, canonical, AddressV4, servers, until)
+            v6: DnsSelection = Task.join(v6_lookup)
+            v4: DnsSelection = Task.join(v4_lookup)
+            return lookup_result(v6, v4, until)
+        end with
+    end lookup_dns
+
+private
+    function lookup_configured(settings: ResolverSettings, canonical: String, until: Instant)
+        return Result(List(IpLiteral), ResolveFailure) require none ensure none is
+        local: List(IpLiteral) = local_addresses(settings.hosts.mappings, canonical)
+        if Clock.remaining(until) == ZERO_DURATION
+            return Result.Err(error = ResolverTimedOut)
+        end if
+        if count(local) > 0
+            return Result.Ok(value = local)
+        end if
+        servers: List(SocketEndpoint) = List()
+        for server in settings.nameservers.servers
+            address: @SocketIp = socket_address(server)
+            if address?
+                servers = append(servers, SocketEndpoint(address = address, port = DNS_PORT))
+            end if
+        end for
+        return lookup_dns(canonical, servers, until)
+    end lookup_configured
+
+    function connect_candidates(addresses: List(IpLiteral), port: SocketPort, deadline: @Instant)
+        return Result(SocketLease, DialFailure) require none ensure none is
+        outcome: ConnectStatus = ConnectUnreachable
+        for address in addresses
+            endpoint_ip: @SocketIp = socket_address(address)
+            if endpoint_ip?
+                endpoint: SocketEndpoint = SocketEndpoint(address = endpoint_ip, port = port)
+                with lease: SocketLease = connect_socket(endpoint, deadline)
+                    return Result.Ok(value = lease)
+                when Err(failure)
+                    outcome = failure
+                end with
+                if outcome == ConnectTimedOut or outcome == ConnectExhausted
+                    return Result.Err(error = DialFailed(connect_cause = outcome))
+                end if
+            end if
+        end for
+        return Result.Err(error = DialFailed(connect_cause = outcome))
+    end connect_candidates
+
+
+    function lookup_result(v6: DnsSelection, v4: DnsSelection, until: Instant)
+        return Result(List(IpLiteral), ResolveFailure) require none ensure none is
+        found: List(IpLiteral) = literals(v6) & literals(v4)
+        if count(found) > 0
+            return Result.Ok(value = found)
+        end if
+        if Clock.remaining(until) == ZERO_DURATION
+            return Result.Err(error = ResolverTimedOut)
+        end if
+        if v6 == InvalidAlias or v4 == InvalidAlias
+            return Result.Err(error = ResolverUnavailable)
+        end if
+        return Result.Err(error = NoHostAddress)
+    end lookup_result
+
+    DNS_PORT: SocketPort = 53
+    ATTEMPT_TIME: Duration = Time.seconds(2)
+    TOTAL_LOOKUP_TIME: Duration = Time.seconds(10)
+    SERVER_ROUNDS = 2
+    SOURCE_BIND_ATTEMPTS = 8
+    # 2^14 ports, so reducing a 16-bit draw introduces no bias.
+    EPHEMERAL_FIRST: SocketPort = 49_152
+    EPHEMERAL_COUNT: DnsWord = 16_384
+    ID_OFFSET = 1
+    SOURCE_PORT_OFFSET = ID_OFFSET + DNS_WORD_OCTETS
+    ENTROPY_OCTETS = SOURCE_PORT_OFFSET + DNS_WORD_OCTETS - 1
+    MAX_UDP_DNS_PACKET: SocketTransferCount = 4_096
+
+    function earlier(candidate: Instant, deadline: @Instant) return Instant require none ensure none is
+        if deadline? and deadline < candidate
+            return deadline
+        end if
+        return candidate
+    end earlier
+
+    function literals(selection: DnsSelection) return List(IpLiteral) require none ensure none is
+        addresses: List(IpLiteral) = List()
+        case selection is
+            when Addresses
+                for address in selection.values
+                    addresses = append(addresses, IpLiteral(address = address, zone = NONE))
+                end for
+            when QueryAlias | NoAddress | InvalidAlias
+        end case
+        return addresses
+    end literals
+
+    function query_type(name: String, kind: QuestionKind, servers: List(SocketEndpoint), deadline: Instant)
+        return DnsSelection require none ensure none is
+        host: String = name
+        visited: List(String) = List(name)
+        while Clock.remaining(deadline) > ZERO_DURATION
+            reply: DnsReply = query_servers(host, kind, servers, deadline)
+            case reply is
+                when Answer
+                    selection: DnsSelection = select_addresses(reply.records, kind, visited)
+                    case selection is
+                        when QueryAlias
+                            host = selection.target
+                            visited = selection.trail
+                        when Addresses | NoAddress | InvalidAlias
+                            return selection
+                    end case
+                when NameError
+                    return NoAddress
+                when IgnoreReply | RetryOverTcp | ServerError
+                    return InvalidAlias
+            end case
+        end while
+        return InvalidAlias
+    end query_type
+
+    function query_servers(name: String, kind: QuestionKind, servers: List(SocketEndpoint), deadline: Instant)
+        return DnsReply require none ensure none is
+        for round in 1..SERVER_ROUNDS
+            for server in servers
+                if Clock.remaining(deadline) == ZERO_DURATION
+                    return ServerError
+                end if
+                until: Instant = earlier(Clock.mark() + ATTEMPT_TIME, deadline)
+                reply: DnsReply = query_udp(name, kind, server, until)
+                case reply is
+                    when NameError | Answer
+                        return reply
+                    when IgnoreReply | RetryOverTcp | ServerError
+                end case
+            end for
+        end for
+        return ServerError
+    end query_servers
+
+    function query_udp(name: String, kind: QuestionKind, server: SocketEndpoint, deadline: Instant)
+        return DnsReply require none ensure none is
+        family: SocketFamily = address_family(server.address)
+        for attempt in 1..SOURCE_BIND_ATTEMPTS
+            if Clock.remaining(deadline) == ZERO_DURATION
+                return ServerError
+            end if
+            entropy: @List(Byte) = network_entropy()
+            if not entropy? or count(entropy) < ENTROPY_OCTETS
+                return ServerError
+            end if
+            id: @DnsWord = read_word(entropy, ID_OFFSET)
+            draw: @DnsWord = read_word(entropy, SOURCE_PORT_OFFSET)
+            if not id? or not draw?
+                return ServerError
+            end if
+            port: SocketPort = SocketPort(EPHEMERAL_FIRST + Math.remainder(draw, EPHEMERAL_COUNT))
+            question: DnsQuestion = DnsQuestion(name = name, kind = kind, id = id)
+            packet: @List(Byte) = encode_question(question)
+            if not packet?
+                return ServerError
+            end if
+            status: SocketStatus = SocketFailed
+            reply: DnsReply = ServerError
+            with lease: SocketLease = acquire(family, DatagramSocket)
+                status = bind_wildcard(lease, port)
+                if status == SocketReady
+                    reply = exchange_datagram(lease, server, question, packet, deadline)
+                end if
+            when Err(failure)
+                status = failure
+            end with
+            if status <> SocketAddressInUse
+                case reply is
+                    when RetryOverTcp
+                        return query_tcp(server, question, packet, deadline)
+                    when IgnoreReply | NameError | ServerError | Answer
+                        return reply
+                end case
+            end if
+        end for
+        return ServerError
+    end query_udp
+
+    function exchange_datagram(lease: SocketLease, server: SocketEndpoint, question: DnsQuestion,
+                               packet: List(Byte), deadline: Instant) return DnsReply require none ensure none is
+        sent: Result(SocketTransferCount, TransferStatus) = send_datagram_until(lease, server, packet, deadline)
+        case sent is
+            when Err
+                return ServerError
+            when Ok
+        end case
+        while Clock.remaining(deadline) > ZERO_DURATION
+            received: Result(SocketDatagram, TransferStatus) = receive_datagram_until(lease, MAX_UDP_DNS_PACKET, deadline)
+            case received is
+                when Err
+                    if received.error <> TransferTruncated
+                        return ServerError
+                    end if
+                when Ok
+                    sender: SocketEndpoint = received.value.sender
+                    if sender.port == server.port and format_ip(sender.address) == format_ip(server.address)
+                        reply: DnsReply = decode_reply(received.value.data, question)
+                        case reply is
+                            when IgnoreReply
+                            when RetryOverTcp | NameError | ServerError | Answer
+                                return reply
+                        end case
+                    end if
+            end case
+        end while
+        return ServerError
+    end exchange_datagram
+
+    function query_tcp(server: SocketEndpoint, question: DnsQuestion, packet: List(Byte), deadline: Instant)
+        return DnsReply require none ensure none is
+        reply: DnsReply = ServerError
+        with lease: SocketLease = connect_socket(server, deadline)
+            reply = exchange_stream(lease, question, packet, deadline)
+        when Err(failure)
+            reply = ServerError
+        end with
+        return reply
+    end query_tcp
+
+    function exchange_stream(lease: SocketLease, question: DnsQuestion, packet: List(Byte), deadline: Instant)
+        return DnsReply require none ensure none is
+        if count(packet) > DnsWord'last
+            return ServerError
+        end if
+        request: List(Byte) = word_bytes(DnsWord(count(packet))) & packet
+        if not write_all(lease, request, deadline)
+            return ServerError
+        end if
+        prefix: @List(Byte) = read_exactly(lease, DNS_WORD_OCTETS, deadline)
+        if not prefix? or count(prefix) <> DNS_WORD_OCTETS
+            return ServerError
+        end if
+        size: @DnsWord = read_word(prefix, 1)
+        if not size?
+            return ServerError
+        end if
+        packet_reply: @List(Byte) = read_exactly(lease, SocketTransferCount(size), deadline)
+        if packet_reply?
+            return decode_reply(packet_reply, question)
+        end if
+        return ServerError
+    end exchange_stream
+end NetResolver

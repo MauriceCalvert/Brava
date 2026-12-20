@@ -1,0 +1,357 @@
+# HtmlFormatter package — parse, check and emit HTML (see
+# ../htmlformat.brava, section 3). Consumes the standard Html
+# package (§20.4): Html.parse, Document, HtmlElement and Node.
+
+package HtmlFormatter is
+
+    use Html
+    use Parse
+    use FormatConfig
+    use FormatDiagnostics
+    use Query
+    use Collections
+    use Memory
+
+public
+
+    # Format an HTML string.
+    #
+    # Returns the formatted HTML and a list of diagnostics
+    # (parse errors + format warnings). The output is always
+    # produced, even if the input had errors — the Html parser
+    # recovers and builds a partial tree.
+    function format_html(source: String, config: Config) return String, List(Diagnostic) is
+        result: Html.ParseResult = Html.parse(source)
+        mutable parse_diags: List(Diagnostic) = List()
+        for e in result.errors
+            parse_diags = append(parse_diags, Diagnostic.ParserError(error = e))
+        end for
+        format_diags: List(Diagnostic) = check_tree(result.document.root)
+        all_diags: List(Diagnostic) = merge(parse_diags, format_diags)
+        output: String = emit_document(result.document, config)
+        return output, all_diags
+    end format_html
+
+    # Format with default configuration.
+    function format_html_default(source: String) return String, List(Diagnostic) is
+        return format_html(source, DEFAULT)
+    end format_html_default
+
+    # Diagnostic totals for the summary line.
+    type Tally is 0..4_294_967_296
+
+    group DiagCounts is
+        errors: Tally
+        warnings: Tally
+    end DiagCounts
+
+    ZERO_DIAG: DiagCounts = DiagCounts(errors = 0, warnings = 0)
+
+    # Aggregate diagnostics using reduce (§17.2): a pure fold of
+    # the diagnostic list into error/warning counts.
+    function count_diagnostics(diags: List(Diagnostic)) return DiagCounts is
+        return reduce(diags, ZERO_DIAG, tally)
+    end count_diagnostics
+
+internal
+
+    # Nesting depth of an element in the output.
+    type Depth is 0..10_000
+
+    # One step of count_diagnostics: copy the running counts with
+    # one member bumped (group copy-with, §4.1.2).
+    function tally(acc: DiagCounts, d: Diagnostic) return DiagCounts is
+        # A list holds at most MAX_LENGTH diagnostics, so a count stops
+        # at Tally'last; the guard states it.
+        case d is
+            when ParserError
+                if acc.errors < Tally'last
+                    return DiagCounts(from acc, errors = acc.errors + 1)
+                end if
+            when FormatWarning
+                if acc.warnings < Tally'last
+                    return DiagCounts(from acc, warnings = acc.warnings + 1)
+                end if
+        end case
+        return acc
+    end tally
+
+    # #-------------------------------------------------------------
+    # Tree checks — produce format warnings
+    # #-------------------------------------------------------------
+
+    # Check the tree for formatting issues.
+    # Uses flat_map: each child may produce zero or more warnings,
+    # and the results from all descendants are flattened.
+    function check_tree(e: HtmlElement) return List(Diagnostic) is
+        function child_warnings(n: Node) return List(Diagnostic) is
+            case n is
+                when ElementNode
+                    return check_tree(n.element)
+                when TextNode
+                    return List()
+                when CommentNode
+                    return List()
+            end case
+        end child_warnings
+        nested: List(Diagnostic) = flat_map(children(e), child_warnings)
+        return merge(check_element(e), nested)
+    end check_tree
+
+    # Is this node a block-level element?
+    function is_block_node(n: Node) return Boolean is
+        case n is
+            when ElementNode
+                return is_block(tag_name(n.element))
+            when TextNode
+                return FALSE
+            when CommentNode
+                return FALSE
+        end case
+    end is_block_node
+
+    # Check a single element for common issues.
+    function check_element(e: HtmlElement) return List(Diagnostic) is
+        mutable warnings: List(Diagnostic) = List()
+        tag: String = tag_name(e)
+        ln: TextOffset = source_position(e).line
+        # Inline element containing block elements: first_or finds
+        # the first block-level child, if any.
+        if is_inline(tag)
+            first_block: @Node = first_or(children(e), is_block_node)
+            if first_block?
+                warnings = append(warnings, Diagnostic.FormatWarning(
+                    line = ln,
+                    message = f"inline <{tag}> contains block element"))
+            end if
+        end if
+        # Image without alt.
+        if tag == "img"
+            alt: @String = attribute(e, "alt")
+            if not alt?
+                warnings = append(warnings, Diagnostic.FormatWarning(
+                    line = ln,
+                    message = "img missing alt attribute"))
+            end if
+        end if
+        # Anchor without href.
+        if tag == "a"
+            href: @String = attribute(e, "href")
+            if not href?
+                warnings = append(warnings, Diagnostic.FormatWarning(
+                    line = ln,
+                    message = "anchor missing href attribute"))
+            end if
+        end if
+        result: List(Diagnostic) = warnings
+        return result
+    end check_element
+
+    # #-------------------------------------------------------------
+    # Emitter — tree to string
+    # #-------------------------------------------------------------
+
+    LINE_FEED: String = "" & CodePoint.LineFeed
+
+    function document_heading() return String is
+        return "<!DOCTYPE html>" & LINE_FEED
+    end document_heading
+
+    # Emit a complete document.
+    function emit_document(doc: Document, config: Config) return String is
+        return document_heading() & emit_element(doc.root, config, 0)
+    end emit_document
+
+    # Emit an element and its children, recursively.
+    function emit_element(e: HtmlElement, config: Config, depth: Depth) return String is
+        tag: String = tag_name(e)
+        indent: String = make_indent(config.indent, depth)
+        attrs: String = emit_attributes(e, config)
+        if is_void(tag)
+            close: String = ">"
+            case config.void_style is
+                when SelfClose
+                    close = " />"
+                when NoSlash
+                    close = ">"
+            end case
+            return indent & "<" & tag & attrs & close
+        end if
+        nodes: List(Node) = children(e)
+        if has_only_text(nodes)
+            # Inline: <tag>text</tag> on one line.
+            text: String = normalise_text(text_of(e))
+            return indent & "<" & tag & attrs & ">" &
+                text & "</" & tag & ">"
+        end if
+        # Open tag, children, close tag — one per line. Past Depth'last
+        # levels the children keep the deepest indentation.
+        child_depth: Depth = depth
+        if depth < Depth'last
+            child_depth = depth + 1
+        end if
+        child_indent: String = make_indent(config.indent, child_depth)
+        mutable parts: List(String) = List(indent & "<" & tag & attrs & ">")
+        for node in nodes
+            case node is
+                when ElementNode
+                    parts = append(parts, emit_element(node.element, config, child_depth))
+                when TextNode
+                    trimmed: String = normalise_text(node.text)
+                    if count(trimmed) > 0
+                        parts = append(parts, child_indent & trimmed)
+                    end if
+                when CommentNode
+                    case config.comments is
+                        when Preserve
+                            parts = append(parts, child_indent &
+                                "<!-- " & trim(node.text) & " -->")
+                        when Strip
+                            # Omitted.
+                    end case
+            end case
+        end for
+        parts = append(parts, indent & "</" & tag & ">")
+        return join(parts, LINE_FEED)
+    end emit_element
+
+    # Absent value -> default. (`value_or` was removed with safe
+    # navigation, §8.4: a default is an `if` or a user function.)
+    function text_or(v: @String, fallback: String) return String is
+        if v?
+            return v
+        end if
+        return fallback
+    end text_or
+
+    # Emit attributes for an element.
+    function emit_attributes(e: HtmlElement, config: Config) return String is
+        attrs: Map(String, String) = attributes(e)
+        mutable names: List(String) = List()
+        for name, _ in attrs
+            names = append(names, name)
+        end for
+        case config.attr_order is
+            when Alphabetical
+                names = sort(names)
+            when Preserve
+                # Map order (ascending), as parsed.
+        end case
+        value_q: String = """"
+        case config.quote_style is
+            when DoubleQuotes
+                value_q = """"
+            when SingleQuotes
+                value_q = "'"
+        end case
+        out: String = ""
+        for key in names
+            out = out & " " & key & "=" & value_q & text_or(get(attrs, key), "") & value_q
+        end for
+        return out
+    end emit_attributes
+
+    # #-------------------------------------------------------------
+    # Text normalisation — Parse combinators
+    # #-------------------------------------------------------------
+
+    # Collapse runs of whitespace to a single space.
+    # A compile-time-constant Parse combinator (§17.22).
+    WHITESPACE_RUN: Parser(Match) = one_or_more(whitespace())
+
+    # The text without the spaces, tabs and line breaks at its ends. The
+    # core classifies no code points (R-03-OPS_GLYPH-1): the program says
+    # which ones it means.
+    function is_blank(glyph: CodePoint) return Boolean
+        require none
+        ensure  none
+    is
+        return glyph == Space or glyph == Tab or glyph == LineFeed or glyph == CarriageReturn
+    end is_blank
+
+    function trim(text: String) return String
+        require none
+        ensure  none
+    is
+        mutable kept: String = ""
+        mutable pending: String = ""
+        started: Boolean = FALSE
+        for glyph in text
+            if is_blank(glyph)
+                if started
+                    pending = append(pending, glyph)
+                end if
+            else
+                kept = kept & pending
+                pending = ""
+                kept = append(kept, glyph)
+                started = TRUE
+            end if
+        end for
+        result_value: String = kept
+        return result_value
+    end trim
+
+    function normalise_text(text: String) return String is
+        return replace_all(trim(text), WHITESPACE_RUN, " ")
+    end normalise_text
+
+    # #-------------------------------------------------------------
+    # Helpers
+    # #-------------------------------------------------------------
+
+    function make_indent(width: IndentWidth, depth: Depth) return String is
+        spaces: Tally = Tally(width) * Tally(depth)
+        return repeat(" ", spaces)
+    end make_indent
+
+    # Does this node list contain only text (no elements)?
+    function has_only_text(nodes: List(Node)) return Boolean is
+        for node in nodes
+            case node is
+                when ElementNode
+                    return FALSE
+                when TextNode
+                    next
+                when CommentNode
+                    next
+            end case
+        end for
+        return TRUE
+    end has_only_text
+
+    # Void elements (HTML5).
+    VOID_ELEMENTS: List(String) = List(
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr")
+
+    # Membership by first_or: the first list entry equal to tag.
+    function is_void(tag: String) return Boolean is
+        function same_tag(v: String) return Boolean is
+            return v == tag
+        end same_tag
+        found: @String = first_or(VOID_ELEMENTS, same_tag)
+        return found?
+    end is_void
+
+    # Block-level elements (simplified list).
+    BLOCK_ELEMENTS: List(String) = List(
+        "address", "article", "aside", "blockquote", "details",
+        "dialog", "dd", "div", "dl", "dt", "fieldset", "figcaption",
+        "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+        "h6", "header", "hgroup", "hr", "li", "main", "nav", "ol",
+        "p", "pre", "section", "table", "ul")
+
+    function is_block(tag: String) return Boolean is
+        function same_tag(b: String) return Boolean is
+            return b == tag
+        end same_tag
+        found: @String = first_or(BLOCK_ELEMENTS, same_tag)
+        return found?
+    end is_block
+
+    function is_inline(tag: String) return Boolean is
+        return not is_block(tag) and not is_void(tag)
+    end is_inline
+
+end HtmlFormatter

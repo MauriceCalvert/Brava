@@ -1,0 +1,156 @@
+#@test_id:           T-17-HTTPD-1-supervise_refusals
+#@spec:              R-17-HTTPD-1, R-17-HTTPD-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     missing: r17httpd3_missing_directory/none.json: cannot be read
+#@expect-stdout:     invalid: version: 0 is outside 1 .. 2147483647
+#@expect-stdout:     absent: services[1].pool.program: r17httpd3_absent_program cannot be located
+# R-17-HTTPD-3: supervise validates the whole configuration before anything
+# starts: a file it cannot read, a refusal of the format, and a worker
+# program it cannot locate each end it with the message naming the failure.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+use File
+use Process
+
+ABSENT: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""host" &
+        "s"":[""example.test""]},{""address"":""0.0.0.0"",""port"":8443,""hosts"":[""ex" &
+        "ample.test"",""other.test""],""identities"":[{""chain"":""example.pem"",""ke" &
+        "y"":""example.key""},{""chain"":""other.pem"",""key"":""other.key""}]}],""serv" &
+        "ices"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/" &
+        "orders/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/" &
+        "json"",""body_limit"":1024,""pool"":{""program"":""r17httpd3_absent_progra" &
+        "m"",""arguments"":[],""workers"":1,""queue"":4,""queue_deadline_millisecon" &
+        "ds"":1000},""reply_deadline_milliseconds"":5000,""cors"":{""origins"":[""h" &
+        "ttps://app.example.test""],""methods"":[""GET"",""POST""],""fields"":[],""cr" &
+        "edentials"":false,""max_age_seconds"":600}},{""name"":""account"",""routes" &
+        """:[{""host"":""example.test"",""path"":""/account""}],""methods"":[""GET""],""a" &
+        "uthentication"":{""token_verifier"":""11qYAYKxCrfVS/7TyWQHOg7hcvPapiMl" &
+        "rwIaaPcHURo=""},""pool"":{""program"":""account"",""arguments"":[],""workers" &
+        """:1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""name"":""site""," &
+        """routes"":[{""host"":""example.test"",""path"":""/site/{file}""}],""methods""" &
+        ":[""GET"",""HEAD""],""static"":""site""}]}"
+
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+# The status line of the first response, the last record, and whether the
+# output holds a field line of that name.
+function first_status(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    return line
+                end if
+            end for
+            return "no response"
+    end case
+end first_status
+
+function statuses(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    mutable found: String = ""
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, "HTTP/1.1 ")
+                    if count(found) > 0
+                        found = found & ", "
+                    end if
+                    found = found & right(line, count(line) - 9)
+                end if
+            end for
+    end case
+    result: String = found
+    return result
+end statuses
+
+function has_field(outcome: Result(ScriptedOutcome, String), name: String) return Boolean
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return FALSE
+        when Ok
+            lines: List(String) = split(decode_replacing(outcome.value.output), CRLF)
+            for line in lines
+                if starts_with(line, name & ":")
+                    return TRUE
+                end if
+            end for
+            return FALSE
+    end case
+end has_field
+
+function records_of(outcome: Result(ScriptedOutcome, String)) return List(String)
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return List()
+        when Ok
+            return outcome.value.records
+    end case
+end records_of
+
+function refusal(outcome: Result(ScriptedOutcome, String)) return String
+    require none
+    ensure  none
+is
+    case outcome is
+        when Err
+            return "refused: " & outcome.error
+        when Ok
+            return "accepted"
+    end case
+end refusal
+
+function attempt(label: String, path: String) require none ensure none is
+    outcome: Result(Boolean, ProcessError) = supervise(path)
+    case outcome is
+        when Ok
+            panic "supervise started"
+        when Err
+            print_line(label & ": " & outcome.error.message)
+    end case
+end attempt
+
+function main() require none ensure none is
+    attempt("missing", "r17httpd3_missing_directory/none.json")
+    _ = write_text("r17httpd3_invalid.json", "{""version"":0}")
+    attempt("invalid", "r17httpd3_invalid.json")
+    _ = write_text("r17httpd3_absent.json", ABSENT)
+    attempt("absent", "r17httpd3_absent.json")
+    _ = delete_file("r17httpd3_invalid.json")
+    _ = delete_file("r17httpd3_absent.json")
+end main

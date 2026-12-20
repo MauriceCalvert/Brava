@@ -1,0 +1,235 @@
+# uuid.brava
+#
+# Universally unique 128-bit identifiers (RFC 4122).
+#
+# UUIDs provide unique identity without coordination. No central
+# authority, no sequence counter, no collision in practice. The
+# version 4 (random) UUID has 122 bits of entropy — the probability
+# of collision is negligible for any practical application.
+#
+# Common uses: database primary keys, message correlation IDs,
+# distributed system node identifiers, unique file names,
+# idempotency keys for API requests.
+#
+# The string representation is the standard 8-4-4-4-12 hex format:
+#   "550e8400-e29b-41d4-a716-446655440000"
+#
+# Usage:
+#   use Uuid
+#
+#   id: Uuid = uuid()
+#   Io.print_line(to_string(id))
+#
+#   # Parse from external source:
+#   case parse("550e8400-e29b-41d4-a716-446655440000") is
+#       when Ok =>
+#           process(result.value)
+#       when Err =>
+#           log(result.error)
+#   end case
+#
+#   # As a Map key:
+#   sessions: Map(Uuid, Session) = Map()
+
+package Uuid is
+
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+    use Random
+
+private
+
+    # A hexadecimal digit's value.
+    type Nibble is 0 .. 15
+
+    HEX_LOWER: String = "0123456789abcdef"
+    HEX_UPPER: String = "0123456789ABCDEF"
+
+    # The value of the hexadecimal digit c (either case), NONE for any
+    # other code point.
+    function nibble_of(c: CodePoint) return @Nibble require none ensure none is
+        code: @HexCode = HexCode'try(Discrete.code(c))
+        if not code?
+            return NONE
+        end if
+        number: HexCode = code
+        if number >= 48 and number <= 57
+            return Nibble(number - 48)
+        end if
+        if number >= 97 and number <= 102
+            return Nibble(number - 87)
+        end if
+        if number >= 65 and number <= 70
+            return Nibble(number - 55)
+        end if
+        return NONE
+    end nibble_of
+
+    # How many of a UUID's 32 digits a pattern has used.
+    type DigitCount is 0 .. 32
+
+    # The code of a code point, narrowed for the digit tests.
+    type HexCode is 0 .. 0x10_FFFF
+
+    # The digit with value n, in lower or upper case.
+    function digit_of(n: Nibble, upper: Boolean) return CodePoint require none ensure none is
+        if upper
+            return HEX_UPPER[n + 1]
+        end if
+        return HEX_LOWER[n + 1]
+    end digit_of
+
+public
+
+    # ===================================================================
+    # 1. Uuid class
+    # ===================================================================
+
+    # A UUID is 16 bytes; the string form is the 8-4-4-4-12 hex digits.
+    class Uuid is Equatable, Comparable, Formattable
+    public
+
+        # Generate a new random UUID (version 4).
+        # Impure: reads system entropy (Random's system_entropy slot,
+        # R-17-RANDOM-10; the build binds its provider). The first 16
+        # entropy bytes, with the version nibble (4) and the variant bits
+        # (10) set (RFC 4122 4.4).
+        function uuid() return Uuid require none ensure none is
+            entropy: List(Byte) = Random.system_entropy()
+            mutable bytes: List(Byte) = List()
+            for k in 1 .. 16
+                raw: Byte = 0
+                picked: @Byte = get(entropy, k)
+                if picked?
+                    raw = picked
+                end if
+                if k == 7
+                    raw = Byte(Math.remainder(raw, 16) + 64)
+                end if
+                if k == 9
+                    raw = Byte(Math.remainder(raw, 64) + 128)
+                end if
+                bytes = append(bytes, raw)
+            end for
+            if count(bytes) <> 16
+                return NIL   # unreachable: the loop appends 16 bytes
+            end if
+            octets: List(Byte) = bytes
+            return Uuid(octets)
+        end uuid
+
+        # The UUID of 16 bytes.
+        function from_bytes(bytes: List(Byte)) return Uuid
+            require count(bytes) == 16
+            ensure  none
+        is
+            return Uuid(bytes)
+        end from_bytes
+
+        # The 16 bytes of the UUID.
+        function to_bytes(u: Uuid) return List(Byte) require none ensure none is
+            return u.octets
+        end to_bytes
+
+        # Parse a UUID from its standard string representation
+        # (8-4-4-4-12 hex digits of either case, dashes between the
+        # groups). Returns Err if the string is not a valid UUID.
+        function parse(s: String) return Result(Uuid, String) require none ensure none is
+            if count(s) <> 36
+                return Result.Err(error = f"parse: a UUID has 36 characters, got {count(s)}")
+            end if
+            mutable bytes: List(Byte) = List()
+            high: Nibble = 0
+            have_high: Boolean = FALSE
+            for k in s'range
+                if k == 9 or k == 14 or k == 19 or k == 24
+                    if s[k] <> "-"
+                        return Result.Err(error = f"parse: expected a dash at position {k}")
+                    end if
+                else
+                    digit: @Nibble = nibble_of(s[k])
+                    if not digit?
+                        return Result.Err(error = f"parse: not a hexadecimal digit at position {k}")
+                    end if
+                    value: Nibble = digit
+                    if have_high
+                        bytes = append(bytes, Byte(high * 16 + value))
+                        have_high = FALSE
+                    else
+                        high = value
+                        have_high = TRUE
+                    end if
+                end if
+            end for
+            if count(bytes) <> 16
+                return Result.Err(error = "parse: not 16 bytes")
+            end if
+            parsed_bytes: List(Byte) = bytes
+            return Result.Ok(value = Uuid(parsed_bytes))
+        end parse
+
+        # Return the standard 8-4-4-4-12 hex string representation
+        # (lower case).
+        function to_string(u: Uuid) return String require none ensure none is
+            return format(u, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+        end to_string
+
+        # Format the UUID according to the pattern: each `x` is the next
+        # hex digit in lower case, each `X` the next in upper case, any
+        # other character stands for itself. The 32 digits are used in
+        # order; a placeholder after the 32nd stands for itself, digits
+        # the pattern has no placeholder for are dropped. An empty
+        # pattern gives the standard representation.
+        function format(u: Uuid, pattern: String) return String require none ensure none is
+            if count(pattern) == 0
+                return to_string(u)
+            end if
+            mutable text: String = ""
+            used: DigitCount = 0
+            for c in pattern
+                if (c == "x" or c == "X") and used < 32
+                    byte: Byte = 0
+                    picked: @Byte = get(u.octets, Math.quotient(used, 2) + 1)
+                    if picked?
+                        byte = picked
+                    end if
+                    half: Nibble = Nibble(Math.remainder(byte, 16))
+                    if Math.remainder(used, 2) == 0
+                        half = Nibble(Math.quotient(byte, 16))
+                    end if
+                    text = append(text, digit_of(half, c == "X"))
+                    used = used + 1
+                else
+                    text = append(text, c)
+                end if
+            end for
+            result: String = text
+            return result
+        end format
+
+        # Equality and ordering derive from the canonical lowercase
+        # 8-4-4-4-12 string: fixed width, so its lexicographic order is
+        # the byte order (R-06-HASH-3/4).
+        function order_key(u: Uuid) return String require none ensure none is
+            return to_string(u)
+        end order_key
+
+    private
+        constructor Uuid(bytes: List(Byte))
+            require count(bytes) == 16
+        is
+            octets = bytes
+        end Uuid
+
+        octets: List(Byte)
+
+    end Uuid
+
+    # The nil UUID (all zeros). Used as a sentinel or placeholder when a
+    # real UUID is not yet available.
+    NIL: Uuid = from_bytes(List(Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0),
+                                Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0), Byte(0)))
+
+end Uuid

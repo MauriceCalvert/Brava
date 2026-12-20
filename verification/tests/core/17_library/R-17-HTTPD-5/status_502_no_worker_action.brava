@@ -1,0 +1,64 @@
+#@test_id:           T-17-HTTPD-5-status_502_no_worker_action
+#@spec:              R-17-HTTPD-5, R-17-HTTPD-17, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     HTTP/1.1 200 OK
+#@expect-stdout:     HTTP/1.1 502 Bad Gateway
+#@expect-stdout:     record: status=502
+#@expect-stdout:     record: failure=worker_ended
+#@expect-stdout:     responses 2
+# R-17-HTTPD-18: a request that reaches a worker when the workers list is
+# exhausted is answered as Vanish: the worker ends while it holds it, which
+# is 502 (R-17-HTTPD-5), and the connection closes, so the third request
+# is not read.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""example.test" &
+        """]}],""services"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/orde" &
+        "rs/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/json"",""body_limit"":10" &
+        "24,""pool"":{""program"":""orders"",""arguments"":[],""workers"":1,""queue"":4,""queue_deadline_" &
+        "milliseconds"":1000},""reply_deadline_milliseconds"":5000},{""name"":""forms"",""routes"":[{""ho" &
+        "st"":""example.test"",""path"":""/forms""}],""methods"":[""POST""],""media_type"":""application/" &
+        "x-www-form-urlencoded"",""body_limit"":1024,""pool"":{""program"":""forms"",""arguments"":[],""w" &
+        "orkers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""name"":""feed"",""routes"":[{""" &
+        "host"":""example.test"",""path"":""/feed""},{""host"":""example.test"",""path"":""/plain""}],""m" &
+        "ethods"":[""GET"",""HEAD""],""pool"":{""program"":""feed"",""arguments"":[],""workers"":1,""queu" &
+        "e"":4,""queue_deadline_milliseconds"":1000},""events"":[{""path"":""/feed"",""lifetime_seconds""" &
+        ":60}]}]}"
+
+function main() require none ensure none is
+    request: String = "GET /orders/1 HTTP/1.1" & CRLF & "Host: example.test" &
+                      CRLF & CRLF
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(
+        configuration = CONFIGURATION, input = encode(request & request & request),
+        workers = List(Answer(reply = ServiceReply(status = 200, fields = List(), content = List())))))
+    case outcome is
+        when Err
+            panic "configuration refused: " & outcome.error
+        when Ok
+            for line in split(decode_replacing(outcome.value.output), CRLF)
+                if starts_with(line, "HTTP/1.1 ")
+                    print_line(line)
+                end if
+            end for
+            last_record: @String = get(outcome.value.records, count(outcome.value.records))
+            if not last_record?
+                panic "no record"
+            end if
+            for part in split(last_record, " ")
+                if starts_with(part, "status=") or starts_with(part, "failure=")
+                    print_line("record: " & part)
+                end if
+            end for
+            print_line(f"responses {count(outcome.value.records)}")
+    end case
+end main

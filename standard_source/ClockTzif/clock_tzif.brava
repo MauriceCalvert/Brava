@@ -1,0 +1,500 @@
+# RFC 9636. Decode the system's leap-free TZif database into Clock rules.
+package ClockTzif is
+    use Clock
+    use Time
+    use Collections
+    use Math
+    use Memory
+    use Utf8
+
+public
+
+    # Limits on hostile zone data (R-00-INPUT-3, R-17-TZIF-1): the real
+    # database's zone files are under 4 KiB with a few hundred transitions.
+    MAX_TZIF_BYTES = 1_048_576
+    MAX_TZIF_TRANSITIONS = 4096
+    MAX_TZIF_CHARS = 1024
+    MAX_POSIX_SPEC = 256
+
+    function decode_posix(specification: String) return Result(Zone, String) require none ensure none is
+        if count(specification) > MAX_POSIX_SPEC
+            return Result.Err(error = "TZif footer over the length limit")
+        end if
+        initial: ZoneRule = ZoneRule(at = ZoneSecond'first, shift = 0, dst = FALSE)
+        return complete_zone(specification, "", List(initial), Utf8.encode(specification), FALSE)
+    end decode_posix
+
+    function decode_zone(name: String, version: String, data: List(Byte))
+        return Result(Zone, String) require none ensure none is
+        if count(data) > MAX_TZIF_BYTES
+            return Result.Err(error = "TZif data over the size limit")
+        end if
+        first_header: Header = read_header(data, 0)
+        if not first_header.valid
+            return Result.Err(error = "invalid TZif header")
+        end if
+        if first_header.transitions > MAX_TZIF_TRANSITIONS or first_header.abbreviations > MAX_TZIF_CHARS
+            return Result.Err(error = "TZif counts over the limit")
+        end if
+        header: Header = first_header
+        start: TzIndex = 44
+        width: TzWidth = 4
+        if first_header.version <> 0
+            next_header: TzIndex = ahead(start, Distance(block_size(first_header, width)))
+            header = read_header(data, next_header)
+            if not header.valid or header.version <> first_header.version
+                return Result.Err(error = "invalid extended TZif header")
+            end if
+            if header.transitions > MAX_TZIF_TRANSITIONS or header.abbreviations > MAX_TZIF_CHARS
+                return Result.Err(error = "TZif counts over the limit")
+            end if
+            start = plus(next_header, 44)
+            width = 8
+        end if
+        block_end: TzIndex = ahead(start, Distance(block_size(header, width)))
+        if block_end > count(data) or header.leaps <> 0
+            return Result.Err(error = "truncated or leap-adjusted TZif data")
+        end if
+
+        indices: TzIndex = ahead(start, Distance(header.transitions * width))
+        types: TzIndex = ahead(indices, Distance(header.transitions))
+        initial: @ZoneRule = zone_rule(data, types, ZoneSecond'first)
+        if not initial?
+            return Result.Err(error = "invalid initial TZif offset")
+        end if
+        rules: List(ZoneRule) = List(initial)
+        previous: TzifInteger = TzifInteger'first
+        transition_count: Count32 = header.transitions
+        for index in 0..transition_count - 1
+            at: TzifInteger = signed_field(data, ahead(start, Distance(index * width)), width)
+            kind: Octet = octet(data, ahead(indices, Distance(index)))
+            if (index > 0 and at <= previous) or kind >= header.types
+                return Result.Err(error = "invalid TZif transition")
+            end if
+            previous = at
+            if at <= ZoneSecond'last
+                instant: ZoneSecond = ZoneSecond'first
+                if at >= ZoneSecond'first
+                    instant = ZoneSecond(at)
+                end if
+                rule: @ZoneRule = zone_rule(data, ahead(types, Distance(kind * 6)), instant)
+                if not rule?
+                    return Result.Err(error = "invalid TZif offset")
+                end if
+                rules = append(rules, rule)
+            end if
+        end for
+        if width == 8
+            if block_end + 2 > count(data) or octet(data, block_end) <> 10 or
+               octet(data, count(data) - 1) <> 10
+                return Result.Err(error = "invalid TZif footer")
+            end if
+            footer: List(Byte) = List()
+            footer_first: TzIndex = plus(block_end, 1)
+            footer_last: TzIndex = TzIndex(count(data) - 2)
+            for index in footer_first..footer_last
+                value: Octet = octet(data, index)
+                if value < 32 or value > 126
+                    return Result.Err(error = "invalid TZif footer character")
+                end if
+                footer = append(footer, Byte(value))
+            end for
+            if count(footer) > 0 and previous <= ZoneSecond'last
+                return complete_zone(name, version, rules, footer, header.transitions > 0)
+            end if
+        end if
+        return Result.Ok(value = Zone(name = name, database_version = version, rules = rules))
+    end decode_zone
+
+private
+
+    type TzifInteger is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+    type Octet is 0..255
+    type Look is -1..255
+    type TzIndex is -16..1_000_000_000_000
+    type BlockSize is 0..100_000_000_000
+    type Step is 0..100
+    type Distance is 0..200_000_000_000
+    type TzWidth is 4..8
+    type Count32 is 0..2_147_483_647
+    type Signed32 is -2_147_483_648..2_147_483_647
+    type Unsigned32 is 0..4_294_967_295
+    type Cursor is 0..4_294_967_297
+    type HourLimit is 0..167
+    type HmsValue is -604_800..1_000_000
+    type SmallNumber is -1..999
+    type DigitValue is -1..9
+    type Tens is 0..99
+    type Sign is -1..1
+    type Magnitude is 0..604_800
+    type DayField is 0..365
+    type MonthField is 0..12
+    type WeekField is 0..5
+    type SecondsField is -604_800..604_800
+
+    group Header is
+        valid: Boolean = FALSE
+        version: Octet = 0
+        utc_indicators: Count32 = 0
+        standard_indicators: Count32 = 0
+        leaps: Count32 = 0
+        transitions: Count32 = 0
+        types: Count32 = 0
+        abbreviations: Count32 = 0
+    end Header
+
+    # The byte at a zero-based offset, 0 outside the data. Every caller
+    # has checked the offset against the data length, so the 0 is never read.
+    function octet(data: List(Byte), index: TzIndex) return Octet require none ensure none is
+        if index < 0 or index >= count(data)
+            return 0
+        end if
+        return Octet(data[ElementCount(index + 1)])
+    end octet
+
+    # An offset moved forward by a small step, held where it is at the
+    # ceiling (no data reaches it: a list holds at most 2^32 elements).
+    function plus(index: TzIndex, step: Step) return TzIndex require none ensure none is
+        if index > 999_999_999_000
+            return index
+        end if
+        return TzIndex(index + step)
+    end plus
+
+    function ahead(index: TzIndex, distance: Distance) return TzIndex require none ensure none is
+        if index > 800_000_000_000
+            return index
+        end if
+        return TzIndex(index + distance)
+    end ahead
+
+    function unsigned_word(data: List(Byte), index: TzIndex) return Unsigned32 require none ensure none is
+        return Unsigned32(octet(data, index) * 16_777_216 + octet(data, plus(index, 1)) * 65_536 +
+                          octet(data, plus(index, 2)) * 256 + octet(data, plus(index, 3)))
+    end unsigned_word
+
+    function signed_word(data: List(Byte), index: TzIndex) return Signed32 require none ensure none is
+        raw: Unsigned32 = unsigned_word(data, index)
+        if raw >= 2_147_483_648
+            return Signed32(raw - 4_294_967_296)
+        end if
+        return Signed32(raw)
+    end signed_word
+
+    # A big-endian two's-complement field of four or eight bytes.
+    function signed_field(data: List(Byte), index: TzIndex, width: TzWidth)
+        return TzifInteger require none ensure none is
+        if width == 4
+            return TzifInteger(signed_word(data, index))
+        end if
+        return TzifInteger(signed_word(data, index)) * 4_294_967_296 +
+               TzifInteger(unsigned_word(data, plus(index, 4)))
+    end signed_field
+
+    function read_header(data: List(Byte), start: TzIndex) return Header require none ensure none is
+        if plus(start, 44) > count(data)
+            return Header()
+        end if
+        if octet(data, start) <> 84 or octet(data, plus(start, 1)) <> 90 or
+           octet(data, plus(start, 2)) <> 105 or octet(data, plus(start, 3)) <> 102
+            return Header()
+        end if
+        version: Octet = octet(data, plus(start, 4))
+        if version <> 0 and (version < 50 or version > 52)
+            return Header()
+        end if
+        utc_count: Signed32 = signed_word(data, plus(start, 20))
+        standard_count: Signed32 = signed_word(data, plus(start, 24))
+        leap_count: Signed32 = signed_word(data, plus(start, 28))
+        transition_count: Signed32 = signed_word(data, plus(start, 32))
+        type_count: Signed32 = signed_word(data, plus(start, 36))
+        abbreviation_count: Signed32 = signed_word(data, plus(start, 40))
+        if (utc_count <> 0 and utc_count <> type_count) or
+           (standard_count <> 0 and standard_count <> type_count) or
+           utc_count < 0 or standard_count < 0 or
+           leap_count < 0 or transition_count < 0 or type_count < 1 or type_count > 256 or
+           abbreviation_count < 1
+            return Header()
+        end if
+        return Header(valid = TRUE, version = version, utc_indicators = Count32(utc_count),
+                      standard_indicators = Count32(standard_count), leaps = Count32(leap_count),
+                      transitions = Count32(transition_count), types = Count32(type_count),
+                      abbreviations = Count32(abbreviation_count))
+    end read_header
+
+    function block_size(header: Header, width: TzWidth) return BlockSize require none ensure none is
+        return BlockSize(header.transitions * (width + 1) + header.types * 6 +
+                        header.abbreviations + header.leaps * (width + 4) +
+                        header.standard_indicators + header.utc_indicators)
+    end block_size
+
+    function zone_rule(data: List(Byte), index: TzIndex, at: ZoneSecond)
+        return @ZoneRule require none ensure none is
+        shift: @ZoneShift = ZoneShift'try(signed_field(data, index, 4))
+        daylight: Octet = octet(data, plus(index, 4))
+        if (not shift?) or daylight > 1
+            return NONE
+        end if
+        return ZoneRule(at = at, shift = shift, dst = daylight == 1)
+    end zone_rule
+
+    type RuleKind is (Invalid, Julian, Ordinal, Weekday)
+
+    group Recurrence is
+        kind: RuleKind
+        day: DayField
+        month: MonthField
+        week: WeekField
+        seconds: SecondsField
+        basis: Octet
+    end Recurrence
+
+    # POSIX uses the opposite sign convention to Clock. An explicit
+    # offset gives seconds west of UTC. Rules default to 02:00 wall time.
+    function complete_zone(name: String, version: String, saved: List(ZoneRule),
+                           footer: List(Byte), has_transitions: Boolean)
+        return Result(Zone, String) require none ensure none is
+        mutable cursor: Cursor = 0
+        if not read_name(footer, mutable cursor)
+            return Result.Err(error = "invalid TZif standard abbreviation")
+        end if
+        standard_time: @ZoneShift = ZoneShift'try(-read_hms(footer, mutable cursor, 24))
+        if not standard_time?
+            return Result.Err(error = "invalid TZif standard offset")
+        end if
+        if cursor == count(footer)
+            if not has_transitions
+                fixed: ZoneRule = ZoneRule(at = ZoneSecond'first, shift = standard_time, dst = FALSE)
+                return Result.Ok(value = Zone(name = name, database_version = version, rules = List(fixed)))
+            end if
+            return Result.Ok(value = Zone(name = name, database_version = version, rules = saved))
+        end if
+        if not read_name(footer, mutable cursor)
+            return Result.Err(error = "invalid TZif daylight abbreviation")
+        end if
+        daylight: @ZoneShift = ZoneShift'try(standard_time + 3600)
+        if look(footer, cursor) <> 44
+            daylight = ZoneShift'try(-read_hms(footer, mutable cursor, 24))
+        end if
+        if not daylight?
+            return Result.Err(error = "invalid TZif daylight offset")
+        end if
+        if not consume(footer, mutable cursor, 44)
+            return Result.Err(error = "missing TZif daylight rules")
+        end if
+        start: Recurrence = read_recurrence(footer, mutable cursor)
+        if not consume(footer, mutable cursor, 44)
+            return Result.Err(error = "missing TZif standard rule")
+        end if
+        finish: Recurrence = read_recurrence(footer, mutable cursor)
+        if start.kind == Invalid or finish.kind == Invalid or cursor <> count(footer)
+            return Result.Err(error = "invalid TZif recurrence")
+        end if
+
+        boundary: ZoneRule = last(saved)
+        epoch: Date = Date(year = 1970, month = 1, day = 1)
+        cutoff_day: ClockInt = Math.quotient(ClockInt(boundary.at), 86_400)
+        first_year: Year = 1
+        if cutoff_day > -719_162 and cutoff_day <= 2_932_896
+            first_year = add_days(epoch, DayOffset(cutoff_day)).year
+        end if
+        mutable rules: List(ZoneRule) = saved
+        for year in first_year..9999
+            summer: ZoneRule = ZoneRule(at = occurrence(year, start, standard_time, standard_time),
+                                        shift = daylight, dst = TRUE)
+            winter: ZoneRule = ZoneRule(at = occurrence(year, finish, standard_time, daylight),
+                                        shift = standard_time, dst = FALSE)
+            earlier: ZoneRule = summer
+            later: ZoneRule = winter
+            if winter.at < summer.at
+                earlier = winter
+                later = summer
+            end if
+            if (not has_transitions) and year == 1
+                rules = List(ZoneRule(at = ZoneSecond'first, shift = later.shift, dst = later.dst))
+            end if
+            if earlier.at > boundary.at
+                rules = append(rules, earlier)
+            end if
+            if later.at > boundary.at and later.at <> earlier.at
+                rules = append(rules, later)
+            end if
+        end for
+        return Result.Ok(value = Zone(name = name, database_version = version, rules = rules))
+    end complete_zone
+
+    function look(data: List(Byte), cursor: Cursor) return Look require none ensure none is
+        if cursor < count(data)
+            return Look(octet(data, TzIndex(cursor)))
+        end if
+        return -1
+    end look
+
+    function advance(mutable cursor: Cursor) require none ensure none is
+        if cursor < 4_294_967_297
+            cursor += 1
+        end if
+    end advance
+
+    function consume(data: List(Byte), mutable cursor: Cursor, expected: Octet)
+        return Boolean require none ensure none is
+        if look(data, cursor) == expected
+            advance(mutable cursor)
+            return TRUE
+        end if
+        return FALSE
+    end consume
+
+    function read_name(data: List(Byte), mutable cursor: Cursor) return Boolean require none ensure none is
+        quoted: Boolean = consume(data, mutable cursor, 60)
+        start: Cursor = cursor
+        while cursor < count(data)
+            value: Look = look(data, cursor)
+            letter: Boolean = (value >= 65 and value <= 90) or (value >= 97 and value <= 122)
+            extra: Boolean = (value >= 48 and value <= 57) or value == 43 or value == 45
+            exit when not (letter or (quoted and extra))
+            advance(mutable cursor)
+        end while
+        if cursor - start < 3
+            return FALSE
+        end if
+        return (not quoted) or consume(data, mutable cursor, 62)
+    end read_name
+
+    # The value of the digit at the cursor, or -1.
+    function digit_at(data: List(Byte), cursor: Cursor) return DigitValue require none ensure none is
+        digit: Look = look(data, cursor)
+        if digit < 48 or digit > 57
+            return -1
+        end if
+        return digit - 48
+    end digit_at
+
+    # Up to three decimal digits, or -1 when there is none.
+    function read_number(data: List(Byte), mutable cursor: Cursor) return SmallNumber require none ensure none is
+        first: DigitValue = digit_at(data, cursor)
+        if first < 0
+            return -1
+        end if
+        advance(mutable cursor)
+        tens: Tens = Tens(first)
+        second: DigitValue = digit_at(data, cursor)
+        if second < 0
+            return SmallNumber(first)
+        end if
+        advance(mutable cursor)
+        tens = Tens(first * 10 + second)
+        third: DigitValue = digit_at(data, cursor)
+        if third < 0
+            return SmallNumber(tens)
+        end if
+        advance(mutable cursor)
+        return SmallNumber(tens * 10 + third)
+    end read_number
+
+    function read_hms(data: List(Byte), mutable cursor: Cursor, maximum_hour: HourLimit)
+        return HmsValue require none ensure none is
+        sign: Sign = 1
+        if consume(data, mutable cursor, 45)
+            sign = -1
+        else
+            _ = consume(data, mutable cursor, 43)
+        end if
+        hours: SmallNumber = read_number(data, mutable cursor)
+        minutes: SmallNumber = 0
+        seconds: SmallNumber = 0
+        if consume(data, mutable cursor, 58)
+            minutes = read_number(data, mutable cursor)
+            if consume(data, mutable cursor, 58)
+                seconds = read_number(data, mutable cursor)
+            end if
+        end if
+        if (hours < 0 or hours > maximum_hour) or (minutes < 0 or minutes > 59) or
+           (seconds < 0 or seconds > 59)
+            return 1_000_000
+        end if
+        magnitude: Magnitude = hours * 3600 + minutes * 60 + seconds
+        return sign * magnitude
+    end read_hms
+
+    function read_recurrence(data: List(Byte), mutable cursor: Cursor)
+        return Recurrence require none ensure none is
+        invalid: Recurrence = Recurrence(kind = Invalid, day = 0, month = 0, week = 0, seconds = 7200, basis = 119)
+        rule: Recurrence = invalid
+        if consume(data, mutable cursor, 77)
+            month: ClockInt = ClockInt(read_number(data, mutable cursor))
+            if month < 1 or month > 12 or not consume(data, mutable cursor, 46)
+                return rule
+            end if
+            week: ClockInt = ClockInt(read_number(data, mutable cursor))
+            if week < 1 or week > 5 or not consume(data, mutable cursor, 46)
+                return rule
+            end if
+            weekday: ClockInt = ClockInt(read_number(data, mutable cursor))
+            if weekday >= 0 and weekday <= 6
+                rule = Recurrence(from invalid, kind = Weekday, month = MonthField(month), week = WeekField(week), day = DayField(weekday))
+            end if
+        elsif consume(data, mutable cursor, 74)
+            day: ClockInt = ClockInt(read_number(data, mutable cursor))
+            if day >= 1 and day <= 365
+                rule = Recurrence(from invalid, kind = Julian, day = DayField(day))
+            end if
+        else
+            day: ClockInt = ClockInt(read_number(data, mutable cursor))
+            if day >= 0 and day <= 365
+                rule = Recurrence(from invalid, kind = Ordinal, day = DayField(day))
+            end if
+        end if
+        if rule.kind == Invalid or not consume(data, mutable cursor, 47)
+            return rule
+        end if
+        seconds: HmsValue = read_hms(data, mutable cursor, 167)
+        if seconds > 604_800
+            return invalid
+        end if
+        basis: Look = look(data, cursor)
+        if basis == 115 or basis == 117 or basis == 103 or basis == 122 or basis == 119
+            advance(mutable cursor)
+            return Recurrence(from rule, seconds = seconds, basis = basis)
+        end if
+        return Recurrence(from rule, seconds = seconds)
+    end read_recurrence
+
+    function occurrence(year: Year, rule: Recurrence, standard_time: ZoneShift, wall_time: ZoneShift)
+        return ZoneSecond require none ensure none is
+        origin: Date = Date(year = year, month = 1, day = 1)
+        days: ClockInt = ClockInt(rule.day)
+        case rule.kind is
+            when Julian
+                days -= 1
+                if is_leap_year(year) and rule.day >= 60
+                    days += 1
+                end if
+            when Weekday
+                month: Month = 1
+                if rule.month >= 1
+                    month = Month(rule.month)
+                end if
+                origin = Date(year = year, month = month, day = 1)
+                # Gregorian day 719_468 (1970-01-01) was Thursday.
+                weekday: ClockInt = Math.remainder(ClockInt(day_number(origin) + 3), 7)
+                days = ClockInt(Math.remainder(ClockInt(rule.day - weekday), 7) + (rule.week - 1) * 7)
+                if days >= days_in_month(year, month)
+                    days -= 7
+                end if
+            when Invalid | Ordinal
+                # Ordinal already gives days since January 1.
+        end case
+        shift: ZoneShift = 0
+        case rule.basis is
+            when 119
+                shift = wall_time
+            when 115
+                shift = standard_time
+            when others
+                # u, g and z denote UTC.
+        end case
+        return ZoneSecond((day_number(origin) - 719_468 + days) * 86_400 + rule.seconds - shift)
+    end occurrence
+
+end ClockTzif

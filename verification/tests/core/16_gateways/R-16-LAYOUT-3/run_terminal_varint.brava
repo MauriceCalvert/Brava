@@ -1,0 +1,104 @@
+#@test_id:           T-16-LAYOUT-3-run_terminal_varint
+#@spec:              R-16-LAYOUT-3, R-16-LAYOUT-9, R-16-LAYOUT-11
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     terminal scalar varint layouts passed
+#@requires-backend:  llvm
+
+use Io
+use Layout
+
+type Big is 0..100000
+
+group Wide is
+    field_n: Big
+end Wide
+
+layout Wide is big_endian
+    field_n: varint 7 bits per byte
+end Wide
+
+group Prefixed is
+    field_n: Big
+end Prefixed
+
+layout Prefixed is big_endian
+    8 bits = 0x5A
+    field_n: varint 7 bits per byte
+end Prefixed
+
+group Little is
+    field_n: Big
+end Little
+
+layout Little is lsb_first
+    field_n: varint 7 bits per byte
+end Little
+
+function little_decoded(bytes: List(Byte), expected: Big) return Boolean require none ensure none is
+    answer: Result(Little, LayoutDecodeError) = Layout.decode(Little, bytes)
+    case answer is
+        when Ok
+            return answer.value.field_n == expected
+        when Err
+            return FALSE
+    end case
+end little_decoded
+
+function decoded(bytes: List(Byte), expected: Big) return Boolean require none ensure none is
+    answer: Result(Wide, LayoutDecodeError) = Layout.decode(Wide, bytes)
+    case answer is
+        when Ok
+            return answer.value.field_n == expected
+        when Err
+            return FALSE
+    end case
+end decoded
+
+function failed(bytes: List(Byte), reason: LayoutFailure, at: Integral, path: String) return Boolean require none ensure none is
+    answer: Result(Wide, LayoutDecodeError) = Layout.decode(Wide, bytes)
+    case answer is
+        when Ok
+            return FALSE
+        when Err
+            return answer.error.reason == reason and answer.error.bit_offset == at and answer.error.field_path == path
+    end case
+end failed
+
+function prefix_failed(bytes: List(Byte), reason: LayoutFailure, at: Integral, path: String) return Boolean require none ensure none is
+    answer: Result(Prefixed, LayoutDecodeError) = Layout.decode(Prefixed, bytes)
+    case answer is
+        when Ok
+            return FALSE
+        when Err
+            return answer.error.reason == reason and answer.error.bit_offset == at and answer.error.field_path == path
+    end case
+end prefix_failed
+
+function main() require none ensure none is
+    zero: Boolean = Layout.encode(Wide(field_n = 0)) == List(0) and decoded(List(0), 0)
+    boundary: Boolean = Layout.encode(Wide(field_n = 127)) == List(127) and decoded(List(127), 127)
+        and Layout.encode(Wide(field_n = 128)) == List(0x80, 1) and decoded(List(0x80, 1), 128)
+    wide_result: Boolean = Layout.encode(Wide(field_n = 300)) == List(172, 2) and decoded(List(172, 2), 300)
+    maximum: Boolean = Layout.encode(Wide(field_n = 100000)) == List(0xA0, 0x8D, 6) and decoded(List(0xA0, 0x8D, 6), 100000)
+    short: Boolean = failed(List(), Truncated, 0, "Wide.field_n") and failed(List(172), Truncated, 8, "Wide.field_n")
+    non_minimal: Boolean = failed(List(0x80, 0), NonMinimalVarint, 16, "Wide.field_n")
+    excessive: Boolean = failed(List(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1),
+        CountTooLarge, 80, "Wide.field_n")
+    ninth_continues: Boolean = failed(List(0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80),
+        Truncated, 72, "Wide.field_n")
+    range_error: Boolean = failed(List(0xA1, 0x8D, 6), OutOfRange, 0, "Wide.field_n")
+    trailing: Boolean = failed(List(172, 2, 0), SizeMismatch, 16, "Wide")
+    prefix: Boolean = Layout.encode(Prefixed(field_n = 300)) == List(0x5A, 172, 2)
+        and prefix_failed(List(0x5B), ConstantMismatch, 0, "Prefixed")
+        and prefix_failed(List(0x5A, 172), Truncated, 16, "Prefixed.field_n")
+        and prefix_failed(List(0x5A, 0x80, 0), NonMinimalVarint, 24, "Prefixed.field_n")
+    little: Boolean = Layout.encode(Little(field_n = 300)) == List(172, 2) and little_decoded(List(172, 2), 300)
+    if zero and boundary and wide_result and maximum and short and non_minimal and excessive and ninth_continues
+        and range_error and trailing and prefix and little
+        Io.print_line("terminal scalar varint layouts passed")
+    end if
+end main

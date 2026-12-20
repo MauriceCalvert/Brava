@@ -1,0 +1,353 @@
+-- runtime/strings.brava — text at the runtime's boundaries.
+--
+-- A String is a List(CodePoint) (R-03-STRING-4): the same seq as every
+-- List of a scalar element (sequences.brava: { length, capacity, data },
+-- one slot per element, four bytes for a CodePoint), counted in its Store
+-- header like every List, built and grown by the seq functions. Nothing in
+-- this file lays out a String: it reads and writes the code points of a
+-- seq with seq_length / seq_slot / seq_append like any List.
+--
+-- UTF-8 exists only where bytes cross a boundary: the runtime encodes a
+-- String when it writes it (text_write, text_utf8_into, utf8_byte_length)
+-- and decodes bytes when it reads them (text_from_utf8).
+--
+-- The sublist operations (includes, split, replace, ...) are List's,
+-- written in Brava in standard_source/Collections (§17.1.1); nothing here
+-- serves them.
+
+package Runtime.RtStrings is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Runtime.RtUtf8
+    use Memory
+
+public
+
+public
+
+    -- ====================================================================
+    -- Decoding: bytes in, code points out
+    -- ====================================================================
+
+    -- text_from_utf8(data, n): the String of the n UTF-8 bytes at data.
+    -- An invalid sequence becomes one U+FFFD per maximal subpart (the
+    -- Unicode substitution): a byte that cannot continue a started
+    -- sequence ends it and starts the next one. data may be NONE when n
+    -- is 0.
+    function text_from_utf8(data: @Byte, n: Count) return @Byte is
+        result: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, n, SEQ_TAG_TEXT)
+        state: Count = UTF8_INITIAL_STATE
+        cp: Count = 0
+        i: Count = 0
+        while i < n
+            b: Count = Count(load_byte(ptr_add(data, i)))
+            started: Boolean = state <> UTF8_ACCEPT
+            state, cp = utf8_step(state, cp, b)
+            if state == UTF8_REJECT
+                seq_append(result, 0xFFFD)
+                state = UTF8_INITIAL_STATE
+                cp = 0
+                if started
+                    -- the byte ends the started sequence: it is read
+                    -- again as the start of the next one
+                    i = raw_sub(i, 1)
+                end if
+            elsif state == UTF8_ACCEPT
+                seq_append(result, cp)
+            end if
+            i = raw_add(i, 1)
+        end while
+        if state <> UTF8_ACCEPT
+            seq_append(result, 0xFFFD)
+        end if
+        return result
+    end text_from_utf8
+
+    -- wide_to_text(w, units, strict): the String of the UTF-16 code units
+    -- w[0 .. units). An unpaired surrogate is U+FFFD, or makes the result
+    -- NONE when `strict`.
+    function wide_to_text(w: @Byte, units: Count, strict: Boolean) return @Byte is
+        result: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, units, SEQ_TAG_TEXT)
+        i: Count = 0
+        while i < units
+            u: Count = u16_at(w, i)
+            i = raw_add(i, 1)
+            cp: Count = u
+            if u >= 0xD800 and u <= 0xDFFF
+                cp = 0xFFFD
+                if u <= 0xDBFF and i < units
+                    lo: Count = u16_at(w, i)
+                    if lo >= 0xDC00 and lo <= 0xDFFF
+                        cp = raw_add(0x10000, raw_bit_or(raw_shift_left(raw_sub(u, 0xD800), 10), raw_sub(lo, 0xDC00)))
+                        i = raw_add(i, 1)
+                    end if
+                end if
+                if cp == 0xFFFD and strict
+                    seq_release(result)
+                    return NONE
+                end if
+            end if
+            seq_append(result, cp)
+        end while
+        return result
+    end wide_to_text
+
+    -- text_to_wide(s): the NUL-terminated UTF-16 form of the String s, a
+    -- fresh block (heap_new).
+    function text_to_wide(s: @Byte) return @Byte is
+        n: Count = seq_length(s)
+        w: @Byte = heap_new(raw_shift_left(raw_add(text_wide_units(s), 1), 1))
+        at: Count = 0
+        i: Count = 0
+        while i < n
+            cp: Count = seq_slot(s, i)
+            if cp >= 0x10000
+                v: Count = raw_sub(cp, 0x10000)
+                u16_store(w, at, raw_add(0xD800, raw_shift_right(v, 10)))
+                u16_store(w, raw_add(at, 1), raw_add(0xDC00, raw_bit_and(v, 0x3FF)))
+                at = raw_add(at, 2)
+            else
+                u16_store(w, at, cp)
+                at = raw_add(at, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        u16_store(w, at, 0)
+        return w
+    end text_to_wide
+
+    -- Append formatter output, one code point per ASCII byte. The
+    -- source is a separate raw buffer and the destination owns its slots.
+    function seq_append_ascii(s: @Byte, source: @Byte, n: Count) is
+        seq_reserve(s, n)
+        len: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        tag: Count = seq_tag(s)
+        i: Count = 0
+        while i < n
+            slot_store(data, raw_add(len, i), tag, Count(load_byte(ptr_add(source, i))))
+            i = raw_add(i, 1)
+        end while
+        store_i64(s, raw_add(len, n))
+    end seq_append_ascii
+
+    -- text_of_ascii(data, n): the String of the n ASCII bytes at data.
+    function text_of_ascii(data: @Byte, n: Count) return @Byte is
+        result: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, n, SEQ_TAG_TEXT)
+        seq_append_ascii(result, data, n)
+        return result
+    end text_of_ascii
+
+    -- ====================================================================
+    -- Encoding: code points in, bytes out
+    -- ====================================================================
+
+    -- text_utf8_block(s): a fresh block holding s's UTF-8 encoding and one
+    -- NUL byte after it (heap_new; the caller frees it); its byte count is
+    -- utf8_byte_length(s).
+    function text_utf8_block(s: @Byte) return @Byte is
+        size: Count = utf8_byte_length(s)
+        buf: @Byte = heap_new(raw_add(size, 8))
+        next: Count = 0
+        wrote: Count = 0
+        next, wrote = text_utf8_into(s, 0, buf, size)
+        store_byte(ptr_add(buf, size), 0)
+        return buf
+    end text_utf8_block
+
+    -- text_write(handle, s, line): writes the UTF-8 encoding of s to the
+    -- handle, and a line feed after it when `line`, through a chunk buffer
+    -- provided by the running worker (a short line is one write).
+    function text_write(handle: @Byte, s: @Byte, line: Boolean) is
+        n: Count = seq_length(s)
+        if n == 0 and not line
+            return
+        end if
+        cap: Count = TEXT_CHUNK
+        if raw_add(raw_mul(n, 4), 1) < cap
+            cap = raw_add(raw_mul(n, 4), 1)
+        end if
+        buf: @Byte = console_text_scratch()
+        owned: Boolean = not buf?
+        if owned
+            buf = heap_new(raw_add(cap, 8))
+        end if
+        pending: Boolean = line
+        i: Count = 0
+        done: Boolean = FALSE
+        while not done
+            next: Count = i
+            bytes: Count = 0
+            next, bytes = text_utf8_into(s, i, buf, cap)
+            i = next
+            if i >= n
+                done = TRUE
+                if pending and bytes < cap
+                    store_byte(ptr_add(buf, bytes), 10)
+                    bytes = raw_add(bytes, 1)
+                    pending = FALSE
+                end if
+            end if
+            if bytes > 0
+                Kernel32.write_file(handle, buf, bytes, NONE, NONE)
+            end if
+        end while
+        if pending
+            Kernel32.write_file(handle, floor_newline(), 1, NONE, NONE)
+        end if
+        if owned
+            free(buf)
+        end if
+    end text_write
+
+    -- text_concat_release(a, b): a & b, both owned and given back once
+    -- joined (a literal is immortal): the runtime's own text built in
+    -- steps leaves nothing behind.
+    function text_concat_release(a: @Byte, b: @Byte) return @Byte is
+        s: @Byte = seq_concat(a, b)
+        seq_release(a)
+        seq_release(b)
+        return s
+    end text_concat_release
+
+    -- seq_seq_new(): an empty seq of seqs the runtime fills, each slot
+    -- owning its seq (STORE_SEQ_SEQ): split's result, the program's
+    -- arguments.
+    function seq_seq_new() return @Byte is
+        return seq_new_desc(STORE_SEQ_SEQ)
+    end seq_seq_new
+
+    -- code_point_text(cp): the one-element String of the code point cp
+    -- (String.from_code_point, finding #54); RangeOverflow when cp is not
+    -- a code point (0..0x10FFFF).
+    function code_point_text(cp: Count) return @Byte is
+        if raw_ult(1114111, cp)
+            panic_range_overflow()
+            return NONE
+        end if
+        s: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, 1, SEQ_TAG_TEXT)
+        seq_append(s, cp)
+        return s
+    end code_point_text
+
+    -- ====================================================================
+    -- Sequence helpers the runtime keeps for its own text
+    -- ====================================================================
+
+    -- Finding #534 — Discrete.parse / try_parse of an integer range type
+    -- (R-17-DISC-1). Reads `s` as a decimal integer — an optional "-"
+    -- followed by one or more ASCII digits, nothing else — and returns
+    -- its value when it lies in lo..hi, storing 1 at `ok`; any other
+    -- string stores 0 at `ok` and returns 0. Each step is checked against
+    -- the bound on the accumulator's side before it is taken, so the
+    -- accumulation never overflows.
+    function string_parse_decimal(s: @Byte, lo: Count, hi: Count, ok: @Byte) return Count is
+        store_byte(ok, 0)
+        n: Count = seq_length(s)
+        i: Count = 0
+        negative: Boolean = FALSE
+        if n > 0 and seq_slot(s, 0) == 45
+            negative = TRUE
+            i = 1
+        end if
+        if i >= n
+            return 0
+        end if
+        if negative and lo > 0
+            return 0
+        end if
+        if (not negative) and hi < 0
+            return 0
+        end if
+        acc: Count = 0
+        while i < n
+            c: Count = seq_slot(s, i)
+            if c < 48 or c > 57
+                return 0
+            end if
+            d: Count = c - 48
+            if negative
+                bound: Count = raw_add(lo, d)
+                if bound > 0
+                    return 0
+                end if
+                if acc < raw_quotient(bound, 10)
+                    return 0
+                end if
+                acc = raw_sub(raw_mul(acc, 10), d)
+            else
+                bound: Count = raw_sub(hi, d)
+                if bound < 0
+                    return 0
+                end if
+                if acc > raw_quotient(bound, 10)
+                    return 0
+                end if
+                acc = raw_add(raw_mul(acc, 10), d)
+            end if
+            i = i + 1
+        end while
+        if acc < lo or acc > hi
+            return 0
+        end if
+        store_byte(ok, 1)
+        return acc
+    end string_parse_decimal
+
+    -- string_from_bytes_unchecked: the String the List(Byte) b encodes in
+    -- UTF-8, decoded as text_from_utf8 does (the layout codec's).
+
+    function string_from_bytes_unchecked(b: @Byte) return @Byte is
+        n: Count = seq_length(b)
+        buf: @Byte = heap_new(raw_add(n, 1))
+        i: Count = 0
+        while i < n
+            masked: Count = raw_bit_and(seq_slot(b, i), 255)
+            store_byte(ptr_add(buf, i), Byte(masked))
+            i = raw_add(i, 1)
+        end while
+        s: @Byte = text_from_utf8(buf, n)
+        free(buf)
+        return s
+    end string_from_bytes_unchecked
+
+    -- to_bytes: the UTF-8 encoding of s as a List(Byte).
+    function string_to_bytes(s: @Byte) return @Byte is
+        n: Count = seq_length(s)
+        result: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, n, SEQ_TAG_BYTES)
+        i: Count = 0
+        while i < n
+            cp: Count = seq_slot(s, i)
+            if cp < 0x80
+                seq_append(result, cp)
+            elsif cp < 0x800
+                seq_append(result, raw_bit_or(0xC0, raw_shift_right(cp, 6)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(cp, 0x3F)))
+            elsif cp < 0x10000
+                seq_append(result, raw_bit_or(0xE0, raw_shift_right(cp, 12)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(raw_shift_right(cp, 6), 0x3F)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(cp, 0x3F)))
+            else
+                seq_append(result, raw_bit_or(0xF0, raw_shift_right(cp, 18)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(raw_shift_right(cp, 12), 0x3F)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(raw_shift_right(cp, 6), 0x3F)))
+                seq_append(result, raw_bit_or(0x80, raw_bit_and(cp, 0x3F)))
+            end if
+            i = raw_add(i, 1)
+        end while
+        return result
+    end string_to_bytes
+
+end Runtime.RtStrings

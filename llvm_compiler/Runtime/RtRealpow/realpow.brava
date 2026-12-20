@@ -1,0 +1,435 @@
+-- runtime/realpow.brava — `digits ** digits` without libm (findings #442, #622).
+--
+-- `base ** exponent` on an approximate (`digits`) base lowers to
+-- brava_rt_real_pow, implemented here in plain double arithmetic (no C
+-- `pow` on the link line, R-00-NOC-1). Math.power is `base ** exponent`.
+--
+-- Accuracy (R-17-MATH-12, finding #622): the result is computed in
+-- double-double arithmetic (Dekker products, Knuth sums: about 100 bits)
+-- and rounded once to binary64 under a Ziv test (real_round_ziv): when
+-- the error bound (2^-80, or (2 n + 140) 2^-100 for an integral
+-- exponent n) straddles a rounding boundary, the triple-double slow path
+-- with its exact-case test (realpowslow.brava, finding #640) decides, so
+-- the result is correctly rounded for every argument.
+--
+-- * Exponents 1, 2, -1 are one IEEE operation (correctly rounded).
+-- * An integral exponent (|n| < 2^62) whose result lies within
+--   1e-256..1e256 is square-and-multiply in double-double, so a
+--   negative base works (`(-2.0) ** 3.0 = -8.0`).
+-- * Any other case is exp(exponent * ln(base)) in double-double for
+--   base > 0; a negative base with a fractional exponent yields NaN,
+--   which the caller's approximate-result check reports (R-02-APPROX-NAN).
+
+package Runtime.RtRealpow is
+    use Runtime.RtIntrinsics
+    use Runtime.RtRealpowL0
+    use Runtime.RtRealpowslow
+
+public
+
+    function real_pow(base: Real64, exponent: Real64) return Real64 is
+        if exponent == 0.0
+            return 1.0
+        end if
+        if base == 1.0
+            return 1.0
+        end if
+        if exponent == 1.0
+            return base
+        end if
+        a: Real64 = base
+        if a < 0.0
+            a = 0.0 - a
+        end if
+        -- (a square or reciprocal past the guards takes the paths below,
+        -- correctly rounded alike)
+        if exponent == 2.0
+            if a <= 1.0e150
+                return a * a
+            end if
+        end if
+        if exponent == -1.0
+            if a >= 1.0e-300
+                -- (1 / -a is -(1 / a) exactly)
+                inverse: Real64 = 1.0 / a
+                if base < 0.0
+                    return 0.0 - inverse
+                end if
+                return inverse
+            end if
+        end if
+        magnitude: Real64 = exponent
+        if magnitude < 0.0
+            magnitude = 0.0 - magnitude
+        end if
+        -- the exponent as the double-double paths take it: they see
+        -- |exponent| below 2^62 or 1e150, where the guards never act
+        y: Real64 = exponent
+        if y > 1.0e150
+            y = 1.0e150
+        end if
+        if y < -1.0e150
+            y = -1.0e150
+        end if
+        n: Count = real_pow_integral(magnitude)
+        negate: Boolean = FALSE
+        if n > 0
+            negate = base < 0.0 and raw_bit_and(n, 1) == 1
+            -- Plain square-and-multiply first: it bounds every partial
+            -- power and decides whether the double-double path is safe.
+            -- A partial power past 1e150 leaves it for the general path.
+            approx: Real64 = 1.0
+            sq: Real64 = a
+            e: Count = n
+            while TRUE
+                invariant approx >= 0.0 and sq >= 0.0
+                exit when e == 0
+                exit when approx > 1.0e150
+                exit when sq > 1.0e150
+                if raw_bit_and(e, 1) == 1
+                    approx = approx * sq
+                end if
+                e = raw_shift_right(e, 1)
+                if e > 0
+                    sq = sq * sq
+                end if
+            end while
+            tame: Boolean = e == 0
+            if a <= 0.0
+                if exponent < 0.0
+                    -- 0 ** -n: outside power's domain (R-17-MATH-4), never returned
+                    approx = 1.7976931348623157e308
+                end if
+                if negate
+                    return 0.0 - approx
+                end if
+                return approx
+            end if
+            if tame and approx > 1.0e-256 and approx < 1.0e256
+                -- magnitude < 2^62 here (n > 0): the guard never acts
+                mag_n: Real64 = magnitude
+                if mag_n > 4.611686018427388e18
+                    mag_n = 4.611686018427388e18
+                end if
+                ih: Real64 = real_pow_dd_int(a, n, exponent < 0.0, 53.0, -1022.0, real_pow_int_eps(mag_n))
+                if ih < 0.0
+                    ih = real_pow_slow(a, y, 53.0, -1022.0)
+                end if
+                if negate
+                    return 0.0 - ih
+                end if
+                return ih
+            end if
+        else
+            if base < 0.0
+                -- a negative base with a fractional exponent: outside
+                -- power's domain (R-17-MATH-4), never returned
+                return 0.0
+            end if
+            if base == 0.0
+                if exponent < 0.0
+                    return 1.7976931348623157e308 -- (outside the domain, as above)
+                end if
+                return 0.0
+            end if
+        end if
+        if a <= 0.0
+            return 0.0 -- (never: a zero base returned above)
+        end if
+        if magnitude > 1.0e150
+            -- a <> 1, so |exponent ln(a)| >= 1e150 2^-53: the result is
+            -- below every subnormal or past the format
+            if (a < 1.0) == (exponent > 0.0)
+                return 0.0
+            end if
+            return 1.7976931348623157e308 -- (outside the domain, as above)
+        end if
+        g: Real64 = real_pow_general(a, y)
+        if g < 0.0
+            g = real_pow_slow(a, y, 53.0, -1022.0)
+        end if
+        if negate
+            return 0.0 - g
+        end if
+        return g
+    end real_pow
+
+    function real_pow_dd_int(a: Real64, n: Count, reciprocal: Boolean, p: Real64, emin: Real64, eps: Real64) return Real64
+        require p >= 1.0 and p <= 53.0 and emin >= -1022.0 and emin <= 0.0
+        require eps >= 0.0 and eps <= 1.0e-10
+    is
+        -- -1.0 (the caller's slow path) once a partial power leaves
+        -- 1e-150..1e150, where the double-double products stay exact
+        if a < 1.0e-150 or a > 1.0e150
+            return -1.0
+        end if
+        acc_h: Real64 = 1.0
+        acc_l: Real64 = 0.0
+        sq_h: Real64 = a
+        sq_l: Real64 = 0.0
+        e: Count = n
+        while TRUE
+            exit when e == 0
+            if acc_h > 1.0e150 or acc_h < -1.0e150 or sq_h > 1.0e150 or sq_h < -1.0e150
+                return -1.0
+            end if
+            -- a low part is below 2^-52 of its high part (<= 1e150): the
+            -- guards (R-02-FLOAT-CEILING) never act
+            if acc_l > 1.0e140
+                acc_l = 1.0e140
+            end if
+            if acc_l < -1.0e140
+                acc_l = -1.0e140
+            end if
+            if sq_l > 1.0e140
+                sq_l = 1.0e140
+            end if
+            if sq_l < -1.0e140
+                sq_l = -1.0e140
+            end if
+            if raw_bit_and(e, 1) == 1
+                m: Real64 = acc_h * sq_h
+                me: Real64 = real_pow_prod_err(acc_h, sq_h) + (acc_h * sq_l + acc_l * sq_h)
+                acc_h = m + me
+                acc_l = real_pow_sum_err(m, me)
+            end if
+            e = raw_shift_right(e, 1)
+            if e > 0
+                q: Real64 = sq_h * sq_h
+                qe: Real64 = real_pow_prod_err(sq_h, sq_h) + 2.0 * sq_h * sq_l
+                sq_h = q + qe
+                sq_l = real_pow_sum_err(q, qe)
+            end if
+        end while
+        if acc_h < 1.0e-150 or acc_h > 1.0e150
+            return -1.0
+        end if
+        if acc_l > 1.0e140
+            acc_l = 1.0e140 -- (never, as above)
+        end if
+        if acc_l < -1.0e140
+            acc_l = -1.0e140
+        end if
+        if reciprocal
+            -- 1 / (acc_h + acc_l): one Newton correction of fl(1/acc_h).
+            q1: Real64 = 1.0 / acc_h
+            r: Real64 = ((1.0 - q1 * acc_h) - real_pow_prod_err(q1, acc_h)) - q1 * acc_l
+            -- the residual is below 2^-51: the guard never acts
+            if r > 1.0e-10
+                r = 1.0e-10
+            end if
+            if r < -1.0e-10
+                r = -1.0e-10
+            end if
+            c: Real64 = r / acc_h
+            return real_round_ziv(q1 + c, real_pow_sum_err(q1, c), 0.0, p, emin, eps)
+        end if
+        return real_round_ziv(acc_h, acc_l, 0.0, p, emin, eps)
+    end real_pow_dd_int
+
+    -- exp(exponent * ln(a)) for finite a > 0, rounded once to binary64
+    -- (a subnormal result included, finding #640).
+    function real_pow_general(a: Real64, exponent: Real64) return Real64
+        require a > 0.0
+        require exponent >= -1.0e150 and exponent <= 1.0e150
+    is
+        return real_ln_round(a, 3, exponent, 53.0, -1022.0)
+    end real_pow_general
+
+    -- One double-double logarithm kernel, rounded once to the format
+    -- (p, emin) of real_round_dd. a is finite and > 0; mode selects the
+    -- result: 0 ln(a), 1 log2(a), 2 log10(a), 3 exp(y * ln(a)).
+    --
+    -- ln(a) = k ln2 + ln(m), m in [sqrt(1/2), sqrt(2)], ln(m) = 2 atanh(s)
+    -- with s = (m - 1) / (m + 1), summed in double-double by a fixed
+    -- 22-step Horner sequence (no data-dependent loop); ln(1) = 0 and
+    -- log2(2^k) = k exactly. Relative error below 2^-95.
+    function real_ln_round(a: Real64, mode: Count, y: Real64, p: Real64, emin: Real64) return Real64
+        require a > 0.0
+        require mode >= 0 and mode <= 3
+        require y >= -1.0e150 and y <= 1.0e150
+        require p >= 1.0 and p <= 53.0 and emin >= -1022.0 and emin <= 0.0
+    is
+        ln2_h: Real64 = 6.9314718055994529e-01
+        ln2_l: Real64 = 2.3190468138462996e-17
+        v: Real64 = a
+        bias: Real64 = 0.0
+        if v < 2.2250738585072014e-308
+            v = v * 18_014_398_509_481_984.0
+            bias = 54.0
+        end if
+        bits: Count = real_bits(v)
+        m: Real64 = real_from_bits(raw_bit_or(raw_bit_and(bits, 4_503_599_627_370_495), 4_607_182_418_800_017_408))
+        -- v's fraction under the exponent of 1.0: m in 1..2, so the
+        -- guards (R-02-FLOAT-CEILING) never act
+        if m < 1.0
+            m = 1.0
+        end if
+        if m > 2.0
+            m = 2.0
+        end if
+        k: Real64 = (rm_biased_exp(bits) - 1023.0) - bias
+        if m > 1.414_213_562_373_095
+            m = m * 0.5
+            k = k + 1.0
+        end if
+        -- s = (m - 1) / (m + 1); m - 1 is exact (Sterbenz).
+        num: Real64 = m - 1.0
+        den_h: Real64 = m + 1.0
+        den_l: Real64 = dd_sum_err(m, 1.0)
+        s_h: Real64 = num / den_h
+        s_rem: Real64 = ((num - s_h * den_h) - dd_prod_err(s_h, den_h)) - s_h * den_l
+        s_l: Real64 = s_rem / den_h
+        z0: Real64 = s_h * s_h
+        ze: Real64 = dd_prod_err(s_h, s_h) + 2.0 * s_h * s_l
+        z_h: Real64 = z0 + ze
+        z_l: Real64 = dd_sum_err(z0, ze)
+        -- atanh(s) / s = sum z^i / (2i + 1), Horner from i = 22 down.
+        p_h: Real64 = 1.0 / 45.0
+        p_l: Real64 = 0.0
+        d: Real64 = 43.0
+        while TRUE
+            invariant d <= 43.0
+            invariant p_h >= 0.0 and p_h <= 2.0
+            invariant p_l >= -1.0e-11 and p_l <= 1.0e-11
+            exit when d < 1.0
+            mp: Real64 = p_h * z_h
+            mpe: Real64 = dd_prod_err(p_h, z_h) + (p_h * z_l + p_l * z_h)
+            c_h: Real64 = 1.0 / d
+            c_l: Real64 = ((1.0 - c_h * d) - dd_prod_err(c_h, d)) / d
+            t1: Real64 = mp + c_h
+            t1e: Real64 = dd_sum_err(mp, c_h) + (mpe + c_l)
+            p_h = t1 + t1e
+            p_l = dd_sum_err(t1, t1e)
+            -- each partial sum lies within 0.02..1.1 (|s| <= 0.172): never acts
+            if p_h > 2.0
+                p_h = 2.0
+            end if
+            if p_h < 0.0
+                p_h = 0.0
+            end if
+            d = d - 2.0
+        end while
+        -- ln(m) = 2 s P.
+        lm: Real64 = s_h * p_h
+        lme: Real64 = dd_prod_err(s_h, p_h) + (s_h * p_l + s_l * p_h)
+        lm_h: Real64 = 2.0 * (lm + lme)
+        lm_l: Real64 = 2.0 * dd_sum_err(lm, lme)
+        if mode == 1
+            -- log2(a) = k + ln(m) / ln2.
+            t: Real64 = lm_h * 1.4426950408889634
+            te: Real64 = dd_prod_err(lm_h, 1.4426950408889634) + (lm_h * 2.0355273740931033e-17 + lm_l * 1.4426950408889634)
+            t_h: Real64 = t + te
+            t_l: Real64 = dd_sum_err(t, te)
+            w: Real64 = k + t_h
+            we: Real64 = dd_sum_err(k, t_h) + t_l
+            return real_round_dd(w + we, dd_sum_err(w, we), 0.0, p, emin)
+        end if
+        -- ln(a) = k ln2 + ln(m).
+        kh: Real64 = k * ln2_h
+        kl: Real64 = dd_prod_err(k, ln2_h) + k * ln2_l
+        u: Real64 = kh + lm_h
+        ue: Real64 = dd_sum_err(kh, lm_h) + (kl + lm_l)
+        ln_h: Real64 = u + ue
+        ln_l: Real64 = dd_sum_err(u, ue)
+        if mode == 0
+            return real_round_dd(ln_h, ln_l, 0.0, p, emin)
+        end if
+        if mode == 2
+            -- log10(a) = ln(a) log10(e).
+            f_h: Real64 = 0.4342944819032518
+            f_l: Real64 = 1.098319650216765e-17
+            tq: Real64 = f_h * ln_h
+            tqe: Real64 = dd_prod_err(f_h, ln_h) + (f_h * ln_l + f_l * ln_h)
+            return real_round_dd(tq + tqe, dd_sum_err(tq, tqe), 0.0, p, emin)
+        end if
+        -- exp(y ln(a)): the product (ln_h + ln_l) y.
+        tp: Real64 = y * ln_h
+        if tp > 709.79
+            -- past the format: the caller's domain excludes it (R-17-MATH-4),
+            -- so this saturation is never returned
+            return 1.7976931348623157e308
+        end if
+        if tp < -745.2
+            return 0.0
+        end if
+        -- below 2^-52 |tp| <= 1.7e-13 once tp is within the format: the
+        -- guard never acts
+        tpe: Real64 = real_pow_prod_err(y, ln_h) + y * ln_l
+        if tpe > 1.0e-11
+            tpe = 1.0e-11
+        end if
+        if tpe < -1.0e-11
+            tpe = -1.0e-11
+        end if
+        r_h: Real64 = tp + tpe
+        r_l: Real64 = dd_sum_err(tp, tpe)
+        -- Ziv test at 2^-80 (the product's error is below 745 2^-95).
+        return real_exp_round(r_h, r_l, p, emin, 8.271806125530277e-25)
+    end real_ln_round
+
+    -- exp(t_h + t_l) for |t| <= 746, rounded once to the format (p, emin)
+    -- of real_round_dd; exp(0) = 1 exactly. t = j ln2 + r with
+    -- |r| <= ln2 / 2, exp(r) by a fixed 26-step double-double Horner
+    -- sequence, then the single rounding of exp(r) * 2^j.
+    -- With eps > 0 the rounding is real_round_ziv at relative bound eps
+    -- (-1.0 when it cannot decide).
+    function real_exp_round(t_h: Real64, t_l: Real64, p: Real64, emin: Real64, eps: Real64) return Real64
+        require t_h >= -750.0 and t_h <= 750.0 and t_l >= -1.0e-10 and t_l <= 1.0e-10
+        require p >= 1.0 and p <= 53.0 and emin >= -1022.0 and emin <= 0.0
+        require eps >= 0.0 and eps <= 1.0e-10
+    is
+        ln2_h: Real64 = 6.9314718055994529e-01
+        ln2_l: Real64 = 2.3190468138462996e-17
+        j: Real64 = (t_h * 1.442_695_040_888_963_387 + 6_755_399_441_055_744.0) - 6_755_399_441_055_744.0
+        jh: Real64 = 0.0 - j * ln2_h
+        jhe: Real64 = 0.0 - dd_prod_err(j, ln2_h)
+        r0: Real64 = t_h + jh
+        r0e: Real64 = dd_sum_err(t_h, jh) + ((t_l + jhe) - j * ln2_l)
+        r_h: Real64 = r0 + r0e
+        r_l: Real64 = dd_sum_err(r0, r0e)
+        -- |r| <= ln2 / 2 (j is the nearest integer to t / ln2): the guard
+        -- of R-02-FLOAT-CEILING never acts
+        if r_h > 0.36
+            r_h = 0.36
+        end if
+        if r_h < -0.36
+            r_h = -0.36
+        end if
+        -- exp(r) = 1 + r(1 + r/2(1 + r/3(...))), Horner from 1/26.
+        q_h: Real64 = 1.0
+        q_l: Real64 = 0.0
+        i: Real64 = 26.0
+        while TRUE
+            invariant i <= 26.0
+            invariant q_h >= 0.0 and q_h <= 4.0
+            invariant q_l >= -1.0e-11 and q_l <= 1.0e-11
+            exit when i < 1.0
+            ci_h: Real64 = 1.0 / i
+            ci_l: Real64 = ((1.0 - ci_h * i) - dd_prod_err(ci_h, i)) / i
+            w: Real64 = r_h * ci_h
+            we: Real64 = dd_prod_err(r_h, ci_h) + (r_h * ci_l + r_l * ci_h)
+            w_h: Real64 = w + we
+            w_l: Real64 = dd_sum_err(w, we)
+            v: Real64 = w_h * q_h
+            ve: Real64 = dd_prod_err(w_h, q_h) + (w_h * q_l + w_l * q_h)
+            o: Real64 = 1.0 + v
+            oe: Real64 = dd_sum_err(1.0, v) + ve
+            q_h = o + oe
+            q_l = dd_sum_err(o, oe)
+            -- each partial sum lies within 0.7..1.5 (|r| <= 0.36): never acts
+            if q_h > 4.0
+                q_h = 4.0
+            end if
+            if q_h < 0.0
+                q_h = 0.0
+            end if
+            i = i - 1.0
+        end while
+        if eps > 0.0
+            return real_round_ziv(q_h, q_l, j, p, emin, eps)
+        end if
+        return real_round_dd(q_h, q_l, j, p, emin)
+    end real_exp_round
+
+end Runtime.RtRealpow

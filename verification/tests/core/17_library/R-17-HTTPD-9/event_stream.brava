@@ -1,0 +1,160 @@
+#@test_id:           T-17-HTTPD-9-event_stream
+#@spec:              R-17-HTTPD-9, R-17-HTTPD-5, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     finished: HTTP/1.1 200 OK
+#@expect-stdout:     finished line: Cache-Control: no-cache
+#@expect-stdout:     finished line: Content-Type: text/event-stream
+#@expect-stdout:     finished line: Transfer-Encoding: chunked
+#@expect-stdout:     finished line: Connection: close
+#@expect-stdout:     finished line: b
+#@expect-stdout:     finished line: data: one<LF><LF>
+#@expect-stdout:     finished line: 17
+#@expect-stdout:     finished line: event: tick<LF>data: two<LF><LF>
+#@expect-stdout:     finished line: 0
+#@expect-stdout:     finished record: stream=finished
+#@expect-stdout:     lifetime: HTTP/1.1 200 OK
+#@expect-stdout:     lifetime record: stream=lifetime
+#@expect-stdout:     empty event: HTTP/1.1 200 OK
+#@expect-stdout:     empty event record: stream=finished
+#@expect-stdout:     no events: HTTP/1.1 200 OK
+#@expect-stdout:     no events record: stream=finished
+#@expect-stdout:     refused event: HTTP/1.1 200 OK
+#@expect-stdout:     refused event record: stream=refused_event refused_event="an event line names no Server-Sent Events field"
+#@expect-stdout:     CR in event record: stream=refused_event refused_event="an event holds CR or NUL"
+#@expect-stdout:     two messages record: stream=refused_event refused_event="an event holds an empty line"
+#@expect-stdout:     retry letters record: stream=refused_event refused_event="an event's retry is not digits"
+#@expect-stdout:     head: HTTP/1.1 200 OK
+#@expect-stdout:     head record: stream=head
+#@expect-stdout:     content on a stream: HTTP/1.1 500 Internal Server Error
+#@expect-stdout:     content on a stream record: refused_reply="an event stream's reply carries content"
+#@expect-stdout:     content type on a stream record: refused_reply="field content-type is written by the front end on an event stream"
+#@expect-stdout:     not an event route: HTTP/1.1 200 OK
+#@expect-stdout:     not an event route line: Content-Length: 0
+#@expect-stdout:     not found on an event route: HTTP/1.1 404 Not Found
+# R-17-HTTPD-9: on a route declared in events, a worker's 200 opens a
+# text/event-stream with chunked framing; its events follow, each one
+# checked and sent as one message, until the worker sends the empty event,
+# the route's stream lifetime passes, or an event fails its check. A HEAD
+# gets the fields and no content. Any other status, and a 200 on a route
+# not in events, is an ordinary reply.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""example.test" &
+        """]}],""services"":[{""name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/orde" &
+        "rs/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""application/json"",""body_limit"":10" &
+        "24,""pool"":{""program"":""orders"",""arguments"":[],""workers"":1,""queue"":4,""queue_deadline_" &
+        "milliseconds"":1000},""reply_deadline_milliseconds"":5000},{""name"":""forms"",""routes"":[{""ho" &
+        "st"":""example.test"",""path"":""/forms""}],""methods"":[""POST""],""media_type"":""application/" &
+        "x-www-form-urlencoded"",""body_limit"":1024,""pool"":{""program"":""forms"",""arguments"":[],""w" &
+        "orkers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}},{""name"":""feed"",""routes"":[{""" &
+        "host"":""example.test"",""path"":""/feed""},{""host"":""example.test"",""path"":""/plain""}],""m" &
+        "ethods"":[""GET"",""HEAD""],""pool"":{""program"":""feed"",""arguments"":[],""workers"":1,""queu" &
+        "e"":4,""queue_deadline_milliseconds"":1000},""events"":[{""path"":""/feed"",""lifetime_seconds""" &
+        ":60}]}]}"
+
+function shown(text: String) return String
+    require none
+    ensure  none
+is
+    mutable out: String = ""
+    for glyph in text
+        if glyph == LineFeed
+            out = out & "<LF>"
+        else
+            out = out & glyph
+        end if
+    end for
+    result: String = out
+    return result
+end shown
+
+# Runs one request and prints its status line, the last record's stream
+# or refusal part, and, when lines is TRUE, every line of the output but
+# Date.
+function streamed(label: String, method: String, path: String, action: WorkerAction, lines: Boolean)
+    require none
+    ensure  none
+is
+    input: List(Byte) = encode(method & " " & path & " HTTP/1.1" & CRLF &
+                               "Host: example.test" & CRLF &
+                               CRLF)
+    outcome: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(
+        configuration = CONFIGURATION, input = input, closes = TRUE, workers = List(action)))
+    case outcome is
+        when Err
+            panic "configuration refused: " & outcome.error
+        when Ok
+            text: String = decode_replacing(outcome.value.output)
+            if includes(text, "data: after")
+                panic label & ": an event after the stream's end was sent"
+            end if
+            parts: List(String) = split(text, CRLF)
+            for part in parts
+                if starts_with(part, "HTTP/1.1 ")
+                    print_line(label & ": " & part)
+                elsif lines and not starts_with(part, "Date: ")
+                    print_line(label & " line: " & shown(part))
+                else
+                end if
+            end for
+            for record in outcome.value.records
+                streams: List(String) = split(record, " stream=")
+                refusals: List(String) = split(record, " refused_reply=")
+                if count(streams) == 2
+                    print_line(label & " record: stream=" & streams[2])
+                elsif count(refusals) == 2
+                    print_line(label & " record: refused_reply=" & refusals[2])
+                else
+                end if
+            end for
+    end case
+end streamed
+
+function event_stream(events: List(String), ends: Boolean) return WorkerAction
+    require none
+    ensure  none
+is
+    mutable bytes: List(List(Byte)) = List()
+    for event in events
+        bytes = append(bytes, encode(event))
+    end for
+    given: List(List(Byte)) = bytes
+    return Stream(reply = ServiceReply(status = 200, fields = List(Field(name = "Cache-Control", value = "no-cache")),
+                                       content = List()),
+                  events = given, ends = ends)
+end event_stream
+
+function main() require none ensure none is
+    lf: String = String(LineFeed)
+    streamed("finished", "GET", "/feed", event_stream(List("data: one", "event: tick" & lf & "data: two" & lf), TRUE),
+             TRUE)
+    streamed("lifetime", "GET", "/feed", event_stream(List("data: x"), FALSE), FALSE)
+    streamed("empty event", "GET", "/feed", event_stream(List("data: x", "", "data: after"), FALSE), FALSE)
+    streamed("no events", "GET", "/feed", Answer(reply = ServiceReply(status = 200, fields = List(), content = List())),
+             FALSE)
+    streamed("refused event", "GET", "/feed", event_stream(List("data: x", "bogus: 1", "data: after"), TRUE), FALSE)
+    streamed("CR in event", "GET", "/feed", event_stream(List("data: x" & String(CarriageReturn) & "y"), TRUE), FALSE)
+    streamed("two messages", "GET", "/feed", event_stream(List("data: x" & lf & lf & "data: y"), TRUE), FALSE)
+    streamed("retry letters", "GET", "/feed", event_stream(List("retry: soon"), TRUE), FALSE)
+    streamed("head", "HEAD", "/feed", event_stream(List("data: after"), TRUE), FALSE)
+    streamed("content on a stream", "GET", "/feed",
+             Stream(reply = ServiceReply(status = 200, fields = List(), content = List(1)), events = List(),
+                    ends = TRUE), FALSE)
+    streamed("content type on a stream", "GET", "/feed",
+             Stream(reply = ServiceReply(status = 200, fields = List(Field(name = "Content-Type",
+                                                                          value = "text/event-stream")),
+                                         content = List()), events = List(), ends = TRUE), FALSE)
+    streamed("not an event route", "GET", "/plain",
+             Answer(reply = ServiceReply(status = 200, fields = List(), content = List())), TRUE)
+    streamed("not found on an event route", "GET", "/feed",
+             Answer(reply = ServiceReply(status = 404, fields = List(), content = List())), FALSE)
+end main

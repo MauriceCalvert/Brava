@@ -1,0 +1,129 @@
+# Certificate authentication of the TLS client (R-17-NET-11, R-17-NET-19):
+# the CertificateRequest a link server sends, the schemes a link client
+# reads from one, the client's choice of scheme, the content a client
+# CertificateVerify signs, and the server's reading of the client's
+# Certificate message. Pure functions: the handshake drivers (NetTlsServer,
+# NetTlsClient) only sequence them.
+package NetTlsClientAuth is
+    use Collections
+    use Math
+    use Memory
+    use NetPkcs8
+    use NetTlsHandshakeWire
+    use NetTlsServerHello
+    use Utf8
+
+public
+    # The client's Certificate message as a server reads it: no certificate
+    # (an empty certificate_list: certificate_required), the chain, leaf
+    # first, or the alert of a malformed message.
+    type ClientChain is (NoClientCertificate,
+                         ClientChainOf(chain: List(List(Byte))),
+                         ClientChainFailed(failure: ChainFailure))
+
+    # The CertificateRequest of a link server (RFC 8446 4.3.2): an empty
+    # certificate_request_context and one extension, signature_algorithms,
+    # listing the schemes of the keys a link identity may hold (R-17-NET-15):
+    # ecdsa_secp256r1_sha256, then ed25519.
+    function certificate_request() return @List(Byte) require none ensure none is
+        schemes: List(Byte) = encode_wire_word(ECDSA_P256_SHA256) & encode_wire_word(ED25519_SCHEME)
+        listed: List(Byte) = encode_wire_word(SCHEME_LIST_BYTES) & schemes
+        extension: List(Byte) = encode_wire_word(SIGNATURE_ALGORITHMS_EXTENSION) &
+                                encode_wire_word(SCHEME_EXTENSION_BYTES) & listed
+        body: List(Byte) = List(EMPTY_CONTEXT) & encode_wire_word(REQUEST_EXTENSIONS_BYTES) & extension
+        return handshake_message(CERTIFICATE_REQUEST, body)
+    end certificate_request
+
+    # Whether a client CertificateVerify uses a scheme the request listed
+    # (RFC 8446 4.4.3); any other is illegal_parameter.
+    function requested_scheme(scheme: WireWord) return Boolean require none ensure none is
+        return scheme == ECDSA_P256_SHA256 or scheme == ED25519_SCHEME
+    end requested_scheme
+
+    # The signature schemes of a CertificateRequest the client has checked
+    # (NetTlsHello.check_certificate_request): the list of its
+    # signature_algorithms extension. NONE when it has none or the list is
+    # not a whole number of schemes.
+    function requested_schemes(body: List(Byte)) return @List(WireWord) require none ensure none is
+        if count(body) < REQUEST_CONTEXT_PREFIX
+            return NONE
+        end if
+        extensions: @List(TlsExtension) = parse_extensions(right(body, count(body) - REQUEST_CONTEXT_PREFIX))
+        if not extensions?
+            return NONE
+        end if
+        for item in extensions
+            if item.kind == SIGNATURE_ALGORITHMS_EXTENSION
+                return scheme_list(item.value)
+            end if
+        end for
+        return NONE
+    end requested_schemes
+
+    # A signature_algorithms value: a two-octet length, then that many
+    # octets of two-octet schemes, at least one.
+    function scheme_list(value: List(Byte)) return @List(WireWord) require none ensure none is
+        size: @WireWord = read_wire_word(value, 1)
+        if not size? or size == 0 or Math.remainder(size, WIRE_WORD_BYTES) <> 0 or
+           count(value) <> size + WIRE_WORD_BYTES
+            return NONE
+        end if
+        schemes: List(WireWord) = List()
+        rest: List(Byte) = right(value, count(value) - WIRE_WORD_BYTES)
+        while count(rest) >= WIRE_WORD_BYTES
+            scheme: @WireWord = read_wire_word(rest, 1)
+            if not scheme?
+                return NONE
+            end if
+            schemes = append(schemes, scheme)
+            rest = right(rest, count(rest) - WIRE_WORD_BYTES)
+        end while
+        return schemes
+    end scheme_list
+
+    # The scheme a client signs its CertificateVerify with: its key's
+    # (scheme_for), when the server lists it; NONE otherwise.
+    function client_scheme(kind: PrivateKeyKind, schemes: List(WireWord)) return @WireWord
+        require none ensure none is
+        wanted: WireWord = scheme_for(kind)
+        if contains(schemes, wanted)
+            return wanted
+        end if
+        return NONE
+    end client_scheme
+
+    # The content a client CertificateVerify signs (RFC 8446 4.4.3): the
+    # client context string keeps a client signature from ever passing for
+    # a server's.
+    function client_verify_content(transcript_hash: List(Byte)) return List(Byte) require none ensure none is
+        padding: List(Byte) = repeat(List(VERIFY_PADDING), VERIFY_PADDING_LENGTH)
+        return padding & Utf8.encode(CLIENT_VERIFY_CONTEXT) & List(VERIFY_SEPARATOR) & transcript_hash
+    end client_verify_content
+
+    # The client's Certificate message, read by the server.
+    function client_certificate_chain(body: List(Byte)) return ClientChain require none ensure none is
+        if body == EMPTY_CERTIFICATE_BODY
+            return NoClientCertificate
+        end if
+        decoded: Result(List(List(Byte)), ChainFailure) = decode_certificate_chain(body)
+        case decoded is
+            when Ok
+                return ClientChainOf(chain = decoded.value)
+            when Err
+                return ClientChainFailed(failure = decoded.error)
+        end case
+    end client_certificate_chain
+
+private
+    EMPTY_CONTEXT: Byte = 0
+    REQUEST_CONTEXT_PREFIX = 1
+    SCHEME_LIST_BYTES: WireWord = 4
+    SCHEME_EXTENSION_BYTES: WireWord = 6
+    REQUEST_EXTENSIONS_BYTES: WireWord = 10
+    # An empty certificate_request_context and an empty certificate_list.
+    EMPTY_CERTIFICATE_BODY: List(Byte) = List(0, 0, 0, 0)
+    VERIFY_PADDING: Byte = 0x20
+    VERIFY_PADDING_LENGTH = 64
+    VERIFY_SEPARATOR: Byte = 0
+    CLIENT_VERIFY_CONTEXT: String = "TLS 1.3, client CertificateVerify"
+end NetTlsClientAuth

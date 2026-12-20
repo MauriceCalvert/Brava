@@ -1,0 +1,121 @@
+# MatchingEngine package — pure matching with multiple return
+# values (see ../orderbook.brava).
+#
+# The core of the exchange. Takes an incoming order and the
+# current book. Returns the fills and the updated book.
+#
+# Multiple return values: match() returns both the fills
+# (List(Fill)) and the updated Book. The caller destructures:
+#
+#   fills, book = match(book, incoming_order)
+
+package MatchingEngine is
+
+    use OrderTypes
+    use OrderBook
+    use Collections
+
+public
+
+    # Match an incoming order against the book.
+    # Returns fills (executions) and the updated book.
+    #
+    # This is the feature obligation: multiple return values
+    # with destructuring.
+    function match(book: Book,
+                   incoming: Order)
+        return List(Fill), Book is
+        mutable fills: List(Fill) = List()
+        remaining_qty: Shares = Shares(incoming.quantity)
+        updated_book: Book = book
+        case incoming.side is
+            when Buy
+                # Match against asks (sell orders).
+                # A buy order matches if its price >= the ask price.
+                mutable new_asks: List(Order) = List()
+                for ask in updated_book.asks
+                    if remaining_qty > 0 and
+                       incoming.price >= ask.price
+                        # Match found.
+                        ask_qty: Shares = Shares(ask.quantity)
+                        if ask_qty <= remaining_qty
+                            # The ask is filled completely: drop it.
+                            fills = append(fills, Fill(
+                                buy_order_id = incoming.id,
+                                sell_order_id = ask.id,
+                                price = ask.price,
+                                quantity = Quantity(ask_qty),
+                                timestamp = incoming.timestamp))
+                            remaining_qty = remaining_qty - ask_qty
+                        else
+                            # The incoming order is filled completely;
+                            # partial fill: reduce the ask quantity.
+                            fills = append(fills, Fill(
+                                buy_order_id = incoming.id,
+                                sell_order_id = ask.id,
+                                price = ask.price,
+                                quantity = Quantity(remaining_qty),
+                                timestamp = incoming.timestamp))
+                            new_asks = append(new_asks, Order(from ask,
+                                quantity = Quantity(ask_qty - remaining_qty)))
+                            remaining_qty = 0
+                        end if
+                    else
+                        new_asks = append(new_asks, ask)
+                    end if
+                end for
+                asks_after: List(Order) = new_asks    # move out
+                updated_book = Book(from updated_book, asks = asks_after)
+                # If incoming order has remaining quantity, add to bids.
+                if remaining_qty > 0
+                    updated_book = add_order(updated_book,
+                        Order(from incoming,
+                              quantity = Quantity(remaining_qty)))
+                end if
+
+            when Sell
+                # Match against bids (buy orders).
+                # A sell order matches if its price <= the bid price.
+                mutable new_bids: List(Order) = List()
+                for bid in updated_book.bids
+                    if remaining_qty > 0 and
+                       incoming.price <= bid.price
+                        bid_qty: Shares = Shares(bid.quantity)
+                        if bid_qty <= remaining_qty
+                            fills = append(fills, Fill(
+                                buy_order_id = bid.id,
+                                sell_order_id = incoming.id,
+                                price = bid.price,
+                                quantity = Quantity(bid_qty),
+                                timestamp = incoming.timestamp))
+                            remaining_qty = remaining_qty - bid_qty
+                        else
+                            fills = append(fills, Fill(
+                                buy_order_id = bid.id,
+                                sell_order_id = incoming.id,
+                                price = bid.price,
+                                quantity = Quantity(remaining_qty),
+                                timestamp = incoming.timestamp))
+                            new_bids = append(new_bids, Order(from bid,
+                                quantity = Quantity(bid_qty - remaining_qty)))
+                            remaining_qty = 0
+                        end if
+                    else
+                        new_bids = append(new_bids, bid)
+                    end if
+                end for
+                bids_after: List(Order) = new_bids    # move out
+                updated_book = Book(from updated_book, bids = bids_after)
+                if remaining_qty > 0
+                    updated_book = add_order(updated_book,
+                        Order(from incoming,
+                              quantity = Quantity(remaining_qty)))
+                end if
+        end case
+
+        # The mutable working list is frozen as immutable on return.
+        all_fills: List(Fill) = fills
+        return all_fills, updated_book
+    end match
+
+end MatchingEngine

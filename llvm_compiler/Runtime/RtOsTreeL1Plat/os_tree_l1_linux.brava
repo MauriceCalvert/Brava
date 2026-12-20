@@ -1,0 +1,167 @@
+-- runtime/os_tree_l1_linux.brava -- a layer of os_tree_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsTreeL1Plat is
+    use Runtime.RtArgs
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1Plat
+    use Runtime.RtOsTreeL0
+    use Runtime.RtOsTreeL0Plat
+    use Runtime.RtOsTreeL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    function tree_os_name(name: @Byte, units: Count) return @Byte is
+        return os_name_of_bytes(name, units)
+    end tree_os_name
+
+    function tree_linux_root_path(state: @Byte, path: @Byte) return Count is
+        source: @Byte = os_name_bytes(path)
+        absolute: @Byte = ptr_add(state, TREE_WORK)
+        size: Count = c_length(source)
+        offset: Count = 0
+        if size == 0
+            free(source)
+            return -ERR_NOT_FOUND
+        end if
+        if load_byte(source) <> 47
+            got: Count = syscall2(TREE_GETCWD, ptr_to_int(absolute), TREE_PATH_BYTES)
+            if got < 2 or load_byte(absolute) <> 47
+                free(source)
+                return -TREE_PROTECTED
+            end if
+            offset = got - 1
+            store_byte(ptr_add(absolute, offset), 47)
+            offset = offset + 1
+        end if
+        if offset + size >= TREE_PATH_BYTES
+            free(source)
+            return -TREE_TOO_LARGE
+        end if
+        i: Count = 0
+        while i <= size
+            store_byte(ptr_add(absolute, offset + i), load_byte(ptr_add(source, i)))
+            i = i + 1
+        end while
+        free(source)
+        return offset + size
+    end tree_linux_root_path
+
+    function tree_open_root(state: @Byte, row: @Byte, path: @Byte) return Count is
+        absolute: @Byte = ptr_add(state, TREE_WORK)
+        size: Count = tree_linux_root_path(state, path)
+        if size < 0
+            return -size
+        end if
+        while size > 1 and byte_at(absolute, size - 1) == 47
+            size = size - 1
+        end while
+        first: Count = size
+        while first > 0 and byte_at(absolute, first - 1) <> 47
+            first = first - 1
+        end while
+        level: Count = first - 1
+        while level > 0 and byte_at(absolute, level - 1) == 47
+            level = level - 1
+        end while
+        if level == 0 or first == size
+            return TREE_PROTECTED
+        end if
+        if size - first >= TREE_NAME_BYTES
+            return TREE_TOO_LARGE
+        end if
+        i: Count = first
+        while i < size
+            store_byte(ptr_add(row, TREE_NAME + i - first), load_byte(ptr_add(absolute, i)))
+            i = i + 1
+        end while
+        store_i64(ptr_add(row, TREE_NAME_LENGTH), size - first)
+        store_byte(ptr_add(absolute, level), 0)
+        parent: Count = tree_linux_open(state, TREE_AT_CWD, absolute,
+            O_DIRECTORY + O_CLOEXEC, TREE_NO_LINKS)
+        if parent < 0
+            return tree_linux_error(parent)
+        end if
+        store_i64(ptr_add(state, TREE_ROOT_PARENT), parent + 1)
+        code: Count = tree_open_entry(state, parent + 1, row)
+        if code <> 0
+            return code
+        end if
+        if load_i64(ptr_add(row, TREE_KIND)) <> KIND_DIRECTORY
+            return ERR_NOT_DIR
+        end if
+
+        target: Count = load_i64(ptr_add(row, TREE_HANDLE)) - 1
+        dot: @Byte = ptr_add(state, TREE_DOT)
+        store_i64(dot, 46)
+        cwd: Count = syscall3(TREE_OPENAT, TREE_AT_CWD, ptr_to_int(dot), O_DIRECTORY + O_CLOEXEC)
+        if tree_linux_forbidden_ancestor(state, target, cwd)
+            return TREE_PROTECTED
+        end if
+        key: @Byte = ptr_add(state, TREE_ITEM_TOKEN)
+        store_i64(key, 0x454d_4f48)  -- HOME
+        i_env: Count = 0
+        entry: @Byte = env_entry(i_env)
+        while entry?
+            if env_entry_is(entry, key, 4)
+                home: @Byte = ptr_add(entry, 5)
+                if load_byte(home) == 0
+                    return 0
+                end if
+                home_fd: Count = syscall3(TREE_OPENAT, TREE_AT_CWD, ptr_to_int(home), O_DIRECTORY + O_CLOEXEC)
+                if tree_linux_forbidden_ancestor(state, target, home_fd)
+                    return TREE_PROTECTED
+                end if
+                return 0
+            end if
+            i_env = i_env + 1
+            entry = env_entry(i_env)
+        end while
+        return 0
+    end tree_open_root
+
+    function tree_read_directory(state: @Byte, row: @Byte) return Count is
+        fd: Count = load_i64(ptr_add(row, TREE_HANDLE)) - 1
+        data: @Byte = ptr_add(state, TREE_IO)
+        while TRUE
+            got: Count = syscall3(SYS_GETDENTS64, fd, ptr_to_int(data), TREE_IO_BYTES)
+            if got == 0
+                return 0
+            end if
+            if got < 0
+                return tree_linux_error(got)
+            end if
+            offset: Count = 0
+            while offset < got
+                if got - offset < 20
+                    return ERR_IO
+                end if
+                entry: @Byte = ptr_add(data, offset)
+                width: Count = u16_at(entry, 8)
+                if width < 20 or width > got - offset
+                    return ERR_IO
+                end if
+                name: @Byte = ptr_add(entry, 19)
+                len: Count = 0
+                while len < width - 19 and load_byte(ptr_add(name, len)) <> 0
+                    len = len + 1
+                end while
+                if len == width - 19
+                    return ERR_IO
+                end if
+                code: Count = tree_add_entry(state, row, name, len)
+                if code <> 0
+                    return code
+                end if
+                offset = offset + width
+            end while
+        end while
+    end tree_read_directory
+
+end Runtime.RtOsTreeL1Plat

@@ -1,0 +1,179 @@
+# concurrent.brava
+#
+# Lightweight concurrency: typed channels and cancellation.
+#
+# Built on the Threading gateway. Impure by transitivity — sending
+# and receiving are side effects. The compiler tracks this
+# automatically through the call graph.
+#
+# brava's concurrency model:
+#   - All shared state is immutable. No data races by construction.
+#   - Task.start / Task.detach launch a lightweight task (coroutine),
+#     multiplexed onto a small pool of OS threads (typically one per
+#     core).
+#   - Tasks communicate through typed channels. No shared mutable
+#     state, no locks, no mutexes.
+#   - When a task blocks on a channel or I/O, the runtime schedules
+#     another task. There is no async/await. There is no split
+#     between synchronous and asynchronous APIs.
+#   - 'select' waits on multiple channels; whichever delivers first,
+#     that branch executes.
+#
+# 'select' is a language keyword, not a function in this package.
+# Task launch lives in the Task package (§13). This package provides
+# the channel + cancellation types and functions. Waiting and time —
+# sleep, Duration, Instant — are Clock's (§17.8, §17.14, R-13-DURATION-1):
+# Concurrent defines no duration or time type.
+#
+# Usage:
+#   use Concurrent
+#   use Task
+#
+#   out: Sender(Voltage), readings: Receiver(Voltage) = channel()
+#
+#   Task.detach(root, reader, out)
+#
+#   result: Voltage = receive(readings)
+
+package Concurrent is
+
+    use Memory
+    use Channel
+    use Task
+
+public
+
+    # Timing-dependent operations on the single-holder ends (R-13-DET-5).
+    function try_send(c: Sender(T), value: T) return Boolean
+        require none ensure none is external
+
+    function try_receive(c: Receiver(T)) return @T
+        require none ensure none is external
+
+    # #-------------------------------------------------------------
+    # Shared channel ends (R-13-DET-5, R-13-DET-6).
+    # #-------------------------------------------------------------
+
+    # A shared channel has any number of senders and receivers: several
+    # senders interleave and several receivers divide the stream, so the
+    # outcome depends on the schedule and the ends are the gateway's. The
+    # element type is a message type (R-13-SEND-2). Shared ends are
+    # ordinary reference-counted values: copies are allowed, they travel
+    # in messages and task arguments (R-13-SEND-1), and the channel
+    # closes when the last holder of a side is gone (R-13-CLIFE-1).
+    # They are distinct types from the single-holder ends of package Channel.
+
+    class SharedSender(T) is
+    public
+        # Operated through the free functions send() and try_send().
+    end SharedSender
+
+    class SharedReceiver(T) is
+    public
+        # Operated through the free functions receive(), try_receive()
+        # and select.
+    end SharedReceiver
+
+    # Create an unbounded shared channel and return its two ends.
+    #   out: SharedSender(Voltage), readings: SharedReceiver(Voltage) = channel()
+    function channel() return SharedSender(T), SharedReceiver(T)
+ require none ensure none is external
+
+    # Create a bounded shared channel with the given capacity.
+    function channel(capacity: Channel.TimeCount) return SharedSender(T), SharedReceiver(T)
+ require none ensure none is external
+
+    # Send a value into the shared channel; blocks while a bounded
+    # channel is full (R-13-CHAN-2).
+    function send(c: SharedSender(T), value: T)
+ require none ensure none is external
+
+    # Receive a value from the shared channel; blocks until one is
+    # available (R-13-CHAN-2).
+    function receive(c: SharedReceiver(T)) return T
+ require none ensure none is external
+
+    # Attempt to send without blocking.
+    # Returns TRUE if the value was sent, FALSE if the channel is
+    # full. Never blocks.
+    function try_send(c: SharedSender(T), value: T) return Boolean
+ require none ensure none is external
+
+    # Attempt to receive without blocking.
+    # Returns the value if one is available, NONE if the channel is
+    # empty. Never blocks.
+    function try_receive(c: SharedReceiver(T)) return @T
+ require none ensure none is external
+
+    # #-------------------------------------------------------------
+    # Task operations that depend on timing (R-13-DET-5).
+    # #-------------------------------------------------------------
+
+    # Non-blocking liveness query: the answer depends on when it runs.
+    function is_complete(task: Task(T)) return Boolean
+        require none
+        ensure  none
+        is external
+
+    # kill is idempotent and asynchronous (R-13-JOIN-2). Repeated
+    # calls are harmless; cancellation is delivered at the next
+    # safe point.
+    function kill(task: Task(T))
+        require none
+        ensure  none
+        is external
+
+    # Start and detach with a panic record delivered to a channel the
+    # parent shares (§13.2.4, R-13-DET-6). The arguments after `f` follow
+    # Task.start; `panic_to=` names a Sender(PanicRecord).
+    function start(parent: TaskScope, f: function() return T impure panics any) return Task(T)
+        require none
+        ensure  none
+        is external
+
+    function detach(parent: TaskScope, f: function() impure panics any)
+        require none
+        ensure  none
+        is external
+
+    # #-------------------------------------------------------------
+    # CancelToken: cooperative cancellation.
+    # #-------------------------------------------------------------
+
+    # A CancelToken is created in the uncancelled state and can
+    # be set to cancelled exactly once. Cancellation is irreversible.
+    #
+    # The working task must check is_cancelled() at appropriate
+    # points. There is no pre-emption — the runtime does not
+    # forcibly stop a task.
+    #
+    # Usage:
+    #   token: CancelToken = cancel_token()
+    #
+    #   Task.detach(worker, token)
+    #
+    #   # worker body checks is_cancelled(token) before each iteration
+    #   # and returns when set.
+    #
+    #   # later, from another task:
+    #   cancel(token)
+
+    class CancelToken is
+    public
+
+        # Create a token in the uncancelled state.
+        function cancel_token() return CancelToken
+ require none ensure none is external
+
+        # Set the token to cancelled. Irreversible.
+        # Calling cancel on an already-cancelled token is harmless.
+        function cancel(t: CancelToken)
+ require none ensure none is external
+
+        # Test whether cancel() has been called on this token.
+        function is_cancelled(t: CancelToken) return Boolean
+ require none ensure none is external
+
+    end CancelToken
+
+end Concurrent

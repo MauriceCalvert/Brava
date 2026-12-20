@@ -1,0 +1,503 @@
+# collections_list.brava
+#
+# Ordered, integer-indexed collection of elements.
+#
+# List is the most commonly used collection. Elements are
+# accessed by 1-based Count index (s[1] is the first element,
+# s[count(s)] the last; s[0] panics IndexOutOfRange — R-00-INDEX-1).
+# Duplicate elements are permitted. Insertion order is preserved.
+#
+# Every mutating operation is overloaded: the persistent form takes
+# an immutable List and returns a new List; the mutable form
+# takes a 'mutable' parameter and modifies in place with no return
+# value. The compiler resolves by checking whether the argument is a
+# mutable variable.
+#
+# Construction:
+#   s: List(Count) = List(1, 2, 3)
+#   e: List(Count) = List()
+#   zeroes: List(Count) = List(Count).fill(1000, 0)
+#
+# Slicing:
+#   sub: List(Count) = items[2..6]
+#
+# Usage:
+#   use Collections
+#
+#   names: List(String) = List("alice", "bob", "charlie")
+#   first_name: String = names[1]
+#   n: ElementCount = count(names)
+#
+#   mutable working = names
+#   append(working, "dave")
+
+package Collections is
+    use Memory
+    use Panic
+public
+
+    # The most elements one call of `repeat`, `pad_left` or `pad_right`
+    # produces (R-00-INPUT-3, R-03-OPS_BOUND-1): 2 ** 26. A larger result
+    # raises AllocationFailure at once, before anything is allocated.
+    MAX_PRODUCED_COUNT = 67_108_864
+
+    # Bounded count type for list element counts and indices.
+    # The user-storable rule (brief 11.F) forbids bare Count as a
+    # parameter, local-variable, or field type; declared once and
+    # used throughout Collections.
+    type ElementCount is 0..MAX_LENGTH
+
+    # ===================================================================
+    # 1. List class
+    # ===================================================================
+
+    class List(T) is Iterable, Formattable
+    public
+
+        # #-------------------------------------------------------------
+        # Size
+        # #-------------------------------------------------------------
+
+        # Return the number of elements.
+        function count(s: List(T)) return Integral require none ensure none
+
+        # Return TRUE if the sequence has no elements.
+        function is_empty(s: List(T)) return Boolean require none ensure none is
+            return count(s) == 0
+        end is_empty
+
+        # #-------------------------------------------------------------
+        # Indexed access
+        # #-------------------------------------------------------------
+
+        # Return the element at index i (1-based). Panics
+        # IndexOutOfRange if i < 1 or i > count.
+        function "[]"(s: List(T), i: ElementCount) return T require none ensure none
+
+        # Return a lazy Iterable yielding the elements at the given
+        # indices, in order. Each index is 1-based and must be in
+        # 1..count (R-00-INDEX-1); an out-of-range index panics on
+        # consumption. The argument may be a Range (slice), a List of
+        # indices (gather), or any other Iterable(Count) expression — for
+        # example a Boolean filter on an enumerated companion. Materialise
+        # with to_list().
+        function "[]"(s: List(T), ix: Iterable(Count))
+            return Iterable(T) require none ensure none
+
+        # Return the element at index i (1-based), or NONE if out of
+        # range. Safe alternative to [] for untrusted indices. Served by
+        # the lowerer's List `get` path (lowerListGet) — present for i in
+        # [1, count], NONE otherwise; finding #258 removed the dead 0-based
+        # body (`if i >= count return NONE; return s[i]`).
+        function get(s: List(T), i: ElementCount) return @T require none ensure none
+
+        # Return the first element of a non-empty list (R-17-LIST-2).
+        # Served by the runtime intrinsic brava_rt_seq_first; finding #258
+        # removed the dead 0-based body (`return s[0]`).
+        function first(s: List(T)) return T require count(s) >= 1 ensure none
+
+        # Return the last element of a non-empty list (R-17-LIST-2).
+        # Served by the runtime intrinsic brava_rt_seq_last; finding #258
+        # removed the dead 0-based body (`return s[N - 1]`).
+        function last(s: List(T)) return T require count(s) >= 1 ensure none
+
+        # #-------------------------------------------------------------
+        # Modification (persistent — returns new sequence)
+        # #-------------------------------------------------------------
+
+        # Return a new sequence with the element at index i replaced by v:
+        # `s[i] = v` is the sugar for `s = set(s, i, v)` (R-00-MUTABLE-16,
+        # R-17-COLL-2; finding #2278). i must be proven a position of s,
+        # as for the sugar.
+        function set(s: List(T), i: ElementCount, v: T)
+            return List(T) require i >= 1 and i <= count(s) ensure count(set'result) == count(s)
+        is
+            result: List(T) = s
+            result[i] = v
+            return result
+        end set
+
+        # Return a new sequence with e added at the end.
+        function append(s: List(T), e: T)
+            return List(T) require none ensure count(append'result) == count(s) + 1
+
+        # Return a new sequence with e added at the beginning.
+        function prepend(s: List(T), e: T)
+            return List(T) require none ensure count(prepend'result) == count(s) + 1
+
+        # Return a new sequence with e inserted at index i.
+        # Panics unless i is a position of s, 1..count(s); inserting at the end is append.
+        function insert(s: List(T), i: Integral, e: T)
+            return List(T) require none ensure count(insert'result) == count(s) + 1
+
+        # Return a new sequence with the element at index i removed.
+        # Panics if i >= count.
+        function remove(s: List(T), i: ElementCount)
+            return List(T) require none ensure count(remove'result) == count(s) - 1
+
+        # Return a new sequence containing all elements of a followed
+        # by all elements of b.
+        function merge(a: List(T), b: List(T))
+            return List(T) require none ensure count(merge'result) == count(a) + count(b)
+
+        # #-------------------------------------------------------------
+        # Modification (value-returning — single form, BRIEF 241-4)
+        # #-------------------------------------------------------------
+        #
+        # Mutation is rebinding: `s = op(s, …)`. The compiler emits the
+        # in-place runtime helper where the dead-value liveness pass
+        # proves the source dead and unaliased after the call, and the
+        # persistent (clone) helper otherwise (docs/rationale/03 §4).
+        # There is no `mutable`-receiver overload; `s[i] = x` is sugar
+        # for `s = set(s, i, x)`.
+
+        # Return an empty sequence. (`s = clear(s)` empties s.)
+        function clear(s: List(T))
+            return List(T) require none ensure count(clear'result) == 0
+
+        # Return a sorted copy in ascending natural order. Stable: equal
+        # elements keep their original relative order. Requires
+        # T: Comparable. The in-place form (dead source) sorts the
+        # backing buffer via the intrinsic kernel brava_rt_seq_sort with
+        # raw load/store and no per-element bounds checks.
+        function sort(s: List(T: Comparable))
+            return List(T) require none ensure count(sort'result) == count(s)
+
+        # INTERNAL — not part of the supported List API; unspecified and
+        # subject to change or removal. A verification hook only: sort but
+        # force the bottom-up merge's minimum run length so the merge tree
+        # runs on short inputs (production sort() picks minrun == count
+        # below 64 and never merges them), making the merge exhaustively
+        # testable. See verification/sort/ and docs/rationale/25_sorting.md.
+        # Do not use in application code.
+        function sort_minrun(s: List(T: Comparable),
+                             run: ElementCount)
+            return List(T) require none ensure none
+
+        # #-------------------------------------------------------------
+        # Search (requires T: Equatable)
+        # #-------------------------------------------------------------
+
+        # Return TRUE if the sequence contains an element equal to e.
+        function contains(s: List(T: Equatable),
+                          e: T) return Boolean require none ensure none is
+            for element in s
+                if element == e
+                    return TRUE
+                end if
+            end for
+            return FALSE
+        end contains
+
+        # Return the position of the first element equal to e, or
+        # NONE if no such element exists (R-17-LIST-12): a
+        # @Position(s), so at a call on a variable xs the result is a
+        # position of xs (R-02-POS-3, finding #466). Served by the
+        # lowerer's lowerListIndexOf path (runtime seq_index_of[/_str],
+        # which returns a 1-based position or the 0 not-found sentinel
+        # mapped to NONE); finding #258 removed the dead 0-based body.
+        function index_of(s: List(T: Equatable),
+                          e: T) return @Position(s) require none ensure none
+
+        # The first and last positions of s, 1 and count(s), or NONE for
+        # an empty list (R-17-LIST-12, finding #466). Compiler-provided
+        # (lower/call_map.go lowerListEndPosition).
+        function first_position(s: List(T)) return @Position(s) require none ensure none
+        function last_position(s: List(T)) return @Position(s) require none ensure none
+
+        # #-------------------------------------------------------------
+        # Sublists (§17.1.1, §3.7; T: Equatable where elements are
+        # compared). Written in Brava, generic over every element type;
+        # on a String they act on code points (R-03-STRING-4).
+        # #-------------------------------------------------------------
+
+        # TRUE when sub occurs in s as a contiguous run; the empty list
+        # occurs in every list (R-03-OPS_PREDICATE-1).
+        function includes(s: List(T: Equatable), sub: List(T)) return Boolean require none ensure none is
+            SIZE: ElementCount = count(s)
+            WIDTH: ElementCount = count(sub)
+            if WIDTH > SIZE
+                return FALSE
+            end if
+            for start in 0..SIZE - WIDTH
+                if occurs_at(s, sub, start)
+                    return TRUE
+                end if
+            end for
+            return FALSE
+        end includes
+
+        # TRUE when s begins with prefix (the empty prefix included).
+        function starts_with(s: List(T: Equatable), prefix: List(T)) return Boolean require none ensure none is
+            if count(prefix) > count(s)
+                return FALSE
+            end if
+            OFFSET: ElementCount = 0
+            return occurs_at(s, prefix, OFFSET)
+        end starts_with
+
+        # TRUE when s ends with suffix (the empty suffix included).
+        function ends_with(s: List(T: Equatable), suffix: List(T)) return Boolean require none ensure none is
+            if count(suffix) > count(s)
+                return FALSE
+            end if
+            OFFSET: ElementCount = count(s) - count(suffix)
+            return occurs_at(s, suffix, OFFSET)
+        end ends_with
+
+        # The 1-based position of the first element of the first
+        # occurrence of sub in s, or NONE (R-03-OPS_INDEX-1).
+        function find(s: List(T: Equatable), sub: List(T)) return @Integral require none ensure none is
+            SIZE: ElementCount = count(s)
+            WIDTH: ElementCount = count(sub)
+            if WIDTH > SIZE
+                return NONE
+            end if
+            for start in 0..SIZE - WIDTH
+                if occurs_at(s, sub, start)
+                    return start + 1
+                end if
+            end for
+            return NONE
+        end find
+
+        # The pieces of s between the occurrences of separator, left to
+        # right; consecutive separators give empty pieces and a list
+        # without one is one piece (R-03-OPS_SPLIT-1..3).
+        function split(s: List(T: Equatable), separator: List(T)) return List(List(T))
+            require count(separator) >= 1 ensure count(split'result) >= 1 is
+            SIZE: ElementCount = count(s)
+            WIDTH: ElementCount = count(separator)
+            mutable pieces: List(List(T)) = List()
+            mutable piece: List(T) = List()
+            at: ElementCount = 0
+            while at < SIZE
+                if WIDTH <= SIZE - at and occurs_at(s, separator, at)
+                    pieces = append(pieces, piece)
+                    piece = List()
+                    at = at + WIDTH
+                else
+                    at = at + 1
+                    piece = append(piece, s[at])
+                end if
+            end while
+            pieces = append(pieces, piece)
+            result_value: List(List(T)) = pieces
+            return result_value
+        end split
+
+        # The first length elements of s; the whole of s when length is
+        # count(s) or more, the empty list when it is zero or less
+        # (R-03-OPS_LR-1).
+        function left(s: List(T), length: Integral) return List(T) require none ensure none is
+            if length >= count(s)
+                return s
+            end if
+            if length < 1
+                return clear(s)
+            end if
+            TAKEN: ElementCount = length
+            return slice(s, 1..TAKEN)
+        end left
+
+        # The last length elements of s, as left measures them.
+        function right(s: List(T), length: Integral) return List(T) require none ensure none is
+            if length >= count(s)
+                return s
+            end if
+            if length < 1
+                return clear(s)
+            end if
+            SIZE: ElementCount = count(s)
+            FROM: ElementCount = SIZE - length + 1
+            return slice(s, FROM..SIZE)
+        end right
+
+        # s with every non-overlapping occurrence of old, left to right,
+        # replaced by new (R-03-OPS_REPLACE-1).
+        function replace(s: List(T: Equatable), old: List(T), new: List(T)) return List(T)
+            require count(old) >= 1 ensure none is
+            SIZE: ElementCount = count(s)
+            WIDTH: ElementCount = count(old)
+            mutable replaced: List(T) = List()
+            at: ElementCount = 0
+            while at < SIZE
+                if WIDTH <= SIZE - at and occurs_at(s, old, at)
+                    replaced = replaced & new
+                    at = at + WIDTH
+                else
+                    at = at + 1
+                    replaced = append(replaced, s[at])
+                end if
+            end while
+            result_value: List(T) = replaced
+            return result_value
+        end replace
+
+        # s with elements of fill, cycled from its first, put before it
+        # until it has width elements; s itself when it has that many
+        # already (R-03-OPS_PAD-1).
+        function pad_left(s: List(T), width: Integral, fill: List(T)) return List(T)
+            require count(fill) >= 1 or count(s) >= width ensure none is
+            if count(s) >= width
+                return s
+            end if
+            if width > MAX_PRODUCED_COUNT
+                panic Panic.AllocationFailure()
+            end if
+            return padding(width - count(s), fill) & s
+        end pad_left
+
+        # s followed by elements of fill, as pad_left draws them.
+        function pad_right(s: List(T), width: Integral, fill: List(T)) return List(T)
+            require count(fill) >= 1 or count(s) >= width ensure none is
+            if count(s) >= width
+                return s
+            end if
+            if width > MAX_PRODUCED_COUNT
+                panic Panic.AllocationFailure()
+            end if
+            return s & padding(width - count(s), fill)
+        end pad_right
+
+        # The parts in order with separator between each two; the empty
+        # list for no parts. Built by appending to a mutable binding, in
+        # place (R-03-OPS_BUILDER-1).
+        function join(parts: List(List(T)), separator: List(T)) return List(T) require none ensure none is
+            mutable joined: List(T) = List()
+            first: Boolean = TRUE
+            for part in parts
+                if not first
+                    joined = joined & separator
+                end if
+                joined = joined & part
+                first = FALSE
+            end for
+            result_value: List(T) = joined
+            return result_value
+        end join
+
+        # s n times over; the empty list when n is zero or less or s is
+        # empty (at once, whatever n: the cost follows the result,
+        # R-03-OPS_BOUND-1).
+        function repeat(s: List(T), n: Integral) return List(T) require none ensure none is
+            if count(s) == 0 or n <= 0
+                return List()
+            end if
+            if n > MAX_PRODUCED_COUNT or count(s) > MAX_PRODUCED_COUNT or count(s) * n > MAX_PRODUCED_COUNT
+                panic Panic.AllocationFailure()
+            end if
+            # doubling: each `&` copies at most the result, so the work is
+            # about twice the result's length (R-03-OPS_BOUND-1, finding 2210)
+            total: Count = count(s) * n
+            mutable repeated: List(T) = s
+            while 2 * count(repeated) <= total
+                repeated = repeated & repeated
+            end while
+            doubled: List(T) = repeated
+            if count(doubled) >= total
+                return doubled
+            end if
+            rest: List(T) = slice(doubled, 1..total - count(doubled))
+            whole: List(T) = doubled & rest
+            return whole
+        end repeat
+
+        # #-------------------------------------------------------------
+        # Equality (requires T: Equatable)
+        # #-------------------------------------------------------------
+
+        # Two sequences are equal if they have the same count and
+        # every pair of corresponding elements is equal.
+        # Two empty sequences are equal.
+        function "=="(a: List(T: Equatable),
+                      b: List(T: Equatable)) return Boolean require none ensure none is
+            VALUE_N: ElementCount = count(a)
+            value_i: ElementCount = 0
+            if VALUE_N <> count(b)
+                return FALSE
+            end if
+            while value_i < count(a) and value_i < count(b)
+                value_i = value_i + 1
+                if a[value_i] <> b[value_i]
+                    return FALSE
+                end if
+            end while
+            return TRUE
+        end "=="
+
+        function "<>"(a: List(T: Equatable),
+                      b: List(T: Equatable)) return Boolean require none ensure none is
+            return not (a == b)
+        end "<>"
+
+        # #-------------------------------------------------------------
+        # Ordering (requires T: Comparable)
+        # #-------------------------------------------------------------
+
+        # Lexicographic order over the natural order of the elements:
+        # compare element-wise from the front; the first unequal pair
+        # decides; if one sequence is a proper prefix of the other, the
+        # shorter is less; two equal sequences satisfy neither a < b nor
+        # b < a. The empty sequence is less than every non-empty one.
+        # `>`, `<=`, `>=` derive from `<` (§0.3), identically to every
+        # other Comparable type. Requires T: Comparable.
+        function "<"(a: List(T: Comparable),
+                     b: List(T: Comparable)) return Boolean require none ensure none is
+            NA: ElementCount = count(a)
+            NB: ElementCount = count(b)
+            value_i: ElementCount = 0
+            while value_i < count(a) and value_i < count(b)
+                value_i = value_i + 1
+                if a[value_i] < b[value_i]
+                    return TRUE
+                end if
+                if b[value_i] < a[value_i]
+                    return FALSE
+                end if
+            end while
+            return NA < NB
+        end "<"
+
+        # #-------------------------------------------------------------
+        # Iteration
+        # #-------------------------------------------------------------
+
+        # Return a fresh iterator over the sequence elements.
+        function iterator(s: List(T))
+            return ListIterator(T) require none ensure none
+
+    private
+
+        # TRUE when sub occurs in s starting just after offset.
+        function occurs_at(s: List(T: Equatable), sub: List(T), offset: ElementCount) return Boolean
+            require offset + count(sub) <= count(s) ensure none is
+            for k in 1..count(sub)
+                if s[offset + k] <> sub[k]
+                    return FALSE
+                end if
+            end for
+            return TRUE
+        end occurs_at
+
+        # amount elements of fill, cycled from its first (none when fill
+        # is empty: pad_left and pad_right require a non-empty fill
+        # whenever they pad).
+        function padding(amount: Integral, fill: List(T)) return List(T) require none ensure none is
+            if is_empty(fill)
+                return clear(fill)
+            end if
+            mutable padded: List(T) = List()
+            while count(padded) < amount
+                for element in fill
+                    exit when count(padded) >= amount
+                    padded = append(padded, element)
+                end for
+            end while
+            result_value: List(T) = padded
+            return result_value
+        end padding
+
+    end List
+
+end Collections

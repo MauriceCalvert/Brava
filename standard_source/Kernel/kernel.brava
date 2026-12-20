@@ -1,0 +1,274 @@
+# kernel.brava
+#
+# §17.48 Kernel (docs/spec/library/kernel.md, docs/graphics/07_kernels.md):
+# a kernel is an ordinary pure Brava function `f(at: PixelPoint, input: K)
+# return Pixel` that the compiler also checks against the rules a GPU adds
+# (§11.13, R-11-KERNEL-*) and translates to one WGSL compute module (§16.13,
+# R-16-KERNEL-*). `Kernel.shader(f)` is legal only as the initialiser of a
+# package constant naming a top-level function (R-11-KERNEL-1).
+#
+# Realisation: the compiler gives `shader` the kernel's compiled parts — its
+# name, its WGSL module, the words of the package-constant tables it reads
+# and its CPU runner — through the bodyless primitive `compiled_kernel`,
+# evaluated with the constant (R-12-CONST-11). `bind` encodes the input in
+# the word layout of R-17-KERNEL-9 (the bodyless `encoded_words`, lowered per
+# input type) and collects its textures; `run` hands those words to the CPU
+# runner, which decodes the input from the very words a GPU reads and
+# computes `Image.render(size, f, input)` with a direct call of `f`.
+
+package Kernel is
+    use Collections
+    use Image
+public
+
+    # ---- Limits (R-11-KERNEL-3, R-11-KERNEL-6) ---------------------------
+
+    MAX_TEXTURES = 8
+    MAX_TABLE    = 65_536            # elements of one BoundedList input or constant
+    MAX_STEPS    = 1_048_576         # static bound on the work for one pixel
+
+    # One 32-bit word of a kernel's input buffer (R-17-KERNEL-9).
+    type KernelWord is 0..2 ** 32 - 1
+
+    # ---- Shaders ----------------------------------------------------------
+
+    # A kernel: the function, plus its GPU translation, made by the
+    # compiler when the program is compiled.
+    class Shader(K) is Formattable
+    public
+        # Allowed only as the initialiser of a package constant, with a
+        # top-level function named directly (R-11-KERNEL-1).
+        function shader(shade: function(PixelPoint, K) return Pixel) return Shader(K)
+            require none
+            ensure  none
+        is
+            return Shader(shade, compiled_kernel(shade))
+        end shader
+
+        # The kernel function's name.
+        function name(s: Shader(K)) return String
+            require none
+            ensure  none
+        is
+            return name(s.parts)
+        end name
+
+        # The WGSL module (R-16-KERNEL-10).
+        function wgsl(s: Shader(K)) return String
+            require none
+            ensure  none
+        is
+            return wgsl(s.parts)
+        end wgsl
+
+        # The compiled parts, for `bind`.
+        function compiled(s: Shader(K)) return CompiledKernel
+            require none
+            ensure  none
+        is
+            return s.parts
+        end compiled
+
+        function to_string(s: Shader(K)) return String
+            require none
+            ensure  none
+        is
+            return f"Shader({name(s.parts)})"
+        end to_string
+
+    private
+        constructor Shader(kernel: function(PixelPoint, K) return Pixel, kernel_parts: CompiledKernel)
+            require none
+        is
+            shade = kernel
+            parts = kernel_parts
+        end Shader
+
+        shade: function(PixelPoint, K) return Pixel
+        parts: CompiledKernel
+    end Shader
+
+    # What the compiler made of one kernel: its name, its WGSL module, the
+    # words of the constant tables it reads (placed after the input's
+    # words, R-17-KERNEL-9) and its CPU runner. Only the compiler makes one
+    # (through `Kernel.shader`).
+    class CompiledKernel is Formattable
+    public
+        function name(parts: CompiledKernel) return String
+            require none
+            ensure  none
+        is
+            return parts.title
+        end name
+
+        function wgsl(parts: CompiledKernel) return String
+            require none
+            ensure  none
+        is
+            return parts.module
+        end wgsl
+
+        # CPU execution; equals Image.render(size, f, input) for the
+        # shader's function f and the bound input (R-17-KERNEL-11).
+        function run(b: BoundShader, size: Extent) return Raster
+            require size.width * size.height <= MAX_PIXELS
+            # The result's extent is `size` (R-17-KERNEL-11); the reference
+            # prover holds no fact about a class's accessors, so the
+            # property is the rule's and its fixtures', not an `ensure`.
+            ensure  none
+        is
+            parts: CompiledKernel = compiled(b)
+            return parts.runner(size, words(b), textures(b))
+        end run
+
+        # The words of the constant tables the kernel reads, placed after
+        # the input's words (R-17-KERNEL-9).
+        function table_words(parts: CompiledKernel) return List(KernelWord)
+            require none
+            ensure  none
+        is
+            return parts.tables
+        end table_words
+
+        function to_string(parts: CompiledKernel) return String
+            require none
+            ensure  none
+        is
+            return f"CompiledKernel({parts.title})"
+        end to_string
+
+    private
+        constructor CompiledKernel(called: String, module_text: String, table_words: List(KernelWord),
+                                   cpu: function(Extent, List(KernelWord), List(Raster)) return Raster)
+            require none
+        is
+            title = called
+            module = module_text
+            tables = table_words
+            runner = cpu
+        end CompiledKernel
+
+        title:  String
+        module: String
+        tables: List(KernelWord)
+        runner: function(Extent, List(KernelWord), List(Raster)) return Raster
+    end CompiledKernel
+
+    # A kernel with its input fixed (R-17-KERNEL-9): not generic, sendable.
+    # A host dispatching it on a GPU reads `wgsl`, `words` and `textures`.
+    class BoundShader is Formattable
+    public
+        function bind(s: Shader(K), input: K) return BoundShader
+            require none
+            ensure  none
+        is
+            parts: CompiledKernel = compiled(s)
+            input_words: List(KernelWord) = encoded_words(input)
+            return BoundShader(parts, input_words & table_words(parts), encoded_textures(input))
+        end bind
+
+        function name(b: BoundShader) return String
+            require none
+            ensure  none
+        is
+            return name(b.parts)
+        end name
+
+        function wgsl(b: BoundShader) return String
+            require none
+            ensure  none
+        is
+            return wgsl(b.parts)
+        end wgsl
+
+        # The words of binding 0: the input, then the constant tables
+        # (R-17-KERNEL-9).
+        function words(b: BoundShader) return List(KernelWord)
+            require none
+            ensure  none
+        is
+            return b.input
+        end words
+
+        # The textures of bindings 2, 3, ... (R-16-KERNEL-10).
+        function textures(b: BoundShader) return List(Raster)
+            require none
+            ensure  none
+        is
+            return b.images
+        end textures
+
+        function compiled(b: BoundShader) return CompiledKernel
+            require none
+            ensure  none
+        is
+            return b.parts
+        end compiled
+
+        function to_string(b: BoundShader) return String
+            require none
+            ensure  none
+        is
+            return f"BoundShader({name(b.parts)})"
+        end to_string
+
+    private
+        constructor BoundShader(kernel_parts: CompiledKernel, input_words: List(KernelWord),
+                                texture_list: List(Raster))
+            require none
+        is
+            parts = kernel_parts
+            input = input_words
+            images = texture_list
+        end BoundShader
+
+        parts:  CompiledKernel
+        input:  List(KernelWord)
+        images: List(Raster)
+    end BoundShader
+
+private
+
+    # ---- The CPU runner (R-17-KERNEL-11) -----------------------------------
+    #
+    # A kernel's CPU runner calls this function's instance over the
+    # kernel's input type with the kernel function itself (lower.
+    # kernelRunnerRecord): the input is decoded from the very words and
+    # textures a GPU reads, and the image is Image.render's.
+
+    function run_input(shade: function(PixelPoint, K) return Pixel, size: Extent,
+                       input_words: List(KernelWord), texture_list: List(Raster)) return Raster
+        require size.width * size.height <= MAX_PIXELS
+        ensure  none
+    is
+        input: K = decoded_input(shade, input_words, texture_list)
+        return render(size, shade, input)
+    end run_input
+
+    # ---- Compiler primitives (realisation) -------------------------------
+    #
+    # Bodyless: the compile-time evaluator gives `compiled_kernel` for the
+    # function a `Kernel.shader` constant names; the lowerer encodes the
+    # other two per input type. No program reaches them but through
+    # `shader` and `bind`.
+
+    function compiled_kernel(shade: function(PixelPoint, K) return Pixel) return CompiledKernel
+        require none
+        ensure  none
+
+    function encoded_words(input: K) return List(KernelWord)
+        require none
+        ensure  none
+
+    function encoded_textures(input: K) return List(Raster)
+        require none
+        ensure  none
+
+    # The input again, from the words and textures `bind` made (the
+    # function names the input type K).
+    function decoded_input(shade: function(PixelPoint, K) return Pixel, input_words: List(KernelWord),
+                           texture_list: List(Raster)) return K
+        require none
+        ensure  none
+
+end Kernel

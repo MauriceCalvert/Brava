@@ -1,0 +1,98 @@
+#@test_id:           T-00-PERF-6-run_p6_recovered_payload_freed
+#@spec:              R-00-PERF-6, R-15-TRY-1, R-15-WITH-14
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     10
+#@expect-stdout:     caught 3000
+#@prove:             off
+
+# R-00-PERF-6 under propagation by return (D-RC-14), findings #1066 and
+# #1071: a recovered panic leaves nothing behind. A typed payload's
+# reference moves into the panic's state; the state releases it when the
+# `try` handler that took the panic ends (its binder holds a reference of
+# its own), and a panic recorded as suppressed during an unwind
+# (R-15-WITH-14) releases its payload at once, keeping its PanicInfo only.
+# A thousand rounds of three recovered panics (a group, a group holding a
+# List, a release that panics under an unwinding panic) leave no Fault, no
+# Heavy and no List live.
+use Io
+
+type Acc is 0..2_000_000
+
+group Fault is Formattable
+    note: String
+    code: Acc
+end Fault
+
+group Heavy is Formattable
+    code: Acc
+    items: List(Acc)
+end Heavy
+
+class Valve is Releasable
+public
+    function open_valve(n: Acc) return Valve require none ensure none is
+        return Valve(n)
+    end open_valve
+    function release(v: Valve) require none ensure none is
+        panic Heavy(code = v.id, items = List(v.id))
+    end release
+private
+    constructor Valve(id_value: Acc)
+        require none
+    is
+        id = id_value
+    end Valve
+
+    id: Acc
+end Valve
+
+function fail_with(i: Acc) return Acc require none ensure none is
+    if i >= 0
+        panic Fault(note = "x", code = i)
+    end if
+    return i
+end fail_with
+
+function fail_heavy(i: Acc) return Acc require none ensure none is
+    if i >= 0
+        panic Heavy(code = i, items = List(i, i))
+    end if
+    return i
+end fail_heavy
+
+function fail_twice(i: Acc) require none ensure none is
+    with v: Valve = open_valve(i)
+        panic Fault(note = "y", code = i)
+    end with
+end fail_twice
+
+function main() require none ensure none is
+    caught: Acc = 0
+    for i in 1..1000
+        try
+            value_r: Acc = fail_with(Acc(i))
+        when panic(e)
+            caught = caught + 1
+        end try
+        try
+            value_s: Acc = fail_heavy(Acc(i))
+        when panic(e)
+            case e is
+                when Heavy
+                    caught = caught + 1
+                when others
+                    caught = caught + 0
+            end case
+        end try
+        try
+            fail_twice(Acc(i))
+        when panic(e)
+            caught = caught + 1
+        end try
+    end for
+    Io.print_line("caught " & to_string(caught))
+end main

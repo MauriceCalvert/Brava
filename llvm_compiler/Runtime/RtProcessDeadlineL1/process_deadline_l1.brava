@@ -1,0 +1,72 @@
+-- runtime/process_deadline_l1.brava -- a layer of process_deadline.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessDeadlineL1 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessScriptL0
+    use Runtime.RtProcessScriptL1
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- Native pipe reads return a bounded byte sequence, or NONE for an
+    -- I/O failure. A separate length above the read limit carries timeout
+    -- across the runtime ABI. No successful read can produce that length.
+    function process_timeout_read(limit: Count) return @Byte is
+        marker_size: Count = raw_add(limit, 1)
+        marker: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, marker_size, SEQ_TAG_BYTES)
+        store_i64(marker, marker_size)
+        return marker
+    end process_timeout_read
+
+    function process_io_source(bytes: @Byte, offset: Count) return Count, Boolean is
+        if seq_tag(bytes) == SEQ_TAG_BYTES
+            return ptr_to_int(ptr_add(load_ptr(ptr_add(bytes, 16)), offset)), FALSE
+        end if
+        size: Count = raw_sub(seq_length(bytes), offset)
+        buffer: @Byte = heap_new(size)
+        index: Count = 0
+        while index < size
+            slot_store(buffer, index, SEQ_TAG_BYTES, seq_slot(bytes, raw_add(offset, index)))
+            index = raw_add(index, 1)
+        end while
+        return ptr_to_int(buffer), TRUE
+    end process_io_source
+
+    function process_control_take_pipe(token: Count, index: Count) return Count is
+        cell: @Byte = int_to_ptr(token)
+        Kernel32.acquire_srw_lock_exclusive(ptr_add(cell, PROCESS_CONTROL_LOCK))
+        child: Count = load_i64(cell)
+        if child < 0
+            scripted_pipe: Count = process_script_take_pipe(int_to_ptr(raw_sub(0, child)), index)
+            Kernel32.release_srw_lock_exclusive(ptr_add(cell, PROCESS_CONTROL_LOCK))
+            return scripted_pipe
+        end if
+        pipe: Count = -1
+        if child > 0
+            pipe = dos_stream_take(child, index)
+        end if
+        Kernel32.release_srw_lock_exclusive(ptr_add(cell, PROCESS_CONTROL_LOCK))
+        if pipe < 0
+            return -1
+        end if
+        owner: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, PROCESS_PIPE_BYTES)
+        if not owner?
+            dos_stream_close_pipe(pipe)
+            panic_allocation_failure()
+            return -1
+        end if
+        store_i64(owner, pipe)
+        return ptr_to_int(owner)
+    end process_control_take_pipe
+
+end Runtime.RtProcessDeadlineL1

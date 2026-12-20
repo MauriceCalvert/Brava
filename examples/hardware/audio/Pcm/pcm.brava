@@ -1,0 +1,97 @@
+# Pcm package — pure sample <-> byte marshalling (see ../audio.brava).
+#
+# The stream carries interleaved 16-bit signed little-endian PCM
+# (PortAudio's paInt16): L0 R0 L1 R1 ... Interleaving is ordinary
+# integer arithmetic on bytes, so it is pure and testable; the
+# gateway only moves the bytes.
+
+package Pcm is
+
+    use AudioTypes
+    use Collections
+    use Math
+
+public
+
+    # Interleave: Frame (separate channels) -> byte list.
+    # A sample past the end of a short channel is silence.
+    function interleave(frame: Frame,
+                        length: SampleCount) return List(Byte) is
+        channels: List(AudioBuffer) = frame.channels
+        result: List(Byte) = List()
+        for i in 1..length
+            for ch in 1..count(channels)
+                word: Word = to_word(sample_at(channels[ch], i))
+                result = append(result, Math.remainder(word, 256))
+                result = append(result, Math.quotient(word, 256))
+            end for
+        end for
+        return result
+    end interleave
+
+    # Deinterleave: byte list -> Frame (separate channels).
+    function deinterleave(data: List(Byte),
+                          nchannels: ChannelCount,
+                          length: SampleCount) return Frame is
+        channels: List(AudioBuffer) = List()
+        for ch in 1..nchannels
+            samples: List(Sample) = List()
+            for i in 1..length
+                # a sample past the end of short data is silence
+                offset: ByteOffset = ((i - 1) * nchannels + (ch - 1)) * 2
+                word: Word = 0
+                if offset + 2 <= count(data)
+                    word = data[offset + 1] + data[offset + 2] * 256
+                end if
+                samples = append(samples, from_word(word))
+            end for
+            channels = append(channels,
+                AudioBuffer(samples = samples, length = length))
+        end for
+        return Frame(channels = channels)
+    end deinterleave
+
+private
+
+    # A 16-bit two's complement word and its signed value.
+    type Word is 0..65_535
+    type Pcm16 is -32_768..32_767
+    type ByteOffset is 0..131_070
+
+    # The sample at position i of a buffer, silence past its end.
+    function sample_at(buf: AudioBuffer, i: SampleCount) return Sample is
+        samples: List(Sample) = buf.samples
+        if i < 1 or i > count(samples)
+            return Sample(0.0)
+        end if
+        return samples[i]
+    end sample_at
+
+    # Full-scale sample (clamped to -1.0..+1.0) -> 16-bit word.
+    function to_word(s: Sample) return Word is
+        clamped: Sample = s
+        if clamped > 1.0
+            clamped = 1.0
+        end if
+        if clamped < -1.0
+            clamped = -1.0
+        end if
+        level: Pcm16 = round(Wide(clamped) * 32_767.0, HalfEven)
+        if level < 0
+            return Word(level + 65_536)
+        end if
+        return Word(level)
+    end to_word
+
+    # 16-bit word -> sample in -1.0..+1.0.
+    function from_word(word: Word) return Sample is
+        level: Pcm16 = 0
+        if word >= 32_768
+            level = Pcm16(word - 65_536)
+        else
+            level = Pcm16(word)
+        end if
+        return round(Wide(level) / 32_768.0, to = Sample, mode = HalfEven)
+    end from_word
+
+end Pcm

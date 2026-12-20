@@ -1,0 +1,199 @@
+-- runtime/sched_l2.brava -- a layer of sched.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSchedL2 is
+    use Runtime.RtBudget
+    use Runtime.RtBudgetL0
+    use Runtime.RtCallbacksL0
+    use Runtime.RtChannelsL1
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRemoteLinkL0
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Memory
+
+public
+
+    -- The lock is held: wake every sleeping worker.
+    function sched_notify() is
+        s: @Sched = sched_s()
+        w: @Byte = s.sleepers
+        if not w?
+            sched_grow()
+            return
+        end if
+        while w?
+            sched_claim(w)
+            w = s.sleepers
+        end while
+    end sched_notify
+
+    -- The lock is held: wake one sleeping worker (finding #695).
+    function sched_notify_one() is
+        w: @Byte = sched_s().sleepers
+        if w?
+            sched_claim(w)
+        else
+            sched_grow()
+        end if
+    end sched_notify_one
+
+    -- The lock is held: wake the worker whose block is wb, if it sleeps;
+    -- FALSE when it does not (it is awake; wb unknown wakes every sleeper:
+    -- TRUE).
+    function sched_wake_worker(wb: @Byte) return Boolean is
+        if not wb?
+            sched_notify()
+            return TRUE
+        end if
+        w: @Byte = sched_s().sleepers
+        while w?
+            if same(w, wb)
+                sched_claim(wb)
+                return TRUE
+            end if
+            w = rdp(w, WB_NEXT)
+        end while
+        return FALSE
+    end sched_wake_worker
+
+    function sched_ready(t: @Byte) return Boolean is
+        st: Count = rd(t, TASK_STATE)
+        if st == TASK_READY
+            return TRUE
+        end if
+        if st == TASK_ENDED or st == TASK_NEW
+            return FALSE
+        end if
+        if raw_bit_or(rd(t, T_KILL), rd(t, T_CLOSED)) <> 0
+            return TRUE
+        end if
+        wk: Count = rd(t, T_WAIT_KIND)
+        wo: @Byte = rdp(t, T_WAIT_OBJ)
+        if wk == WAIT_RECEIVE
+            return sched_chan_len(wo) > 0 or sched_recv_closed(wo)
+        end if
+        if wk == WAIT_SEND
+            return (not sched_chan_full(wo)) or sched_send_closed(wo)
+        end if
+        if wk == WAIT_JOIN
+            return rd(wo, TASK_STATE) == TASK_ENDED
+        end if
+        if wk == WAIT_SCOPE
+            return not sched_scope_busy(wo)
+        end if
+        if wk == WAIT_TIMER
+            if sched_deadline_reached(t)
+                return TRUE
+            end if
+            return sched_any_ready(rdp(t, T_SEL_ARR), rd(t, T_SEL_N))
+        end if
+        if wk == WAIT_SELECT
+            n: Count = rd(t, T_SEL_N)
+            arr: @Byte = rdp(t, T_SEL_ARR)
+            return sched_any_ready(arr, n) or sched_all_closed(arr, n)
+        end if
+        if wk == WAIT_REPLY
+            return atomic_load(ptr_add(wo, 16)) <> 0
+        end if
+        if wk == WAIT_ROOM
+            return not cb_full(wo)
+        end if
+        if wk == WAIT_DRAINED
+            return cb_count(wo) == 0
+        end if
+        if wk == WAIT_EXTERNAL
+            return rd(wo, 0) <> 0 or sched_deadline_reached(t)
+        end if
+        return FALSE
+    end sched_ready
+
+    -- Escalation (R-13-KILL-5): the grace period is over, the process ends
+    -- with the fatal KillTimeout (R-15-CAT-9). Does not return.
+    function sched_terminate(t: @Byte) is
+        fatal(1, "KillTimeout")
+    end sched_terminate
+
+    -- ── Switching ───────────────────────────────────────────────────────
+    -- Every function here runs with the lock held.
+
+    -- The fiber of a task that ended is given back once its stack is not
+    -- the one running: its block (the stack and the record, both) goes to
+    -- the Store, which gives back what it charged (budget.brava).
+    function sched_reap() is
+        s: @Sched = sched_s()
+        z: @Byte = s.zombie
+        if z?
+            s.zombie = NONE
+            free(load_ptr(ptr_add(z, FB_STACK)))
+        end if
+    end sched_reap
+
+    -- Workers start on demand (the lock is held): when a task is ready
+    -- that no worker runs and no worker sleeps to take it, one more pool thread
+    -- starts, up to the pool size (Sched.pool counts the program's thread).
+    -- One start at a time: a thread created but not yet running would
+    -- take the work, so no second one starts meanwhile. A program that
+    -- never starts a task runs on its own thread alone.
+    function sched_grow() is
+        s: @Sched = sched_s()
+        if s.fibers == 0 or s.starting <> 0
+            return
+        end if
+        if not raw_ult(raw_add(s.extra, 1), s.pool)
+            return
+        end if
+        if not sched_work_waits()
+            return
+        end if
+        if not budget_reserve(BUDGET_WORKER_BYTES)
+            return
+        end if
+        th: @Byte = Kernel32.create_thread(NONE, 65536, worker_main_address(), NONE, 0, NONE)
+        if not th?
+            budget_refund(BUDGET_WORKER_BYTES)
+            return
+        end if
+        s.starting = 1
+    end sched_grow
+
+    -- Does any of the n channels in arr hold a value?
+    function sched_any_ready(arr: @Byte, n: Count) return Boolean is
+        i: Count = 0
+        while i < n
+            target: Count = rd(arr, raw_shift_left(i, 3))
+            if raw_bit_and(target, 1) <> 0
+                if remote_link_ready(raw_sub(target, 1))
+                    return TRUE
+                end if
+            elsif sched_chan_len(int_to_ptr(target)) > 0
+                return TRUE
+            end if
+            i = raw_add(i, 1)
+        end while
+        return FALSE
+    end sched_any_ready
+
+    -- Are all n channels in arr closed for receiving (a select that can
+    -- never complete)?
+    function sched_all_closed(arr: @Byte, n: Count) return Boolean is
+        if n <= 0
+            return FALSE
+        end if
+        i: Count = 0
+        while i < n
+            target: Count = rd(arr, raw_shift_left(i, 3))
+            if raw_bit_and(target, 1) <> 0
+                return FALSE  -- A remote terminal result is also readable.
+            end if
+            if not sched_recv_closed(int_to_ptr(target))
+                return FALSE
+            end if
+            i = raw_add(i, 1)
+        end while
+        return TRUE
+    end sched_all_closed
+
+end Runtime.RtSchedL2

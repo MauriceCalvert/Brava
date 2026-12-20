@@ -1,0 +1,430 @@
+package Process is
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use Environment
+    use File
+    use Memory
+    use Panic
+    use Platform
+    use ProcessHost
+    use Streams
+    use Task
+    use Time
+
+public
+    class Child is Releasable
+    public
+        function start(command: Command, deadline: @Instant) return Result(Child, ProcessError)
+            require none ensure none is
+            requested_input: Input = command.stdin
+            requested_output: Output = command.stdout
+            requested_error: Output = command.stderr
+            case requested_input is
+                when Feed
+                    return Result.Err(error = ProcessError(kind = InvalidCommand))
+                when NoInput | InheritInput | FromChannel | LinkInput
+            end case
+            case requested_output is
+                when Capture | ToStandardOutput
+                    return Result.Err(error = ProcessError(kind = InvalidCommand))
+                when Discard | InheritOutput | ToChannel | LinkOutput
+            end case
+            case requested_error is
+                when Capture | LinkOutput
+                    return Result.Err(error = ProcessError(kind = InvalidCommand))
+                when Discard | InheritOutput | ToChannel | ToStandardOutput
+            end case
+            input_wiring: NativeStreamMode = input_mode(requested_input)
+            output_wiring: NativeStreamMode = output_mode(requested_output)
+            error_wiring: NativeStreamMode = output_mode(requested_error)
+            is_linked: Boolean = input_wiring == 4
+            if is_linked <> (output_wiring == 4) or (is_linked and error_wiring == 3)
+                return Result.Err(error = ProcessError(kind = InvalidCommand))
+            end if
+
+            if deadline? and remaining(deadline) == ZERO_DURATION
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.TimedOut))
+            end if
+            located: Result(File.OsName, ProcessError) =
+                resolve_program(command.program, command.directory, command.environment)
+            case located is
+                when Err
+                    if located.error.kind == NotFound
+                        return Result.Err(error = ProcessError(kind = NotFound,
+                            message = File.display_replacing(command.program)))
+                    end if
+                    return Result.Err(error = located.error)
+                when Ok
+                    entries: @List(File.OsName) = native_environment(command.environment)
+                    budget: NativeErrorCode = launch_budget(deadline)
+                    if budget == 0
+                        return Result.Err(error = ProcessError(kind = ProcessErrorKind.TimedOut))
+                    end if
+                    with lease: ChildLease = launch(located.value, command.arguments, command.directory, entries,
+                                                    input_wiring, output_wiring, error_wiring,
+                                                    command.containment == Contained, budget)
+                        if deadline? and remaining(deadline) == ZERO_DURATION
+                            return Result.Err(error = ProcessError(kind = ProcessErrorKind.TimedOut))
+                        end if
+                        terminal: ChildEvent = ChildEvent.Finished
+                        with workers: TaskScope = Task.scope()
+                            with client: Sender(ByteChunk), input: Receiver(ByteChunk) = Channel.channel()
+                                with output: Sender(ChildEvent), events: Receiver(ChildEvent) = Channel.channel(TimeCount(command.events))
+                                    with ends: ChildEnds = make_ends(client, events, input_mode(requested_input) == 1)
+                                        token: NativeErrorCode = end_handle(ends)
+                                        with watch: ChildWatch = observe(lease)
+                                            with input_pipe: PipeLease = service_pipe(lease, 0, is_linked)
+                                                with output_pipe: PipeLease = service_pipe(lease, 1, is_linked)
+                                                    with error_pipe: PipeLease = take_pipe(lease, 2)
+                                                        with child: Child = Child(lease, workers, ends, command.grace, terminal, is_linked)
+                                                            with started: Sender(Boolean), ready: Receiver(Boolean) = Channel.channel(1)
+                                                                Task.detach(child.workers, service_child, watch, input_pipe, output_pipe, error_pipe,
+                                                                            input, output, token, terminal, started)
+                                                                _ = Channel.receive(ready)
+                                                                if deadline? and remaining(deadline) == ZERO_DURATION
+                                                                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.TimedOut))
+                                                                end if
+                                                                return Result.Ok(value = child)
+                                                            end with
+                                                        end with
+                                                    when Err(failure)
+                                                        return Result.Err(error = launch_error(failure))
+                                                    end with
+                                                when Err(failure)
+                                                    return Result.Err(error = launch_error(failure))
+                                                end with
+                                            when Err(failure)
+                                                return Result.Err(error = launch_error(failure))
+                                            end with
+                                        when Err(failure)
+                                            return Result.Err(error = launch_error(failure))
+                                        end with
+                                    when Err(failure)
+                                        return Result.Err(error = launch_error(failure))
+                                    end with
+                                end with
+                            end with
+                        end with
+                    when Err(failure)
+                        if failure == -2
+                            return Result.Err(error = ProcessError(kind = NotFound,
+                                message = File.display_replacing(located.value), native_code = failure))
+                        end if
+                        return Result.Err(error = launch_error(failure))
+                    end with
+            end case
+        end start
+
+        function take_input(child: Child) return Result(Sender(ByteChunk), ProcessError)
+            require none ensure none is
+            claimed: NativeErrorCode = take_native_input(end_handle(child.ends))
+            if claimed == 0
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable))
+            end if
+            with outgoing: Sender(ByteChunk) = adopt_input(claimed)
+                return Result.Ok(value = outgoing)
+            end with
+        end take_input
+
+        function take_events(child: Child) return Result(Receiver(ChildEvent), ProcessError)
+            require none ensure none is
+            claimed: NativeErrorCode = take_native_events(end_handle(child.ends))
+            if claimed == 0
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable))
+            end if
+            with events: Receiver(ChildEvent) = adopt_events(claimed)
+                return Result.Ok(value = events)
+            end with
+        end take_events
+
+        function take_link(child: Child, deadline: Instant) return Result(Link(S, R), ProcessError)
+            require none ensure none is
+            if not child.linked_stdio
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable))
+            end if
+            with output: PipeLease = take_pipe(child.lease, 0)
+                if not pipe_open(output)
+                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable))
+                end if
+                with input: PipeLease = take_pipe(child.lease, 1)
+                    if not pipe_open(input)
+                        return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable))
+                    end if
+                    return open_process_link(input, output, deadline)
+                when Err(code)
+                    return Result.Err(error = ProcessError(kind = HostFailure, native_code = code))
+                end with
+            when Err(code)
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.EndUnavailable, native_code = code))
+            end with
+        end take_link
+
+        function status(child: Child) return @ExitStatus
+            require none ensure none is
+            return decode_status(poll_child(child.lease))
+        end status
+
+        function terminate(child: Child) return Result(ExitStatus, ProcessError)
+            require none ensure none is
+            if not terminate_child(child.lease)
+                return Result.Err(error = ProcessError(kind = HostFailure))
+            end if
+            while TRUE
+                native: NativeErrorCode = poll_child(child.lease)
+                ended: @ExitStatus = decode_status(native)
+                if ended?
+                    return Result.Ok(value = ended)
+                end if
+                if native <> -2
+                    return Result.Err(error = ProcessError(kind = HostFailure, native_code = native))
+                end if
+                sleep(milliseconds(2))
+            end while
+        end terminate
+
+        function release(child: Child)
+            require none ensure none is
+            token: NativeErrorCode = end_handle(child.ends)
+            close_unclaimed_input(token)
+            grace: @Duration = child.grace
+            if grace?
+                started: Instant = mark()
+                while poll_child(child.lease) == -2 and elapsed(started) < grace
+                    if not pause_cleanup()
+                        exit
+                    end if
+                end while
+            end if
+            _ = terminate_child(child.lease)
+            Task.release(child.workers)
+            finish_event_stream(token, child.terminal)
+            release(child.ends)
+            ProcessHost.release(child.lease)
+        end release
+
+    private
+        constructor Child(host_lease: ChildLease, scope: TaskScope, end_store: ChildEnds, wait_grace: @Duration,
+                          final_event: ChildEvent, link_stdio: Boolean)
+            require none is
+            lease = host_lease
+            workers = scope
+            ends = end_store
+            grace = wait_grace
+            terminal = final_event
+            linked_stdio = link_stdio
+        end Child
+
+        lease: ChildLease
+        workers: TaskScope
+        ends: ChildEnds
+        grace: @Duration
+        terminal: ChildEvent
+        linked_stdio: Boolean
+    end Child
+
+private
+    class ChildEnds is Releasable
+    public
+        function make_ends(input: Sender(ByteChunk), events: Receiver(ChildEvent), enabled: Boolean)
+            return Result(ChildEnds, NativeErrorCode)
+            require none ensure none is
+            token: NativeErrorCode = make_native_ends(input, events, enabled)
+            if token <= 0
+                return Result.Err(error = -1)
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with ends: ChildEnds = ChildEnds(token)
+                    unclaimed = FALSE
+                    return Result.Ok(value = ends)
+                end with
+            when panic(failure)
+                if unclaimed
+                    close_ends(token)
+                end if
+                case failure is
+                    when AllocationFailure
+                        panic Panic.AllocationFailure()
+                    when StackExhausted
+                        panic Panic.StackExhausted()
+                    when others
+                        panic "unexpected process event acquisition panic"
+                end case
+            end try
+        end make_ends
+
+        function end_handle(ends: ChildEnds) return NativeErrorCode
+            require none ensure none is
+            return ends.token
+        end end_handle
+
+        function release(ends: ChildEnds) require none ensure none is
+            close_ends(ends.token)
+        end release
+    private
+        constructor ChildEnds(native: NativeErrorCode) require none is
+            token = native
+        end ChildEnds
+        token: NativeErrorCode
+    end ChildEnds
+
+    function input_mode(wiring: Input) return NativeStreamMode require none ensure none is
+        case wiring is
+            when InheritInput
+                return 0
+            when FromChannel | Feed
+                return 1
+            when LinkInput
+                return 4
+            when NoInput
+                return 2
+        end case
+    end input_mode
+
+    function output_mode(wiring: Output) return NativeStreamMode require none ensure none is
+        case wiring is
+            when InheritOutput
+                return 0
+            when ToChannel | Capture
+                return 1
+            when LinkOutput
+                return 4
+            when Discard
+                return 2
+            when ToStandardOutput
+                return 3
+        end case
+    end output_mode
+
+    function service_pipe(lease: ChildLease, stream: PipeIndex, linked_stdio: Boolean)
+        return Result(PipeLease, NativeErrorCode)
+        require none ensure none is
+        if linked_stdio
+            return disconnected_pipe()
+        end if
+        return take_pipe(lease, stream)
+    end service_pipe
+
+    function launch_budget(deadline: @Instant) return NativeErrorCode require none ensure none is
+        if not deadline?
+            return -1
+        end if
+        left: Duration = remaining(deadline)
+        if left == ZERO_DURATION
+            return 0
+        end if
+        return NativeErrorCode(whole_milliseconds(left) + 1)
+    end launch_budget
+
+    function launch_error(native: NativeErrorCode) return ProcessError require none ensure none is
+        if native <= -8_589_934_592
+            return ProcessError(kind = Unrepresentable, position = ArgumentPosition'try(-8_589_934_592 - native))
+        end if
+        case native is
+            when -4097
+                return ProcessError(kind = ProcessErrorKind.TimedOut)
+            when -4098
+                return ProcessError(kind = ContainmentUnavailable)
+            when -2
+                return ProcessError(kind = NotFound, native_code = native)
+            when others
+                if Platform.OS == Windows
+                    case native is
+                        when -3
+                            return ProcessError(kind = NotFound, native_code = native)
+                        when -5 | -32
+                            return ProcessError(kind = PermissionDenied, native_code = native)
+                        when -11 | -193 | -216
+                            return ProcessError(kind = NotExecutable, native_code = native)
+                        when -4 | -8 | -14 | -1450
+                            return ProcessError(kind = ResourceExhausted, native_code = native)
+                        when others
+                    end case
+                else
+                    case native is
+                        when -20
+                            return ProcessError(kind = NotFound, native_code = native)
+                        when -1 | -13
+                            return ProcessError(kind = PermissionDenied, native_code = native)
+                        when -8
+                            return ProcessError(kind = NotExecutable, native_code = native)
+                        when -11 | -12 | -23 | -24
+                            return ProcessError(kind = ResourceExhausted, native_code = native)
+                        when others
+                    end case
+                end if
+                return ProcessError(kind = HostFailure, native_code = native)
+        end case
+    end launch_error
+
+    function native_environment(plan: EnvironmentPlan) return @List(File.OsName)
+        require none ensure none is
+        case plan is
+            when Inherit
+                return NONE
+            when Replace
+                return flattened_environment(plan.entries, List())
+            when Extend
+                return flattened_environment(plan.entries, Environment.env_all())
+        end case
+    end native_environment
+
+    function flattened_environment(overrides: List(Environment.EnvEntry), inherited: List(Environment.EnvEntry))
+        return List(File.OsName)
+        require none ensure none is
+        mutable flat: List(File.OsName) = List()
+        for entry in inherited
+            already_set: Boolean = FALSE
+            for override in overrides
+                if same_environment_name(entry.name, override.name)
+                    already_set = TRUE
+                    exit
+                end if
+            end for
+            if not already_set
+                flat = append(append(flat, entry.name), entry.value)
+            end if
+        end for
+        for entry in overrides
+            flat = append(append(flat, entry.name), entry.value)
+        end for
+        prepared: List(File.OsName) = flat
+        return prepared
+    end flattened_environment
+
+    function make_native_ends(outgoing: Sender(ByteChunk), events: Receiver(ChildEvent), enabled: Boolean)
+        return NativeErrorCode require none ensure none is external "" "brava_rt_io_end_store"
+    function take_native_input(token: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_outgoing_word"
+    function take_native_events(token: NativeErrorCode) return NativeErrorCode
+        require none ensure none is external "" "brava_rt_io_end_events_word"
+    function adopt_input(token: NativeErrorCode) return Sender(ByteChunk)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function adopt_events(token: NativeErrorCode) return Receiver(ChildEvent)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function close_unclaimed_input(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_io_end_close_outgoing"
+    function close_ends(token: NativeErrorCode)
+        require none ensure none is external "" "brava_rt_io_end_release"
+    function pause_cleanup() return Boolean
+        require none ensure none is external "" "brava_rt_process_cleanup_pause"
+
+internal
+    type ProcessExitValue is 0..4_294_967_295
+
+    function decode_status(native: NativeErrorCode) return @ExitStatus require none ensure none is
+        code: @ProcessExitValue = ProcessExitValue'try(native)
+        if code?
+            return ExitStatus.Exited(code = Process.ExitCode(code))
+        end if
+        signal: @SignalNumber = SignalNumber'try(native - 4_294_967_296)
+        if signal?
+            return ExitStatus.Signalled(signal = signal)
+        end if
+        return NONE
+    end decode_status
+    function finish_event_stream(token: NativeErrorCode, event: ChildEvent)
+        require none ensure none is external "" "brava_rt_io_end_finish"
+end Process

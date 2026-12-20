@@ -1,0 +1,161 @@
+# clock_windows.brava
+#
+# The Windows provider for Clock's `is separate` slots (§12.14,
+# §17.14.6 R-17-CLOCK-20). A build binds it in its manifest:
+#
+#   providers = List(ProviderBinding(consumer = "Clock", provider = "ClockWindows"))
+#
+# Realisation:
+#   - Instant: QueryPerformanceCounter, scaled to microseconds by
+#     QueryPerformanceFrequency. It never decreases, is never adjusted,
+#     and counts time the system spends in sleep states (R-17-CLOCK-12
+#     rules 1-3). Both calls return their reading through an out-pointer;
+#     the gateway reads it back with a raw load (§16: raw loads exist only
+#     inside gateways).
+#   - Timestamp: GetSystemTimePreciseAsFileTime, 100 ns units since
+#     1601-01-01 00:00:00 UTC, broken down into a UTC date and time and
+#     composed through Time's leap-second table (`timestamp(d, t)`).
+#   - Waiting: the task runtime's real-time wait, in whole milliseconds
+#     rounded up (§13.6): the scheduler runs other tasks meanwhile, and a
+#     task alone in the program Sleeps. Clock's sleep_until re-checks the
+#     clock, so a wait never ends early; a Sleep wakes on the system tick,
+#     hence the 16 ms granularity.
+#   - Time zones: Windows ICU supplies IANA names and a versioned
+#     snapshot of offsets and daylight-saving transitions.
+#
+# The Hardware values stay inside the gateway; every slot returns Brava
+# types (R-16-HWTYPE-2).
+
+gateway ClockWindows provides Clock is
+    use Time
+    use Clock
+    use Math
+    use Si
+    use Hardware
+    use ClockZoneWindows
+
+    # A tick remainder scaled to microseconds.
+    type TickProduct is 0..9_000_000_000_000_000_000_000_000
+
+    function performance_counter(out: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "QueryPerformanceCounter"
+
+    function performance_frequency(out: Hardware.Pointer) return Hardware.Int32
+        is external "kernel32.dll" "QueryPerformanceFrequency"
+
+    function system_time(out: Hardware.Pointer)
+        is external "kernel32.dll" "GetSystemTimePreciseAsFileTime"
+
+    function sleep_milliseconds(ms: Hardware.Uint32)
+        is external "" "brava_rt_sched_wait_ms"
+
+    # Eight bytes of out-pointer memory, and the raw load that reads them.
+    function scratch(bytes: Hardware.Int64) return Hardware.Pointer
+        is external "" "brava_rt_alloc"
+
+    function release(p: Hardware.Pointer)
+        is external "" "brava_rt_free"
+
+    function load_int64(p: Hardware.Pointer) return Hardware.Int64
+        is external "" "brava_rt_read_word"
+
+    # Sleep resolution follows the system tick.
+    function timer_granularity() return Duration
+        require none ensure timer_granularity'result > ZERO_DURATION is
+        return milliseconds(16)
+    end timer_granularity
+
+    # The performance counter runs from a fixed-rate hardware timer; its
+    # rate error is the crystal's, well inside 500 ppm.
+    function rate_bound() return RatePpm require none ensure none is
+        return RatePpm(500 * PartPerMillion)
+    end rate_bound
+
+    function monotonic_count() return InstantCount
+        require none ensure monotonic_count'result <= MICROSECOND_SPAN is
+        cell: Hardware.Pointer = scratch(8)
+        ok: Hardware.Int32 = performance_counter(cell)
+        raw_ticks: Hardware.Int64 = load_int64(cell)
+        # The platform counts are non-negative and stay far below 9 * 10**18.
+        ticks: ClockInt = 0
+        if raw_ticks > 0 and raw_ticks < 9_000_000_000_000_000_000
+            ticks = ClockInt(raw_ticks)
+        end if
+        ok = performance_frequency(cell)
+        raw_per_second: Hardware.Int64 = load_int64(cell)
+        # The platform counts are non-negative and stay far below 9 * 10**18.
+        per_second: ClockInt = 0
+        if raw_per_second > 0 and raw_per_second < 9_000_000_000_000_000_000
+            per_second = ClockInt(raw_per_second)
+        end if
+        release(cell)
+        if per_second <= 0
+            per_second = 1
+        end if
+        whole: ClockInt = Math.quotient(ticks, per_second)
+        part: ClockInt = Math.remainder(ticks, per_second)
+        if whole >= 315_537_898_600
+            return 315_537_898_600_000_000
+        end if
+        scaled: TickProduct = TickProduct(part * 1_000_000)
+        # part lies below per_second, so the fraction is below a second.
+        # (both operands typed by Math.quotient's T, §17.4)
+        exact: TickProduct = Math.quotient(scaled, TickProduct(per_second))
+        fraction: ClockInt = 999_999
+        if exact < 999_999
+            fraction = ClockInt(exact)
+        end if
+        return InstantCount(whole * 1_000_000 + fraction)
+    end monotonic_count
+
+    function now() return Timestamp require none ensure none is
+        cell: Hardware.Pointer = scratch(8)
+        system_time(cell)
+        raw_units: Hardware.Int64 = load_int64(cell)
+        # The platform counts are non-negative and stay far below 9 * 10**18.
+        units: ClockInt = 0
+        if raw_units > 0 and raw_units < 9_000_000_000_000_000_000
+            units = ClockInt(raw_units)
+        end if
+        release(cell)
+        whole: ClockInt = Math.quotient(units, 10_000_000)
+        of_day: ClockInt = Math.remainder(whole, 86_400)
+        # The system clock lies before 9999-12-31.
+        elapsed_days: ClockInt = Math.quotient(whole, 86_400)
+        days: DayOffset = 3_652_058
+        if elapsed_days < 3_652_058
+            days = DayOffset(elapsed_days)
+        end if
+        day: Date = add_days(Date(year: 1601, month: 1, day: 1), days)
+        clock: TimeOfDay = TimeOfDay(hour:        HourOfDay(Math.quotient(of_day, 3_600)),
+                           minute:      MinuteOfHour(Math.remainder(Math.quotient(of_day, 60), 60)),
+                           second:      SecondOfMinute(Math.remainder(of_day, 60)),
+                           microsecond: MicrosecondOfSecond(Math.quotient(Math.remainder(units, 10_000_000), 10)))
+        # The second is at most 59, so (day, clock) is a valid UTC date and
+        # time; the guard states the require of timestamp (its other
+        # branch is never taken).
+        if not is_valid_utc(day, clock)
+            return from_tai_seconds(0, 0)
+        end if
+        return timestamp(day, clock)
+    end now
+
+    function wait_until(deadline: Instant) require none ensure none is
+        waited: DurationCount = whole_milliseconds(remaining(deadline))
+        ms: DurationCount = 2_000_000_000
+        if waited < 2_000_000_000
+            ms = waited + 1
+        end if
+        sleep_milliseconds(Hardware.Uint32(ms))
+    end wait_until
+
+    function local_zone() return Zone require none ensure none is
+        return ClockZoneWindows.load_local_zone()
+    end local_zone
+
+    function zone(name: String) return Result(Zone, String) require none ensure none is
+        return ClockZoneWindows.load_named_zone(name)
+    end zone
+
+
+end ClockWindows

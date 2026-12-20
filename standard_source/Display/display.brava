@@ -1,0 +1,1175 @@
+# display.brava
+#
+# §17.49 Display (docs/graphics/08_display.md): showing frames and
+# receiving input. A window is two channel ends: the program sends
+# frames, each as a stream of bounded `FramePart` messages
+# (`send_frame`), and receives `DisplayEvent` values. Display holds the
+# `is separate` slots a host provider fills (§12.14); the manifest binds
+# one of DisplayHostTerminal, DisplayHostScripted (and, later, the
+# browser, X11 and Windows hosts).
+
+package Display is
+    use Channel
+    use Drawing
+    use Clock
+    use Collections
+    use Concurrent
+    use Environment
+    use Image
+    use Kernel
+    use Math
+    use Memory
+    use Panic
+    use Si
+    use Task
+    use Time
+    use Utf8
+public
+
+    # ---- Opening a window ----------------------------------------------
+
+    type VectorPolicy is (RasterizeVector, NativeVector)
+    type EventCapacity is 16..65_536
+
+    # ---- Host settings (R-17-DISPLAY-11) -------------------------------
+
+    type TerminalGraphics is (KittyGraphics, SixelGraphics, HalfblockGraphics)
+    type DisplayPort      is 1_024..65_535
+    type WaitSeconds      is 1..3_600 unit Second
+
+    # A terminal's character cell: a count of columns or lines, which is
+    # not a count of pixels (R-17-DISPLAY-TERM-1 draws two pixels to a cell
+    # height), so the two are told apart by their unit.
+    unit Cell as "cell"
+    type CellCount is 1..Image.MAX_SIDE unit Cell
+
+    group CellExtent is Equatable, Formattable
+        width:  CellCount
+        height: CellCount
+    end CellExtent
+
+    # Each host reads only its own fields; the others are ignored.
+    group DisplaySettings is Equatable, Formattable
+        port:             DisplayPort      = 47_001             # browser
+        connect_seconds:  WaitSeconds      = 120                # browser: wait for the page
+        terminal:         TerminalGraphics = HalfblockGraphics  # terminal
+        terminal_cells:   CellExtent       = CellExtent(width = 80, height = 24)   # in cells
+        x11_display:      String           = ":0"               # X11
+        x11_authority:    String           = ""                 # X11: Xauthority file, "" = none
+        script_file:      String           = ""                 # scripted: events
+        record_directory: String           = ""                 # scripted: frames, "" = none
+        windows_worker:   String           = ""                 # Windows: worker, "" = beside the program
+    end DisplaySettings
+
+    group WindowSpec is Equatable, Formattable
+        title:     String          = "Brava"
+        size:      Extent                          # initial client size, physical pixels
+        resizable: Boolean         = TRUE
+        backdrop:  Pixel           = Image.BLACK   # shown where no frame pixel is
+        vector:    VectorPolicy    = RasterizeVector
+        events:    EventCapacity   = 256
+        settings:  DisplaySettings = DisplaySettings()
+    end WindowSpec
+
+    type DisplayErrorKind is
+        (Unavailable,      # no display reachable (no X server, no console, ...)
+         Refused,          # the host or the user refused
+         Protocol,         # the peer broke the host protocol
+         Timeout,          # the peer did not answer within its deadline
+         TooLarge,         # a size over a host limit
+         Closed)           # the window is gone
+
+    # Bounded texts, so that events are message types (R-13-SEND-6).
+    type ErrorText is BoundedString(120)
+    type EventText is BoundedString(64)
+
+    group DisplayError is Equatable, Formattable
+        kind:   DisplayErrorKind
+        detail: ErrorText
+    end DisplayError
+
+    group Capabilities is Equatable, Formattable
+        gpu_kernels:   Boolean
+        input:         Boolean
+        native_vector: Boolean
+        largest:       Extent
+    end Capabilities
+
+    # ---- Frames ------------------------------------------------------------
+
+    type Frame is (RasterFrame(image: Raster), PictureFrame(picture: Picture, quality: Drawing.Quality),
+                   ShaderFrame(shader: BoundShader, size: Extent))
+
+    # A frame on the channel: FrameBegin with the raster's size, its
+    # storage tiles (Image.TILE_SIDE pixels square, fewer at the right and
+    # bottom edges) in row-major order, each its RGBA bytes row by row as
+    # Image.tile_rgba gives them, then FrameEnd (R-17-DISPLAY-13).
+    # `send_frame` writes this sequence.
+    TILE_BYTES = 4 * TILE_SIDE * TILE_SIDE
+    type TileSide  is 1..TILE_SIDE
+    type TileBytes is BoundedList(Byte, TILE_BYTES)
+
+    type FramePart is
+        (FrameBegin(size: Extent),
+         FrameTile(column: Side, row: Side, columns: TileSide, rows: TileSide, pixels: TileBytes),
+         FrameEnd)
+
+    # Sends `frame` as its parts (R-17-DISPLAY-5). The frame channel holds
+    # one part and the host takes a frame's first part only when it can
+    # show the frame, so this returns once the host is drawing it. A frame
+    # channel carries only the sequences this writes; the host loses the
+    # window with a Protocol error on any other.
+    function send_frame(frames: Sender(FramePart), frame: Frame)
+        require none ensure none is
+        image: Raster = frame_raster(frame)
+        size: Extent = extent(image)
+        send(frames, FramePart.FrameBegin(size = size))
+        columns: TileIndex = TileIndex(size.width)
+        rows: TileIndex = TileIndex(size.height)
+        tile_row: TileIndex = 1
+        while tile_row <= rows
+            tile_rows: TileSide = tile_extent(rows, tile_row)
+            tile_column: TileIndex = 1
+            while tile_column <= columns
+                tile_columns: TileSide = tile_extent(columns, tile_column)
+                # the stored tile, one block copy into its bounded part
+                stored: List(Byte) = tile_rgba(image, Math.quotient(tile_column - 1, TILE_SIDE) + 1,
+                                               Math.quotient(tile_row - 1, TILE_SIDE) + 1)
+                empty: TileBytes = List()
+                mutable pixels: TileBytes = empty
+                if count(stored) <= TILE_BYTES
+                    pixels = empty & stored
+                end if
+                part_bytes: TileBytes = pixels
+                send(frames, FramePart.FrameTile(column = Side(tile_column), row = Side(tile_row),
+                                                 columns = tile_columns, rows = tile_rows, pixels = part_bytes))
+                tile_column = tile_column + TILE_SIDE
+            end while
+            tile_row = tile_row + TILE_SIDE
+        end while
+        send(frames, FramePart.FrameEnd)
+    end send_frame
+
+    # ---- Events ------------------------------------------------------------
+
+    type ScalePercent is 25..800 unit Percent
+    type FrameNumber  is 1..2 ** 63 - 1
+    type DropCount    is 1..2 ** 32
+
+    group PointerPosition is Equatable, Formattable
+        column: Image.PlacementCoordinate     # may lie outside the window while a button is held
+        row:    Image.PlacementCoordinate
+    end PointerPosition
+
+    type PointerButton is (Primary, Secondary, Middle, Back, Forward)
+
+    type WheelSteps is -1_200..1_200          # in 1/120 of a notch
+
+    group Modifiers is Equatable, Formattable
+        shift:   Boolean = FALSE
+        control: Boolean = FALSE
+        alt:     Boolean = FALSE
+        super:   Boolean = FALSE
+    end Modifiers
+
+    # Physical keys, named by their position on a US layout (as USB HID does).
+    type Key is
+        (KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+         KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+         Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+         Escape, Enter, Tab, Backspace, Space, Insert, Delete, Home, End,
+         PageUp, PageDown, ArrowLeft, ArrowRight, ArrowUp, ArrowDown,
+         F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+         ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight,
+         SuperLeft, SuperRight, Minus, Equal, BracketLeft, BracketRight,
+         Backslash, Semicolon, Quote, Backquote, Comma, Period, Slash,
+         CapsLock, PrintScreen, ScrollLock, Pause, ContextMenu, Unidentified)
+
+    type DisplayEvent is
+        (Opened(size: Extent, scale: ScalePercent),
+         Resized(size: Extent, scale: ScalePercent),
+         FrameShown(number: FrameNumber),
+         CloseRequested,
+         Lost(error: DisplayError),
+         FocusChanged(focused: Boolean),
+         KeyPressed(key: Key, modifiers: Modifiers, repeated: Boolean),
+         KeyReleased(key: Key, modifiers: Modifiers),
+         TextEntered(text: EventText),         # long input arrives as several events
+         PointerMoved(at: PointerPosition, modifiers: Modifiers),
+         PointerPressed(at: PointerPosition, button: PointerButton, modifiers: Modifiers),
+         PointerReleased(at: PointerPosition, button: PointerButton, modifiers: Modifiers),
+         Wheel(at: PointerPosition, horizontal: WheelSteps, vertical: WheelSteps),
+         EventsDropped(dropped: DropCount))
+
+    # ---- Windows -------------------------------------------------------------
+
+    class Window is Releasable
+    public
+        # Opens the window (R-17-DISPLAY-2): its first event is Opened.
+        function open(spec: WindowSpec) return Result(Window, DisplayError)
+            require none ensure none is
+            if spec.backdrop.alpha < 255
+                return Result.Err(error = DisplayError(kind = Refused, detail = "the backdrop is opaque"))
+            end if
+            with workers: TaskScope = Task.scope()
+                with frames_out: Sender(FramePart), frames_in: Receiver(FramePart) = Channel.channel(1)
+                    with events_out: Sender(DisplayEvent), events_in: Receiver(DisplayEvent) =
+                             Channel.channel(TimeCount(spec.events))
+                        with input_out: Sender(HostInput), input_in: Receiver(HostInput) = Channel.channel(1)
+                            with ends: WindowEnds = hold_ends(frames_out, events_in)
+                                with events_started: Sender(Boolean), events_ready: Receiver(Boolean) =
+                                         Channel.channel(1)
+                                    Task.detach(workers, serve_host, spec, frames_in, input_out)
+                                    # The host's first message: ready, or why it cannot open.
+                                    first: @HostInput = next_input(input_in)
+                                    if not first?
+                                        return Result.Err(error = DisplayError(kind = Unavailable,
+                                                                               detail = "the host ended before opening"))
+                                    end if
+                                    opening: HostInput = first
+                                    case opening is
+                                        when HostReady
+                                            Task.detach(workers, serve_events, events_out, input_in, opening.size,
+                                                        opening.scale, spec.events, events_started)
+                                            # The event task is inside its handler before the window
+                                            # is handed out: a release always finds it able to catch
+                                            # TaskCancelled (the host task is, once it reported).
+                                            _ = receive(events_ready)
+                                            with window: Window = Window(workers, ends, opening.capabilities)
+                                                return Result.Ok(value = window)
+                                            end with
+                                        when HostFailed
+                                            return Result.Err(error = opening.error)
+                                        when HostEvent | HostShown
+                                            return Result.Err(error = protocol("a host reports HostReady first"))
+                                    end case
+                                end with
+                            when Err(failure)
+                                return Result.Err(error = DisplayError(kind = Unavailable,
+                                                                       detail = "the window's ends could not be held"))
+                            end with
+                        end with
+                    end with
+                end with
+            end with
+        end open
+
+        function capabilities(window: Window) return Capabilities
+            require none ensure none is
+            return window.host_capabilities
+        end capabilities
+
+        # Each end moves out once (R-17-DISPLAY-3); a second call is Refused.
+        function take_frames(window: Window) return Result(Sender(FramePart), DisplayError)
+            require none ensure none is
+            claimed: EndWord = take_native_frames(end_handle(window.ends))
+            if claimed == 0
+                return Result.Err(error = DisplayError(kind = Refused, detail = "the frame end was already taken"))
+            end if
+            with frames: Sender(FramePart) = adopt_frames(claimed)
+                return Result.Ok(value = frames)
+            end with
+        end take_frames
+
+        function take_events(window: Window) return Result(Receiver(DisplayEvent), DisplayError)
+            require none ensure none is
+            claimed: EndWord = take_native_events(end_handle(window.ends))
+            if claimed == 0
+                return Result.Err(error = DisplayError(kind = Refused, detail = "the event end was already taken"))
+            end if
+            with events: Receiver(DisplayEvent) = adopt_events(claimed)
+                return Result.Ok(value = events)
+            end with
+        end take_events
+
+        # Closes the window: the host task ends and drops its ends.
+        function release(window: Window)
+            require none ensure none is
+            Task.release(window.workers)
+            release(window.ends)
+        end release
+
+    private
+        constructor Window(scope: TaskScope, end_store: WindowEnds, capabilities: Capabilities) require none is
+            workers = scope
+            ends = end_store
+            host_capabilities = capabilities
+        end Window
+
+        workers: TaskScope
+        ends: WindowEnds
+        host_capabilities: Capabilities
+    end Window
+
+    # Reads the conventional environment variables (R-17-DISPLAY-11). A
+    # variable that is absent keeps its default; one that does not parse
+    # is Err(Unavailable) naming it.
+    function environment_settings() return Result(DisplaySettings, DisplayError)
+        require none ensure none is
+        port: DisplayPort = 47_001
+        port_text: @String = Environment.env("BRAVA_DISPLAY_PORT")
+        if port_text?
+            number: SettingNumber = decimal_setting(port_text)
+            if number < 1_024 or number > 65_535
+                return Result.Err(error = unparsed("BRAVA_DISPLAY_PORT"))
+            end if
+            port = DisplayPort(number)
+        end if
+        graphics: TerminalGraphics = HalfblockGraphics
+        graphics_text: @String = Environment.env("BRAVA_TERMINAL_GRAPHICS")
+        if graphics_text?
+            if graphics_text == "kitty"
+                graphics = KittyGraphics
+            elsif graphics_text == "sixel"
+                graphics = SixelGraphics
+            elsif graphics_text == "halfblock"
+                graphics = HalfblockGraphics
+            else
+                return Result.Err(error = unparsed("BRAVA_TERMINAL_GRAPHICS"))
+            end if
+        end if
+        columns: CellCount = 80 * Cell
+        columns_text: @String = Environment.env("COLUMNS")
+        if columns_text?
+            number: SettingNumber = decimal_setting(columns_text)
+            if number < 1 or number > Image.MAX_SIDE
+                return Result.Err(error = unparsed("COLUMNS"))
+            end if
+            columns = CellCount(number * Cell)
+        end if
+        lines: CellCount = 24 * Cell
+        lines_text: @String = Environment.env("LINES")
+        if lines_text?
+            number: SettingNumber = decimal_setting(lines_text)
+            if number < 1 or number > 32_767
+                return Result.Err(error = unparsed("LINES"))
+            end if
+            lines = CellCount(number * Cell)
+        end if
+        x11: String = ":0"
+        display_text: @String = Environment.env("DISPLAY")
+        if display_text?
+            if not x11_display_name(display_text)
+                return Result.Err(error = unparsed("DISPLAY"))
+            end if
+            x11 = display_text
+        end if
+        authority: String = ""
+        authority_text: @String = Environment.env("XAUTHORITY")
+        home_text: @String = Environment.env("HOME")
+        if authority_text?
+            authority = authority_text
+        elsif home_text?
+            authority = home_text & "/.Xauthority"
+        else
+            authority = ""
+        end if
+        script: String = ""
+        script_text: @String = Environment.env("BRAVA_DISPLAY_SCRIPT")
+        if script_text?
+            script = script_text
+        end if
+        record: String = ""
+        record_text: @String = Environment.env("BRAVA_DISPLAY_RECORD")
+        if record_text?
+            record = record_text
+        end if
+        worker: String = ""
+        worker_text: @String = Environment.env("BRAVA_DISPLAY_WORKER")
+        if worker_text?
+            worker = worker_text
+        end if
+        return Result.Ok(value = DisplaySettings(port = port, terminal = graphics,
+                                                 terminal_cells = CellExtent(width = columns, height = lines),
+                                                 x11_display = x11, x11_authority = authority,
+                                                 script_file = script, record_directory = record,
+                                                 windows_worker = worker))
+    end environment_settings
+
+    # The event that results from merging `event` into a full queue whose
+    # last event is `last` (R-17-DISPLAY-9), or NONE when the two do not
+    # merge: a newer PointerMoved, Resized or FrameShown replaces an older
+    # one; two Wheel events at one position add their steps, saturating.
+    function merged(last: DisplayEvent, event: DisplayEvent) return @DisplayEvent
+        require none ensure none is
+        kind: EventKind = event_kind(event)
+        if kind <> event_kind(last)
+            return NONE
+        end if
+        if kind == PointerMovedKind or kind == ResizedKind or kind == FrameShownKind
+            return event
+        end if
+        if kind == WheelKind
+            older: @WheelTurn = wheel_turn(last)
+            newer: @WheelTurn = wheel_turn(event)
+            if older? and newer?
+                if older.at == newer.at
+                    return DisplayEvent.Wheel(at = newer.at,
+                                              horizontal = saturated(older.horizontal + newer.horizontal),
+                                              vertical = saturated(older.vertical + newer.vertical))
+                end if
+            end if
+        end if
+        return NONE
+    end merged
+
+    # `event` as one line of Brava constructor syntax, the syntax the
+    # scripted host reads (R-17-DISPLAY-TEST-1); texts are quoted.
+    function describe(event: DisplayEvent) return String
+        require none ensure none is
+        case event is
+            when Opened
+                return f"Opened(size = {event.size}, scale = {event.scale / Percent})"
+            when Resized
+                return f"Resized(size = {event.size}, scale = {event.scale / Percent})"
+            when FrameShown
+                return f"FrameShown(number = {event.number})"
+            when CloseRequested
+                return "CloseRequested"
+            when Lost
+                return "Lost(error = DisplayError(kind = " & f"{event.error.kind}" & ", detail = " & quoted(to_string(event.error.detail)) & "))"
+            when FocusChanged
+                return f"FocusChanged(focused = {event.focused})"
+            when KeyPressed
+                return f"KeyPressed(key = {event.key}, modifiers = {event.modifiers}, repeated = {event.repeated})"
+            when KeyReleased
+                return f"KeyReleased(key = {event.key}, modifiers = {event.modifiers})"
+            when TextEntered
+                return "TextEntered(text = " & quoted(to_string(event.text)) & ")"
+            when PointerMoved
+                return f"PointerMoved(at = {event.at}, modifiers = {event.modifiers})"
+            when PointerPressed
+                return f"PointerPressed(at = {event.at}, button = {event.button}, modifiers = {event.modifiers})"
+            when PointerReleased
+                return f"PointerReleased(at = {event.at}, button = {event.button}, modifiers = {event.modifiers})"
+            when Wheel
+                return f"Wheel(at = {event.at}, horizontal = {event.horizontal}, vertical = {event.vertical})"
+            when EventsDropped
+                return f"EventsDropped(dropped = {event.dropped})"
+        end case
+    end describe
+
+    # ---- The host contract (§12.14) ----------------------------------------
+    # The types a host provider fills the `is separate` slots with, and the
+    # helpers hosts share. Programs do not need them.
+
+    type ShownCount is 0..2 ** 63 - 1
+
+    # What a host tells Display (R-17-DISPLAY-14): first HostReady with
+    # what it opened, or HostFailed; then the events it receives and each
+    # frame it has shown; HostFailed when it loses the window, after which
+    # it returns.
+    type HostInput is
+        (HostReady(size: Extent, scale: ScalePercent, capabilities: Capabilities),
+         HostEvent(event: DisplayEvent),
+         HostShown(number: FrameNumber),
+         HostFailed(error: DisplayError))
+
+    # What the parts of the next frame came to: the raster, the error that
+    # loses the window (R-17-DISPLAY-13), or Abandoned when the program
+    # dropped its frame end.
+    type Assembly is (Assembled(image: Raster), Broken(error: DisplayError), Abandoned)
+
+    # Waits for the next frame's parts and assembles them, checking them
+    # as hostile input (R-17-DISPLAY-13). A host calls it only when it can
+    # show the frame (R-17-DISPLAY-5).
+    function next_frame(frames: Receiver(FramePart)) return Assembly
+        require none ensure none is
+        first: @FramePart = next_part(frames)
+        if not first?
+            return Assembly.Abandoned
+        end if
+        return receive_frame(frames, first)
+    end next_frame
+
+    # Assembles the rest of a frame whose `first` part a host has already
+    # received (for a host that waits on frames and its peer at once).
+    function frame_after(frames: Receiver(FramePart), first: FramePart) return Assembly
+        require none ensure none is
+        return receive_frame(frames, first)
+    end frame_after
+
+    # Sends `message` to Display, waiting while its event queue is full
+    # (R-17-DISPLAY-9); FALSE once the window is gone.
+    function report(input: Sender(HostInput), message: HostInput) return Boolean
+        require none ensure none is
+        try
+            send(input, message)
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return FALSE
+                when others
+                    panic failure
+            end case
+        end try
+        return TRUE
+    end report
+
+    # `text`, cut to the bounded detail of an error (or the text of an
+    # event) at a code-point boundary.
+    function error_text(text: String) return ErrorText
+        require none ensure none is
+        mutable cut: ErrorText = ""
+        for point in text
+            if count(cut) >= 120
+                exit
+            end if
+            cut = append(cut, point)
+        end for
+        result: ErrorText = cut
+        return result
+    end error_text
+
+    function event_text(text: String) return EventText
+        require none ensure none is
+        mutable cut: EventText = ""
+        for point in text
+            if count(cut) >= 64
+                exit
+            end if
+            cut = append(cut, point)
+        end for
+        result: EventText = cut
+        return result
+    end event_text
+
+    # The raster a frame shows: `image` over `backdrop` on a window of
+    # `size` (R-17-DISPLAY-6). Hosts that show pixels one for one use it.
+    function on_backdrop(image: Raster, size: Extent, backdrop: Pixel) return Raster
+        require none ensure none is
+        return composite(blank(size, backdrop), image, Placement(column = 1, row = 1), SourceOver)
+    end on_backdrop
+
+    # to_rgba(on_backdrop(image, size, backdrop)), the bytes a host sends:
+    # the backdrop filled once, then each row of `image` written over it
+    # in place. An opaque pixel is copied, a transparent one keeps the
+    # backdrop, any other is blended as `composite` blends it.
+    function backdrop_rgba(image: Raster, size: Extent, backdrop: Pixel) return List(Byte)
+        require none ensure none is
+        mutable out: List(Byte) = repeat(List(backdrop.red, backdrop.green, backdrop.blue, backdrop.alpha),
+                                         pixel_count(size))
+        upper: List(Byte) = to_rgba(image)
+        upper_size: Extent = extent(image)
+        width: RgbaPlace = RgbaPlace(size.width)
+        upper_width: RgbaPlace = RgbaPlace(upper_size.width)
+        columns: RgbaPlace = Math.min(width, upper_width)
+        rows: RgbaPlace = Math.min(RgbaPlace(size.height), RgbaPlace(upper_size.height))
+        if count(out) <> 4 * width * RgbaPlace(size.height) or count(upper) <> 4 * upper_width * RgbaPlace(upper_size.height)
+            # Unreachable: both buffers hold every pixel of their extent.
+            return out
+        end if
+        for row in 1..rows
+            target: RgbaPlace = (row - 1) * width * 4
+            source: RgbaPlace = (row - 1) * upper_width * 4
+            for step in 0..columns - 1
+                place: RgbaPlace = target + 4 * step + 1
+                origin: RgbaPlace = source + 4 * step + 1
+                alpha: Byte = upper[origin + 3]
+                case alpha is
+                    when 255
+                        out[place] = upper[origin]
+                        out[place + 1] = upper[origin + 1]
+                        out[place + 2] = upper[origin + 2]
+                        out[place + 3] = 255
+                    when 0
+                        if out[place + 3] == 0
+                            out[place] = 0
+                            out[place + 1] = 0
+                            out[place + 2] = 0
+                        end if
+                    when others
+                        mixed: Pixel = blend(Pixel(red = out[place], green = out[place + 1], blue = out[place + 2],
+                                                   alpha = out[place + 3]),
+                                             Pixel(red = upper[origin], green = upper[origin + 1], blue = upper[origin + 2],
+                                                   alpha = alpha), SourceOver)
+                        out[place] = mixed.red
+                        out[place + 1] = mixed.green
+                        out[place + 2] = mixed.blue
+                        out[place + 3] = mixed.alpha
+                end case
+            end for
+        end for
+        result: List(Byte) = out
+        return result
+    end backdrop_rgba
+
+    # The tiles of on_backdrop(image, size, backdrop), in row-major order
+    # as Image.tile_rgba gives them (R-17-DISPLAY-6). When the raster
+    # fills the window, a tile with every pixel opaque is the raster's
+    # own, shared; another is blended over the backdrop. The empty list
+    # for a window over MAX_PIXELS.
+    function backdrop_tiles(image: Raster, size: Extent, backdrop: Pixel) return List(List(Byte))
+        require none ensure none is
+        if pixel_count(size) > Image.MAX_PIXELS
+            return List()
+        end if
+        across: TileIndex = Math.quotient(TileIndex(size.width) + TILE_SIDE - 1, TILE_SIDE)
+        down: TileIndex = Math.quotient(TileIndex(size.height) + TILE_SIDE - 1, TILE_SIDE)
+        mutable shown: Raster = image
+        if extent(image) <> size
+            # (the general case: the raster cut or the backdrop beside it)
+            bytes: List(Byte) = backdrop_rgba(image, size, backdrop)
+            if count(bytes) <> 4 * pixel_count(size)
+                # Unreachable: backdrop_rgba gives every pixel of the window.
+                return List()
+            end if
+            shown = from_rgba(size, bytes)
+        end if
+        whole: Raster = shown
+        mutable tiles: List(List(Byte)) = List()
+        for tile_row in 1..down
+            for tile_column in 1..across
+                if extent(image) == size
+                    tiles = append(tiles, over_backdrop(tile_rgba(whole, tile_column, tile_row), backdrop))
+                else
+                    tiles = append(tiles, tile_rgba(whole, tile_column, tile_row))
+                end if
+            end for
+        end for
+        result: List(List(Byte)) = tiles
+        return result
+    end backdrop_tiles
+
+internal
+    # Runs the host's side of a window for its whole life
+    # (R-17-DISPLAY-14): opens it, reports HostReady or HostFailed on
+    # `input`, then shows the frames it takes from `frames` and reports
+    # them and the events it receives. It returns when the program drops
+    # its frame end or the window is lost; releasing the window cancels
+    # it (TaskCancelled).
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        panics none require none ensure none is separate
+
+
+private
+    # `text` in double quotes, a quote inside it doubled.
+    function quoted(text: String) return String
+        require none ensure none is
+        mutable out: String = "" & CodePoint'code(34)
+        for point in text
+            out = append(out, point)
+            if point == CodePoint'code(34)
+                out = append(out, point)
+            end if
+        end for
+        return append(out, CodePoint'code(34))
+    end quoted
+
+    type EndWord       is -2 ** 63..2 ** 63 - 1
+    type TileIndex     is 1..Image.MAX_SIDE + TILE_SIDE
+    type RgbaPlace     is 0..2 ** 34
+
+    # The rows or columns of the tile starting at `first` of `total`.
+    function tile_extent(total: TileIndex, first: TileIndex) return TileSide
+        require none ensure none is
+        left: RgbaPlace = total - first + 1
+        if left >= TILE_SIDE
+            return TILE_SIDE
+        end if
+        if left < 1
+            return 1
+        end if
+        return TileSide(left)
+    end tile_extent
+
+
+    # Receives the parts of one frame after its `first`: the tiles in
+    # order, then FrameEnd. A program that drops its end mid-frame
+    # abandons the frame.
+    function receive_frame(frames: Receiver(FramePart), first: FramePart) return Assembly
+        require none ensure none is
+        begun: @Extent = begun_size(first)
+        if not begun?
+            return Assembly.Broken(error = protocol("a frame starts with FrameBegin"))
+        end if
+        size: Extent = begun
+        columns: TileIndex = TileIndex(size.width)
+        rows: TileIndex = TileIndex(size.height)
+        total: RgbaPlace = columns * rows
+        if total > Image.MAX_PIXELS
+            return Assembly.Broken(error = DisplayError(kind = DisplayErrorKind.TooLarge, detail = "a frame over MAX_PIXELS"))
+        end if
+        mutable tiles: List(List(Byte)) = List()
+        tile_row: TileIndex = 1
+        while tile_row <= rows
+            tile_rows: TileSide = tile_extent(rows, tile_row)
+            tile_column: TileIndex = 1
+            while tile_column <= columns
+                tile_columns: TileSide = tile_extent(columns, tile_column)
+                received: @FramePart = next_part(frames)
+                if not received?
+                    return Assembly.Abandoned
+                end if
+                part: FramePart = received
+                placed: Boolean = FALSE
+                case part is
+                    when FrameTile
+                        if part.column == tile_column and part.row == tile_row and part.columns == tile_columns and
+                           part.rows == tile_rows and count(part.pixels) == 4 * tile_columns * tile_rows
+                            # the part's bytes, one block copy, as the tile
+                            empty: List(Byte) = List()
+                            tiles = append(tiles, empty & part.pixels)
+                            placed = TRUE
+                        end if
+                    when FrameBegin | FrameEnd
+                end case
+                if not placed
+                    return Assembly.Broken(error = protocol("the tiles of a frame come in row-major order"))
+                end if
+                tile_column = tile_column + TILE_SIDE
+            end while
+            tile_row = tile_row + TILE_SIDE
+        end while
+        closing: @FramePart = next_part(frames)
+        if not closing?
+            return Assembly.Abandoned
+        end if
+        if not ended(closing)
+            return Assembly.Broken(error = protocol("a frame ends with FrameEnd"))
+        end if
+        built: @Raster = from_tiles(size, tiles)
+        if not built?
+            # Unreachable: each tile was checked against its place.
+            return Assembly.Broken(error = protocol("a frame's tiles do not fill it"))
+        end if
+        return Assembly.Assembled(image = built)
+    end receive_frame
+
+    # `tile`'s pixels over `backdrop`, as composite blends them: the tile
+    # itself when every pixel is opaque.
+    function over_backdrop(tile: List(Byte), backdrop: Pixel) return List(Byte)
+        require none ensure none is
+        pixel_total: RgbaPlace = Math.quotient(RgbaPlace(count(tile)), 4)
+        # the least alpha, over every pixel without an early exit: one
+        # straight pass the optimiser vectorises
+        mutable least: Byte = 255
+        for place in 1..pixel_total
+            alpha_byte: Byte = tile[4 * place]
+            if alpha_byte < least
+                least = alpha_byte
+            end if
+        end for
+        if least == 255
+            return tile
+        end if
+        mutable out: List(Byte) = tile
+        for place in 1..pixel_total
+            at: RgbaPlace = 4 * place - 3
+            if at + 3 <= count(out)
+                alpha: Byte = out[at + 3]
+                if alpha <> 255
+                    mixed: Pixel = blend(backdrop, Pixel(red = out[at], green = out[at + 1], blue = out[at + 2],
+                                                         alpha = alpha), SourceOver)
+                    out[at] = mixed.red
+                    out[at + 1] = mixed.green
+                    out[at + 2] = mixed.blue
+                    out[at + 3] = mixed.alpha
+                end if
+            end if
+        end for
+        result: List(Byte) = out
+        return result
+    end over_backdrop
+
+    # The next part, or NONE once the program has dropped its end.
+    function next_part(frames: Receiver(FramePart)) return @FramePart
+        require none ensure none is
+        try
+            return receive(frames)
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return NONE
+                when others
+                    panic failure
+            end case
+        end try
+    end next_part
+
+    function begun_size(part: FramePart) return @Extent
+        require none ensure none is
+        case part is
+            when FrameBegin
+                return part.size
+            when FrameTile | FrameEnd
+                return NONE
+        end case
+    end begun_size
+
+    function ended(part: FramePart) return Boolean
+        require none ensure none is
+        case part is
+            when FrameEnd
+                return TRUE
+            when FrameBegin | FrameTile
+                return FALSE
+        end case
+    end ended
+
+    function protocol(detail: ErrorText) return DisplayError
+        require none ensure none is
+        return DisplayError(kind = Protocol, detail = detail)
+    end protocol
+
+    # ---- Event kinds, for the merge rules -----------------------------------
+
+    type EventKind is (PointerMovedKind, ResizedKind, FrameShownKind, WheelKind, OtherKind)
+
+    function event_kind(event: DisplayEvent) return EventKind
+        require none ensure none is
+        case event is
+            when PointerMoved
+                return PointerMovedKind
+            when Resized
+                return ResizedKind
+            when FrameShown
+                return FrameShownKind
+            when Wheel
+                return WheelKind
+            when Opened | CloseRequested | Lost | FocusChanged | KeyPressed | KeyReleased | TextEntered |
+                 PointerPressed | PointerReleased | EventsDropped
+                return OtherKind
+        end case
+    end event_kind
+
+    group WheelTurn is
+        at:         PointerPosition
+        horizontal: WheelSteps
+        vertical:   WheelSteps
+    end WheelTurn
+
+    function wheel_turn(event: DisplayEvent) return @WheelTurn
+        require none ensure none is
+        case event is
+            when Wheel
+                return WheelTurn(at = event.at, horizontal = event.horizontal, vertical = event.vertical)
+            when Opened | Resized | FrameShown | CloseRequested | Lost | FocusChanged | KeyPressed | KeyReleased |
+                 TextEntered | PointerMoved | PointerPressed | PointerReleased | EventsDropped
+                return NONE
+        end case
+    end wheel_turn
+
+    function resized_to(event: DisplayEvent) return @Extent
+        require none ensure none is
+        case event is
+            when Resized
+                return event.size
+            when Opened | Wheel | FrameShown | CloseRequested | Lost | FocusChanged | KeyPressed | KeyReleased |
+                 TextEntered | PointerMoved | PointerPressed | PointerReleased | EventsDropped
+                return NONE
+        end case
+    end resized_to
+    type SettingNumber is -1..999_999_999
+    type QueuePlace    is 0..2 ** 32
+
+    # ---- The host tasks (§6 realisation) -----------------------------------
+
+    # Releasing the window cancels its tasks (R-13-SCOPE-3): that is their
+    # normal end, not a failure to report.
+    function serve_host(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        try
+            host_serve(spec, frames, input)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    return
+                when others
+                    panic failure
+            end case
+        end try
+    end serve_host
+
+    function serve_events(events: Sender(DisplayEvent), input: Receiver(HostInput), size: Extent,
+                          scale: ScalePercent, capacity: EventCapacity, started: Sender(Boolean))
+        require none ensure none is
+        try
+            send(started, TRUE)
+            deliver_events(events, input, size, scale, capacity)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    return
+                when others
+                    panic failure
+            end case
+        end try
+    end serve_events
+
+    # The host's next message, or NONE once the host has ended.
+    function next_input(input: Receiver(HostInput)) return @HostInput
+        require none ensure none is
+        try
+            return receive(input)
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return NONE
+                when others
+                    panic failure
+            end case
+        end try
+    end next_input
+
+    # The event task: Opened, then the host's events and FrameShown go
+    # through a queue of at most `capacity` events that merges as
+    # R-17-DISPLAY-9 says. A full queue that cannot merge the host's next
+    # event holds it and stops taking the host's messages, which stops the
+    # host taking input and frames. When the host has ended, the queue
+    # drains and the event end closes.
+    function deliver_events(events: Sender(DisplayEvent), input: Receiver(HostInput), size: Extent,
+                            scale: ScalePercent, capacity: EventCapacity)
+        require none ensure none is
+        mutable queue: List(DisplayEvent) = List(DisplayEvent.Opened(size = size, scale = scale))
+        head: QueuePlace = 1
+        mutable held_back: @DisplayEvent = NONE
+        host_running: Boolean = TRUE
+        while TRUE
+            # Deliver what the event channel takes now; a channel no one
+            # reads accepts and drops (R-13-CLIFE-7).
+            while head <= count(queue)
+                if try_send(events, queue[head])
+                    head = head + 1
+                else
+                    exit
+                end if
+            end while
+            if head > count(queue)
+                queue = List()
+                head = 1
+            end if
+            held_now: QueuePlace = count(queue) + 1 - head
+            if held_back? and held_now < capacity
+                queue = append(queue, held_back)
+                held_back = NONE
+                next when TRUE
+            end if
+            if held_back? or not host_running
+                # Wait for the program to take one: room for the held
+                # event, or the drain after the host ended.
+                if held_now == 0
+                    return
+                end if
+                if not deliver_one(events, queue[head])
+                    return
+                end if
+                head = head + 1
+                next when TRUE
+            end if
+            mutable message: @HostInput = NONE
+            try
+                if held_now == 0
+                    message = receive(input)
+                else
+                    select
+                        when arrived: HostInput = receive(input)
+                            message = arrived
+                        when timeout(milliseconds(2))
+                    end select
+                end if
+            when panic(failure)
+                case failure is
+                    when ChannelClosed
+                        host_running = FALSE
+                    when others
+                        panic failure
+                end case
+            end try
+            if message?
+                mutable arrived_event: @DisplayEvent = NONE
+                case message is
+                    when HostEvent
+                        arrived_event = message.event
+                    when HostShown
+                        arrived_event = DisplayEvent.FrameShown(number = message.number)
+                    when HostFailed
+                        arrived_event = DisplayEvent.Lost(error = message.error)
+                        host_running = FALSE
+                    when HostReady
+                end case
+                if arrived_event?
+                    event: DisplayEvent = arrived_event
+                    held: QueuePlace = count(queue) + 1 - head
+                    if held < capacity
+                        queue = append(queue, event)
+                    else
+                        joined: @DisplayEvent = merged(queue[count(queue)], event)
+                        if joined?
+                            queue[count(queue)] = joined
+                        else
+                            held_back = event
+                        end if
+                    end if
+                end if
+            end if
+        end while
+    end deliver_events
+
+    # A blocking send of one event; FALSE when no one can receive it.
+    function deliver_one(events: Sender(DisplayEvent), event: DisplayEvent) return Boolean
+        require none ensure none is
+        try
+            send(events, event)
+        when panic(failure)
+            case failure is
+                when ChannelClosed
+                    return FALSE
+                when others
+                    panic failure
+            end case
+        end try
+        return TRUE
+    end deliver_one
+
+    function frame_raster(frame: Frame) return Raster
+        require none ensure none is
+        case frame is
+            when RasterFrame
+                return frame.image
+            when PictureFrame
+                return Drawing.rasterize(frame.picture, frame.quality)
+            when ShaderFrame
+                # Kernel.run (R-17-DISPLAY-6, R-17-KERNEL-11): a raster holds
+                # at most MAX_PIXELS, so only the first rows that fit are
+                # computed; the window shows the backdrop below them
+                fitting: PixelTotal = Math.quotient(PixelTotal(MAX_PIXELS), PixelTotal(frame.size.width))
+                shown: Side = frame.size.height
+                if fitting < frame.size.height
+                    shown = Side(fitting)
+                end if
+                return Kernel.run(frame.shader, Extent(width = frame.size.width, height = shown))
+        end case
+    end frame_raster
+
+    function saturated(steps: Integral) return WheelSteps
+        require none ensure none is
+        if steps > 1_200
+            return 1_200
+        end if
+        if steps < -1_200
+            return -1_200
+        end if
+        return WheelSteps(steps)
+    end saturated
+
+    function unparsed(name: ErrorText) return DisplayError
+        require none ensure none is
+        return DisplayError(kind = Unavailable, detail = name & " does not parse")
+    end unparsed
+
+    # A decimal of 1 to 9 digits, or -1.
+    function decimal_setting(text: String) return SettingNumber
+        require none ensure none is
+        bytes: List(Byte) = Utf8.encode(text)
+        if count(bytes) < 1 or count(bytes) > 9
+            return -1
+        end if
+        value: SettingNumber = 0
+        for digit in bytes
+            if digit < 48 or digit > 57
+                return -1
+            end if
+            value = SettingNumber(value * 10 + (digit - 48))
+        end for
+        return value
+    end decimal_setting
+
+    # `[host]:n[.screen]`: a host of letters, digits, '.', '-' and ':'
+    # characters (IPv6), then ':' and a display number, then optionally
+    # '.' and a screen number.
+    function x11_display_name(text: String) return Boolean
+        require none ensure none is
+        bytes: List(Byte) = Utf8.encode(text)
+        colon: QueuePlace = 0
+        for place in bytes'range
+            if bytes[place] == 58
+                colon = place
+            end if
+        end for
+        if colon == 0 or colon >= count(bytes)
+            return FALSE
+        end if
+        for place in 1..colon - 1
+            if place >= 1 and place <= count(bytes)
+                octet: Byte = bytes[place]
+                letter: Boolean = (octet >= 65 and octet <= 90) or (octet >= 97 and octet <= 122)
+                if not (letter or (octet >= 48 and octet <= 57) or octet == 46 or octet == 45 or octet == 58)
+                    return FALSE
+                end if
+            end if
+        end for
+        digits: QueuePlace = 0
+        dot_seen: Boolean = FALSE
+        after_dot: QueuePlace = 0
+        for place in colon + 1..count(bytes)
+            if place >= 1 and place <= count(bytes)
+                octet: Byte = bytes[place]
+                if octet == 46 and not dot_seen and digits > 0
+                    dot_seen = TRUE
+                elsif octet >= 48 and octet <= 57
+                    if dot_seen
+                        after_dot = after_dot + 1
+                    else
+                        digits = digits + 1
+                    end if
+                else
+                    return FALSE
+                end if
+            end if
+        end for
+        return digits > 0 and digits <= 6 and ((not dot_seen) or (after_dot > 0 and after_dot <= 6))
+    end x11_display_name
+
+    # ---- The window's ends (held by the runtime, claimed once) -------------
+
+    class WindowEnds is Releasable
+    public
+        function hold_ends(frames: Sender(FramePart), events: Receiver(DisplayEvent)) return Result(WindowEnds, EndWord)
+            require none ensure none is
+            token: EndWord = hold_native_ends(frames, events)
+            if token <= 0
+                return Result.Err(error = -1)
+            end if
+            mutable unclaimed: Boolean = TRUE
+            try
+                with ends: WindowEnds = WindowEnds(token)
+                    unclaimed = FALSE
+                    return Result.Ok(value = ends)
+                end with
+            when panic(failure)
+                if unclaimed
+                    close_ends(token)
+                end if
+                panic failure
+            end try
+        end hold_ends
+
+        function end_handle(ends: WindowEnds) return EndWord
+            require none ensure none is
+            return ends.token
+        end end_handle
+
+        function release(ends: WindowEnds) require none ensure none is
+            close_ends(ends.token)
+        end release
+    private
+        constructor WindowEnds(native: EndWord) require none is
+            token = native
+        end WindowEnds
+        token: EndWord
+    end WindowEnds
+
+    function hold_native_ends(frames: Sender(FramePart), events: Receiver(DisplayEvent)) return EndWord
+        require none ensure none is external "" "brava_rt_io_end_hold"
+    function take_native_frames(token: EndWord) return EndWord
+        require none ensure none is external "" "brava_rt_io_end_outgoing_word"
+    function take_native_events(token: EndWord) return EndWord
+        require none ensure none is external "" "brava_rt_io_end_events_word"
+    function adopt_frames(token: EndWord) return Sender(FramePart)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function adopt_events(token: EndWord) return Receiver(DisplayEvent)
+        require none ensure none is external "" "brava_rt_io_end_as_channel"
+    function close_ends(token: EndWord)
+        require none ensure none is external "" "brava_rt_io_end_release"
+end Display

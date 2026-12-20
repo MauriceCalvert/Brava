@@ -1,0 +1,192 @@
+-- runtime/io.brava — console input and output.
+
+package Runtime.RtIo is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessLinkStdio
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Runtime.RtUtf8
+    use Memory
+
+public
+
+    -- The console writes encode the String's code points as UTF-8 at the
+    -- boundary (strings.brava text_write).
+    function print(s: @Byte) is
+        text_write(process_console_output(), s, FALSE)
+    end print
+
+    function print_line(s: @Byte) is
+        text_write(process_console_output(), s, TRUE)
+    end print_line
+
+    -- Standard input reads never read ahead, except for one byte: read_char
+    -- (R-17-IO-4) reads one byte past an invalid UTF-8 sequence to find
+    -- where it ends, and that byte starts the next read. The pushback
+    -- word (static_block.brava, STATIC_IO_PUSHBACK) holds the byte + 1,
+    -- 0 when none; read_line, read_char, read_bytes and has_input honour it.
+
+    -- Take the pending byte (0..255), or -1 when no byte is pending.
+    function stdin_take_pushback() return Count is
+        cell: @Byte = ptr_add(static_block(), STATIC_IO_PUSHBACK)
+        pushed: Count = atomic_load(cell)
+        while pushed <> 0
+            if compare_swap(cell, pushed, 0) == pushed
+                return pushed - 1
+            end if
+            pushed = atomic_load(cell)
+        end while
+        return -1
+    end stdin_take_pushback
+
+    -- The next byte of standard input (0..255): the pushed-back byte
+    -- first, else one byte read from the handle; -1 on exhaustion
+    -- or an unavailable input handle.
+    function stdin_read_byte() return Count is
+        if process_link_stdio()
+            return -1
+        end if
+        pushed: Count = stdin_take_pushback()
+        if pushed >= 0
+            return pushed
+        end if
+        stdin: @Byte = Kernel32.get_std_handle(STD_INPUT_HANDLE)
+        slot: @Byte = heap_new(16)
+        store_i64(slot, 0)
+        store_i64(ptr_add(slot, 8), 0)
+        result: Count = -1
+        if Kernel32.read_file(stdin, slot, 1, ptr_add(slot, 8), NONE)
+            if raw_bit_and(load_i64(ptr_add(slot, 8)), 4294967295) == 1
+                result = load_byte(slot)
+            end if
+        end if
+        free(slot)
+        return result
+    end stdin_read_byte
+
+    -- Read one chunk directly into a byte List (R-17-IO-7).
+    function read_bytes(limit: Count) return @Byte is
+        if process_link_stdio()
+            return NONE
+        end if
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, limit, SEQ_TAG_BYTES)
+        pushed: Count = stdin_take_pushback()
+        if pushed >= 0
+            seq_append(bytes, pushed)
+            return bytes
+        end if
+        stdin: @Byte = Kernel32.get_std_handle(STD_INPUT_HANDLE)
+        data: @Byte = load_ptr(ptr_add(bytes, 16))
+        count_cell: @Byte = acquire_or_none(STORE_UNDESCRIBED, 8, FALSE)
+        if not count_cell?
+            seq_release(bytes)
+            panic_allocation_failure()
+            return NONE
+        end if
+        store_i64(count_cell, 0)
+        -- A message-mode pipe can return bytes with ERROR_MORE_DATA.
+        -- The synchronous read writes zero to count_cell on failure
+        -- without bytes, including a broken pipe.
+        _ = Kernel32.read_file(stdin, data, limit, count_cell, NONE)
+        got: Count = raw_bit_and(load_i64(count_cell), 4294967295)
+        free(count_cell)
+        if got == 0 or got > limit
+            seq_release(bytes)
+            return NONE
+        end if
+        store_i64(bytes, got)
+        return bytes
+    end read_bytes
+
+    -- Push byte b (0..255) back: the next stdin_read_byte returns it.
+    function stdin_push_back(b: Count) is
+        atomic_store(ptr_add(static_block(), STATIC_IO_PUSHBACK), b + 1)
+    end stdin_push_back
+
+    -- The most bytes one read_line returns (finding #2062, R-17-IO-6);
+    -- Io.MAX_LINE_BYTES holds the same number.
+    READ_LINE_LIMIT: Count = 1048576
+
+    -- Read one line from stdin. Strips the trailing newline.
+    -- Returns an empty String at EOF.
+    -- The line is whole up to READ_LINE_LIMIT bytes (finding #1163): the
+    -- bytes gather in a scratch buffer that doubles when full; at the
+    -- limit the piece is returned and the rest of the line (its newline
+    -- included) is the next read. The String is built from the bytes at
+    -- the exact length.
+    function read_line() return @Byte is
+        capacity: Count = 256
+        scratch:  @Byte = heap_new(capacity)
+        total:    Count = 0
+        while TRUE
+            b: Count = stdin_read_byte()
+            exit when b < 0
+            exit when b == 10
+            if total == capacity
+                grown: @Byte = heap_new(capacity * 2)
+                Kernel32.rtl_move_memory(grown, scratch, total)
+                free(scratch)
+                scratch = grown
+                capacity = capacity * 2
+            end if
+            masked: Count = raw_bit_and(b, 255)
+            store_byte(ptr_add(scratch, total), Byte(masked))
+            total = total + 1
+            exit when total >= READ_LINE_LIMIT
+        end while
+        line: @Byte = text_from_utf8(scratch, total)
+        free(scratch)
+        return line
+    end read_line
+
+    -- read_char (R-17-IO-4): the next code point of standard input, or -1
+    -- at end of input (the lowering makes it NONE). UTF-8 is decoded by
+    -- the runtime's DFA (utf8.brava). An invalid or truncated sequence
+    -- reads as one U+FFFD for its maximal subpart (the Unicode / WHATWG
+    -- substitution, R29: input failures are values): a lead byte no
+    -- sequence starts with is consumed alone; a byte that does not
+    -- continue a started sequence ends it and is pushed back to start
+    -- the next read; end of input inside a sequence ends it.
+    function read_char() return Count is
+        first: Count = stdin_read_byte()
+        if first < 0
+            return -1
+        end if
+        state: Count = UTF8_INITIAL_STATE
+        cp:    Count = 0
+        state, cp = utf8_step(state, cp, first)
+        while state <> UTF8_ACCEPT
+            if state == UTF8_REJECT
+                return 0xFFFD
+            end if
+            next: Count = stdin_read_byte()
+            if next < 0
+                return 0xFFFD
+            end if
+            state, cp = utf8_step(state, cp, next)
+            if state == UTF8_REJECT
+                stdin_push_back(next)
+                return 0xFFFD
+            end if
+        end while
+        return cp
+    end read_char
+
+    function print_error(s: @Byte) is
+        text_write(Kernel32.get_std_handle(STD_ERROR_HANDLE), s, FALSE)
+    end print_error
+
+    function print_error_line(s: @Byte) is
+        text_write(Kernel32.get_std_handle(STD_ERROR_HANDLE), s, TRUE)
+    end print_error_line
+
+end Runtime.RtIo

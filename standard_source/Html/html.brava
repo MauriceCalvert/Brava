@@ -1,0 +1,1165 @@
+# html.brava
+#
+# HTML5 parsing into a document tree (§17.23, §20.4).
+#
+# Two layers (§20.1). The tokeniser walks the input with a position
+# cursor; its lexical classes — tag and attribute names, unquoted
+# values, the comment end, DOCTYPE, character references — are Parse
+# patterns matched with find_after (§20.4.3). The tree builder is a
+# stack of open elements: an open tag pushes, a close tag pops, void
+# elements (§20.4.4) never push, and the auto-closing elements
+# (§20.4.5) close their open sibling first.
+#
+# Errors are Parse's ParseError records (§20.2), in source order. The
+# parser never panics on malformed input: it records each problem,
+# recovers (§20.3) and returns the partial tree beside the list.
+#
+# Tag and attribute names are lower-cased. Attribute values and text
+# have their character references decoded. A duplicate attribute keeps
+# its first value. The contents of <script> and <style> are one text
+# node, read up to the matching close tag.
+#
+# Usage:
+#   use Html
+#   use Parse
+#
+#   result: Html.ParseResult = Html.parse(page)
+#   links: List(HtmlElement) = find_all_elements(result.document.root, "a")
+
+package Html is
+
+    # The shared error types (§20.2). A program that names them says
+    # `use Parse` too (there are no re-exports, R-12-HIER-5).
+    use Discrete
+    use Parse
+    use Memory
+    use Utf8
+    use Collections
+
+public
+
+    # Limits on hostile input (R-00-INPUT-3, R-17-HTML-4): the deepest
+    # element nesting (a deeper element is kept as a leaf), the most
+    # attributes on one element, the longest element name.
+    MAX_HTML_DEPTH = 256
+    MAX_HTML_ATTRIBUTES = 256
+    MAX_HTML_NAME_LENGTH = 1024
+
+    # A child of an element.
+    type Node is
+        (ElementNode(element: HtmlElement),
+         TextNode(text: String),
+         CommentNode(text: String))
+
+    # An element: tag name, attributes, child nodes and the position of
+    # its open tag (R-20-HTML_MODEL-1).
+    class HtmlElement is Formattable
+    public
+        constructor HtmlElement(tag: String, attrs: Map(String, String), kids: List(Node),
+                                at: TextPosition)
+            require none
+        is
+            label = tag
+            attribute_map = attrs
+            nodes = kids
+            origin = at
+        end HtmlElement
+
+        # The lower-cased tag name.
+        function tag_name(e: HtmlElement) return String require none ensure none is
+            return e.label
+        end tag_name
+
+        # Every attribute, name (lower-cased) to decoded value.
+        function attributes(e: HtmlElement) return Map(String, String) require none ensure none is
+            return e.attribute_map
+        end attributes
+
+        # The value of one attribute, NONE when the element lacks it.
+        function attribute(e: HtmlElement, attr: String) return @String require none ensure none is
+            return get(e.attribute_map, ascii_lowered(attr))
+        end attribute
+
+        # The child nodes, in document order.
+        function children(e: HtmlElement) return List(Node) require none ensure none is
+            return e.nodes
+        end children
+
+        # Where the element's open tag starts.
+        function source_position(e: HtmlElement) return TextPosition require none ensure none is
+            return e.origin
+        end source_position
+
+        # The Formattable form (R-03-FSTR-2): the open tag.
+        function to_string(e: HtmlElement) return String require none ensure none is
+            return "<" & e.label & ">"
+        end to_string
+
+        function format(e: HtmlElement, spec: String) return String require none ensure none is
+            return "<" & e.label & ">"
+        end format
+    private
+        label: String
+        attribute_map: Map(String, String)
+        nodes: List(Node)
+        origin: TextPosition
+    end HtmlElement
+
+    # The parsed document. Its root is the one top-level element (the
+    # <html> element of a complete page), when the rest of the top
+    # level is whitespace and comments; any other input gets a root
+    # element named "#document" whose children are the top-level nodes.
+    group Document is
+        root: HtmlElement
+    end Document
+
+    group ParseResult is
+        document: Document
+        errors: List(ParseError)
+    end ParseResult
+
+    # ===================================================================
+    # Parsing
+    # ===================================================================
+
+    # The most characters of the input a diagnostic quotes (R-00-INPUT-7);
+    # a longer text is cut there and ends in "...".
+    MAX_ERROR_EXCERPT = 64
+
+
+    function parse(source: String) return ParseResult require none ensure none is
+        tokens: List(Token), lex_errors: List(ParseError) = tokenise(source)
+        root: HtmlElement, tree_errors: List(ParseError) = build_tree(tokens)
+        return ParseResult(document = Document(root = root),
+            errors = bounded(in_source_order(bounded(lex_errors), bounded(tree_errors))))
+    end parse
+
+    # ===================================================================
+    # Querying (R-20-HTML_QUERY-1): each searches the subtree rooted at
+    # e, e included, in document order.
+    # ===================================================================
+
+    # The first element with the tag (compared lower-cased).
+    function find_first(e: HtmlElement, tag: String) return @HtmlElement require none ensure none is
+        wanted: String = ascii_lowered(tag)
+        if tag_name(e) == wanted
+            return e
+        end if
+        for n in children(e)
+            case n is
+                when ElementNode
+                    found: @HtmlElement = find_first(n.element, wanted)
+                    if found?
+                        return found
+                    end if
+                when TextNode | CommentNode
+                    next
+            end case
+        end for
+        return NONE
+    end find_first
+
+    # Every element with the tag.
+    function find_all_elements(e: HtmlElement, tag: String) return List(HtmlElement)
+        require none ensure none is
+        return collect(e, Wanted.ByTag, ascii_lowered(tag))
+    end find_all_elements
+
+    # Every element that has the attribute.
+    function find_by_attribute(e: HtmlElement, attr: String) return List(HtmlElement)
+        require none ensure none is
+        return collect(e, Wanted.ByAttribute, ascii_lowered(attr))
+    end find_by_attribute
+
+    # Every element whose class attribute lists cls.
+    function find_by_class(e: HtmlElement, cls: String) return List(HtmlElement)
+        require none ensure none is
+        return collect(e, Wanted.ByClass, cls)
+    end find_by_class
+
+    # Every text node of the subtree, concatenated in document order;
+    # "" for NONE.
+    function text_of(e: @HtmlElement) return String require none ensure none is
+        if not e?
+            return ""
+        end if
+        out: String = ""
+        for n in children(e)
+            case n is
+                when ElementNode
+                    out = out & text_of(n.element)
+                when TextNode
+                    out = out & n.text
+                when CommentNode
+                    next
+            end case
+        end for
+        return out
+    end text_of
+
+private
+
+    # The text a diagnostic may quote: at most MAX_ERROR_EXCERPT characters.
+    function excerpt(s: String) return String require none ensure none is
+        if count(s) <= MAX_ERROR_EXCERPT
+            return s
+        end if
+        out: String = ""
+        walk: Excerpt = 1
+        while walk <= MAX_ERROR_EXCERPT and walk <= count(s)
+            out = out & s[walk]
+            walk = walk + 1
+        end while
+        return out & "..."
+    end excerpt
+
+    type Excerpt is 1..4_294_967_297
+
+    # An ASCII capital letter: the names this package folds are ASCII
+    # case-insensitive. The core maps no case (R-03-OPS_GLYPH-1).
+    type AsciiCapital is "A".."Z"
+
+    # text with each ASCII capital A-Z replaced by its small letter,
+    # every other code point kept.
+    function ascii_lowered(text: String) return String require none ensure none is
+        mutable lowered: String = ""
+        for glyph in text
+            capital: @AsciiCapital = AsciiCapital'try(glyph)
+            small: @CodePoint = NONE
+            if capital?
+                small = CodePoint'code(Discrete.code(capital) + 32)
+            end if
+            if small?
+                lowered = append(lowered, small)
+            else
+                lowered = append(lowered, glyph)
+            end if
+        end for
+        folded_value: String = lowered
+        return folded_value
+    end ascii_lowered
+
+    # A 1-based character position (one past the end is a valid cursor).
+    # A 1-based character position (one past the end is a valid
+    # cursor); the headroom past MAX_LENGTH + 1 holds a position plus
+    # the width of the longest markup opener, <![CDATA[.
+    type Cursor is 1..4_294_967_312
+    type Size is 0..4_294_967_296
+
+    # What collect looks for.
+    type Wanted is (ByTag, ByAttribute, ByClass)
+
+    function matches_wanted(e: HtmlElement, how: Wanted, key: String) return Boolean
+        require none ensure none is
+        case how is
+            when ByTag
+                return tag_name(e) == key
+            when ByAttribute
+                return contains_key(attributes(e), key)
+            when ByClass
+                cls: @String = attribute(e, "class")
+                if cls?
+                    for word in split(cls, " ")
+                        if word == key
+                            return TRUE
+                        end if
+                    end for
+                end if
+                return FALSE
+        end case
+    end matches_wanted
+
+    function collect(e: HtmlElement, how: Wanted, key: String) return List(HtmlElement)
+        require none ensure none is
+        mutable found: List(HtmlElement) = List()
+        if matches_wanted(e, how, key)
+            found = append(found, e)
+        end if
+        for n in children(e)
+            case n is
+                when ElementNode
+                    found = merge(found, collect(n.element, how, key))
+                when TextNode | CommentNode
+                    next
+            end case
+        end for
+        result: List(HtmlElement) = found
+        return result
+    end collect
+
+    # ===================================================================
+    # Diagnostics
+    # ===================================================================
+
+    QUOTE: String = """"
+
+    function diagnostic(sev: Severity, at: TextPosition, msg: String) return ParseError
+        require none ensure none is
+        return ParseError(severity = sev, position = at, message = msg)
+    end diagnostic
+
+    function offset_of(e: ParseError) return TextOffset require none ensure none is
+        at: TextPosition = e.position
+        return at.offset
+    end offset_of
+
+    # At most MAX_RECORDED_ERRORS errors are kept; the one after them is
+    # replaced by the single error `too many errors` (R-00-INPUT-4).
+    function bounded(errors: List(ParseError)) return List(ParseError) require none ensure none is
+        if count(errors) <= MAX_RECORDED_ERRORS
+            return errors
+        end if
+        mutable kept: List(ParseError) = List()
+        mutable seen: Size = 0
+        for entry in errors
+            if seen < Size'last
+                seen = seen + 1
+            end if
+            if seen <= MAX_RECORDED_ERRORS
+                kept = append(kept, entry)
+            else
+                kept = append(kept, ParseError(severity = Severity.Error, position = entry.position,
+                    message = "too many errors: further errors are not recorded"))
+                exit
+            end if
+        end for
+        result: List(ParseError) = kept
+        return result
+    end bounded
+
+    # The two lists joined and stably sorted by byte offset: the
+    # diagnostics in source order.
+    function in_source_order(a: List(ParseError), b: List(ParseError)) return List(ParseError)
+        require none ensure none is
+        mutable out: List(ParseError) = List()
+        for e in merge(a, b)
+            # Insert e after every entry at or before its offset.
+            at: Cursor = Size(count(out)) + 1
+            while at > 1
+                invariant at <= count(out) + 1
+                exit when offset_of(out[at - 1]) <= offset_of(e)
+                at = at - 1
+            end while
+            # a position of out, 1..count(out), or its end: append
+            # (R-17-LIST-3, ruling R51)
+            if at > count(out)
+                out = append(out, e)
+            else
+                out = insert(out, at, e)
+            end if
+        end for
+        result: List(ParseError) = out
+        return result
+    end in_source_order
+
+    # ===================================================================
+    # Tokeniser (Layer 1) — Parse patterns (§20.4.3)
+    # ===================================================================
+
+    type TokenKind is (OpenTag, CloseTag, TextTok, CommentTok, DoctypeTok)
+
+    group Token is
+        kind: TokenKind
+        label: String                   # tag name, lower-cased
+        body: String                    # text or comment content
+        attrs: Map(String, String)
+        self_closing: Boolean
+        pos: TextPosition
+    end Token
+
+    # A name starts with a letter.
+    LETTER: Parser(Match) = either(char_range("a", "z"), char_range("A", "Z"))
+    WORD_CHAR: Parser(Match) = either(LETTER, either(char_range("0", "9"), char("_")))
+
+    # Word characters and hyphens (custom elements).
+    TAG_NAME: Parser(Match) = LETTER & zero_or_more(either(WORD_CHAR, char("-")))
+
+    # Word characters, hyphens, colons and dots.
+    ATTR_NAME: Parser(Match) = one_or_more(either(WORD_CHAR, one_of("-:.@")))
+
+    # An unquoted attribute value: up to whitespace, a quote, =, <, >
+    # or a backtick.
+    UNQUOTED_VAL: Parser(Match) = one_or_more(none_of(" " & CH_TAB & CH_LF & CH_CR & CH_FF & """'=<>`"))
+
+    COMMENT_START: Parser(Match) = text("<!--")
+    COMMENT_END: Parser(Match) = text("-->")
+
+    # <!DOCTYPE ...> in either case.
+    DOCTYPE_PAT: Parser(Match) = text("<!") &
+        either(text("DOCTYPE"), text("doctype")) & zero_or_more(none_of(">")) & char(">")
+
+    # Character references: &name; &#65; &#x41;
+    NAMED_ENTITY: Parser(Match) = char("&") & one_or_more(WORD_CHAR) & char(";")
+    NUMERIC_ENTITY: Parser(Match) = text("&#") & one_or_more(char_range("0", "9")) & char(";")
+    HEX_ENTITY: Parser(Match) = text("&#") & one_of("xX") &
+        one_or_more(either(char_range("0", "9"), either(char_range("a", "f"), char_range("A", "F")))) &
+        char(";")
+
+    # The match of p starting exactly at character position at, or NONE.
+    function match_at(subject: Subject, p: BuiltParser(Match), at: Cursor) return @Match
+        require none ensure none is
+        if at > subject_size(subject)
+            return NONE
+        end if
+        return match_in(subject, p, at)
+    end match_at
+
+    # The first match of p at or after at, NONE when at lies past the
+    # end of the subject.
+    function search_from(subject: Subject, p: BuiltParser(Match), at: Cursor) return @Match
+        require none ensure none is
+        if at > subject_size(subject)
+            return NONE
+        end if
+        return find_in(subject, p, at)
+    end search_from
+
+    # The characters of s, one one-character String each.
+    function chars_of(s: String) return List(String) require none ensure none is
+        mutable out: List(String) = List()
+        for c in s
+            out = append(out, "" & c)
+        end for
+        result: List(String) = out
+        return result
+    end chars_of
+
+    # cs[at], or "" past the end.
+    function peek(cs: List(String), at: Cursor) return String require none ensure none is
+        if at <= count(cs)
+            return cs[at]
+        end if
+        return ""
+    end peek
+
+    # cs[from .. to - 1] joined.
+    function span(cs: List(String), from: Cursor, to: Cursor) return String require none ensure none is
+        out: String = ""
+        scan_pos: Cursor = from
+        while scan_pos < to and scan_pos <= count(cs)
+            out = out & cs[scan_pos]
+            scan_pos = scan_pos + 1
+        end while
+        return out
+    end span
+
+    function starts_at(cs: List(String), at: Cursor, word: String) return Boolean
+        require none ensure none is
+        scan_pos: Cursor = at
+        for c in word
+            if peek(cs, scan_pos) <> "" & c
+                return FALSE
+            end if
+            scan_pos = past(cs, scan_pos, 1)
+        end for
+        return TRUE
+    end starts_at
+
+    CH_LF: String = "" & CodePoint'code(10)
+    CH_CR: String = "" & CodePoint'code(13)
+    CH_TAB: String = "" & CodePoint'code(9)
+    CH_FF: String = "" & CodePoint'code(12)
+
+    function is_space(c: String) return Boolean require none ensure none is
+        return c == " " or c == CH_LF or c == CH_CR or c == CH_TAB or c == CH_FF
+    end is_space
+
+    function skip_space(cs: List(String), at: Cursor) return Cursor require none ensure none is
+        scan_pos: Cursor = at
+        while scan_pos <= count(cs) and is_space(cs[scan_pos])
+            scan_pos = scan_pos + 1
+        end while
+        return scan_pos
+    end skip_space
+
+    # The first position at or after at holding c (count + 1 if none).
+    function find_char(cs: List(String), at: Cursor, c: String) return Cursor require none ensure none is
+        scan_pos: Cursor = at
+        while scan_pos <= count(cs) and cs[scan_pos] <> c
+            scan_pos = scan_pos + 1
+        end while
+        return scan_pos
+    end find_char
+
+    # Per-position line, column and byte offset of the source, built once
+    # in one pass so that a position is an O(1) lookup (R-00-INPUT-3): entry
+    # k describes the character at position k, the last entry the end.
+    group Locator is
+        lines: List(TextOffset)
+        columns: List(TextOffset)
+        offsets: List(TextOffset)
+    end Locator
+
+    function locator_of(cs: List(String)) return Locator require none ensure none is
+        mutable lines: List(TextOffset) = List()
+        mutable columns: List(TextOffset) = List()
+        mutable offsets: List(TextOffset) = List()
+        line: TextOffset = 1
+        column: TextOffset = 1
+        offset: TextOffset = 0
+        scan_pos: Cursor = 1
+        while scan_pos <= count(cs)
+            invariant scan_pos >= 1
+            lines = append(lines, line)
+            columns = append(columns, column)
+            offsets = append(offsets, offset)
+            ch: String = cs[scan_pos]
+            if ch == CH_LF
+                if line < TextOffset'last
+                    line = line + 1
+                end if
+                column = 1
+            else
+                if column < TextOffset'last
+                    column = column + 1
+                end if
+            end if
+            width: @TextOffset = TextOffset'try(Utf8.byte_length(ch))
+            if width?
+                step: TextOffset = width
+                if offset <= TextOffset'last - step
+                    offset = offset + step
+                else
+                    offset = TextOffset'last
+                end if
+            end if
+            scan_pos = scan_pos + 1
+        end while
+        lines = append(lines, line)
+        columns = append(columns, column)
+        offsets = append(offsets, offset)
+        all_lines: List(TextOffset) = lines
+        all_columns: List(TextOffset) = columns
+        all_offsets: List(TextOffset) = offsets
+        return Locator(lines = all_lines, columns = all_columns, offsets = all_offsets)
+    end locator_of
+
+    # Line, column (both 1-based) and byte offset of position at.
+    function position_of(loc: Locator, at: Cursor) return TextPosition require none ensure none is
+        last_entry: Size = Size(count(loc.lines))
+        if last_entry < 1 or count(loc.columns) < last_entry or count(loc.offsets) < last_entry
+            return TextPosition(line = 1, column = 1, offset = 0)
+        end if
+        index: Cursor = at
+        if index > last_entry
+            index = Cursor(last_entry)
+        end if
+        return TextPosition(line = loc.lines[index], column = loc.columns[index], offset = loc.offsets[index])
+    end position_of
+
+    # The cursor size characters past at: a match found at at lies
+    # within cs, so it ends by count(cs) + 1.
+    function past(cs: List(String), at: Cursor, size: Integral) return Cursor
+        require none ensure none is
+        if size >= 0 and at + size <= count(cs) + 1
+            return at + size
+        end if
+        return count(cs) + 1
+    end past
+
+    # A position a search in the source found, as a cursor: such a
+    # position lies within count(cs) + 1.
+    function cursor_at(cs: List(String), found: Integral) return Cursor
+        require none ensure none is
+        if found >= 1 and found <= count(cs) + 1
+            return found
+        end if
+        return count(cs) + 1
+    end cursor_at
+
+    function text_token(s: String, at: TextPosition) return Token require none ensure none is
+        return Token(kind = TokenKind.TextTok, label = "", body = s, attrs = Map(),
+            self_closing = FALSE, pos = at)
+    end text_token
+
+    # #-------------------------------------------------------------
+    # Character references
+    # #-------------------------------------------------------------
+
+    type CodeValue is 0..4_294_967_295
+    # A character reference's base, and one of its digits.
+    type Radix is 10..16
+    type Nibble is 0..15
+
+    # The text of a decimal or hexadecimal code, U+FFFD when it is not
+    # a Unicode scalar value.
+    function code_text(digits: String, radix: Radix) return String require none ensure none is
+        if count(digits) > 7
+            return "" & CodePoint'code(0xFFFD)
+        end if
+        acc: CodeValue = 0
+        for c in ascii_lowered(digits)
+            invariant acc >= 0
+            invariant acc <= 1_114_111
+            nibble_value: @Nibble = digit_value("" & c)
+            if not nibble_value?
+                return "" & CodePoint'code(0xFFFD)
+            end if
+            digit: Nibble = nibble_value
+            next_acc: CodeValue = acc * radix + digit
+            # Past the last scalar value the code is no character.
+            if next_acc > 1_114_111
+                return "" & CodePoint'code(0xFFFD)
+            end if
+            acc = next_acc
+        end for
+        cp: @CodePoint = CodePoint'code(acc)
+        if cp?
+            found: CodePoint = cp
+            return "" & found
+        end if
+        return "" & CodePoint'code(0xFFFD)
+    end code_text
+
+    # The value of the hexadecimal digit c (either case), NONE if c is
+    # not one.
+    function digit_value(c: String) return @Nibble require none ensure none is
+        wanted: String = ascii_lowered(c)
+        value: Nibble = 0
+        for h in "0123456789abcdef"
+            invariant value >= 0
+            invariant value <= 15
+            if "" & h == wanted
+                return value
+            end if
+            exit when value == 15
+            value = value + 1
+        end for
+        return NONE
+    end digit_value
+
+    # The characters of t after its first skip and before its last.
+    function middle(t: String, skip: Size) return String require none ensure none is
+        out: String = ""
+        scan_pos: Size = 0
+        for c in t
+            exit when scan_pos >= count(t)
+            scan_pos = scan_pos + 1
+            if scan_pos > skip and scan_pos < count(t)
+                out = out & c
+            end if
+        end for
+        return out
+    end middle
+
+    # The text a named reference stands for, NONE for an unknown name.
+    function named_entity(entity: String) return @String require none ensure none is
+        if entity == "amp"
+            return "&"
+        end if
+        if entity == "lt"
+            return "<"
+        end if
+        if entity == "gt"
+            return ">"
+        end if
+        if entity == "quot"
+            return QUOTE
+        end if
+        if entity == "apos"
+            return "'"
+        end if
+        if entity == "nbsp"
+            return "" & CodePoint'code(0xA0)
+        end if
+        if entity == "copy"
+            return "" & CodePoint'code(0xA9)
+        end if
+        if entity == "reg"
+            return "" & CodePoint'code(0xAE)
+        end if
+        if entity == "mdash"
+            return "" & CodePoint'code(0x2014)
+        end if
+        if entity == "ndash"
+            return "" & CodePoint'code(0x2013)
+        end if
+        if entity == "hellip"
+            return "" & CodePoint'code(0x2026)
+        end if
+        return NONE
+    end named_entity
+
+    # s with its character references decoded; an unknown or malformed
+    # reference stays as written.
+    function decode_entities(s: String) return String require none ensure none is
+        if not includes(s, "&")
+            return s
+        end if
+        cs: List(String) = chars_of(s)
+        subject: Subject = subject_of(s)
+        out: String = ""
+        scan_pos: Cursor = 1
+        while scan_pos <= count(cs)
+            if cs[scan_pos] <> "&"
+                out = out & cs[scan_pos]
+                scan_pos = scan_pos + 1
+                next
+            end if
+            hex_m: @Match = match_at(subject, HEX_ENTITY, scan_pos)
+            if hex_m?
+                out = out & code_text(middle(matched(hex_m), 3), 16)
+                scan_pos = past(cs, scan_pos, length(hex_m))
+                next
+            end if
+            num_m: @Match = match_at(subject, NUMERIC_ENTITY, scan_pos)
+            if num_m?
+                out = out & code_text(middle(matched(num_m), 2), 10)
+                scan_pos = past(cs, scan_pos, length(num_m))
+                next
+            end if
+            named_m: @Match = match_at(subject, NAMED_ENTITY, scan_pos)
+            if named_m?
+                decoded: @String = named_entity(middle(matched(named_m), 1))
+                if decoded?
+                    replacement: String = decoded
+                    out = out & replacement
+                    scan_pos = past(cs, scan_pos, length(named_m))
+                    next
+                end if
+            end if
+            out = out & "&"
+            scan_pos = scan_pos + 1
+        end while
+        return out
+    end decode_entities
+
+    # #-------------------------------------------------------------
+    # The token walk
+    # #-------------------------------------------------------------
+
+    function tokenise(s: String) return List(Token), List(ParseError) require none ensure none is
+        cs: List(String) = chars_of(s)
+        subject: Subject = subject_of(s)
+        loc: Locator = locator_of(cs)
+        end_cursor: Cursor = Size(count(cs)) + 1
+        mutable tokens: List(Token) = List()
+        mutable errors: List(ParseError) = List()
+        open_cursor: Cursor = 1
+        while open_cursor <= count(cs)
+            here: TextPosition = position_of(loc, open_cursor)
+
+            # Text: everything up to the next "<".
+            if peek(cs, open_cursor) <> "<"
+                stop: Cursor = find_char(cs, open_cursor, "<")
+                tokens = append(tokens, text_token(decode_entities(span(cs, open_cursor, stop)), here))
+                open_cursor = stop
+                next
+            end if
+
+            # Comment.
+            comment_start: @Match = match_at(subject, COMMENT_START, open_cursor)
+            if comment_start?
+                close: @Match = search_from(subject, COMMENT_END, open_cursor + 4)
+                body_end: Cursor = end_cursor
+                after: Cursor = end_cursor
+                if close?
+                    body_end = cursor_at(cs, position(close))
+                    after = past(cs, body_end, 3)
+                else
+                    errors = append(errors, diagnostic(Severity.Error, here,
+                        "unterminated comment: found <!-- but no matching -->"))
+                end if
+                tokens = append(tokens, Token(kind = TokenKind.CommentTok, label = "",
+                    body = span(cs, open_cursor + 4, body_end), attrs = Map(), self_closing = FALSE, pos = here))
+                open_cursor = after
+                next
+            end if
+
+            # DOCTYPE, or other <! markup.
+            if starts_at(cs, open_cursor, "<!")
+                doctype: @Match = match_at(subject, DOCTYPE_PAT, open_cursor)
+                if doctype?
+                    tokens = append(tokens, Token(kind = TokenKind.DoctypeTok, label = "",
+                        body = matched(doctype), attrs = Map(), self_closing = FALSE, pos = here))
+                    open_cursor = past(cs, open_cursor, length(doctype))
+                    next
+                end if
+                errors = append(errors, diagnostic(Severity.Error, here,
+                    "unrecognised markup: '<!' followed by " & QUOTE & peek(cs, open_cursor + 2) & QUOTE))
+                # Recovery: skip the "<" and read on as text.
+                open_cursor = past(cs, open_cursor, 1)
+                next
+            end if
+
+            # Close tag.
+            if peek(cs, open_cursor + 1) == "/"
+                close_name: @Match = match_at(subject, TAG_NAME, open_cursor + 2)
+                if not close_name?
+                    errors = append(errors, diagnostic(Severity.Error, here,
+                        "malformed close tag: expected tag name after </"))
+                    # Recovery: skip the "</".
+                    open_cursor = past(cs, open_cursor, 2)
+                    next
+                end if
+                closing: String = ascii_lowered(matched(close_name))
+                name_end: Cursor = skip_space(cs, past(cs, open_cursor + 2, length(close_name)))
+                if peek(cs, name_end) == ">"
+                    name_end = past(cs, name_end, 1)
+                else
+                    if name_end > count(cs) or peek(cs, name_end) == "<"
+                        errors = append(errors, diagnostic(Severity.Error, position_of(loc, name_end),
+                            f"unterminated close tag: </{excerpt(closing)} is missing >"))
+                    else
+                        errors = append(errors, diagnostic(Severity.Warning, position_of(loc, name_end),
+                            f"unexpected character in </{excerpt(closing)}>: expected >"))
+                        while name_end <= count(cs) and peek(cs, name_end) <> ">" and peek(cs, name_end) <> "<"
+                            name_end = past(cs, name_end, 1)
+                        end while
+                        if peek(cs, name_end) == ">"
+                            name_end = past(cs, name_end, 1)
+                        end if
+                    end if
+                end if
+                tokens = append(tokens, Token(kind = TokenKind.CloseTag, label = closing, body = "",
+                    attrs = Map(), self_closing = FALSE, pos = here))
+                open_cursor = name_end
+                next
+            end if
+
+            # Open tag.
+            open_name: @Match = match_at(subject, TAG_NAME, open_cursor + 1)
+            if not open_name?
+                errors = append(errors, diagnostic(Severity.Error, here,
+                    "malformed open tag: expected tag name after <"))
+                # Recovery: the "<" is text.
+                tokens = append(tokens, text_token("<", here))
+                open_cursor = past(cs, open_cursor, 1)
+                next
+            end if
+            tag: String = ascii_lowered(matched(open_name))
+            name_end: Cursor = past(cs, open_cursor + 1, length(open_name))
+            mutable attrs: Map(String, String) = Map()
+            self_closing: Boolean = FALSE
+            done: Boolean = FALSE
+            while not done
+                name_end = skip_space(cs, name_end)
+                if name_end > count(cs) or peek(cs, name_end) == "<"
+                    errors = append(errors, diagnostic(Severity.Error, position_of(loc, name_end),
+                        f"unterminated tag: <{excerpt(tag)} is missing >"))
+                    # Recovery: self-close and continue.
+                    self_closing = TRUE
+                    done = TRUE
+                elsif peek(cs, name_end) == ">"
+                    name_end = past(cs, name_end, 1)
+                    done = TRUE
+                elsif peek(cs, name_end) == "/"
+                    if peek(cs, past(cs, name_end, 1)) == ">"
+                        self_closing = TRUE
+                        name_end = past(cs, name_end, 2)
+                        done = TRUE
+                    else
+                        name_end = past(cs, name_end, 1)
+                    end if
+                else
+                    attr_name: @Match = match_at(subject, ATTR_NAME, name_end)
+                    if not attr_name?
+                        errors = append(errors, diagnostic(Severity.Error, position_of(loc, name_end),
+                            f"unexpected character in <{excerpt(tag)}> attributes: " & QUOTE & peek(cs, name_end) & QUOTE))
+                        # Recovery: skip the character.
+                        name_end = past(cs, name_end, 1)
+                    else
+                        attr: String = ascii_lowered(matched(attr_name))
+                        attr_at: TextPosition = position_of(loc, name_end)
+                        name_end = past(cs, name_end, length(attr_name))
+                        value: String = ""
+                        after_space: Cursor = skip_space(cs, name_end)
+                        if peek(cs, after_space) == "="
+                            after_space = skip_space(cs, past(cs, after_space, 1))
+                            quote_text: String = peek(cs, after_space)
+                            if quote_text == QUOTE or quote_text == "'"
+                                close_q: Cursor = find_char(cs, past(cs, after_space, 1), quote_text)
+                                if close_q <= count(cs)
+                                    value = decode_entities(span(cs, past(cs, after_space, 1), close_q))
+                                    name_end = past(cs, close_q, 1)
+                                else
+                                    errors = append(errors, diagnostic(Severity.Error, attr_at,
+                                        f"unterminated attribute value for '{excerpt(attr)}' in <{excerpt(tag)}>"))
+                                    # Recovery: the value runs to the next ">".
+                                    gt: Cursor = find_char(cs, past(cs, after_space, 1), ">")
+                                    value = decode_entities(span(cs, past(cs, after_space, 1), gt))
+                                    name_end = gt
+                                end if
+                            else
+                                unquoted: @Match = match_at(subject, UNQUOTED_VAL, after_space)
+                                if unquoted?
+                                    value = decode_entities(matched(unquoted))
+                                    name_end = past(cs, after_space, length(unquoted))
+                                else
+                                    errors = append(errors, diagnostic(Severity.Error, attr_at,
+                                        f"invalid attribute value for '{excerpt(attr)}' in <{excerpt(tag)}>"))
+                                    name_end = after_space
+                                end if
+                            end if
+                        end if
+                        if contains_key(attrs, attr)
+                            errors = append(errors, diagnostic(Severity.Warning, attr_at,
+                                f"duplicate attribute '{excerpt(attr)}' in <{excerpt(tag)}>"))
+                        else
+                            attrs = put(attrs, attr, value)
+                        end if
+                    end if
+                end if
+            end while
+            tag_attrs: Map(String, String) = attrs
+            tokens = append(tokens, Token(kind = TokenKind.OpenTag, label = tag, body = "",
+                attrs = tag_attrs, self_closing = self_closing, pos = here))
+            open_cursor = name_end
+
+            # Raw text: <script> and <style> run to their close tag.
+            if (tag == "script" or tag == "style") and not self_closing
+                raw_end: Cursor = open_cursor
+                while raw_end <= count(cs) and not starts_at(cs, raw_end, "</" & tag)
+                    raw_end = past(cs, raw_end, 1)
+                end while
+                if raw_end > open_cursor
+                    tokens = append(tokens, text_token(span(cs, open_cursor, raw_end), position_of(loc, open_cursor)))
+                end if
+                open_cursor = raw_end
+            end if
+        end while
+        all_tokens: List(Token) = tokens
+        all_errors: List(ParseError) = errors
+        return all_tokens, all_errors
+    end tokenise
+
+    # ===================================================================
+    # Tree builder (Layer 2) — a stack of open elements
+    # ===================================================================
+
+    # An element still open: what its HtmlElement will hold.
+    group Frame is
+        label: String
+        attrs: Map(String, String)
+        pos: TextPosition
+        kids: List(Node)
+    end Frame
+
+    # The void elements (§20.4.4).
+    VOID_ELEMENTS: List(String) = List(
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr")
+
+    function is_void(tag: String) return Boolean require none ensure none is
+        for v in VOID_ELEMENTS
+            if v == tag
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end is_void
+
+    # Whether opening tag closes an open element open_tag (§20.4.5).
+    function auto_closes(tag: String, open_tag: String) return Boolean require none ensure none is
+        if tag == "p" or tag == "li" or tag == "option"
+            return open_tag == tag
+        end if
+        if tag == "dt" or tag == "dd"
+            return open_tag == "dt" or open_tag == "dd"
+        end if
+        if tag == "td" or tag == "th"
+            return open_tag == "td" or open_tag == "th"
+        end if
+        if tag == "tr"
+            return open_tag == "tr" or open_tag == "td" or open_tag == "th"
+        end if
+        if tag == "thead" or tag == "tbody" or tag == "tfoot"
+            return open_tag == "thead" or open_tag == "tbody" or open_tag == "tfoot" or
+                open_tag == "tr" or open_tag == "td" or open_tag == "th"
+        end if
+        if tag == "optgroup"
+            return open_tag == "optgroup" or open_tag == "option"
+        end if
+        return FALSE
+    end auto_closes
+
+    # The stack with node added to the innermost open element; a text
+    # node joins a text node just before it.
+    function add_node(stack: List(Frame), node: Node) return List(Frame) require none ensure none is
+        # The document frame stays at the bottom of the stack.
+        if count(stack) < 1
+            return stack
+        end if
+        top: Frame = last(stack)
+        kids: List(Node) = top.kids
+        if count(kids) >= 1
+            prev: Node = last(kids)
+            case prev is
+                when TextNode
+                    case node is
+                        when TextNode
+                            joined: Node = Node.TextNode(text = prev.text & node.text)
+                            replaced: List(Node) = remove(kids, count(kids))
+                            kids = append(replaced, joined)
+                            return replace_top(stack, Frame(from top, kids = kids))
+                        when ElementNode | CommentNode
+                            next_kids: List(Node) = append(kids, node)
+                            return replace_top(stack, Frame(from top, kids = next_kids))
+                    end case
+                when ElementNode | CommentNode
+                    next_kids2: List(Node) = append(kids, node)
+                    return replace_top(stack, Frame(from top, kids = next_kids2))
+            end case
+        end if
+        return replace_top(stack, Frame(from top, kids = append(kids, node)))
+    end add_node
+
+    function replace_top(stack: List(Frame), top: Frame) return List(Frame) require none ensure none is
+        # The document frame stays at the bottom of the stack.
+        if count(stack) < 1
+            return stack
+        end if
+        rest: List(Frame) = remove(stack, count(stack))
+        return append(rest, top)
+    end replace_top
+
+    # The stack with its innermost element closed into its parent.
+    function close_top(stack: List(Frame)) return List(Frame) require none ensure none is
+        # The document frame stays at the bottom of the stack.
+        if count(stack) < 1
+            return stack
+        end if
+        top: Frame = last(stack)
+        element: HtmlElement = HtmlElement(top.label, top.attrs, top.kids, top.pos)
+        rest: List(Frame) = remove(stack, count(stack))
+        return add_node(rest, Node.ElementNode(element = element))
+    end close_top
+
+    # The index of the innermost open element with the tag; 0 if none
+    # (the document frame at index 1 never matches).
+    function open_index(stack: List(Frame), tag: String) return Size require none ensure none is
+        top_index: Size = Size(count(stack))
+        while top_index > 1
+            invariant top_index <= count(stack)
+            frame: Frame = stack[top_index]
+            if frame.label == tag
+                return top_index
+            end if
+            top_index = top_index - 1
+        end while
+        return 0
+    end open_index
+
+    function is_blank(s: String) return Boolean require none ensure none is
+        for c in s
+            if not is_space("" & c)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end is_blank
+
+    function build_tree(tokens: List(Token)) return HtmlElement, List(ParseError) require none ensure none is
+        start_pos: TextPosition = TextPosition(line = 1, column = 1, offset = 0)
+        stack: List(Frame) = List(Frame(label = "#document", attrs = Map(), pos = start_pos, kids = List()))
+        mutable errors: List(ParseError) = List()
+        seen_content: Boolean = FALSE
+        for t in tokens
+            case t.kind is
+                when TextTok
+                    stack = add_node(stack, Node.TextNode(text = t.body))
+                    if not is_blank(t.body)
+                        seen_content = TRUE
+                    end if
+                when CommentTok
+                    stack = add_node(stack, Node.CommentNode(text = t.body))
+                when DoctypeTok
+                    if seen_content
+                        errors = append(errors, diagnostic(Severity.Warning, t.pos,
+                            "DOCTYPE should appear at the start of the document"))
+                    end if
+                when OpenTag
+                    seen_content = TRUE
+                    if count(t.attrs) > MAX_HTML_ATTRIBUTES
+                        errors = append(errors, diagnostic(Severity.Error, t.pos,
+                            "too many attributes: more than 256 on one element"))
+                    end if
+                    if count(t.label) > MAX_HTML_NAME_LENGTH
+                        errors = append(errors, diagnostic(Severity.Error, t.pos,
+                            "name longer than 1024 characters"))
+                    end if
+                    closing: Boolean = TRUE
+                    while closing and count(stack) > 1
+                        open_top: Frame = last(stack)
+                        if auto_closes(t.label, open_top.label)
+                            stack = close_top(stack)
+                        else
+                            closing = FALSE
+                        end if
+                    end while
+                    too_deep: Boolean = count(stack) > MAX_HTML_DEPTH
+                    if too_deep
+                        errors = append(errors, diagnostic(Severity.Error, t.pos,
+                            "nesting deeper than 256: the element is kept as a leaf"))
+                    end if
+                    if is_void(t.label) or t.self_closing or too_deep
+                        element: HtmlElement = HtmlElement(t.label, t.attrs, List(), t.pos)
+                        stack = add_node(stack, Node.ElementNode(element = element))
+                    else
+                        stack = append(stack, Frame(label = t.label, attrs = t.attrs, pos = t.pos,
+                            kids = List()))
+                    end if
+                when CloseTag
+                    seen_content = TRUE
+                    if is_void(t.label)
+                        errors = append(errors, diagnostic(Severity.Error, t.pos,
+                            f"</{t.label}> is a void element and must not have a close tag"))
+                    else
+                        at: Size = open_index(stack, t.label)
+                        if at == 0
+                            errors = append(errors, diagnostic(Severity.Error, t.pos,
+                                f"</{t.label}> has no matching open tag"))
+                        else
+                            # Misnesting: close the intervening elements.
+                            while count(stack) > at
+                                inner: Frame = last(stack)
+                                opened: TextPosition = inner.pos
+                                line: TextOffset = opened.line
+                                column: TextOffset = opened.column
+                                errors = append(errors, diagnostic(Severity.Warning, t.pos,
+                                    f"</{t.label}> implicitly closes <{inner.label}> opened at line " &
+                                    f"{line}, column {column}"))
+                                stack = close_top(stack)
+                            end while
+                            stack = close_top(stack)
+                        end if
+                    end if
+            end case
+        end for
+        # Unclosed elements at the end: close all and report each.
+        while count(stack) > 1
+            unclosed: Frame = last(stack)
+            errors = append(errors, diagnostic(Severity.Warning, unclosed.pos,
+                f"<{unclosed.label}> opened here is never closed"))
+            stack = close_top(stack)
+        end while
+
+        # The document frame, the one left on the stack.
+        top_level: List(Node) = List()
+        if count(stack) >= 1
+            doc: Frame = stack[1]
+            top_level = doc.kids
+        end if
+        mutable elements: List(HtmlElement) = List()
+        other_content: Boolean = FALSE
+        for node in top_level
+            case node is
+                when ElementNode
+                    elements = append(elements, node.element)
+                when TextNode
+                    if not is_blank(node.text)
+                        other_content = TRUE
+                    end if
+                when CommentNode
+                    next
+            end case
+        end for
+        all_errors: List(ParseError) = errors
+        if count(elements) == 1 and not other_content
+            only: HtmlElement = elements[1]
+            return only, all_errors
+        end if
+        return HtmlElement("#document", Map(), top_level, start_pos), all_errors
+    end build_tree
+
+end Html

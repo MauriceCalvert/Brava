@@ -1,0 +1,434 @@
+# Numeric IP addresses and their canonical text forms.
+package NetAddress is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+
+public
+    IPV4_OCTETS = 4
+    IPV6_OCTETS = 16
+    MAX_IPV6_ZONE_CHARACTERS = 256
+    type SocketFamily is (SocketIpv4, SocketIpv6)
+    type IpScope is 0..4_294_967_295
+    IP_OCTET_BASE: IpScope = 256
+    IP_ZERO_OCTET: Byte = 0
+
+    # The octets of an address word are stored in network order.
+    group IpWord is Equatable
+        first: Byte
+        second: Byte
+        third: Byte
+        fourth: Byte
+    end IpWord
+
+    type SocketIp is (Ipv4(address: IpWord),
+                      Ipv6(high: IpWord, upper_middle: IpWord, lower_middle: IpWord,
+                           low: IpWord, scope: IpScope))
+
+    group IpLiteral is
+        address: SocketIp
+        zone: @String
+    end IpLiteral
+
+    function parse_ip(text: String) return @IpLiteral require none ensure none is
+        if count(text) > MAX_IP_LITERAL_CHARACTERS
+            return NONE
+        end if
+        if not includes(text, ":")
+            ipv4: @IpWord = parse_ipv4(text)
+            if ipv4?
+                return IpLiteral(address = Ipv4(address = ipv4), zone = NONE)
+            end if
+            return NONE
+        end if
+
+        parts: List(String) = split(text, "%")
+        if count(parts) > ZONED_ADDRESS_PARTS
+            return NONE
+        end if
+        zone: @String = NONE
+        if count(parts) == ZONED_ADDRESS_PARTS
+            suffix: String = parts[ZONED_ADDRESS_PARTS]
+            if not valid_zone(suffix)
+                return NONE
+            end if
+            zone = suffix
+        end if
+        address: @SocketIp = parse_ipv6(parts[1])
+        if address?
+            return IpLiteral(address = address, zone = zone)
+        end if
+        return NONE
+    end parse_ip
+
+    function numeric_scope(text: String) return @IpScope require none ensure none is
+        if count(text) == 0 or count(text) > MAX_IPV6_ZONE_CHARACTERS
+            return NONE
+        end if
+        value: IpScope = IpScope'first
+        for point in text
+            digit: @AsciiCode = AsciiCode'try(Discrete.code(point) - ASCII_DIGIT_ZERO)
+            if not digit? or digit >= DECIMAL_RADIX
+                return NONE
+            end if
+            next: @IpScope = IpScope'try(value * DECIMAL_RADIX + digit)
+            if not next?
+                return NONE
+            end if
+            value = next
+        end for
+        return value
+    end numeric_scope
+
+
+    function address_family(address: SocketIp) return SocketFamily require none ensure none is
+        case address is
+            when Ipv4
+                return SocketIpv4
+            when Ipv6
+                return SocketIpv6
+        end case
+    end address_family
+
+    function ipv4_mapped(address: IpWord) return SocketIp require none ensure none is
+        return Ipv6(high = ZERO_WORD, upper_middle = ZERO_WORD, lower_middle = MAPPED_PREFIX,
+                    low = address, scope = IpScope'first)
+    end ipv4_mapped
+
+    function normalise_sender(address: SocketIp) return SocketIp require none ensure none is
+        case address is
+            when Ipv4
+                return address
+            when Ipv6
+                if mapped(address.high, address.upper_middle, address.lower_middle) and address.scope == IpScope'first
+                    return Ipv4(address = address.low)
+                end if
+                return address
+        end case
+    end normalise_sender
+
+    function from_network_octets(bytes: List(Byte)) return @SocketIp
+        require none ensure none is
+        if count(bytes) == IPV4_OCTETS
+            v4: SocketIp = Ipv4(address = octet_word(bytes, 1))
+            return v4
+        end if
+        if count(bytes) == IPV6_OCTETS
+            v6: SocketIp = Ipv6(high = octet_word(bytes, 1), upper_middle = octet_word(bytes, 5),
+                                lower_middle = octet_word(bytes, 9), low = octet_word(bytes, 13),
+                                scope = IpScope'first)
+            return v6
+        end if
+        return NONE
+    end from_network_octets
+
+    function format_ip(address: SocketIp) return String require none ensure none is
+        case address is
+            when Ipv4
+                return format_ipv4(address.address)
+            when Ipv6
+                text: String = format_ipv6(address.high, address.upper_middle, address.lower_middle, address.low)
+                if address.scope <> IpScope'first
+                    return text & f"%{address.scope}"
+                end if
+                return text
+        end case
+    end format_ip
+
+    function format_literal(literal: IpLiteral) return String require none ensure none is
+        suffix: @String = literal.zone
+        if not suffix?
+            return format_ip(literal.address)
+        end if
+        address: SocketIp = literal.address
+        case address is
+            when Ipv4
+                return format_ipv4(address.address)
+            when Ipv6
+                return format_ipv6(address.high, address.upper_middle, address.lower_middle, address.low) & "%" & suffix
+        end case
+    end format_literal
+
+private
+    IPV4_DIGITS_PER_OCTET = 3
+    IPV4_SHORTEST_TEXT = IPV4_OCTETS + IPV4_OCTETS - 1
+    IPV4_LONGEST_TEXT = IPV4_OCTETS * (IPV4_DIGITS_PER_OCTET + 1) - 1
+    IPV6_HEXTETS = 8
+    IPV6_DIGITS_PER_HEXTET = 4
+    EMBEDDED_IPV4_HEXTETS = 2
+    IPV6_LONGEST_TEXT = (IPV6_HEXTETS - EMBEDDED_IPV4_HEXTETS) * (IPV6_DIGITS_PER_HEXTET + 1) + IPV4_LONGEST_TEXT
+    MAX_IP_LITERAL_CHARACTERS = IPV6_LONGEST_TEXT + 1 + MAX_IPV6_ZONE_CHARACTERS
+    ZONED_ADDRESS_PARTS = 2
+    MINIMUM_ZERO_RUN = 2
+
+    type Hextet is 0..65_535
+    type HextetCount is 0..IPV6_HEXTETS
+    type Nibble is 0..15
+    type AsciiCode is 0..127
+    DECIMAL_RADIX: AsciiCode = 10
+    HEX_RADIX: Hextet = 16
+    ASCII_DIGIT_ZERO: AsciiCode = 48
+    ASCII_UPPER_A: AsciiCode = 65
+    ASCII_LOWER_A: AsciiCode = 97
+    NUL_CODE: AsciiCode = 0
+    HEX_DIGITS: String = "0123456789abcdef"
+
+    ZERO_WORD: IpWord = IpWord(first = IP_ZERO_OCTET, second = IP_ZERO_OCTET,
+                               third = IP_ZERO_OCTET, fourth = IP_ZERO_OCTET)
+    IPV4_MAPPED_OCTET: Byte = 0xFF
+    MAPPED_PREFIX: IpWord = IpWord(first = IP_ZERO_OCTET, second = IP_ZERO_OCTET,
+                                   third = IPV4_MAPPED_OCTET, fourth = IPV4_MAPPED_OCTET)
+
+    function octet_word(data: List(Byte), start: Integral) return IpWord
+        require start >= 1 and start + IPV4_OCTETS - 1 <= count(data)
+        ensure none is
+        return IpWord(first = data[start], second = data[start + 1],
+                      third = data[start + 2], fourth = data[start + 3])
+    end octet_word
+
+    function mapped(high: IpWord, upper_middle: IpWord, lower_middle: IpWord)
+        return Boolean require none ensure none is
+        return high == ZERO_WORD and upper_middle == ZERO_WORD and lower_middle == MAPPED_PREFIX
+    end mapped
+
+    function valid_zone(zone: String) return Boolean require none ensure none is
+        if count(zone) == 0 or count(zone) > MAX_IPV6_ZONE_CHARACTERS
+            return false
+        end if
+        for point in zone
+            if Discrete.code(point) == NUL_CODE or point == CarriageReturn or point == LineFeed
+                return false
+            end if
+        end for
+        return true
+    end valid_zone
+
+    function decimal_octet(digits: String) return @Byte require none ensure none is
+        if count(digits) < 1 or count(digits) > IPV4_DIGITS_PER_OCTET
+            return NONE
+        end if
+        if count(digits) > 1 and starts_with(digits, "0")
+            return NONE
+        end if
+        value: Byte = IP_ZERO_OCTET
+        for point in digits
+            code: @AsciiCode = AsciiCode'try(Discrete.code(point))
+            if not code?
+                return NONE
+            end if
+            digit: AsciiCode = code
+            if digit < ASCII_DIGIT_ZERO or digit >= ASCII_DIGIT_ZERO + DECIMAL_RADIX
+                return NONE
+            end if
+            next: @Byte = Byte'try(value * DECIMAL_RADIX + digit - ASCII_DIGIT_ZERO)
+            if not next?
+                return NONE
+            end if
+            value = next
+        end for
+        return value
+    end decimal_octet
+
+    function parse_ipv4(text: String) return @IpWord require none ensure none is
+        if count(text) < IPV4_SHORTEST_TEXT or count(text) > IPV4_LONGEST_TEXT
+            return NONE
+        end if
+        parts: List(String) = split(text, ".")
+        if count(parts) <> IPV4_OCTETS
+            return NONE
+        end if
+        first: @Byte = decimal_octet(parts[1])
+        second: @Byte = decimal_octet(parts[2])
+        third: @Byte = decimal_octet(parts[3])
+        fourth: @Byte = decimal_octet(parts[4])
+        if first? and second? and third? and fourth?
+            return IpWord(first = first, second = second, third = third, fourth = fourth)
+        end if
+        return NONE
+    end parse_ipv4
+
+    function hex_digit(point: CodePoint) return @Nibble require none ensure none is
+        code: @AsciiCode = AsciiCode'try(Discrete.code(point))
+        if not code?
+            return NONE
+        end if
+        digit: AsciiCode = code
+        if digit >= ASCII_DIGIT_ZERO and digit < ASCII_DIGIT_ZERO + DECIMAL_RADIX
+            return Nibble(digit - ASCII_DIGIT_ZERO)
+        end if
+        if digit >= ASCII_UPPER_A and digit < ASCII_UPPER_A + HEX_RADIX - DECIMAL_RADIX
+            return Nibble(digit - ASCII_UPPER_A + DECIMAL_RADIX)
+        end if
+        if digit >= ASCII_LOWER_A and digit < ASCII_LOWER_A + HEX_RADIX - DECIMAL_RADIX
+            return Nibble(digit - ASCII_LOWER_A + DECIMAL_RADIX)
+        end if
+        return NONE
+    end hex_digit
+
+    function parse_hextet(text: String) return @Hextet require none ensure none is
+        if count(text) < 1 or count(text) > IPV6_DIGITS_PER_HEXTET
+            return NONE
+        end if
+        value: Hextet = Hextet'first
+        for point in text
+            digit: @Nibble = hex_digit(point)
+            if not digit?
+                return NONE
+            end if
+            next: @Hextet = Hextet'try(value * HEX_RADIX + digit)
+            if not next?
+                return NONE
+            end if
+            value = next
+        end for
+        return value
+    end parse_hextet
+
+    function hextet(high: Byte, low: Byte) return Hextet require none ensure none is
+        return Hextet(high * IP_OCTET_BASE + low)
+    end hextet
+
+    function hex_parts(text: String, ipv4_allowed: Boolean) return @List(Hextet) require none ensure none is
+        values: List(Hextet) = List()
+        if count(text) == 0
+            return values
+        end if
+        tokens: List(String) = split(text, ":")
+        if count(tokens) > IPV6_HEXTETS
+            return NONE
+        end if
+        for index in 1..count(tokens)
+            token: String = tokens[index]
+            if includes(token, ".")
+                if (not ipv4_allowed) or index <> count(tokens) or count(values) > IPV6_HEXTETS - EMBEDDED_IPV4_HEXTETS
+                    return NONE
+                end if
+                ipv4: @IpWord = parse_ipv4(token)
+                if not ipv4?
+                    return NONE
+                end if
+                octets: IpWord = ipv4
+                values = append(values, hextet(octets.first, octets.second))
+                values = append(values, hextet(octets.third, octets.fourth))
+            else
+                parsed: @Hextet = parse_hextet(token)
+                if not parsed?
+                    return NONE
+                end if
+                values = append(values, parsed)
+            end if
+        end for
+        return values
+    end hex_parts
+
+    function word(high: Hextet, low: Hextet) return IpWord require none ensure none is
+        radix: Hextet = Hextet(IP_OCTET_BASE)
+        return IpWord(first = Byte(Math.quotient(high, radix)), second = Byte(Math.remainder(high, radix)),
+                      third = Byte(Math.quotient(low, radix)), fourth = Byte(Math.remainder(low, radix)))
+    end word
+
+    function parse_ipv6(text: String) return @SocketIp require none ensure none is
+        if count(text) < MINIMUM_ZERO_RUN or count(text) > IPV6_LONGEST_TEXT
+            return NONE
+        end if
+        parts: List(String) = split(text, "::")
+        if count(parts) > ZONED_ADDRESS_PARTS
+            return NONE
+        end if
+        compressed: Boolean = count(parts) == ZONED_ADDRESS_PARTS
+        leading: @List(Hextet) = hex_parts(parts[1], not compressed)
+        if not leading?
+            return NONE
+        end if
+        values: List(Hextet) = leading
+        if count(parts) == ZONED_ADDRESS_PARTS
+            trailing: @List(Hextet) = hex_parts(parts[ZONED_ADDRESS_PARTS], true)
+            if not trailing?
+                return NONE
+            end if
+            right_values: List(Hextet) = trailing
+            if count(values) + count(right_values) >= IPV6_HEXTETS
+                return NONE
+            end if
+            zeros: HextetCount = HextetCount(IPV6_HEXTETS - count(values) - count(right_values))
+            for index in 1..zeros
+                values = append(values, Hextet'first)
+            end for
+            for value in right_values
+                values = append(values, value)
+            end for
+        end if
+        if count(values) <> IPV6_HEXTETS
+            return NONE
+        end if
+        ipv6: SocketIp = Ipv6(high = word(values[1], values[2]), upper_middle = word(values[3], values[4]),
+                              lower_middle = word(values[5], values[6]), low = word(values[7], values[8]),
+                              scope = IpScope'first)
+        return ipv6
+    end parse_ipv6
+
+    function format_ipv4(address: IpWord) return String require none ensure none is
+        return f"{address.first}.{address.second}.{address.third}.{address.fourth}"
+    end format_ipv4
+
+    function format_hextet(value: Hextet) return String require none ensure none is
+        remaining: Hextet = value
+        text: String = ""
+        for index in 1..IPV6_DIGITS_PER_HEXTET
+            digit: Nibble = Nibble(Math.remainder(remaining, HEX_RADIX))
+            text = "" & HEX_DIGITS[digit + 1] & text
+            remaining = Math.quotient(remaining, HEX_RADIX)
+            exit when remaining == Hextet'first
+        end for
+        return text
+    end format_hextet
+
+    function format_ipv6(high: IpWord, upper_middle: IpWord, lower_middle: IpWord, low: IpWord)
+        return String require none ensure none is
+        if mapped(high, upper_middle, lower_middle)
+            return "::ffff:" & format_ipv4(low)
+        end if
+
+        units: List(Hextet) =
+            List(hextet(high.first, high.second), hextet(high.third, high.fourth),
+                 hextet(upper_middle.first, upper_middle.second), hextet(upper_middle.third, upper_middle.fourth),
+                 hextet(lower_middle.first, lower_middle.second), hextet(lower_middle.third, lower_middle.fourth),
+                 hextet(low.first, low.second), hextet(low.third, low.fourth))
+        best_start: HextetCount = 0
+        best_length: HextetCount = MINIMUM_ZERO_RUN - 1
+        current_start: HextetCount = 0
+        current_length: HextetCount = 0
+        for index in 1..IPV6_HEXTETS
+            if units[index] == Hextet'first
+                if current_length == 0
+                    current_start = HextetCount(index)
+                end if
+                if current_length < IPV6_HEXTETS
+                    current_length = current_length + 1
+                end if
+                if current_length > best_length
+                    best_start = current_start
+                    best_length = current_length
+                end if
+            else
+                current_length = 0
+            end if
+        end for
+
+        text: String = ""
+        for index in 1..IPV6_HEXTETS
+            if best_start <> 0 and index == best_start
+                text = text & "::"
+            else
+                if best_start == 0 or index < best_start or index >= best_start + best_length
+                    if count(text) > 0 and (not ends_with(text, ":"))
+                        text = text & ":"
+                    end if
+                    text = text & format_hextet(units[index])
+                end if
+            end if
+        end for
+        return text
+    end format_ipv6
+end NetAddress

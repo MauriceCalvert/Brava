@@ -1,0 +1,79 @@
+#@test_id:           T-17-NET-17-brava-client
+#@spec:              R-17-NET-17, R-17-NET-16, R-17-NET-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     p256 by name: client: connected, got echo:hello a
+#@expect-stdout:     p256 by name: server: connected, identity 1, protocol 1, name a.brava.test, got hello a
+#@expect-stdout:     ed25519 by name: client: connected, got echo:hello c
+#@expect-stdout:     ed25519 by name: server: connected, identity 2, protocol 1, name c.brava.test, got hello c
+#@expect-stdout:     second name of the p256 leaf: client: connected, got echo:hello b
+#@expect-stdout:     second name of the p256 leaf: server: connected, identity 1, no protocol, name b.brava.test, got hello b
+#@expect-stdout:     ed25519 only: client: connected, got echo:hello c
+#@expect-stdout:     ed25519 only: server: connected, identity 1, protocol 2, name c.brava.test, got hello c
+#@expect-stdout:     wrong leaf for the name: client: certificate rejected
+#@expect-stdout:     wrong leaf for the name: server: TLS failure
+#@expect-stdout:     no common protocol: client: TLS failure
+#@expect-stdout:     no common protocol: server: TLS failure
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-17: the TLS 1.3 server against the Brava client of R-17-NET-4
+# (AES-128-GCM, X25519), over a loopback connection in one process: the
+# server in the main task, the client in a started task. The server
+# chooses the identity by SNI (a P-256 leaf for a.brava.test and
+# b.brava.test, an Ed25519 leaf for c.brava.test), signs with the matching
+# scheme, agrees ALPN http/1.1 when it lists it, and echoes one
+# application message. With only the P-256 identity and the name
+# c.brava.test the server falls back to its first identity; the client
+# refuses the certificate (its alert ends the server's handshake). With no
+# protocols listed the server ignores ALPN; with only h2 listed it ends the
+# handshake (no_application_protocol, R-17-NET-17).
+use Collections
+use Io
+use NetSystem
+use NetTlsServer
+use Task
+use TlsLab
+use Utf8
+
+# The client task (a function of this file: a started task's function).
+function run_client(port: SocketPort, host: String, message: List(Byte)) return String require none ensure none is
+    return brava_client(port, host, message)
+end run_client
+
+function run_case(title: String, credentials: List(ServerCredential), protocols: List(String), host: String,
+                  message: String) require none ensure none is
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_client, port.value, host, Utf8.encode(message))
+                    report: ServeReport = serve_once(listener, credentials, protocol_bytes(protocols), lab_deadline())
+                    Io.print_line(title & ": " & Task.join(client))
+                    Io.print_line(title & ": " & serve_text(report))
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end run_case
+
+function main() require none ensure none is
+    no_protocols: List(String) = List()
+    both: List(ServerCredential) = List(p256_credential(), ed25519_credential())
+    run_case("p256 by name", both, List("http/1.1", "h2"), "a.brava.test", "hello a")
+    run_case("ed25519 by name", both, List("http/1.1"), "c.brava.test", "hello c")
+    run_case("second name of the p256 leaf", both, no_protocols, "b.brava.test", "hello b")
+    run_case("ed25519 only", List(ed25519_credential()), List("h2", "http/1.1"), "c.brava.test", "hello c")
+    run_case("wrong leaf for the name", List(p256_credential()), List("http/1.1"), "c.brava.test", "hello c")
+    run_case("no common protocol", both, List("h2"), "a.brava.test", "hello a")
+end main

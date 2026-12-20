@@ -1,0 +1,253 @@
+# crypto.brava
+#
+# Software candidate for the public cryptographic primitives.
+#
+# Under §17.28, secret values do not determine control flow, memory
+# addresses, variable-latency operations or panics. Public lengths
+# and Ed25519 verification inputs may affect control flow. Decryption
+# may branch on the result of a complete constant-time tag comparison.
+#
+# Hardware acceleration is deferred for the first release.
+#
+# Key material is not held by this package. Long-lived keys live in
+# the BrOS CryptoService computation (parked/BrOS/13_services.md);
+# this package's API operates on key bytes passed by the caller.
+# Applications that want grant-mediated key access call the
+# CryptoService rather than these primitives directly.
+#
+# Spec: §17.28. Companion service: parked/BrOS/13_services.md.
+
+package Crypto is
+    use AesCore
+    use AesGcmCore
+    use Bits
+    use ChachaAeadCore
+    use ChachaStream
+    use CryptoKdfCore
+    use Panic
+    use Curve25519
+    use Collections
+    use Memory
+    use Math
+    use NetEd25519
+
+
+public
+
+    # ===================================================================
+    # 1. AEAD
+    # ===================================================================
+
+    type AeadResult is (Ok(ciphertext: List(Byte)), AuthFailure)
+
+    function aes_256_gcm_encrypt(key: List(Byte),
+                                 nonce: List(Byte),
+                                 plaintext: List(Byte),
+                                 associated_data: List(Byte))
+        return List(Byte)
+        require count(key) == 32
+        require count(nonce) == 12
+        ensure none
+    is
+        if count(plaintext) > MAX_LENGTH - 16
+            panic Panic.AllocationFailure()
+        end if
+        schedule: AesKey = aes256_key_fixed(key)
+        return AesGcmCore.seal_fixed(schedule, nonce, plaintext, associated_data)
+    end aes_256_gcm_encrypt
+
+
+    function aes_256_gcm_decrypt(key: List(Byte),
+                                 nonce: List(Byte),
+                                 ciphertext: List(Byte),
+                                 associated_data: List(Byte))
+        return AeadResult
+        require count(key) == 32
+        require count(nonce) == 12
+        ensure none
+    is
+        schedule: AesKey = aes256_key_fixed(key)
+        opened: @List(Byte) = AesGcmCore.open_record(schedule, nonce, ciphertext, associated_data)
+        if not opened?
+            return AeadResult.AuthFailure
+        end if
+        return AeadResult.Ok(ciphertext = opened)
+    end aes_256_gcm_decrypt
+
+
+    function chacha20_poly1305_encrypt(key: List(Byte),
+                                       nonce: List(Byte),
+                                       plaintext: List(Byte),
+                                       associated_data: List(Byte))
+        return List(Byte)
+        require count(key) == 32
+        require count(nonce) == 12
+        ensure none
+    is
+        if count(plaintext) > MAX_LENGTH - 16
+            panic Panic.AllocationFailure()
+        end if
+        schedule: Chacha20Key = chacha20_key_fixed(key)
+        return ChachaAeadCore.seal_fixed(schedule, nonce, plaintext, associated_data)
+    end chacha20_poly1305_encrypt
+
+
+    function chacha20_poly1305_decrypt(key: List(Byte),
+                                       nonce: List(Byte),
+                                       ciphertext: List(Byte),
+                                       associated_data: List(Byte))
+        return AeadResult
+        require count(key) == 32
+        require count(nonce) == 12
+        ensure none
+    is
+        schedule: Chacha20Key = chacha20_key_fixed(key)
+        opened: @List(Byte) = ChachaAeadCore.open_record(schedule, nonce, ciphertext, associated_data)
+        if not opened?
+            return AeadResult.AuthFailure
+        end if
+        return AeadResult.Ok(ciphertext = opened)
+    end chacha20_poly1305_decrypt
+
+
+    # ===================================================================
+    # 2. Signatures
+    # ===================================================================
+
+    group Ed25519Keypair is Equatable
+        public_key:   List(Byte)        # 32 bytes
+        secret_key:   List(Byte)        # 32 bytes
+    end Ed25519Keypair
+
+    # The public key is derived in secret memory (NetEd25519.ed25519_public_key).
+    function ed25519_keypair_from_seed(seed: List(Byte))
+        return Ed25519Keypair
+        require count(seed) == 32
+        ensure none
+    is
+        return Ed25519Keypair(public_key = ed25519_public_key(seed), secret_key = seed)
+    end ed25519_keypair_from_seed
+
+
+    # RFC 8032 signing qualified for the server role (R-17-NET-18) by
+    # NetEd25519.sign_ed25519: constant time, every intermediate erased in
+    # secret memory, and the signature verified with the public key before
+    # it is returned. A signature that fails the check is never returned:
+    # the result is then empty, as it is for a message over
+    # MAX_LENGTH - 64 octets.
+    function ed25519_sign(secret_key: List(Byte), message: List(Byte))
+        return List(Byte)               # 64 bytes
+        require count(secret_key) == 32
+        ensure none
+    is
+        signed: Result(List(Byte), String) = sign_ed25519(secret_key, message)
+        mutable signature: List(Byte) = List()
+        case signed is
+            when Ok
+                signature = signed.value
+            when Err
+        end case
+        finished: List(Byte) = signature
+        return finished
+    end ed25519_sign
+
+
+    function ed25519_verify(public_key: List(Byte),
+                            message: List(Byte),
+                            signature: List(Byte))
+        return Boolean
+        require count(public_key) == 32
+        require count(signature) == 64
+        ensure none
+    is
+        return verify_ed25519(public_key, message, signature)
+    end ed25519_verify
+
+
+    # ===================================================================
+    # 3. Key agreement
+    # ===================================================================
+
+    group X25519Keypair is Equatable
+        public_key:   List(Byte)        # 32 bytes
+        secret_key:   List(Byte)        # 32 bytes
+    end X25519Keypair
+
+    function x25519_keypair_from_seed(seed: List(Byte)) return X25519Keypair
+        require count(seed) == X25519_BYTES ensure none is
+        return X25519Keypair(public_key = x25519_public(seed), secret_key = seed)
+    end x25519_keypair_from_seed
+
+    function x25519_derive(secret_key: List(Byte), peer_public_key: List(Byte)) return List(Byte)
+        require count(secret_key) == X25519_BYTES and count(peer_public_key) == X25519_BYTES
+        ensure none is
+        return x25519(secret_key, peer_public_key)
+    end x25519_derive
+
+    # ===================================================================
+    # 4. KDF
+    # ===================================================================
+
+    # RFC 5869 section 2.3: the output is at most 255 times the hash
+    # length. The length parameter is a range type, so a length that
+    # comes from input is narrowed first (`Hkdf256Length'try(n)` is NONE
+    # over the bound), never reaches the function out of range, and the
+    # output allocation is sized only after that check (R-00-INPUT-3,
+    # R-17-CRYPTO-4).
+    type Hkdf256Length is 0..8_160
+    type Hkdf512Length is 0..16_320
+
+    function hkdf_sha256(salt: List(Byte),
+                        ikm: List(Byte),
+                        info: List(Byte),
+                        length: Hkdf256Length)
+        return List(Byte) require none ensure none is
+        return CryptoKdfCore.hkdf_sha256(salt, ikm, info, Expand256Length(length))
+    end hkdf_sha256
+
+    function hkdf_sha512(salt: List(Byte),
+                        ikm: List(Byte),
+                        info: List(Byte),
+                        length: Hkdf512Length)
+        return List(Byte) require none ensure none is
+        return CryptoKdfCore.hkdf_sha512(salt, ikm, info, Expand512Length(length))
+    end hkdf_sha512
+
+    # ===================================================================
+    # 5. Constant-time utilities
+    # ===================================================================
+
+    function constant_time_select(condition: Boolean, a: List(Byte), b: List(Byte))
+        return List(Byte)
+        require count(a) == count(b)
+    is
+        # Both Boolean encodings fit CarryBit. The optional conversion
+        # conveys the bound to the proof checker.
+        flag: @CarryBit = CarryBit'try(condition)
+        bit: CarryBit = 0
+        if flag?
+            bit = flag
+        end if
+        mask: Byte = Byte(255 * bit)
+        mutable output: List(Byte) = List()
+        for index in 1..count(a)
+            # Both lookups are present for the equal-length inputs.
+            left: @Byte = get(a, index)
+            right: @Byte = get(b, index)
+            if not left? or not right?
+                exit
+            end if
+            # State the byte bound explicitly for executable-core proofs.
+            selected: Byte = Byte(Math.remainder(256 + bit_xor(right, bit_and(bit_xor(left, right), mask)), 256))
+            output = append(output, selected)
+        end for
+        finished: List(Byte) = output
+        return finished
+    end constant_time_select
+    # Returns a if condition else b, branch- and timing-independent
+    # of condition. For masked branching in higher-level protocols.
+
+    # HMAC and constant_time_equal remain in the Hash package
+    # (§17.20); this package does not duplicate them.
+
+end Crypto

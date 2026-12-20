@@ -1,0 +1,630 @@
+# TLS 1.3 server role: the ClientHello codec and the server's choices
+# (R-17-NET-17). Decoding is strict: every vector is read against its RFC
+# 8446 bounds and anything that does not fill its frame exactly is
+# decode_error. The choices are pure functions of the decoded offer and the
+# server's settings, so the handshake driver (NetTlsServer) only sequences
+# them.
+package NetTlsServerHello is
+    use Collections
+    use Math
+    use Memory
+    use NetDns
+    use NetPkcs8
+    use NetTlsHandshakeWire
+    use NetTlsHello
+    use NetTlsKeys
+    use Utf8
+
+public
+    # The fields of a ClientHello the server decides on. `protocols` is
+    # NONE when the client sent no ALPN extension; `server_name` is the
+    # canonical (lower-case, no final dot) host name of its server_name
+    # extension, NONE without one.
+    group OfferedShare is
+        code: WireWord
+        key: List(Byte)
+    end OfferedShare
+
+    group ClientHelloOffer is
+        random: List(Byte)
+        session_id: List(Byte)
+        suites: List(WireWord)
+        groups: List(WireWord)
+        shares: List(OfferedShare)
+        schemes: List(WireWord)
+        server_name: @String
+        protocols: @List(List(Byte))
+    end ClientHelloOffer
+
+    # The alerts a ClientHello can earn (RFC 8446 section 6.2, RFC 7301).
+    type ClientHelloFailure is (ClientDecodeError, ClientIllegalParameter, ClientProtocolVersion,
+                                ClientMissingExtension, ClientHandshakeFailure, ClientNoApplicationProtocol)
+
+    # The key-share decision: the share to agree on, the group a
+    # HelloRetryRequest asks for, or no group in common.
+    type ShareChoice is (UseShare(share: KeyShare), RetryGroup(requested: KeyGroup), NoCommonGroup)
+
+    # The ALPN decision: the client sent no ALPN (or the server uses none),
+    # the 1-based index of the agreed protocol in the server's list, or no
+    # protocol in common.
+    type ProtocolChoice is (NoProtocolOffered, ProtocolAgreed(index: Count), NoCommonProtocol)
+
+    AES128_GCM_SUITE: WireWord = 0x1301
+    CHACHA20_POLY1305_SUITE: WireWord = 0x1303
+    X25519_CODE: WireWord = 0x001D
+    P256_CODE: WireWord = 0x0017
+
+    function decode_client_hello(body: List(Byte)) return Result(ClientHelloOffer, ClientHelloFailure)
+        require none ensure none is
+        if count(body) < HELLO_FIXED_PREFIX
+            return Result.Err(error = ClientDecodeError)
+        end if
+        random: List(Byte) = left(right(body, count(body) - VERSION_BYTES), RANDOM_BYTES)
+        session_size: @Byte = get(body, SESSION_SIZE_POSITION)
+        if not session_size? or session_size > MAX_SESSION_ID
+            return Result.Err(error = ClientDecodeError)
+        end if
+        session_id: List(Byte) = left(right(body, count(body) - SESSION_SIZE_POSITION), session_size)
+        suites_at: ElementCount = ElementCount(SESSION_SIZE_POSITION + session_size + 1)
+        suites_size: @WireWord = read_wire_word(body, suites_at)
+        if not suites_size? or suites_size < WIRE_WORD_BYTES or Math.remainder(suites_size, WIRE_WORD_BYTES) <> 0 or
+           count(body) < suites_at + WIRE_WORD_BYTES + suites_size
+            return Result.Err(error = ClientDecodeError)
+        end if
+        suites: List(WireWord) = read_words(left(right(body, count(body) - suites_at - 1), suites_size))
+        compression_at: ElementCount = ElementCount(suites_at + WIRE_WORD_BYTES + suites_size)
+        compression_size: @Byte = get(body, compression_at)
+        if not compression_size? or compression_size == 0 or count(body) < compression_at + compression_size
+            return Result.Err(error = ClientDecodeError)
+        end if
+        compression: List(Byte) = left(right(body, count(body) - compression_at), compression_size)
+        extensions_at: ElementCount = ElementCount(compression_at + compression_size)
+        if count(body) <= extensions_at
+            return Result.Err(error = ClientDecodeError)
+        end if
+        extensions: @List(TlsExtension) = parse_extensions(right(body, count(body) - extensions_at))
+        if not extensions?
+            return Result.Err(error = ClientDecodeError)
+        end if
+        return read_extensions(extensions, random, session_id, suites, compression)
+    end decode_client_hello
+
+    # The first suite in the client's order that the server supports.
+    function choose_suite(suites: List(WireWord)) return @RecordCipher require none ensure none is
+        for suite in suites
+            if suite == AES128_GCM_SUITE
+                return Aes128Gcm
+            end if
+            if suite == CHACHA20_POLY1305_SUITE
+                return Chacha20Poly1305
+            end if
+        end for
+        return NONE
+    end choose_suite
+
+    # The group comes from the client's shares, x25519 before secp256r1;
+    # with no share for either, a HelloRetryRequest asks for the first of
+    # them, in the same order, that the client lists as supported.
+    function choose_share(offer: ClientHelloOffer) return ShareChoice require none ensure none is
+        x25519_key: @List(Byte) = share_for(offer.shares, X25519_CODE)
+        if x25519_key?
+            return UseShare(share = KeyShare(named = X25519, public_key = x25519_key))
+        end if
+        p256_key: @List(Byte) = share_for(offer.shares, P256_CODE)
+        if p256_key?
+            return UseShare(share = KeyShare(named = P256, public_key = p256_key))
+        end if
+        if contains(offer.groups, X25519_CODE)
+            return RetryGroup(requested = X25519)
+        end if
+        if contains(offer.groups, P256_CODE)
+            return RetryGroup(requested = P256)
+        end if
+        return NoCommonGroup
+    end choose_share
+
+    # The second ClientHello answers the HelloRetryRequest: it is the first
+    # with only its key shares changed (RFC 8446 section 4.1.2), and it
+    # offers exactly one share, for the requested group. Anything else is
+    # illegal_parameter.
+    function retried_share(first: ClientHelloOffer, second: ClientHelloOffer, requested: KeyGroup)
+        return @KeyShare require none ensure none is
+        if second.random <> first.random or second.session_id <> first.session_id or
+           second.suites <> first.suites or second.groups <> first.groups or second.schemes <> first.schemes or
+           not same_name(first.server_name, second.server_name) or
+           not same_protocols(first.protocols, second.protocols) or count(second.shares) <> 1
+            return NONE
+        end if
+        share: OfferedShare = second.shares[1]
+        if share.code <> group_word(requested)
+            return NONE
+        end if
+        return KeyShare(named = requested, public_key = share.key)
+    end retried_share
+
+    # When the client offers ALPN, the first protocol of the server's list
+    # that the client offers (RFC 7301 section 3.2). A server with no
+    # protocols does not use ALPN and ignores the offer.
+    function choose_protocol(server_protocols: List(List(Byte)), offered: @List(List(Byte))) return ProtocolChoice
+        require none ensure none is
+        if not offered? or count(server_protocols) == 0
+            return NoProtocolOffered
+        end if
+        client_protocols: List(List(Byte)) = offered
+        index: Count = 0
+        for protocol in server_protocols
+            index = index + 1
+            if contains(client_protocols, protocol)
+                return ProtocolAgreed(index = index)
+            end if
+        end for
+        return NoCommonProtocol
+    end choose_protocol
+
+    # Identity selection (R-17-NET-17): the identities whose leaf names the
+    # client's server_name, in settings order, or every identity when none
+    # does or the client sent none; of those, the first whose signature
+    # scheme the client lists. `named` holds, for each identity, whether its
+    # leaf names the host. NONE: no identity fits (handshake_failure).
+    function choose_identity(kinds: List(PrivateKeyKind), named: List(Boolean), schemes: List(WireWord))
+        return @Count require none ensure none is
+        any_named: Boolean = contains(named, TRUE)
+        index: Count = 0
+        for kind in kinds
+            index = index + 1
+            candidate: Boolean = TRUE
+            if any_named
+                flag: @Boolean = get(named, index)
+                candidate = flag? and flag
+            end if
+            if candidate and contains(schemes, scheme_for(kind))
+                return index
+            end if
+        end for
+        return NONE
+    end choose_identity
+
+    function scheme_for(kind: PrivateKeyKind) return WireWord require none ensure none is
+        case kind is
+            when P256PrivateKey
+                return ECDSA_P256_SHA256
+            when Ed25519PrivateKey
+                return ED25519_SCHEME
+        end case
+    end scheme_for
+
+    function group_word(named: KeyGroup) return WireWord require none ensure none is
+        case named is
+            when X25519
+                return X25519_CODE
+            when P256
+                return P256_CODE
+        end case
+    end group_word
+
+    function suite_word(cipher: RecordCipher) return WireWord require none ensure none is
+        case cipher is
+            when Aes128Gcm
+                return AES128_GCM_SUITE
+            when Chacha20Poly1305
+                return CHACHA20_POLY1305_SUITE
+        end case
+    end suite_word
+
+    # A ServerHello, or a HelloRetryRequest when `retry` (its random is the
+    # RFC 8446 section 4.1.3 constant and its key_share names only the
+    # group). Both carry supported_versions 0x0304 and echo the session id.
+    function server_hello(random: List(Byte), session_id: List(Byte), cipher: RecordCipher, named: KeyGroup,
+                          key: List(Byte), retry: Boolean) return @List(Byte) require none ensure none is
+        if count(random) <> RANDOM_BYTES or count(session_id) > MAX_SESSION_ID
+            return NONE
+        end if
+        share: List(Byte) = encode_wire_word(group_word(named))
+        hello_random: List(Byte) = random
+        if retry
+            hello_random = HELLO_RETRY_RANDOM
+        else
+            key_bytes: @List(Byte) = sized(key)
+            if count(key) == 0 or not key_bytes?
+                return NONE
+            end if
+            share = share & key_bytes
+        end if
+        extensions: List(TlsExtension) = List(TlsExtension(kind = SUPPORTED_VERSIONS_EXTENSION, value = TLS13_VERSION),
+                                              TlsExtension(kind = KEY_SHARE_EXTENSION, value = share))
+        encoded: @List(Byte) = extension_block(extensions)
+        if not encoded?
+            return NONE
+        end if
+        extension_bytes: List(Byte) = encoded
+        payload: List(Byte) = LEGACY_VERSION & hello_random & List(Byte(count(session_id))) & session_id &
+                              encode_wire_word(suite_word(cipher)) & List(NULL_COMPRESSION) & extension_bytes
+        return handshake_message(SERVER_HELLO, payload)
+    end server_hello
+
+    # EncryptedExtensions: an empty server_name when the identity was
+    # chosen by the client's server_name (RFC 6066 section 3), and the
+    # agreed ALPN protocol.
+    function encrypted_extensions(name_used: Boolean, protocol: @List(Byte)) return @List(Byte)
+        require none ensure none is
+        extensions: List(TlsExtension) = List()
+        if name_used
+            empty: List(Byte) = List()
+            extensions = append(extensions, TlsExtension(kind = SERVER_NAME_EXTENSION, value = empty))
+        end if
+        if protocol?
+            name: List(Byte) = protocol
+            if count(name) == 0 or count(name) > Byte'last
+                return NONE
+            end if
+            names: @List(Byte) = sized(List(Byte(count(name))) & name)
+            if not names?
+                return NONE
+            end if
+            alpn: List(Byte) = names
+            extensions = append(extensions, TlsExtension(kind = ALPN_EXTENSION, value = alpn))
+        end if
+        encoded: @List(Byte) = extension_block(extensions)
+        if not encoded?
+            return NONE
+        end if
+        return handshake_message(ENCRYPTED_EXTENSIONS, encoded)
+    end encrypted_extensions
+
+    # A Certificate message: an empty request context and one entry per
+    # certificate, leaf first, with no entry extensions (RFC 8446 4.4.2).
+    function certificate_message(chain: List(List(Byte))) return @List(Byte) require none ensure none is
+        if count(chain) == 0
+            return NONE
+        end if
+        entries: List(Byte) = List()
+        for certificate in chain
+            size: @List(Byte) = triplet(count(certificate))
+            if count(certificate) == 0 or not size?
+                return NONE
+            end if
+            entries = entries & size & certificate & encode_wire_word(0)
+        end for
+        list_size: @List(Byte) = triplet(count(entries))
+        if not list_size?
+            return NONE
+        end if
+        return handshake_message(CERTIFICATE, List(Byte(0)) & list_size & entries)
+    end certificate_message
+
+    # A CertificateVerify message for `scheme` and `signature`.
+    function certificate_verify_message(scheme: WireWord, signature: List(Byte)) return @List(Byte)
+        require none ensure none is
+        signature_bytes: @List(Byte) = sized(signature)
+        if count(signature) == 0 or not signature_bytes?
+            return NONE
+        end if
+        return handshake_message(CERTIFICATE_VERIFY, encode_wire_word(scheme) & signature_bytes)
+    end certificate_verify_message
+
+    # The content a server CertificateVerify signs (RFC 8446 4.4.3).
+    function server_verify_content(transcript_hash: List(Byte)) return List(Byte) require none ensure none is
+        padding: List(Byte) = repeat(List(VERIFY_PADDING), VERIFY_PADDING_LENGTH)
+        return padding & Utf8.encode(SERVER_VERIFY_CONTEXT) & List(VERIFY_SEPARATOR) & transcript_hash
+    end server_verify_content
+
+private
+    VERSION_BYTES = 2
+    RANDOM_BYTES = 32
+    MAX_SESSION_ID = 32
+    SESSION_SIZE_POSITION = VERSION_BYTES + RANDOM_BYTES + 1
+    # legacy_version, random, session id size, one suite (size and code),
+    # one compression method (size and value)
+    HELLO_FIXED_PREFIX = SESSION_SIZE_POSITION + WIRE_WORD_BYTES + WIRE_WORD_BYTES + 2
+    TLS13_MAJOR: Byte = 3
+    TLS13_MINOR: Byte = 4
+    TLS13_VERSION_WORD: WireWord = 0x0304
+    TLS13_VERSION: List(Byte) = List(3, 4)
+    LEGACY_VERSION: List(Byte) = List(3, 3)
+    NULL_COMPRESSION: Byte = 0
+    HOST_NAME_TYPE: Byte = 0
+    PRE_SHARED_KEY_EXTENSION: WireWord = 41
+    OCTET_RADIX = 256
+    TRIPLET_LIMIT = OCTET_RADIX * OCTET_RADIX * OCTET_RADIX
+    VERIFY_PADDING: Byte = 0x20
+    VERIFY_PADDING_LENGTH = 64
+    VERIFY_SEPARATOR: Byte = 0
+    SERVER_VERIFY_CONTEXT: String = "TLS 1.3, server CertificateVerify"
+    HELLO_RETRY_RANDOM: List(Byte) = List(0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+        0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+        0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C)
+
+    # The extensions in order: duplicates are illegal_parameter (RFC 8446
+    # 4.2), then the version (protocol_version without 0x0304), the
+    # compression methods (exactly null, illegal_parameter), the place of
+    # pre_shared_key (last, illegal_parameter), each extension's syntax
+    # (decode_error), and the extensions a handshake without a PSK needs
+    # (RFC 8446 9.2, missing_extension). A cookie is illegal_parameter: this
+    # server sends none. Unknown extensions are ignored.
+    function read_extensions(extensions: List(TlsExtension), random: List(Byte), session_id: List(Byte),
+                             suites: List(WireWord), compression: List(Byte))
+        return Result(ClientHelloOffer, ClientHelloFailure) require none ensure none is
+        if not unique_extension_types(extensions)
+            return Result.Err(error = ClientIllegalParameter)
+        end if
+        version_failure: @ClientHelloFailure = check_versions(extensions)
+        if version_failure?
+            return Result.Err(error = version_failure)
+        end if
+        if compression <> List(NULL_COMPRESSION)
+            return Result.Err(error = ClientIllegalParameter)
+        end if
+        position: Count = 0
+        for item in extensions
+            position = position + 1
+            if item.kind == PRE_SHARED_KEY_EXTENSION and position <> count(extensions)
+                return Result.Err(error = ClientIllegalParameter)
+            end if
+        end for
+        groups: @List(WireWord) = NONE
+        shares: @List(OfferedShare) = NONE
+        schemes: @List(WireWord) = NONE
+        server_name: @String = NONE
+        protocols: @List(List(Byte)) = NONE
+        for item in extensions
+            case item.kind is
+                when SUPPORTED_GROUPS_EXTENSION
+                    groups = word_list(item.value)
+                    if not groups?
+                        return Result.Err(error = ClientDecodeError)
+                    end if
+                when KEY_SHARE_EXTENSION
+                    shares = share_list(item.value)
+                    if not shares?
+                        return Result.Err(error = ClientDecodeError)
+                    end if
+                when SIGNATURE_ALGORITHMS_EXTENSION
+                    schemes = word_list(item.value)
+                    if not schemes?
+                        return Result.Err(error = ClientDecodeError)
+                    end if
+                when SIGNATURE_ALGORITHMS_CERT_EXTENSION
+                    if not word_list(item.value)?
+                        return Result.Err(error = ClientDecodeError)
+                    end if
+                when SERVER_NAME_EXTENSION
+                    read_name: Result(String, ClientHelloFailure) = host_name(item.value)
+                    case read_name is
+                        when Err
+                            return Result.Err(error = read_name.error)
+                        when Ok
+                            server_name = read_name.value
+                    end case
+                when ALPN_EXTENSION
+                    protocols = protocol_list(item.value)
+                    if not protocols?
+                        return Result.Err(error = ClientDecodeError)
+                    end if
+                when COOKIE_EXTENSION
+                    return Result.Err(error = ClientIllegalParameter)
+                when others
+            end case
+        end for
+        if not groups? or not shares? or not schemes?
+            return Result.Err(error = ClientMissingExtension)
+        end if
+        share_failure: @ClientHelloFailure = check_shares(shares, groups)
+        if share_failure?
+            return Result.Err(error = share_failure)
+        end if
+        return Result.Ok(value = ClientHelloOffer(random = random, session_id = session_id, suites = suites,
+                                                  groups = groups, shares = shares, schemes = schemes,
+                                                  server_name = server_name, protocols = protocols))
+    end read_extensions
+
+    # supported_versions in a ClientHello: a list<2..254> of versions.
+    function check_versions(extensions: List(TlsExtension)) return @ClientHelloFailure require none ensure none is
+        for item in extensions
+            if item.kind == SUPPORTED_VERSIONS_EXTENSION
+                size: @Byte = get(item.value, 1)
+                if not size? or size < WIRE_WORD_BYTES or Math.remainder(size, WIRE_WORD_BYTES) <> 0 or
+                   count(item.value) <> size + 1
+                    return ClientDecodeError
+                end if
+                versions: List(WireWord) = read_words(right(item.value, count(item.value) - 1))
+                if contains(versions, TLS13_VERSION_WORD)
+                    return NONE
+                end if
+                return ClientProtocolVersion
+            end if
+        end for
+        return ClientProtocolVersion
+    end check_versions
+
+    # RFC 8446 4.2.8: one share per group, and only for listed groups.
+    function check_shares(shares: List(OfferedShare), groups: List(WireWord)) return @ClientHelloFailure
+        require none ensure none is
+        seen: List(WireWord) = List()
+        for share in shares
+            if contains(seen, share.code) or not contains(groups, share.code)
+                return ClientIllegalParameter
+            end if
+            seen = append(seen, share.code)
+        end for
+        return NONE
+    end check_shares
+
+    # A vector<2..2^16-2> of 16-bit words: NONE when the size is odd,
+    # zero, or does not fill the value.
+    function word_list(value: List(Byte)) return @List(WireWord) require none ensure none is
+        size: @WireWord = read_wire_word(value, 1)
+        if not size? or size == 0 or Math.remainder(size, WIRE_WORD_BYTES) <> 0 or
+           count(value) <> size + WIRE_WORD_BYTES
+            return NONE
+        end if
+        return read_words(right(value, count(value) - WIRE_WORD_BYTES))
+    end word_list
+
+    function read_words(bytes: List(Byte)) return List(WireWord) require none ensure none is
+        words: List(WireWord) = List()
+        position: ElementCount = 1
+        while position < count(bytes)
+            word: @WireWord = read_wire_word(bytes, position)
+            if not word?
+                return words
+            end if
+            words = append(words, word)
+            position = ElementCount(position + WIRE_WORD_BYTES)
+        end while
+        return words
+    end read_words
+
+    # KeyShareClientHello: client_shares<0..2^16-1> of entries, each a
+    # group and key_exchange<1..2^16-1>.
+    function share_list(value: List(Byte)) return @List(OfferedShare) require none ensure none is
+        size: @WireWord = read_wire_word(value, 1)
+        if not size? or count(value) <> size + WIRE_WORD_BYTES
+            return NONE
+        end if
+        rest: List(Byte) = right(value, count(value) - WIRE_WORD_BYTES)
+        shares: List(OfferedShare) = List()
+        while count(rest) > 0
+            code: @WireWord = read_wire_word(rest, 1)
+            length: @WireWord = read_wire_word(rest, WIRE_WORD_BYTES + 1)
+            if not code? or not length? or length == 0 or count(rest) < length + EXTENSION_HEADER_BYTES
+                return NONE
+            end if
+            key: List(Byte) = left(right(rest, count(rest) - EXTENSION_HEADER_BYTES), length)
+            shares = append(shares, OfferedShare(code = code, key = key))
+            rest = right(rest, count(rest) - EXTENSION_HEADER_BYTES - length)
+        end while
+        return shares
+    end share_list
+
+    # ProtocolNameList<2..2^16-1> of ProtocolName<1..2^8-1> (RFC 7301).
+    function protocol_list(value: List(Byte)) return @List(List(Byte)) require none ensure none is
+        size: @WireWord = read_wire_word(value, 1)
+        if not size? or size == 0 or count(value) <> size + WIRE_WORD_BYTES
+            return NONE
+        end if
+        rest: List(Byte) = right(value, count(value) - WIRE_WORD_BYTES)
+        names: List(List(Byte)) = List()
+        while count(rest) > 0
+            length: @Byte = get(rest, 1)
+            if not length? or length == 0 or count(rest) < length + 1
+                return NONE
+            end if
+            names = append(names, left(right(rest, count(rest) - 1), length))
+            rest = right(rest, count(rest) - 1 - length)
+        end while
+        return names
+    end protocol_list
+
+    # server_name (RFC 6066 section 3): ServerNameList<1..2^16-1> of a name
+    # type and HostName<1..2^16-1>. At most one host_name; other name types
+    # are ignored. The host name is an ASCII DNS name (no IP literal, no
+    # final dot is kept): anything else is illegal_parameter, so the name a
+    # program reads from tls_session is always a valid host name.
+    function host_name(value: List(Byte)) return Result(String, ClientHelloFailure) require none ensure none is
+        size: @WireWord = read_wire_word(value, 1)
+        if not size? or size == 0 or count(value) <> size + WIRE_WORD_BYTES
+            return Result.Err(error = ClientDecodeError)
+        end if
+        rest: List(Byte) = right(value, count(value) - WIRE_WORD_BYTES)
+        found: @List(Byte) = NONE
+        while count(rest) > 0
+            kind: @Byte = get(rest, 1)
+            length: @WireWord = read_wire_word(rest, 2)
+            if not kind? or not length? or length == 0 or count(rest) < length + 3
+                return Result.Err(error = ClientDecodeError)
+            end if
+            if kind == HOST_NAME_TYPE
+                if found?
+                    return Result.Err(error = ClientIllegalParameter)
+                end if
+                found = left(right(rest, count(rest) - 3), length)
+            end if
+            rest = right(rest, count(rest) - 3 - length)
+        end while
+        if not found?
+            return Result.Err(error = ClientIllegalParameter)
+        end if
+        octets: List(Byte) = found
+        for octet in octets
+            if octet < 0x21 or octet > 0x7E
+                return Result.Err(error = ClientIllegalParameter)
+            end if
+        end for
+        text: String = Utf8.decode_replacing(octets)
+        if ends_with(text, ".")
+            return Result.Err(error = ClientIllegalParameter)
+        end if
+        canonical: @String = canonical_host(text)
+        if not canonical? or includes(canonical, "_") or numeric_name(canonical)
+            return Result.Err(error = ClientIllegalParameter)
+        end if
+        return Result.Ok(value = canonical)
+    end host_name
+
+    # A name made of digits and dots only reads as an IPv4 literal; RFC 6066
+    # forbids literal addresses in HostName (IPv6 literals hold a colon,
+    # which canonical_host already refuses).
+    function numeric_name(name: String) return Boolean require none ensure none is
+        for glyph in name
+            text: String = "" & glyph
+            if text <> "." and not includes("0123456789", text)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end numeric_name
+
+    function share_for(shares: List(OfferedShare), code: WireWord) return @List(Byte) require none ensure none is
+        for share in shares
+            if share.code == code
+                return share.key
+            end if
+        end for
+        return NONE
+    end share_for
+
+    function same_name(first: @String, second: @String) return Boolean require none ensure none is
+        if first? and second?
+            return first == second
+        end if
+        return not first? and not second?
+    end same_name
+
+    function same_protocols(first: @List(List(Byte)), second: @List(List(Byte))) return Boolean
+        require none ensure none is
+        if first? and second?
+            return first == second
+        end if
+        return not first? and not second?
+    end same_protocols
+
+    function sized(bytes: List(Byte)) return @List(Byte) require none ensure none is
+        size: @WireWord = WireWord'try(count(bytes))
+        if not size?
+            return NONE
+        end if
+        return encode_wire_word(size) & bytes
+    end sized
+
+    function triplet(size: Integral) return @List(Byte) require none ensure none is
+        if size < 0 or size >= TRIPLET_LIMIT
+            return NONE
+        end if
+        high: Byte = Byte(Math.quotient(size, OCTET_RADIX * OCTET_RADIX))
+        middle: Byte = Byte(Math.remainder(Math.quotient(size, OCTET_RADIX), OCTET_RADIX))
+        low: Byte = Byte(Math.remainder(size, OCTET_RADIX))
+        return List(high, middle, low)
+    end triplet
+
+    function extension_block(extensions: List(TlsExtension)) return @List(Byte) require none ensure none is
+        encoded: List(Byte) = List()
+        for item in extensions
+            value: @List(Byte) = sized(item.value)
+            if not value?
+                return NONE
+            end if
+            encoded = encoded & encode_wire_word(item.kind) & value
+        end for
+        return sized(encoded)
+    end extension_block
+end NetTlsServerHello

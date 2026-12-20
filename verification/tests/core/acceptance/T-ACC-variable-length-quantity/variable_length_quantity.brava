@@ -1,0 +1,280 @@
+#@test_id:           T-ACC-variable-length-quantity
+#@spec:              C-17-2
+#@kind:              claim
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@input_source:      example
+#@purpose:           acceptance
+#@scope:             programme
+#@prove:             off
+
+# variable-length-quantity — Exercism acceptance port.
+#
+# VLQ encodes an unsigned integer as a big-endian sequence of 7-bit
+# groups: every byte but the last has its high bit (0x80) set as a
+# "more bytes follow" continuation flag; the last byte has it clear.
+# Decoding reverses this, and a stream that ends mid-number (last byte
+# still has the continuation bit set) is an "incomplete sequence" error.
+#
+# This exercises C-17-2: `encode` and `decode` are pure functions (no
+# gateway in their call graph), so equal inputs yield equal outputs —
+# the program asserts it reproduces the Exercism canonical oracle
+# deterministically.
+#
+# Every `expected` value below is copied VERBATIM from
+#   problem-specifications/exercises/variable-length-quantity/canonical-data.json
+# (case uuid in the comment); inputs are copied likewise. Only the
+# implementation is authored here.
+#
+# Indexing note: Brava List indexing is 1-based (x[1] first,
+# x[count(x)] last). Reversing a group list is done with stored-bound
+# index arithmetic (n - i + 1) rather than the `reverse` for-loop
+# keyword, which has no fixture coverage in the tree.
+#
+# Error idiom: decode returns a user-defined union (DecodeOutcome) whose
+# "incomplete" case carries the error (docs/style.md §1: errors travel through a
+# user union, narrowed with `case`). The success payload is compared via the
+# stdlib List `==` after a `when` narrows the variant.
+#
+# Bit ops: Bits.bit_and / bit_or / shift_left / shift_right (use Bits).
+# Max input is 4_294_967_295 (2**32-1, "maximum 32-bit integer"), and
+# every encode/decode intermediate stays below 2**32, so a single i64
+# Word range holds them all.
+
+use Bits
+use Collections
+
+type Word is 0 .. 9_223_372_036_854_775_807   # value space (inputs <= 2**32-1)
+type GroupIndex is 0 .. 64                    # 1-based index over 7-bit groups
+                                               # (<= 5 groups per 32-bit value)
+
+# Outcome of a decode. A user-defined union carries the error case
+# rather than the built-in Result (finding #229).
+type DecodeOutcome is (Numbers(values: List(Word)), Incomplete)
+
+# Encode one value as VLQ bytes (big-endian, continuation bit on all
+# but the last). Pure.
+function encode_one(n: Word) return List(Byte)
+    require none ensure none
+is
+    # Collect 7-bit groups least-significant first.
+    groups: List(Byte) = List()
+    value_v: Word = n
+    groups = append(groups, Byte(bit_and(value_v, 127)))
+    value_v = shift_right(value_v, 7)
+    while value_v > 0
+        groups = append(groups, Byte(bit_and(value_v, 127)))
+        value_v = shift_right(value_v, 7)
+    end while
+
+    # Emit most-significant group first; set the continuation bit on
+    # every group except the least-significant (output last).
+    ng: GroupIndex = GroupIndex(count(groups))
+    out: List(Byte) = List()
+    for i in 1..ng
+        idx: GroupIndex = ng - i + 1          # ng, ng-1, ..., 1
+        value_g: Byte = groups[idx]
+        if idx > 1
+            out = append(out, Byte(bit_or(value_g, 128)))
+        else
+            out = append(out, value_g)
+        end if
+    end for
+    frozen: List(Byte) = out
+    return frozen
+end encode_one
+
+# Encode a series of values into one VLQ byte stream. Pure.
+function encode(values: List(Word)) return List(Byte)
+    require none ensure none
+is
+    out: List(Byte) = List()
+    for n in values
+        for b in encode_one(n)
+            out = append(out, b)
+        end for
+    end for
+    frozen: List(Byte) = out
+    return frozen
+end encode
+
+# Decode a VLQ byte stream into a series of values. Pure.
+function decode(bytes: List(Byte)) return DecodeOutcome
+    require none ensure none
+is
+    out: List(Word) = List()
+    acc: Word = 0
+    pending: Boolean = FALSE          # mid-number (continuation seen)?
+    for b in bytes
+        low: Word = Word(bit_and(b, 127))
+        acc = shift_left(acc, 7) + low
+        if bit_and(b, 128) == 0
+            out = append(out, acc)
+            acc = 0
+            pending = FALSE
+        else
+            pending = TRUE
+        end if
+    end for
+    if pending
+        return Incomplete
+    end if
+    frozen: List(Word) = out
+    return Numbers(values = frozen)
+end decode
+
+function decoded_equals(r: DecodeOutcome, expected: List(Word)) return Boolean
+    require none ensure none
+is
+    case r is
+        when Numbers
+            return r.values == expected
+        when Incomplete
+            return FALSE
+    end case
+end decoded_equals
+
+function is_incomplete(r: DecodeOutcome) return Boolean
+    require none ensure none
+is
+    case r is
+        when Numbers
+            return FALSE
+        when Incomplete
+            return TRUE
+    end case
+end is_incomplete
+
+function main() require none ensure none is
+    # ---- encode cases ----
+    # encode returns a List(Byte); the stdlib List `==` checks it element-wise.
+    # 35c9db2e — zero
+    if not (encode(List(Word(0))) == List(Byte(0)))
+        panic "zero"
+    end if
+    # be44d299 — arbitrary single byte
+    if not (encode(List(Word(64))) == List(Byte(64)))
+        panic "arbitrary single byte"
+    end if
+    # 890bc344 — asymmetric single byte
+    if not (encode(List(Word(83))) == List(Byte(83)))
+        panic "asymmetric single byte"
+    end if
+    # ea399615 — largest single byte
+    if not (encode(List(Word(127))) == List(Byte(127)))
+        panic "largest single byte"
+    end if
+    # 77b07086 — smallest double byte
+    if not (encode(List(Word(128))) == List(Byte(129), Byte(0)))
+        panic "smallest double byte"
+    end if
+    # 63955a49 — arbitrary double byte
+    if not (encode(List(Word(8192))) == List(Byte(192), Byte(0)))
+        panic "arbitrary double byte"
+    end if
+    # 4977d113 — asymmetric double byte
+    if not (encode(List(Word(173))) == List(Byte(129), Byte(45)))
+        panic "asymmetric double byte"
+    end if
+    # 29da7031 — largest double byte
+    if not (encode(List(Word(16383))) == List(Byte(255), Byte(127)))
+        panic "largest double byte"
+    end if
+    # 3345d2e3 — smallest triple byte
+    if not (encode(List(Word(16384))) == List(Byte(129), Byte(128), Byte(0)))
+        panic "smallest triple byte"
+    end if
+    # 5df0bc2d — arbitrary triple byte
+    if not (encode(List(Word(1048576))) == List(Byte(192), Byte(128), Byte(0)))
+        panic "arbitrary triple byte"
+    end if
+    # 6731045f — asymmetric triple byte
+    if not (encode(List(Word(120220))) == List(Byte(135), Byte(171), Byte(28)))
+        panic "asymmetric triple byte"
+    end if
+    # f51d8539 — largest triple byte
+    if not (encode(List(Word(2097151))) == List(Byte(255), Byte(255), Byte(127)))
+        panic "largest triple byte"
+    end if
+    # da78228b — smallest quadruple byte
+    if not (encode(List(Word(2097152))) == List(Byte(129), Byte(128), Byte(128), Byte(0)))
+        panic "smallest quadruple byte"
+    end if
+    # 11ed3469 — arbitrary quadruple byte
+    if not (encode(List(Word(134217728))) == List(Byte(192), Byte(128), Byte(128), Byte(0)))
+        panic "arbitrary quadruple byte"
+    end if
+    # b45ef770 — asymmetric quadruple byte
+    if not (encode(List(Word(3503876))) == List(Byte(129), Byte(213), Byte(238), Byte(4)))
+        panic "asymmetric quadruple byte"
+    end if
+    # d5f3f3c3 — largest quadruple byte
+    if not (encode(List(Word(268435455))) == List(Byte(255), Byte(255), Byte(255), Byte(127)))
+        panic "largest quadruple byte"
+    end if
+    # 91a18b33 — smallest quintuple byte
+    if not (encode(List(Word(268435456))) == List(Byte(129), Byte(128), Byte(128), Byte(128), Byte(0)))
+        panic "smallest quintuple byte"
+    end if
+    # 5f34ff12 — arbitrary quintuple byte
+    if not (encode(List(Word(4278190080))) == List(Byte(143), Byte(248), Byte(128), Byte(128), Byte(0)))
+        panic "arbitrary quintuple byte"
+    end if
+    # 9be46731 — asymmetric quintuple byte
+    if not (encode(List(Word(2254790917))) == List(Byte(136), Byte(179), Byte(149), Byte(194), Byte(5)))
+        panic "asymmetric quintuple byte"
+    end if
+    # 7489694b — maximum 32-bit integer input
+    if not (encode(List(Word(4294967295))) == List(Byte(143), Byte(255), Byte(255), Byte(255), Byte(127)))
+        panic "maximum 32-bit integer input"
+    end if
+    # f9b91821 — two single-byte values
+    if not (encode(List(Word(64), Word(127))) == List(Byte(64), Byte(127)))
+        panic "two single-byte values"
+    end if
+    # 68694449 — two multi-byte values
+    if not (encode(List(Word(16384), Word(1193046))) == List(Byte(129), Byte(128), Byte(0), Byte(200), Byte(232), Byte(86)))
+        panic "two multi-byte values"
+    end if
+    # 51a06b5c — many multi-byte values
+    if not (encode(List(Word(8192), Word(1193046), Word(268435455), Word(0), Word(16383), Word(16384))) == List(Byte(192), Byte(0), Byte(200), Byte(232), Byte(86), Byte(255), Byte(255), Byte(255), Byte(127), Byte(0), Byte(255), Byte(127), Byte(129), Byte(128), Byte(0)))
+        panic "many multi-byte values"
+    end if
+
+    # ---- decode cases ----
+    # baa73993 — one byte
+    if not (decoded_equals(decode(List(Byte(127))), List(Word(127))))
+        panic "one byte"
+    end if
+    # 72e94369 — two bytes
+    if not (decoded_equals(decode(List(Byte(192), Byte(0))), List(Word(8192))))
+        panic "two bytes"
+    end if
+    # df5a44c4 — three bytes
+    if not (decoded_equals(decode(List(Byte(255), Byte(255), Byte(127))), List(Word(2097151))))
+        panic "three bytes"
+    end if
+    # 1bb58684 — four bytes
+    if not (decoded_equals(decode(List(Byte(129), Byte(128), Byte(128), Byte(0))), List(Word(2097152))))
+        panic "four bytes"
+    end if
+    # cecd5233 — maximum 32-bit integer
+    if not (decoded_equals(decode(List(Byte(143), Byte(255), Byte(255), Byte(255), Byte(127))), List(Word(4294967295))))
+        panic "maximum 32-bit integer"
+    end if
+    # e7d74ba3 — incomplete sequence causes error
+    if not (is_incomplete(decode(List(Byte(255)))))
+        panic "incomplete sequence causes error"
+    end if
+    # aa378291 — incomplete sequence causes error, even if value is zero
+    if not (is_incomplete(decode(List(Byte(128)))))
+        panic "incomplete sequence causes error, even if value is zero"
+    end if
+    # a91e6f5a — multiple values
+    if not (decoded_equals( decode(List(Byte(192), Byte(0), Byte(200), Byte(232), Byte(86), Byte(255), Byte(255), Byte(255), Byte(127), Byte(0), Byte(255), Byte(127), Byte(129), Byte(128), Byte(0))), List(Word(8192), Word(1193046), Word(268435455), Word(0), Word(16383), Word(16384))))
+        panic "multiple values"
+    end if
+
+end main

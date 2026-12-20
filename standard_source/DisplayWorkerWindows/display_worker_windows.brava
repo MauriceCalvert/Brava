@@ -1,0 +1,1083 @@
+# display_worker_windows.brava
+#
+# §17.49.10 The Windows display worker, `brava-display-windows`
+# (R-17-DISPLAY-WIN-1..3). The program in tools/brava_display_windows is
+# `run()` of this gateway. Only the worker binds Win32: the nineteen
+# entry points below and nothing else. Its standard input and output
+# are the linked pipes `DisplayHostWindows` launched it with: the input
+# is read one overlapped read at a time through the runtime, whose event
+# the worker waits on beside its message queue; the output is written
+# through ProcessHost.
+#
+# One thread, one task. The window procedure is an `is exported`
+# function that only posts messages (R-17-DISPLAY-WIN-2); the loop in
+# `serve` reads the queue with PeekMessageW, reports input, presents
+# frames with SetDIBitsToDevice, and waits with
+# MsgWaitForMultipleObjectsEx when there is nothing to do.
+
+gateway DisplayWorkerWindows is
+    use Collections
+    use Discrete
+    use Display
+    use DisplayWire
+    use Hardware
+    use Image
+    use Io
+    use Math
+    use Memory
+    use ProcessHost
+    use Si
+
+    # ---- Win32 (R-17-DISPLAY-WIN-1: exactly these nineteen) ---------------
+
+    function register_class(description: Hardware.Pointer) return Hardware.Uint16
+        is external "user32.dll" "RegisterClassExW"
+    function create_window(extended: Hardware.Uint32, class_name: Hardware.Pointer, title: Hardware.Pointer,
+                           style: Hardware.Uint32, left: Hardware.Int32, top: Hardware.Int32,
+                           width: Hardware.Int32, height: Hardware.Int32, parent: Hardware.Pointer,
+                           menu: Hardware.Pointer, instance: Hardware.Pointer, parameter: Hardware.Pointer)
+        return Hardware.Pointer
+        is external "user32.dll" "CreateWindowExW"
+    function destroy_window(window: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "DestroyWindow"
+    function default_procedure(window: Hardware.Pointer, message: Hardware.Uint32, first: Hardware.Uint64,
+                               second: Hardware.Int64) return Hardware.Int64
+        is external "user32.dll" "DefWindowProcW"
+    function peek_message(message: Hardware.Pointer, window: Hardware.Pointer, low: Hardware.Uint32,
+                          high: Hardware.Uint32, removal: Hardware.Uint32) return Hardware.Int32
+        is external "user32.dll" "PeekMessageW"
+    function post_message(window: Hardware.Pointer, message: Hardware.Uint32, first: Hardware.Uint64,
+                          second: Hardware.Int64) return Hardware.Int32
+        is external "user32.dll" "PostMessageW"
+    function translate_message(message: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "TranslateMessage"
+    function dispatch_message(message: Hardware.Pointer) return Hardware.Int64
+        is external "user32.dll" "DispatchMessageW"
+    function wait_for_messages(handles: Hardware.Uint32, list: Hardware.Pointer, milliseconds: Hardware.Uint32,
+                               wake: Hardware.Uint32, flags: Hardware.Uint32) return Hardware.Uint32
+        is external "user32.dll" "MsgWaitForMultipleObjectsEx"
+    function client_rectangle(window: Hardware.Pointer, rectangle: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "GetClientRect"
+    function validate_rectangle(window: Hardware.Pointer, rectangle: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "ValidateRect"
+    function device_context(window: Hardware.Pointer) return Hardware.Pointer
+        is external "user32.dll" "GetDC"
+    function release_device_context(window: Hardware.Pointer, context: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "ReleaseDC"
+    function window_dpi(window: Hardware.Pointer) return Hardware.Uint32
+        is external "user32.dll" "GetDpiForWindow"
+    function set_dpi_awareness(context: Hardware.Int64) return Hardware.Int32
+        is external "user32.dll" "SetProcessDpiAwarenessContext"
+    function load_cursor(instance: Hardware.Pointer, name: Hardware.Int64) return Hardware.Pointer
+        is external "user32.dll" "LoadCursorW"
+    function set_window_text(window: Hardware.Pointer, text: Hardware.Pointer) return Hardware.Int32
+        is external "user32.dll" "SetWindowTextW"
+    function bits_to_device(context: Hardware.Pointer, left: Hardware.Int32, top: Hardware.Int32,
+                            width: Hardware.Uint32, height: Hardware.Uint32, source_left: Hardware.Int32,
+                            source_top: Hardware.Int32, first_line: Hardware.Uint32, lines: Hardware.Uint32,
+                            bits: Hardware.Pointer, header: Hardware.Pointer, usage: Hardware.Uint32)
+        return Hardware.Int32
+        is external "gdi32.dll" "SetDIBitsToDevice"
+    function module_handle(name: Hardware.Pointer) return Hardware.Pointer
+        is external "kernel32.dll" "GetModuleHandleW"
+
+    # ---- The runtime: memory and the linked input ---------------------------
+
+    function allocate(bytes: Hardware.Int64) return Hardware.Pointer
+        is external "" "brava_rt_alloc"
+    function free_memory(block: Hardware.Pointer)
+        is external "" "brava_rt_free"
+    function input_open() return Hardware.Int64
+        is external "" "brava_rt_display_input_open"
+    function input_event(token: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_display_input_event"
+    function input_arm(token: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_display_input_arm"
+    function input_take(token: Hardware.Int64) return Hardware.Int64
+        is external "" "brava_rt_display_input_take"
+    function input_close(token: Hardware.Int64)
+        is external "" "brava_rt_display_input_close"
+    function adopt_bytes(token: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_process_pipe_adopt_bytes"
+
+    function load_byte(p: Hardware.Pointer) return Hardware.Uint8
+        is intrinsic "brava.load_byte"
+    function store_byte(p: Hardware.Pointer, v: Hardware.Uint8)
+        is intrinsic "brava.store_byte"
+    function load_word(p: Hardware.Pointer) return Hardware.Int64
+        is intrinsic "brava.load_i64"
+    function store_word(p: Hardware.Pointer, v: Hardware.Int64)
+        is intrinsic "brava.store_i64"
+    function load_pointer(p: Hardware.Pointer) return Hardware.Pointer
+        is intrinsic "brava.load_ptr"
+    function store_pointer(p: Hardware.Pointer, v: Hardware.Pointer)
+        is intrinsic "brava.store_ptr"
+    function offset(p: Hardware.Pointer, n: Hardware.Size) return Hardware.Pointer
+        is intrinsic "brava.ptr_add"
+    function address(p: Hardware.Pointer) return Hardware.Int64
+        is intrinsic "brava.ptr_to_int"
+    function pointer_at(n: Hardware.Int64) return Hardware.Pointer
+        is intrinsic "brava.int_to_ptr"
+    function copy_memory(target: Hardware.Pointer, source: Hardware.Pointer, n: Hardware.Size)
+        is intrinsic "brava.mem.copy"
+    function fill_memory(target: Hardware.Pointer, v: Hardware.Uint8, n: Hardware.Size)
+        is intrinsic "brava.mem.fill"
+    function window_procedure_address() return Hardware.Pointer
+        is intrinsic "brava.export_address" "brava_display_window_procedure"
+
+    # ---- The window procedure (R-17-DISPLAY-WIN-2) --------------------------
+
+    # Turns the messages the worker needs into posted ones and answers at
+    # once: WM_CLOSE → WM_APP + 1; WM_SIZE, WM_DPICHANGED (after
+    # DefWindowProcW applied the suggested rectangle) → WM_APP + 2;
+    # WM_PAINT → ValidateRect, WM_APP + 3; WM_SETFOCUS and WM_KILLFOCUS →
+    # WM_APP + 4 with 1 or 0, then DefWindowProcW. All else goes to
+    # DefWindowProcW.
+    function window_procedure(window: Hardware.Pointer, message: Hardware.Uint32, first: Hardware.Uint64,
+                              second: Hardware.Int64) return Hardware.Int64
+        require none ensure none
+    is exported "brava_display_window_procedure"
+        if message == Hardware.Uint32(0x0010)
+            _ = post_message(window, Hardware.Uint32(0x8001), Hardware.Uint64(0), Hardware.Int64(0))
+            return Hardware.Int64(0)
+        end if
+        if message == Hardware.Uint32(0x0005)
+            _ = post_message(window, Hardware.Uint32(0x8002), Hardware.Uint64(0), second)
+            return Hardware.Int64(0)
+        end if
+        if message == Hardware.Uint32(0x02E0)
+            _ = default_procedure(window, message, first, second)
+            _ = post_message(window, Hardware.Uint32(0x8002), first, Hardware.Int64(0))
+            return Hardware.Int64(0)
+        end if
+        if message == Hardware.Uint32(0x000F)
+            _ = validate_rectangle(window, pointer_at(Hardware.Int64(0)))
+            _ = post_message(window, Hardware.Uint32(0x8003), Hardware.Uint64(0), Hardware.Int64(0))
+            return Hardware.Int64(0)
+        end if
+        if message == Hardware.Uint32(0x0007)
+            _ = post_message(window, Hardware.Uint32(0x8004), Hardware.Uint64(1), Hardware.Int64(0))
+        end if
+        if message == Hardware.Uint32(0x0008)
+            _ = post_message(window, Hardware.Uint32(0x8004), Hardware.Uint64(0), Hardware.Int64(0))
+        end if
+        return default_procedure(window, message, first, second)
+    end window_procedure
+
+    # ---- The worker ---------------------------------------------------------
+
+    INPUT_PENDING = -4_097
+    BUFFER_BYTES  = 16_908_288         # MESSAGE_LIMIT and one read
+    LARGEST_SIDE  = 65_535
+
+    # What the loop keeps. Pointers are raw memory of the worker's own:
+    # `incoming` holds the bytes from the host not yet taken as messages;
+    # `frame` the frame being drawn and shown, BGRX, `frame_size` pixels;
+    # `backdrop_pixels` the backdrop colour, enough for the whole client.
+    group Worker is
+        window_at:       Wide
+        message_at:      Wide
+        header_at:       Wide
+        incoming_at:     Wide
+        filled:          Wide
+        frame_at:        Wide
+        frame_width:     Wide
+        frame_height:    Wide
+        backdrop_pixels_at: Wide
+        backdrop_count:  Wide
+        backdrop:        Pixel
+        size:            Extent
+        scale:           ScalePercent
+        shown:           Wide
+        pointer_column:  Wide
+        pointer_row:     Wide
+        held:            Wide          # bits: 1, 2 shift; 4, 8 control; 16, 32 alt; 64, 128 super
+        high_surrogate:  Wide
+        failed:          Boolean
+    end Worker
+
+    # Serves one window for the host that launched this process with
+    # linked standard input and output; returns when the input ends or
+    # the host breaks the protocol. Run without a host, it writes one
+    # line to standard error and returns.
+    function run()
+        require none ensure none is
+        with output: PipeLease = take_parent_pipe(1)
+            token: Hardware.Int64 = input_open()
+            if token <= Hardware.Int64(0)
+                Io.print_error_line("brava-display-windows: the standard input is not a link from a display host")
+                return
+            end if
+            serve(output, token)
+            input_close(token)
+        when Err(failure)
+            Io.print_error_line("brava-display-windows: run by a display host only (R-17-DISPLAY-WIN-0)")
+        end with
+    end run
+
+    function serve(output: PipeLease, token: Hardware.Int64)
+        require none ensure none is
+        handles: Hardware.Pointer = allocate(Hardware.Int64(8))
+        incoming: Hardware.Pointer = allocate(Hardware.Int64(BUFFER_BYTES))
+        message: Hardware.Pointer = allocate(Hardware.Int64(48))
+        header: Hardware.Pointer = allocate(Hardware.Int64(48))
+        if null(handles) or null(incoming) or null(message) or null(header)
+            return
+        end if
+        store_word(handles, input_event(token))
+        mutable state: Worker = Worker(window_at = 0, message_at = cell(message), header_at = cell(header),
+                                       incoming_at = cell(incoming), filled = 0, frame_at = 0,
+                                       frame_width = 0, frame_height = 0,
+                                       backdrop_pixels_at = 0, backdrop_count = 0,
+                                       backdrop = Image.BLACK, size = Extent(width = 1, height = 1), scale = 100 * Percent,
+                                       shown = 0, pointer_column = 1, pointer_row = 1, held = 0,
+                                       high_surrogate = 0, failed = FALSE)
+        mutable ended: Boolean = FALSE
+        while (not ended) and (not state.failed)
+            if not null(raw(state.window_at))
+                while peek_message(message, pointer_at(Hardware.Int64(0)), Hardware.Uint32(0), Hardware.Uint32(0),
+                                   Hardware.Uint32(1)) <> Hardware.Int32(0)
+                    window_message(output, mutable state)
+                end while
+            end if
+            taken: Hardware.Int64 = input_take(token)
+            if taken > Hardware.Int64(0)
+                bytes: List(Byte) = adopt_bytes(taken)
+                take_bytes(output, mutable state, bytes)
+                next when TRUE
+            end if
+            if taken == Hardware.Int64(0)
+                ended = TRUE
+                next when TRUE
+            end if
+            if taken <> Hardware.Int64(INPUT_PENDING)
+                state = Worker(from state, failed = TRUE)
+                next when TRUE
+            end if
+            armed: Hardware.Int64 = input_arm(token)
+            if armed == Hardware.Int64(0)
+                ended = TRUE
+                next when TRUE
+            end if
+            if armed < Hardware.Int64(0)
+                state = Worker(from state, failed = TRUE)
+                next when TRUE
+            end if
+            # QS_ALLINPUT, MWMO_INPUTAVAILABLE: a message already in the
+            # queue wakes the wait as a new one does.
+            _ = wait_for_messages(Hardware.Uint32(1), handles, Hardware.Uint32(0xFFFF_FFFF), Hardware.Uint32(0x04FF),
+                                  Hardware.Uint32(4))
+        end while
+        if not null(raw(state.window_at))
+            _ = destroy_window(raw(state.window_at))
+        end if
+        release_frame(raw(state.frame_at))
+        release_frame(raw(state.backdrop_pixels_at))
+        free_memory(incoming)
+        free_memory(handles)
+        free_memory(message)
+        free_memory(header)
+    end serve
+
+    # ---- From the host --------------------------------------------------------
+
+    # Appends `bytes` to what has come and handles every whole message.
+    function take_bytes(output: PipeLease, mutable state: Worker, bytes: List(Byte))
+        require none ensure none is
+        if state.filled + count(bytes) > BUFFER_BYTES
+            state = Worker(from state, failed = TRUE)
+            return
+        end if
+        mutable at: Hardware.Size = Hardware.Size(state.filled)
+        for octet in bytes
+            store_byte(offset(raw(state.incoming_at), at), Hardware.Uint8(octet))
+            at = at + Hardware.Size(1)
+        end for
+        filled: Wide = state.filled + count(bytes)
+        mutable start: Wide = 0
+        while filled - start >= 8 and not state.failed
+            length: Wide = raw_word32(raw(state.incoming_at), start + 4)
+            if length < 8 or length > MESSAGE_LIMIT
+                state = Worker(from state, failed = TRUE)
+                return
+            end if
+            if filled - start < length
+                exit
+            end if
+            host_message_at(output, mutable state, start, length)
+            start = start + length
+        end while
+        if start > 0 and filled > start
+            copy_memory(raw(state.incoming_at), offset(raw(state.incoming_at), Hardware.Size(start)), Hardware.Size(filled - start))
+        end if
+        state = Worker(from state, filled = filled - start)
+    end take_bytes
+
+    function host_message_at(output: PipeLease, mutable state: Worker, start: Wide, length: Wide)
+        require none ensure none is
+        mutable taken: Wide = length
+        if raw_word32(raw(state.incoming_at), start) == TILES
+            taken = least(length, 32)
+        end if
+        head: List(Byte) = raw_bytes(raw(state.incoming_at), start, taken)
+        decoded: HostMessage = host_message(head, length)
+        case decoded is
+            when HostBad
+                Io.print_error_line("brava-display-windows: " & to_string(decoded.detail))
+                state = Worker(from state, failed = TRUE)
+            when HelloMessage
+                if not null(raw(state.window_at))
+                    state = Worker(from state, failed = TRUE)
+                    return
+                end if
+                open_window(output, mutable state, decoded.backdrop, decoded.resizable, decoded.title, decoded.size)
+            when TilesMessage
+                if null(raw(state.window_at)) or decoded.number <> state.shown + 1
+                    state = Worker(from state, failed = TRUE)
+                    return
+                end if
+                take_tiles(mutable state, start, length, Wide(decoded.width), Wide(decoded.height), decoded.regions)
+                if decoded.final and not state.failed
+                    present(state)
+                    state = Worker(from state, shown = decoded.number)
+                    send_out(output, mutable state, shown_message(decoded.number))
+                end if
+            when HostPing
+                send_out(output, mutable state, pong_message(decoded.token))
+            when HostPong
+        end case
+    end host_message_at
+
+    # Copies the regions of one Tiles message into the frame, RGBA to
+    # BGRX, each checked against the raster and the message's length.
+    function take_tiles(mutable state: Worker, start: Wide, length: Wide, width: Wide, height: Wide, regions: Wide)
+        require none ensure none is
+        if width <> state.frame_width or height <> state.frame_height
+            release_frame(raw(state.frame_at))
+            fresh: Hardware.Pointer = backdrop_block(width * height, state.backdrop)
+            if null(fresh)
+                state = Worker(from state, failed = TRUE, frame_at = cell(fresh), frame_width = 0, frame_height = 0)
+                return
+            end if
+            state = Worker(from state, frame_at = cell(fresh), frame_width = width, frame_height = height)
+        end if
+        mutable at: Wide = start + 32
+        finish: Wide = start + length
+        mutable left_count: Wide = regions
+        while left_count > 0
+            if at + 16 > finish
+                state = Worker(from state, failed = TRUE)
+                return
+            end if
+            left: Wide = raw_word32(raw(state.incoming_at), at)
+            top: Wide = raw_word32(raw(state.incoming_at), at + 4)
+            across: Wide = raw_word32(raw(state.incoming_at), at + 8)
+            down: Wide = raw_word32(raw(state.incoming_at), at + 12)
+            if across < 1 or down < 1 or left + across > width or top + down > height or
+               at + 16 + 4 * across * down > finish
+                state = Worker(from state, failed = TRUE)
+                return
+            end if
+            mutable row: Wide = 0
+            while row < down
+                source: Hardware.Pointer = offset(raw(state.incoming_at), Hardware.Size(at + 16 + 4 * across * row))
+                pixel: Wide = (top + row) * width + left
+                target: Hardware.Pointer = offset(raw(state.frame_at), Hardware.Size(4 * pixel))
+                to_bgrx(target, source, Hardware.Size(across))
+                row = row + 1
+            end while
+            at = at + 16 + 4 * across * down
+            left_count = left_count - 1
+        end while
+        if at <> finish
+            state = Worker(from state, failed = TRUE)
+        end if
+    end take_tiles
+
+    # `pixels` RGBA pixels at `source` as BGRX at `target`: one flat loop.
+    function to_bgrx(target: Hardware.Pointer, source: Hardware.Pointer, pixels: Hardware.Size)
+        require none ensure none is
+        mutable index: Hardware.Size = Hardware.Size(0)
+        bytes: Hardware.Size = pixels * Hardware.Size(4)
+        while index < bytes
+            from_pixel: Hardware.Pointer = offset(source, index)
+            to_pixel: Hardware.Pointer = offset(target, index)
+            store_byte(to_pixel, load_byte(offset(from_pixel, Hardware.Size(2))))
+            store_byte(offset(to_pixel, Hardware.Size(1)), load_byte(offset(from_pixel, Hardware.Size(1))))
+            store_byte(offset(to_pixel, Hardware.Size(2)), load_byte(from_pixel))
+            store_byte(offset(to_pixel, Hardware.Size(3)), Hardware.Uint8(0))
+            index = index + Hardware.Size(4)
+        end while
+    end to_bgrx
+
+    # ---- The window -------------------------------------------------------------
+
+    # Opens the window with a client area of `size` (R-17-DISPLAY-WIN-3):
+    # a hidden probe window of the same style measures the frame, then
+    # the window is created visible at the size plus the frame. Sends
+    # Ready with the client size Windows gave.
+    function open_window(output: PipeLease, mutable state: Worker, backdrop: Pixel, resizable: Boolean, title: String,
+                         size: Extent)
+        require none ensure none is
+        _ = set_dpi_awareness(Hardware.Int64(-4))           # per-monitor v2
+        instance: Hardware.Pointer = module_handle(pointer_at(Hardware.Int64(0)))
+        class_name: Hardware.Pointer = wide_text("BravaDisplayWindow")
+        no_text: Hardware.Pointer = wide_text("")
+        description: Hardware.Pointer = allocate(Hardware.Int64(80))
+        if null(class_name) or null(no_text) or null(description)
+            state = Worker(from state, failed = TRUE)
+            return
+        end if
+        fill_memory(description, Hardware.Uint8(0), Hardware.Size(80))
+        store_word(description, Hardware.Int64(80))                                    # cbSize, style 0
+        store_pointer(offset(description, Hardware.Size(8)), window_procedure_address())
+        store_pointer(offset(description, Hardware.Size(24)), instance)
+        store_pointer(offset(description, Hardware.Size(40)), load_cursor(pointer_at(Hardware.Int64(0)), Hardware.Int64(32_512)))
+        store_pointer(offset(description, Hardware.Size(64)), class_name)
+        if register_class(description) == Hardware.Uint16(0)
+            state = Worker(from state, failed = TRUE)
+            return
+        end if
+        mutable style: Wide = 0x00CF_0000                                          # WS_OVERLAPPEDWINDOW
+        if not resizable
+            style = 0x00CA_0000                                                    # without thick frame, maximize
+        end if
+        probe: Hardware.Pointer = create_window(Hardware.Uint32(0), class_name, no_text, Hardware.Uint32(style),
+                                                Hardware.Int32(-2_147_483_648), Hardware.Int32(-2_147_483_648),
+                                                Hardware.Int32(1_000), Hardware.Int32(800), pointer_at(Hardware.Int64(0)),
+                                                pointer_at(Hardware.Int64(0)), instance, pointer_at(Hardware.Int64(0)))
+        if null(probe)
+            state = Worker(from state, failed = TRUE)
+            return
+        end if
+        probe_client: Extent = client_extent(probe, raw(state.header_at))
+        _ = destroy_window(probe)
+        extra_width: Wide = most(1_000 - Wide(probe_client.width), 0)
+        extra_height: Wide = most(800 - Wide(probe_client.height), 0)
+        window: Hardware.Pointer = create_window(Hardware.Uint32(0), class_name, no_text,
+                                                 Hardware.Uint32(style + 0x1000_0000),           # WS_VISIBLE
+                                                 Hardware.Int32(-2_147_483_648), Hardware.Int32(-2_147_483_648),
+                                                 Hardware.Int32(Wide(size.width) + extra_width),
+                                                 Hardware.Int32(Wide(size.height) + extra_height),
+                                                 pointer_at(Hardware.Int64(0)), pointer_at(Hardware.Int64(0)),
+                                                 instance, pointer_at(Hardware.Int64(0)))
+        if null(window)
+            state = Worker(from state, failed = TRUE)
+            return
+        end if
+        title_text: Hardware.Pointer = wide_text(title)
+        if not null(title_text)
+            _ = set_window_text(window, title_text)
+            free_memory(title_text)
+        end if
+        client: Extent = client_extent(window, raw(state.header_at))
+        scale: ScalePercent = scale_of(window)
+        state = Worker(from state, window_at = cell(window), backdrop = backdrop, size = client, scale = scale)
+        renew_backdrop(mutable state)
+        send_out(output, mutable state, ready_message(LARGEST_SIDE, client, scale))
+    end open_window
+
+    # One message from the queue (R-17-DISPLAY-WIN-2, -3).
+    function window_message(output: PipeLease, mutable state: Worker)
+        require none ensure none is
+        message: Hardware.Pointer = raw(state.message_at)
+        own: Boolean = address(load_pointer(message)) == address(raw(state.window_at))
+        kind: Wide = Wide(Hardware.bit_and(load_word(offset(message, Hardware.Size(8))), Hardware.Int64(0xFFFF_FFFF)))
+        first: Hardware.Int64 = load_word(offset(message, Hardware.Size(16)))
+        second: Hardware.Int64 = load_word(offset(message, Hardware.Size(24)))
+        case kind is
+            when 0x8001
+                if own
+                    send_event(output, mutable state, DisplayEvent.CloseRequested)
+                end if
+            when 0x8002
+                if own
+                    resized(output, mutable state)
+                end if
+            when 0x8003
+                if own
+                    present(state)
+                end if
+            when 0x8004
+                if own
+                    focused: Boolean = first <> Hardware.Int64(0)
+                    if not focused
+                        state = Worker(from state, held = 0)
+                    end if
+                    send_event(output, mutable state, DisplayEvent.FocusChanged(focused = focused))
+                end if
+            when 0x0100 | 0x0104
+                key_message(output, mutable state, second, TRUE)
+                translated(message)
+            when 0x0101 | 0x0105
+                key_message(output, mutable state, second, FALSE)
+                translated(message)
+            when 0x0102
+                character(output, mutable state, Wide(Hardware.bit_and(first, Hardware.Int64(0xFFFF))))
+            when 0x0200
+                moved(output, mutable state, second)
+            when 0x0201 | 0x0204 | 0x0207 | 0x020B
+                moved(output, mutable state, second)
+                pointer_button(output, mutable state, kind, first, TRUE)
+            when 0x0202 | 0x0205 | 0x0208 | 0x020C
+                moved(output, mutable state, second)
+                pointer_button(output, mutable state, kind, first, FALSE)
+            when 0x020A | 0x020E
+                steps: WheelSteps = WheelSteps(most(-1_200, least(1_200, signed16(Wide(
+                    Hardware.bit_and(Hardware.shift_right(first, Hardware.Uint8(16)), Hardware.Int64(0xFFFF)))))))
+                at: PointerPosition = PointerPosition(column = PlacementCoordinate(state.pointer_column),
+                                                      row = PlacementCoordinate(state.pointer_row))
+                if kind == 0x020A
+                    send_event(output, mutable state, DisplayEvent.Wheel(at = at, horizontal = 0, vertical = steps))
+                else
+                    send_event(output, mutable state, DisplayEvent.Wheel(at = at, horizontal = steps, vertical = 0))
+                end if
+            when others
+                translated(message)
+        end case
+    end window_message
+
+    function translated(message: Hardware.Pointer)
+        require none ensure none is
+        _ = translate_message(message)
+        _ = dispatch_message(message)
+    end translated
+
+    # The client size and scale after WM_SIZE or WM_DPICHANGED: Resized
+    # when either changed; nothing while the window is minimized.
+    function resized(output: PipeLease, mutable state: Worker)
+        require none ensure none is
+        width_height: Wide = client_area(raw(state.window_at), raw(state.header_at))
+        if width_height <= 0
+            return
+        end if
+        client: Extent = client_extent(raw(state.window_at), raw(state.header_at))
+        scale: ScalePercent = scale_of(raw(state.window_at))
+        if client == state.size and scale == state.scale
+            return
+        end if
+        state = Worker(from state, size = client, scale = scale)
+        renew_backdrop(mutable state)
+        send_out(output, mutable state, resize_message(client, scale))
+        present(state)
+    end resized
+
+    # Shows the frame at the client's top-left and the backdrop where the
+    # frame does not reach (R-17-DISPLAY-WIN-3); the backdrop alone
+    # before the first frame.
+    function present(state: Worker)
+        require none ensure none is
+        context: Hardware.Pointer = device_context(raw(state.window_at))
+        if null(context)
+            return
+        end if
+        width: Wide = Wide(state.size.width)
+        height: Wide = Wide(state.size.height)
+        shown_width: Wide = least(state.frame_width, width)
+        shown_height: Wide = least(state.frame_height, height)
+        if state.frame_width > 0 and state.frame_height > 0
+            blit(context, raw(state.header_at), raw(state.frame_at), 0, 0, state.frame_width, state.frame_height)
+        end if
+        if width > shown_width and shown_height > 0
+            blit(context, raw(state.header_at), raw(state.backdrop_pixels_at), shown_width, 0, width - shown_width, shown_height)
+        end if
+        if height > shown_height
+            blit(context, raw(state.header_at), raw(state.backdrop_pixels_at), 0, shown_height, width, height - shown_height)
+        end if
+        _ = release_device_context(raw(state.window_at), context)
+    end present
+
+    # Copies `width` x `height` pixels, BGRX top-down, to (`left`, `top`).
+    function blit(context: Hardware.Pointer, header: Hardware.Pointer, pixels: Hardware.Pointer, left: Wide, top: Wide,
+                  width: Wide, height: Wide)
+        require none ensure none is
+        fill_memory(header, Hardware.Uint8(0), Hardware.Size(48))
+        store_word(header, Hardware.Int64(40) + Hardware.Int64(width) * Hardware.Int64(4_294_967_296))
+        store_word(offset(header, Hardware.Size(8)),
+                   Hardware.Int64(4_294_967_296 - height) + Hardware.Int64(1 + 32 * 65_536) * Hardware.Int64(4_294_967_296))
+        _ = bits_to_device(context, Hardware.Int32(left), Hardware.Int32(top), Hardware.Uint32(width),
+                           Hardware.Uint32(height), Hardware.Int32(0), Hardware.Int32(0), Hardware.Uint32(0),
+                           Hardware.Uint32(height), pixels, header, Hardware.Uint32(0))
+    end blit
+
+    # A backdrop block as large as the client, for the strips the frame
+    # does not cover.
+    function renew_backdrop(mutable state: Worker)
+        require none ensure none is
+        pixels: Wide = Wide(state.size.width) * Wide(state.size.height)
+        if pixels <= state.backdrop_count
+            return
+        end if
+        release_frame(raw(state.backdrop_pixels_at))
+        fresh: Hardware.Pointer = backdrop_block(pixels, state.backdrop)
+        if null(fresh)
+            state = Worker(from state, failed = TRUE, backdrop_pixels_at = cell(fresh), backdrop_count = 0)
+            return
+        end if
+        state = Worker(from state, backdrop_pixels_at = cell(fresh), backdrop_count = pixels)
+    end renew_backdrop
+
+    function backdrop_block(pixels: Wide, backdrop: Pixel) return Hardware.Pointer
+        require none ensure none is
+        block: Hardware.Pointer = allocate(Hardware.Int64(4 * most(pixels, 1)))
+        if null(block)
+            return block
+        end if
+        store_byte(block, Hardware.Uint8(backdrop.blue))
+        store_byte(offset(block, Hardware.Size(1)), Hardware.Uint8(backdrop.green))
+        store_byte(offset(block, Hardware.Size(2)), Hardware.Uint8(backdrop.red))
+        store_byte(offset(block, Hardware.Size(3)), Hardware.Uint8(0))
+        # doubling copies: the first pixel, then two, four, ...
+        mutable done: Wide = 1
+        while done < pixels
+            more: Wide = least(done, pixels - done)
+            copy_memory(offset(block, Hardware.Size(4 * done)), block, Hardware.Size(4 * more))
+            done = done + more
+        end while
+        return block
+    end backdrop_block
+
+    function release_frame(block: Hardware.Pointer)
+        require none ensure none is
+        if not null(block)
+            free_memory(block)
+        end if
+    end release_frame
+
+    function client_area(window: Hardware.Pointer, rectangle: Hardware.Pointer) return Wide
+        require none ensure none is
+        fill_memory(rectangle, Hardware.Uint8(0), Hardware.Size(16))
+        _ = client_rectangle(window, rectangle)
+        return raw_word32(rectangle, 8) * raw_word32(rectangle, 12)
+    end client_area
+
+    function client_extent(window: Hardware.Pointer, rectangle: Hardware.Pointer) return Extent
+        require none ensure none is
+        fill_memory(rectangle, Hardware.Uint8(0), Hardware.Size(16))
+        _ = client_rectangle(window, rectangle)
+        width: Wide = most(1, least(raw_word32(rectangle, 8), Wide(Image.MAX_SIDE)))
+        height: Wide = most(1, least(raw_word32(rectangle, 12), Wide(Image.MAX_SIDE)))
+        return Extent(width = Side(width), height = Side(height))
+    end client_extent
+
+    # The window's DPI as a percentage of 96, rounded, in ScalePercent.
+    function scale_of(window: Hardware.Pointer) return ScalePercent
+        require none ensure none is
+        dpi: Wide = Wide(window_dpi(window))
+        if dpi <= 0
+            return 100 * Percent
+        end if
+        percent: Wide = Math.quotient(dpi * 100 + 48, 96)
+        if percent < 25
+            return 25 * Percent
+        end if
+        if percent > 800
+            return 800 * Percent
+        end if
+        return ScalePercent(percent * Percent)
+    end scale_of
+
+    # ---- Input (R-17-DISPLAY-WIN-3) ---------------------------------------------
+
+    # WM_KEYDOWN / WM_SYSKEYDOWN and the key-up messages: the key by its
+    # scan code (bits 16-23 of lParam, bit 24 extended), held modifiers
+    # from the worker's own key messages, a repeat from bit 30.
+    function key_message(output: PipeLease, mutable state: Worker, second: Hardware.Int64, pressed: Boolean)
+        require none ensure none is
+        bits: Wide = Wide(Hardware.bit_and(Hardware.shift_right(second, Hardware.Uint8(16)), Hardware.Int64(0x1FF)))
+        key: Key = scan_key(bits)
+        bit: Wide = modifier_bit(key)
+        if bit > 0
+            if pressed and Math.remainder(Math.quotient(state.held, bit), 2) == 0
+                state = Worker(from state, held = state.held + bit)
+            elsif (not pressed) and Math.remainder(Math.quotient(state.held, bit), 2) == 1
+                state = Worker(from state, held = state.held - bit)
+            else
+                # no change
+            end if
+        end if
+        held: Modifiers = modifiers_of(state.held)
+        if pressed
+            repeated: Boolean = Hardware.bit_and(second, Hardware.Int64(0x4000_0000)) <> Hardware.Int64(0)
+            send_event(output, mutable state, DisplayEvent.KeyPressed(key = key, modifiers = held, repeated = repeated))
+        else
+            send_event(output, mutable state, DisplayEvent.KeyReleased(key = key, modifiers = held))
+        end if
+    end key_message
+
+    function modifier_bit(key: Key) return Wide
+        require none ensure none is
+        mutable bit: Wide = 1
+        for each in List(ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight)
+            if key == each
+                return bit
+            end if
+            bit = bit * 2
+        end for
+        return 0
+    end modifier_bit
+
+    function modifiers_of(held: Wide) return Modifiers
+        require none ensure none is
+        return Modifiers(shift = Math.remainder(held, 4) <> 0, control = Math.remainder(Math.quotient(held, 4), 4) <> 0,
+                         alt = Math.remainder(Math.quotient(held, 16), 4) <> 0, super = Math.quotient(held, 64) <> 0)
+    end modifiers_of
+
+    # WM_CHAR: one UTF-16 unit. A high surrogate waits for its low one;
+    # an unpaired surrogate is dropped; control characters are keys, not
+    # text. Each character is one TextEntered.
+    function character(output: PipeLease, mutable state: Worker, unit: Wide)
+        require none ensure none is
+        if unit >= 0xD800 and unit <= 0xDBFF
+            state = Worker(from state, high_surrogate = unit)
+            return
+        end if
+        high: Wide = state.high_surrogate
+        state = Worker(from state, high_surrogate = 0)
+        mutable point: Wide = unit
+        if unit >= 0xDC00 and unit <= 0xDFFF
+            if high == 0
+                return
+            end if
+            point = 0x1_0000 + (high - 0xD800) * 1_024 + (unit - 0xDC00)
+        end if
+        if point < 0x20 or (point >= 0x7F and point <= 0x9F)
+            return
+        end if
+        text: List(Byte) = utf8_of(point)
+        send_out(output, mutable state, put32(put32(put32(put32(List(), INPUT), 16 + count(text)), 3), count(text)) & text)
+    end character
+
+    function utf8_of(point: Wide) return List(Byte)
+        require none ensure none is
+        if point < 0x80
+            return List(Byte(point))
+        end if
+        if point < 0x800
+            return List(Byte(0xC0 + Math.quotient(point, 64)), Byte(0x80 + Math.remainder(point, 64)))
+        end if
+        if point < 0x1_0000
+            return List(Byte(0xE0 + Math.quotient(point, 4_096)), Byte(0x80 + Math.remainder(Math.quotient(point, 64), 64)),
+                        Byte(0x80 + Math.remainder(point, 64)))
+        end if
+        return List(Byte(0xF0 + Math.quotient(point, 262_144)), Byte(0x80 + Math.remainder(Math.quotient(point, 4_096), 64)),
+                    Byte(0x80 + Math.remainder(Math.quotient(point, 64), 64)), Byte(0x80 + Math.remainder(point, 64)))
+    end utf8_of
+
+    # A pointer message's position (lParam: signed 16-bit x and y from 0)
+    # becomes the pointer position from 1, and PointerMoved when it moved.
+    function moved(output: PipeLease, mutable state: Worker, second: Hardware.Int64)
+        require none ensure none is
+        column: Wide = signed16(Wide(Hardware.bit_and(second, Hardware.Int64(0xFFFF)))) + 1
+        row: Wide = signed16(Wide(Hardware.bit_and(Hardware.shift_right(second, Hardware.Uint8(16)),
+                                                   Hardware.Int64(0xFFFF)))) + 1
+        if column == state.pointer_column and row == state.pointer_row
+            return
+        end if
+        state = Worker(from state, pointer_column = column, pointer_row = row)
+        send_event(output, mutable state, DisplayEvent.PointerMoved(at = PointerPosition(
+            column = PlacementCoordinate(column), row = PlacementCoordinate(row)), modifiers = modifiers_of(state.held)))
+    end moved
+
+    function pointer_button(output: PipeLease, mutable state: Worker, kind: Wide, first: Hardware.Int64, pressed: Boolean)
+        require none ensure none is
+        mutable button: PointerButton = Primary
+        case kind is
+            when 0x0204 | 0x0205
+                button = Secondary
+            when 0x0207 | 0x0208
+                button = Middle
+            when 0x020B | 0x020C
+                if Hardware.bit_and(Hardware.shift_right(first, Hardware.Uint8(16)), Hardware.Int64(0xFFFF)) ==
+                   Hardware.Int64(2)
+                    button = Forward
+                else
+                    button = Back
+                end if
+            when others
+                button = Primary
+        end case
+        at: PointerPosition = PointerPosition(column = PlacementCoordinate(state.pointer_column),
+                                              row = PlacementCoordinate(state.pointer_row))
+        held: Modifiers = modifiers_of(state.held)
+        if pressed
+            send_event(output, mutable state, DisplayEvent.PointerPressed(at = at, button = button, modifiers = held))
+        else
+            send_event(output, mutable state, DisplayEvent.PointerReleased(at = at, button = button, modifiers = held))
+        end if
+    end pointer_button
+
+    # The fixed table from scan codes (set 1; 256 + code for an extended
+    # key) to keys, named by their US-layout position as Key is; any
+    # other scan code is Unidentified.
+    function scan_key(code: Wide) return Key
+        require none ensure none is
+        case code is
+            when 0x01
+                return Escape
+            when 0x02..0x0A
+                return Discrete.val(Key, Discrete.ordinal(Digit1) + code - 0x02)
+            when 0x0B
+                return Digit0
+            when 0x0C
+                return Minus
+            when 0x0D
+                return Equal
+            when 0x0E
+                return Backspace
+            when 0x0F
+                return Key.Tab
+            when 0x10
+                return KeyQ
+            when 0x11
+                return KeyW
+            when 0x12
+                return KeyE
+            when 0x13
+                return KeyR
+            when 0x14
+                return KeyT
+            when 0x15
+                return KeyY
+            when 0x16
+                return KeyU
+            when 0x17
+                return KeyI
+            when 0x18
+                return KeyO
+            when 0x19
+                return KeyP
+            when 0x1A
+                return BracketLeft
+            when 0x1B
+                return BracketRight
+            when 0x1C | 0x11C
+                return Enter
+            when 0x1D
+                return ControlLeft
+            when 0x11D
+                return ControlRight
+            when 0x1E
+                return KeyA
+            when 0x1F
+                return KeyS
+            when 0x20
+                return KeyD
+            when 0x21
+                return KeyF
+            when 0x22
+                return KeyG
+            when 0x23
+                return KeyH
+            when 0x24
+                return KeyJ
+            when 0x25
+                return KeyK
+            when 0x26
+                return KeyL
+            when 0x27
+                return Semicolon
+            when 0x28
+                return Quote
+            when 0x29
+                return Backquote
+            when 0x2A
+                return ShiftLeft
+            when 0x2B
+                return Backslash
+            when 0x2C
+                return KeyZ
+            when 0x2D
+                return KeyX
+            when 0x2E
+                return KeyC
+            when 0x2F
+                return KeyV
+            when 0x30
+                return KeyB
+            when 0x31
+                return KeyN
+            when 0x32
+                return KeyM
+            when 0x33
+                return Comma
+            when 0x34
+                return Period
+            when 0x35
+                return Slash
+            when 0x36 | 0x136
+                return ShiftRight
+            when 0x38
+                return AltLeft
+            when 0x138
+                return AltRight
+            when 0x39
+                return Key.Space
+            when 0x3A
+                return CapsLock
+            when 0x3B..0x44
+                return Discrete.val(Key, Discrete.ordinal(F1) + code - 0x3B)
+            when 0x45
+                return Pause
+            when 0x46
+                return ScrollLock
+            when 0x57
+                return F11
+            when 0x58
+                return F12
+            when 0x137 | 0x54
+                return PrintScreen
+            when 0x147
+                return Home
+            when 0x148
+                return ArrowUp
+            when 0x149
+                return PageUp
+            when 0x14B
+                return ArrowLeft
+            when 0x14D
+                return ArrowRight
+            when 0x14F
+                return End
+            when 0x150
+                return ArrowDown
+            when 0x151
+                return PageDown
+            when 0x152
+                return Insert
+            when 0x153
+                return Delete
+            when 0x15B
+                return SuperLeft
+            when 0x15C
+                return SuperRight
+            when 0x15D
+                return ContextMenu
+            when others
+                return Unidentified
+        end case
+    end scan_key
+
+    # ---- To the host ---------------------------------------------------------------
+
+    function send_event(output: PipeLease, mutable state: Worker, event: DisplayEvent)
+        require none ensure none is
+        bytes: @List(Byte) = input_message(event)
+        if bytes?
+            send_out(output, mutable state, bytes)
+        end if
+    end send_event
+
+    # Writes `bytes` whole to the host; a closed or failed output ends
+    # the worker.
+    function send_out(output: PipeLease, mutable state: Worker, bytes: List(Byte))
+        require none ensure none is
+        mutable start: Wide = 1
+        while start <= count(bytes) and not state.failed
+            piece: List(Byte) = slice(bytes, start..least(start + 65_535, Wide(count(bytes))))
+            mutable written: Wide = 0
+            while written < count(piece) and not state.failed
+                outcome: PipeWrite = write_pipe_bytes(output, piece, PipeOffset(written))
+                case outcome is
+                    when PipeProgress
+                        written = written + Wide(outcome.written)
+                    when PipeWriteWaiting
+                    when PipeWriteClosed | PipeWriteFailed
+                        state = Worker(from state, failed = TRUE)
+                end case
+            end while
+            start = start + count(piece)
+        end while
+    end send_out
+
+    # ---- Raw memory ----------------------------------------------------------------
+
+    # A pointer kept in the Worker group as its address, and back.
+    function cell(p: Hardware.Pointer) return Wide
+        require none ensure none is
+        return Wide(address(p))
+    end cell
+
+    function raw(at: Wide) return Hardware.Pointer
+        require none ensure none is
+        return pointer_at(Hardware.Int64(at))
+    end raw
+
+    function null(p: Hardware.Pointer) return Boolean
+        require none ensure none is
+        return address(p) == Hardware.Int64(0)
+    end null
+
+    function raw_word32(block: Hardware.Pointer, at: Wide) return Wide
+        require none ensure none is
+        place: Hardware.Pointer = offset(block, Hardware.Size(at))
+        return Wide(load_byte(place)) + 256 * Wide(load_byte(offset(place, Hardware.Size(1)))) +
+               65_536 * Wide(load_byte(offset(place, Hardware.Size(2)))) +
+               16_777_216 * Wide(load_byte(offset(place, Hardware.Size(3))))
+    end raw_word32
+
+    function raw_bytes(block: Hardware.Pointer, at: Wide, length: Wide) return List(Byte)
+        require none ensure none is
+        mutable out: List(Byte) = List()
+        mutable index: Wide = 0
+        while index < length
+            out = append(out, Byte(load_byte(offset(block, Hardware.Size(at + index)))))
+            index = index + 1
+        end while
+        result: List(Byte) = out
+        return result
+    end raw_bytes
+
+    function least(a: Wide, b: Wide) return Wide
+        require none ensure none is
+        if a < b
+            return a
+        end if
+        return b
+    end least
+
+    function most(a: Wide, b: Wide) return Wide
+        require none ensure none is
+        if a > b
+            return a
+        end if
+        return b
+    end most
+
+    function signed16(value: Wide) return Wide
+        require none ensure none is
+        if value >= 0x8000
+            return value - 0x1_0000
+        end if
+        return value
+    end signed16
+
+    # `text` as a NUL-terminated UTF-16 string in fresh memory.
+    function wide_text(text: String) return Hardware.Pointer
+        require none ensure none is
+        block: Hardware.Pointer = allocate(Hardware.Int64(4 * count(text) + 2))
+        if null(block)
+            return block
+        end if
+        mutable at: Wide = 0
+        for point in text
+            code: Wide = Discrete.code(point)
+            if code < 0x1_0000
+                put_unit(block, at, code)
+                at = at + 2
+            else
+                put_unit(block, at, 0xD800 + Math.quotient(code - 0x1_0000, 1_024))
+                put_unit(block, at + 2, 0xDC00 + Math.remainder(code - 0x1_0000, 1_024))
+                at = at + 4
+            end if
+        end for
+        put_unit(block, at, 0)
+        return block
+    end wide_text
+
+    function put_unit(block: Hardware.Pointer, at: Wide, unit: Wide)
+        require none ensure none is
+        store_byte(offset(block, Hardware.Size(at)), Hardware.Uint8(Math.remainder(unit, 256)))
+        store_byte(offset(block, Hardware.Size(at + 1)), Hardware.Uint8(Math.quotient(unit, 256)))
+    end put_unit
+end DisplayWorkerWindows

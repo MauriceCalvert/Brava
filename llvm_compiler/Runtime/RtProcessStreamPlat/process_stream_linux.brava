@@ -1,0 +1,156 @@
+-- Native process state remains owned by the Process. Each claimed parent
+-- descriptor is removed from that state and belongs to exactly one pipe.
+package Runtime.RtProcessStreamPlat is
+    use Runtime.RtDos
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessDeadlineL1
+    use Runtime.RtProcessLinkPlat
+    use Runtime.RtProcessLinkStdio
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtProcessStreamL1Plat
+    use Runtime.RtSched
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
+    use Runtime.RtStrings
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+    function process_configure(process: @Byte, child: @Byte, index: Count,
+                               mode: Count, scratch: @Byte, null_path: @Byte) return Boolean is
+        wiring: Count = mode
+        offset: Count = raw_mul(index, 8)
+        if mode == PS_INHERIT and index < 2 and process_link_stdio()
+            wiring = PS_DISCARD
+            if index == 1
+                console: Count = syscall3(SYS_FCNTL, 2, LINK_DUP_CLOEXEC, 3)
+                if console >= 0
+                    store_i64(ptr_add(child, offset), console)
+                    return TRUE
+                end if
+            end if
+        end if
+        if wiring == PS_INHERIT
+            return TRUE
+        end if
+        if wiring == PS_DISCARD
+            flags: Count = O_CLOEXEC
+            if index > 0
+                flags = raw_bit_or(flags, O_WRONLY)
+            end if
+            native: Count = process_normalize(syscall3(SYS_OPEN, ptr_to_int(null_path), flags, 0))
+            if native < 0
+                return FALSE
+            end if
+            store_i64(ptr_add(child, offset), native)
+            return TRUE
+        end if
+        ready: Boolean = FALSE
+        if wiring == PROCESS_LINK_STREAM
+            ready = process_link_pair(scratch, index == 0)
+        else
+            ready = process_pipe(scratch)
+        end if
+        if not ready
+            return FALSE
+        end if
+        parent_end: Count = dos_read_end(scratch)
+        child_end: Count = dos_write_end(scratch)
+        if index == 0
+            parent_end = dos_write_end(scratch)
+            child_end = dos_read_end(scratch)
+        end if
+        if syscall3(SYS_FCNTL, parent_end, F_SETFL, O_NONBLOCK) < 0
+            dos_close(parent_end)
+            dos_close(child_end)
+            return FALSE
+        end if
+        store_i64(ptr_add(process, raw_add(PS_PIPES, offset)), parent_end)
+        store_i64(ptr_add(child, offset), child_end)
+        return TRUE
+    end process_configure
+
+    function dos_stream_spawn(cmd: @Byte, cwd: @Byte, env_lines: @Byte,
+                              stdin_mode: Count, stdout_mode: Count, stderr_mode: Count,
+                              restrict_inheritance: Boolean, contain_process_tree: Boolean, startup_budget: Count) return Count is
+        -- Process groups allow members to leave. Tree containment needs a
+        -- delegated cgroup or an equivalent host facility.
+        if contain_process_tree
+            return PROCESS_RESTRICTION_UNAVAILABLE
+        end if
+        start: Count = dos_stream_now()
+        length: Count = utf8_byte_length(cmd)
+        block: @Byte = text_utf8_block(cmd)
+        argv: @Byte = dos_argv(block, length)
+        name: @Byte = load_ptr(argv)
+        candidates: @Byte = dos_candidates(name)
+        envp: @Byte = dos_envp(env_lines)
+        directory: @Byte = NONE
+        if cwd?
+            directory = text_utf8_block(cwd)
+        end if
+        null_path: @Byte = text_utf8_block("/dev/null")
+        child: @Byte = dos_zeroed(24)
+        scratch: @Byte = dos_zeroed(32)
+        process: @Byte = dos_zeroed(PS_BYTES)
+        store_i64(ptr_add(process, PS_PID), -1)
+        store_i64(ptr_add(process, PS_PIDFD), -1)
+        store_i64(ptr_add(process, PS_STATUS), PS_PENDING)
+        for index in 0..2
+            offset: Count = raw_mul(index, 8)
+            store_i64(ptr_add(process, raw_add(PS_PIPES, offset)), -1)
+            store_i64(ptr_add(child, offset), -1)
+        end for
+        outcome: Count = -24
+        if process_configure(process, child, 0, stdin_mode, scratch, null_path)
+            and process_configure(process, child, 1, stdout_mode, scratch, null_path)
+            and process_configure(process, child, 2, stderr_mode, scratch, null_path)
+            and process_pipe(scratch)
+            outcome = process_fork(process, child, scratch, candidates, argv, envp, directory,
+                restrict_inheritance, start, startup_budget)
+        end if
+        for index in 0..2
+            process_close_slot(child, raw_mul(index, 8))
+        end for
+        free(child)
+        free(scratch)
+        free(null_path)
+        free(directory)
+        if env_lines?
+            process_free_vector(envp, NONE)
+        end if
+        process_free_vector(candidates, name)
+        free(argv)
+        free(block)
+        if outcome < 0
+            dos_stream_release(ptr_to_int(process), 0)
+            if outcome == PS_CANCELLED
+                sched_raise_wait(1)
+            end if
+            return outcome
+        end if
+        return ptr_to_int(process)
+    end dos_stream_spawn
+
+    function process_io_read(fd: Count, limit: Count) return @Byte is
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, limit, SEQ_TAG_BYTES)
+        data: @Byte = load_ptr(ptr_add(bytes, 16))
+        got: Count = syscall3(SYS_READ, fd, ptr_to_int(data), limit)
+        if got >= 0 and got <= limit
+            store_i64(bytes, got)
+            return bytes
+        end if
+        seq_release(bytes)
+        if got == EAGAIN_ERR or got == EINTR_ERR
+            return process_timeout_read(limit)
+        end if
+        return NONE
+    end process_io_read
+
+end Runtime.RtProcessStreamPlat

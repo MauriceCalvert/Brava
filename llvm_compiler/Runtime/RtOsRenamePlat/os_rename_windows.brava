@@ -1,0 +1,194 @@
+package Runtime.RtOsRenamePlat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    RENAME_INFO_CLASS: Count = 3
+    RENAME_FULL_DIR_INFO: Count = 14
+    RENAME_RESTART_DIR_INFO: Count = 15
+    RENAME_FILE_ID_INFO: Count = 18
+    RENAME_LIST_DIRECTORY: Count = 1
+    RENAME_NO_MORE_FILES: Count = 18
+    RENAME_BUFFER_UNITS: Count = 32_768
+    RENAME_NAME_OFFSET: Count = 20
+    RENAME_DIR_BUFFER: Count = 4096
+    RENAME_DIR_NAME_OFFSET: Count = 68
+
+    -- Prepare the two Win32 rename records before modifying either name.
+    function prepare_directory_rename(path: @Byte, info: @Byte) return Count is
+        source: @Byte = os_name_wide(path)
+        count_units: Count = Kernel32.get_full_path_name_w(source, RENAME_BUFFER_UNITS,
+            ptr_add(info, RENAME_NAME_OFFSET), NONE)
+        if count_units == 0
+            status: Count = plat_error()
+            free(source)
+            return -status
+        end if
+        free(source)
+        if count_units >= RENAME_BUFFER_UNITS
+            return -ERR_INVALID
+        end if
+        store_i64(info, 0)  -- ReplaceIfExists is false.
+        store_ptr(ptr_add(info, 8), NONE)
+        u16_store(info, 8, raw_bit_and(count_units * 2, 65535))
+        u16_store(info, 9, raw_shift_right(count_units * 2, 16))
+        return RENAME_NAME_OFFSET + count_units * 2
+    end prepare_directory_rename
+
+    function os_file_staged_rename(from: @Byte, upto: @Byte, backup: @Byte) return Count is
+        buffer_size: Count = RENAME_NAME_OFFSET + RENAME_BUFFER_UNITS * 2
+        destination_info: @Byte = heap_new(buffer_size)
+        backup_info: @Byte = heap_new(buffer_size)
+        data: @Byte = heap_new(RENAME_DIR_BUFFER)
+        target_size: Count = prepare_directory_rename(upto, destination_info)
+        backup_size: Count = prepare_directory_rename(backup, backup_info)
+        status: Count = 0
+        if target_size < 0
+            status = -target_size
+        elsif backup_size < 0
+            status = -backup_size
+        else
+            status = stage_directory_handles(from, destination_info, target_size, backup_info, backup_size, data)
+        end if
+        free(data)
+        free(backup_info)
+        free(destination_info)
+        return status
+    end os_file_staged_rename
+
+    function stage_directory_handles(from: @Byte, target: @Byte, target_size: Count,
+        backup: @Byte, backup_size: Count, data: @Byte) return Count is
+        source_path: @Byte = os_name_wide(from)
+        access: Count = raw_bit_or(raw_bit_or(DELETE_ACCESS, FILE_READ_ATTRIBUTES), RENAME_LIST_DIRECTORY)
+        source_handle: @Byte = Kernel32.create_file_w(source_path, access, FILE_SHARE_ALL, NONE,
+            OPEN_EXISTING, OPEN_DIRECTORY_OR_REPARSE, NONE)
+        if ptr_to_int(source_handle) == -1
+            status: Count = plat_error()
+            free(source_path)
+            return status
+        end if
+        free(source_path)
+        target_handle: @Byte = Kernel32.create_file_w(ptr_add(target, RENAME_NAME_OFFSET),
+            access, FILE_SHARE_ALL, NONE, OPEN_EXISTING, OPEN_DIRECTORY_OR_REPARSE, NONE)
+        if ptr_to_int(target_handle) == -1
+            status: Count = plat_error()
+            Kernel32.close_handle(source_handle)
+            return status
+        end if
+        status: Count = replace_open_directories(source_handle, target_handle, target,
+            target_size, backup, backup_size, data)
+        Kernel32.close_handle(target_handle)
+        Kernel32.close_handle(source_handle)
+        return status
+    end stage_directory_handles
+
+    function rename_handle_status(handle: @Byte, data: @Byte) return Count is
+        if not Kernel32.get_file_information_by_handle_ex(handle, FILE_ATTRIBUTE_TAG_INFO, data, 8)
+            return plat_error()
+        end if
+        attributes: Count = load_i64(data)
+        if raw_bit_and(attributes, FILE_ATTRIBUTE_DIRECTORY) == 0 or raw_bit_and(attributes, FILE_ATTRIBUTE_REPARSE_POINT) <> 0
+            return ERR_NOT_DIR
+        end if
+        return 0
+    end rename_handle_status
+
+    function replace_open_directories(source: @Byte, destination: @Byte, target: @Byte,
+        target_size: Count, backup: @Byte, backup_size: Count, data: @Byte) return Count is
+        status: Count = rename_handle_status(source, data)
+        if status <> 0
+            return status
+        end if
+        status = rename_handle_status(destination, data)
+        if status <> 0
+            return status
+        end if
+
+        -- A case-only or alias rename of the same directory goes straight
+        -- through the system call. Never stage the source as its own backup.
+        if not Kernel32.get_file_information_by_handle_ex(source, RENAME_FILE_ID_INFO, data, 24)
+            return plat_error()
+        end if
+        other_id: @Byte = ptr_add(data, 24)
+        if not Kernel32.get_file_information_by_handle_ex(destination, RENAME_FILE_ID_INFO, other_id, 24)
+            return plat_error()
+        end if
+        if load_i64(data) == load_i64(other_id) and load_i64(ptr_add(data, 8)) == load_i64(ptr_add(other_id, 8)) and load_i64(ptr_add(data, 16)) == load_i64(ptr_add(other_id, 16))
+            if not Kernel32.set_file_information_by_handle(source, RENAME_INFO_CLASS, target, target_size)
+                return plat_error()
+            end if
+            return 0
+        end if
+
+        status = rename_empty_directory(destination, data)
+        if status <> 0
+            return status
+        end if
+        -- Avoid staging onto another spelling of the destination itself.
+        -- The rename also forbids replacement if the name is filled after this check.
+        if Kernel32.get_file_attributes_ex_w(ptr_add(backup, RENAME_NAME_OFFSET), 0, data)
+            return RENAME_BACKUP_OCCUPIED
+        end if
+        if not Kernel32.set_file_information_by_handle(destination, RENAME_INFO_CLASS, backup, backup_size)
+            status = plat_error()
+            if status == ERR_EXISTS
+                return RENAME_BACKUP_OCCUPIED
+            end if
+            return status
+        end if
+        if not Kernel32.set_file_information_by_handle(source, RENAME_INFO_CLASS, target, target_size)
+            status = plat_error()
+            if not Kernel32.set_file_information_by_handle(destination, RENAME_INFO_CLASS, target, target_size)
+                return RENAME_RESTORE_FAILED
+            end if
+            return status
+        end if
+        if remove_empty_directory(destination, data) <> 0
+            return RENAME_CLEANUP_FAILED
+        end if
+        return 0
+    end replace_open_directories
+
+    function rename_empty_directory(handle: @Byte, data: @Byte) return Count is
+        info_class: Count = RENAME_RESTART_DIR_INFO
+        while TRUE
+            if not Kernel32.get_file_information_by_handle_ex(handle, info_class, data, RENAME_DIR_BUFFER)
+                if Kernel32.get_last_error() == RENAME_NO_MORE_FILES
+                    return 0
+                end if
+                return plat_error()
+            end if
+            info_class = RENAME_FULL_DIR_INFO
+            offset: Count = 0
+            while offset >= 0
+                if offset > RENAME_DIR_BUFFER - RENAME_DIR_NAME_OFFSET - 4
+                    return ERR_IO
+                end if
+                entry: @Byte = ptr_add(data, offset)
+                next_entry: Count = raw_bit_and(load_i64(entry), 4_294_967_295)
+                bytes: Count = raw_bit_and(load_i64(ptr_add(entry, 60)), 4_294_967_295)
+                name: @Byte = ptr_add(entry, RENAME_DIR_NAME_OFFSET)
+                if u16_at(name, 0) <> 46 or (bytes <> 2 and (bytes <> 4 or u16_at(name, 1) <> 46))
+                    return ERR_NOT_EMPTY
+                end if
+                if next_entry == 0
+                    offset = -1
+                elsif next_entry < RENAME_DIR_NAME_OFFSET
+                    return ERR_IO
+                else
+                    offset = offset + next_entry
+                end if
+            end while
+        end while
+    end rename_empty_directory
+
+end Runtime.RtOsRenamePlat

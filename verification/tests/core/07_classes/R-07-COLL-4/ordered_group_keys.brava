@@ -1,0 +1,153 @@
+#@test_id:           T-07-COLL-4-ordered-group-keys
+#@spec:              R-07-COLL-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ascending=TRUE count=TRUE
+#@expect-stdout:     lookups=TRUE
+#@expect-stdout:     removed=TRUE
+#@expect-stdout:     equal=TRUE merged=TRUE
+#@expect-stdout:     views=TRUE
+#@requires-backend:  llvm
+#@prove:             off
+
+# A Map keyed by a group (ordered through its derived `<`, the descriptor's
+# comparator) keeps every operation sublinear: 2500 scrambled puts (some
+# replace), ascending iteration, lookups, removal, equality, merge, keys.
+# A List indexed by row * 60 + col is the oracle.
+use Collections
+use Io
+use Math
+use Memory
+
+type Coord is 0..59
+type Idx is 0..100_000
+type Big is 0..1_000_000_000_000_000
+
+group Cell is Equatable, Comparable(row, col)
+    row: Coord
+    col: Coord
+end Cell
+
+function bool_text(b: Boolean) return String require none ensure none is
+    if b
+        return "TRUE"
+    end if
+    return "FALSE"
+end bool_text
+
+# the resolver of a key in both Maps: the second Map's value
+# (R-17-MAP-12)
+function keep_newer(key: Cell, older: Idx, newer: Idx) return Idx require none ensure none is
+    return newer
+end keep_newer
+
+function main() require none ensure none is
+    mutable oracle: List(Idx) = List(0)
+    fill: Idx = 1
+    while fill < 3600
+        oracle = append(oracle, 0)
+        fill = fill + 1
+    end while
+    mutable tbl: Map(Cell, Idx) = Map()
+    seed: Big = 31
+    round: Idx = 1
+    distinct: Idx = 0
+    while round <= 2500
+        seed = Math.remainder(seed * 1103515245 + 12345, 2147483648)
+        flat: Idx = Idx(Math.remainder(Math.quotient(seed, 16), 3600))
+        if oracle[flat + 1] == 0
+            distinct = distinct + 1
+        end if
+        oracle[flat + 1] = round
+        tbl = put(tbl, Cell(row = Coord(Math.quotient(flat, 60)), col = Coord(Math.remainder(flat, 60))), round)
+        round = round + 1
+    end while
+    prev: Idx = 0
+    at_start: Boolean = TRUE
+    asc: Boolean = TRUE
+    seen: Idx = 0
+    for k, v in tbl
+        flat: Idx = k.row * 60 + k.col
+        if (not at_start) and flat <= prev
+            asc = FALSE
+        end if
+        if oracle[flat + 1] <> v
+            asc = FALSE
+        end if
+        prev = flat
+        at_start = FALSE
+        seen = seen + 1
+    end for
+    Io.print_line(f"ascending={bool_text(asc)} count={bool_text(seen == distinct and count(tbl) == distinct)}")
+    ok: Boolean = TRUE
+    probe: Idx = 0
+    while probe < 3600
+        cell: Cell = Cell(row = Coord(Math.quotient(probe, 60)), col = Coord(Math.remainder(probe, 60)))
+        have: Boolean = oracle[probe + 1] <> 0
+        if contains_key(tbl, cell) <> have
+            ok = FALSE
+        end if
+        if have
+            got: @Idx = get(tbl, cell)
+            if got?
+                if got <> oracle[probe + 1]
+                    ok = FALSE
+                end if
+            else
+                ok = FALSE
+            end if
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"lookups={bool_text(ok)}")
+    probe = 0
+    while probe < 3600
+        if Math.remainder(probe, 3) == 0 and oracle[probe + 1] <> 0
+            tbl = remove(tbl, Cell(row = Coord(Math.quotient(probe, 60)), col = Coord(Math.remainder(probe, 60))))
+            oracle[probe + 1] = 0
+            distinct = distinct - 1
+        end if
+        probe = probe + 1
+    end while
+    removed: Boolean = count(tbl) == distinct
+    probe = 0
+    while probe < 3600
+        cell: Cell = Cell(row = Coord(Math.quotient(probe, 60)), col = Coord(Math.remainder(probe, 60)))
+        if contains_key(tbl, cell) <> (oracle[probe + 1] <> 0)
+            removed = FALSE
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"removed={bool_text(removed)}")
+    mutable rebuilt: Map(Cell, Idx) = Map()
+    probe = 0
+    while probe < 3600
+        if oracle[probe + 1] <> 0
+            rebuilt = put(rebuilt, Cell(row = Coord(Math.quotient(probe, 60)), col = Coord(Math.remainder(probe, 60))), oracle[probe + 1])
+        end if
+        probe = probe + 1
+    end while
+    same: Boolean = tbl == rebuilt
+    extra: Map(Cell, Idx) = Map(Cell(row = 0, col = 1) = 7, Cell(row = 59, col = 58) = 8)
+    both: Map(Cell, Idx) = merge(tbl, extra, resolve = keep_newer)
+    one: @Idx = get(both, Cell(row = 0, col = 1))
+    last: @Idx = get(both, Cell(row = 59, col = 58))
+    merged: Boolean = FALSE
+    if one? and last?
+        merged = one == 7 and last == 8
+    end if
+    Io.print_line(f"equal={bool_text(same)} merged={bool_text(merged)}")
+    ks: List(Cell) = keys(tbl)
+    views: Boolean = count(ks) == distinct
+    pos: Idx = 1
+    while pos < count(ks)
+        if not (ks[pos] < ks[pos + 1])
+            views = FALSE
+        end if
+        pos = pos + 1
+    end while
+    Io.print_line(f"views={bool_text(views)}")
+end main

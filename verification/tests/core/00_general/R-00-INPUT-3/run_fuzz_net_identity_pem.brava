@@ -1,0 +1,346 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-identity-pem
+#@spec:              R-00-INPUT-3, R-17-NET-15
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     identity pem: 20000 mutants, 2676 block lists round-trip, 2 keys, 634 chains
+#@run-seconds:       75
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the strict PEM
+# reader of a server identity's files (R-17-NET-15, finding #2242):
+# NetPem.read_pem_blocks and NetServerIdentity.identity_key /
+# identity_chain. 20,000 mutants (flip a byte to a hostile framing value,
+# truncate, splice, rotate; one to three in a row) of a PKCS#8 key file and
+# of a two-certificate chain file with explanatory text and CRLF line ends.
+# For every mutant the readers answer blocks, a key, a chain or a refusal
+# with no panic, and blocks read_pem_blocks accepts, written back in the
+# strict RFC 7468 form (64-glyph lines), read back to the same labels and
+# DER. The seeds are test material of
+# verification/scenarios/net_identity/identity_material.py.
+
+use Bits
+use Collections
+use Discrete
+use Io
+use Memory
+use NetPem
+use NetPkcs8
+use NetServerIdentity
+use Utf8
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 20_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+KEY_TEXT: String = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9IPlpiDAMeagq0Rc
+    RfnAF+cJp4gOdMlvwZTJdH1ppIKhRANCAATk0WiIQM5veXwOaL9371/UKT9wc3Zn
+    lEwQveOl9pkC8y4a7PpwCXYRkbFXpQp3lgz1tTlOmx3lGi83Ru2QoEGk
+    -----END PRIVATE KEY-----
+    """
+
+LEAF_TEXT: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBHTCB0KADAgECAgEDMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowFzEVMBMGA1UEAwwMYy5i
+    cmF2YS50ZXN0MCowBQYDK2VwAyEAXZtOtmp8rZ6PhHwsPWrCJ16iN+y33K0CWw5l
+    z8b+YnSjQDA+MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAX
+    BgNVHREEEDAOggxjLmJyYXZhLnRlc3QwBQYDK2VwA0EAjNtcADrT/gLCQATkD7jH
+    w1nP6scjzGOMSKk0IpJQBAHBBKahNbu+Vb6WFMC5H/UWaZyBpow4TBt2io07oPvm
+    Cw==
+    -----END CERTIFICATE-----
+    """
+
+CA_TEXT: String = """
+    -----BEGIN CERTIFICATE-----
+    MIIBATCBtKADAgECAgFkMAUGAytlcDAYMRYwFAYDVQQDDA1CcmF2YSBUZXN0IENB
+    MB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTAwMDAwMFowGDEWMBQGA1UEAwwNQnJh
+    dmEgVGVzdCBDQTAqMAUGAytlcAMhALNCGY+syDFIcBPhHOTORbsEAwD4qKb6aQqM
+    wWyC6MdYoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAFBgMr
+    ZXADQQD9kcu0w+SXmRrNB3e6k9gjQdNrskoDaNn9gJOM1scu77i8GlMMKanEDN5C
+    JnYJ41LnUf/fEAYcUuxYTpa852AE
+    -----END CERTIFICATE-----
+    """
+
+# A hostile byte: a PEM framing value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 12)
+    case pick is
+        when 1
+            return 0x2D
+        when 2
+            return 0x3D
+        when 3
+            return 0x0A
+        when 4
+            return 0x0D
+        when 5
+            return 0x20
+        when 6
+            return 0x09
+        when 7
+            return 0x41
+        when 8
+            return 0x2F
+        when 9
+            return 0x00
+        when 10
+            return 0xFF
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+ALPHABET: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+type Sextet is 0..63
+
+function glyph_of(value: Sextet) return CodePoint require none ensure none is
+    glyph: @CodePoint = get(ALPHABET, value + 1)
+    if not glyph?
+        panic "no base64 glyph"
+    end if
+    return glyph
+end glyph_of
+
+# RFC 4648 base64 with padding.
+function encode64(data: List(Byte)) return String require none ensure none is
+    mutable out: String = ""
+    mutable group: List(Byte) = List()
+    for octet in data
+        group = append(group, octet)
+        if count(group) == 3
+            out = out & quartet(group)
+            group = List()
+        end if
+    end for
+    if count(group) > 0
+        out = out & quartet(group)
+    end if
+    result: String = out
+    return result
+end encode64
+
+function octet_at(group: List(Byte), at: ElementCount) return Byte require none ensure none is
+    octet: @Byte = get(group, at)
+    if octet?
+        return octet
+    end if
+    return 0
+end octet_at
+
+function quartet(group: List(Byte)) return String require none ensure none is
+    first: Byte = octet_at(group, 1)
+    second: Byte = octet_at(group, 2)
+    third: Byte = octet_at(group, 3)
+    word: Wide = Wide(first) * 65_536 + Wide(second) * 256 + Wide(third)
+    out: String = "" & glyph_of(Sextet(bit_and(shift_right(word, 18), 63))) &
+        glyph_of(Sextet(bit_and(shift_right(word, 12), 63)))
+    if count(group) == 1
+        return out & "=="
+    end if
+    out = out & glyph_of(Sextet(bit_and(shift_right(word, 6), 63)))
+    if count(group) == 2
+        return out & "="
+    end if
+    return out & glyph_of(Sextet(bit_and(word, 63)))
+end quartet
+
+function strict_pem(blocks: List(PemBlock)) return List(Byte) require none ensure none is
+    mutable text: String = ""
+    for block in blocks
+        text = text & "-----BEGIN " & block.label & "-----" & LineFeed
+        body: String = encode64(block.der)
+        mutable line: String = ""
+        for glyph in body
+            line = line & glyph
+            if count(line) == 64
+                text = text & line & LineFeed
+                line = ""
+            end if
+        end for
+        if count(line) > 0
+            text = text & line & LineFeed
+        end if
+        text = text & "-----END " & block.label & "-----" & LineFeed
+    end for
+    return encode(text)
+end strict_pem
+
+function same_blocks(left_blocks: List(PemBlock), right_blocks: List(PemBlock)) return Boolean require none ensure none is
+    if count(left_blocks) <> count(right_blocks)
+        return FALSE
+    end if
+    for at in 1..count(left_blocks)
+        one: @PemBlock = get(left_blocks, at)
+        other: @PemBlock = get(right_blocks, at)
+        if not one? or not other? or one.label <> other.label or one.der <> other.der
+            return FALSE
+        end if
+    end for
+    return TRUE
+end same_blocks
+
+function main() require none ensure none is
+    crlf: String = String(CarriageReturn, LineFeed)
+    key_file: List(Byte) = encode(KEY_TEXT & LineFeed)
+    chain_file: List(Byte) = encode("subject=c.brava.test" & crlf & replace(LEAF_TEXT, "" & LineFeed, crlf) & crlf &
+                                    "issuer=Brava Test CA" & crlf & replace(CA_TEXT, "" & LineFeed, crlf) & crlf)
+    seeds: List(List(Byte)) = List(key_file, chain_file)
+    state: Seed = 20261218
+    blocks_read: Tally = 0
+    keys: Tally = 0
+    chains: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        seed: @List(Byte) = get(seeds, place_in(bit_xor(state, 0x13579BDF), 2))
+        if not seed?
+            panic "no seed"
+        end if
+        wire: List(Byte) = mutant(seed, state)
+        read: Result(List(PemBlock), PemFailure) = read_pem_blocks(wire, 8)
+        case read is
+            when Ok
+                again: Result(List(PemBlock), PemFailure) = read_pem_blocks(strict_pem(read.value), 8)
+                case again is
+                    when Err
+                        panic "blocks written back in the strict form are refused"
+                    when Ok
+                        if not same_blocks(read.value, again.value)
+                            panic "blocks written back in the strict form read differently"
+                        end if
+                end case
+                blocks_read = blocks_read + 1
+            when Err
+        end case
+        key: Result(PrivateKeyMaterial, IdentityRefusal) = identity_key(wire)
+        case key is
+            when Ok
+                keys = keys + 1
+            when Err
+        end case
+        chain: Result(List(List(Byte)), IdentityRefusal) = identity_chain(wire)
+        case chain is
+            when Ok
+                chains = chains + 1
+            when Err
+        end case
+    end for
+    Io.print_line(f"identity pem: {ROUNDS} mutants, {blocks_read} block lists round-trip, {keys} keys, {chains} chains")
+end main

@@ -1,0 +1,427 @@
+-- runtime/callbacks.brava — a gateway callback's record and ring
+-- (§16.4, R-16-CB-*; D-RC-19: ported from runtime_sched.ll, finding #1261).
+--
+-- A callback value is an entry of the image's table of callback entry
+-- points (cb_new, R-16-CB-18) whose object is this record. The record starts like a channel with a null
+-- queue word, so the scheduler's channel code tells the two apart. The
+-- trampoline (lower/concurrency.go emitCallbackBridge) may run on any
+-- thread a C library owns: the ring is guarded by the record's lock.
+--
+-- Record (144 bytes, zeroed; offsets):
+--   0   queue     null: marks a callback object for the channel code
+--   8   cap       the construction's capacity (0 = unbuffered)
+--   16  lock      SRWLOCK
+--   24  cv        CONDITION_VARIABLE: foreign threads wait here
+--   32  ring      [size x i64] slots
+--   40  size      max(cap, 1)
+--   48  head
+--   56  count     (stored atomically: the scheduler reads it unlocked)
+--   64  policy    0 block, 1 drop, 2 overwrite (R-16-CB-14)
+--   72  kind      0 push, 1 pull, 2 request-response
+--   80  nparams
+--   88  put       entries put (tickets)
+--   96  taken     entries taken (stored atomically)
+--   104 current   request-response: the request being answered
+--   112 thunk     the value's entry of the table
+--   120 last_out  a pull callback of a counted element: the value the
+--                 trampoline handed out last, whose reference the ring
+--                 still holds (0 when none)
+--   128 release   that element's release walk (`void (ptr)`, a part
+--                 function the compiler emits per element type), null
+--                 for an element that is not counted
+--   136 next      the next record on the owned-ring list (cb_own)
+--
+-- Ownership (#1261, R-16-CB-4). The ring of a pull callback whose element
+-- is counted owns one reference to each value it holds: the sending side
+-- takes it when the value is queued (the compiler's dup before
+-- brava_rt_cb_send / brava_rt_cb_try_send; a value the policy does not
+-- queue is given back by the sender, one the overwrite policy discards is
+-- given back here). C reads the value the trampoline returns after the
+-- trampoline has returned, so the reference cannot be given back there:
+-- the first point at which the foreign side is known to be done with the
+-- value is its next pull. cb_get therefore keeps the value it hands out
+-- in last_out and gives back the previous one; the ring's teardown at the
+-- program's end (cb_teardown) gives back the values still queued and
+-- last_out. A give-back runs the element's release walk, which raises
+-- nothing (a drop frees, R-00-RC-3), on whichever thread pulls: the
+-- Store's counts are atomic.
+
+package Runtime.RtCallbacks is
+    use Runtime.RtCallbacksL0
+    use Runtime.RtChannelsL1
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicL3
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRelease
+    use Runtime.RtSched
+    use Runtime.RtSchedL0
+    use Runtime.RtSchedL1
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Runtime.RtSequences
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    -- A worker thread waits inside a trampoline by running the scheduler
+    -- (WAIT_REPLY, WAIT_ROOM, WAIT_DRAINED). The task's kill stays pending.
+    -- The task's stack holds the foreign frames of the library that called
+    -- back, so it is pinned to this thread for the wait: only this worker
+    -- resumes it (sched_home_ok). Returns TRUE when the scheduler found no
+    -- task able to make progress (the wait gives up).
+    function cb_local_wait(kind: Count, obj: @Byte) return Boolean is
+        sched_lock()
+        cur: @Byte = sched_init()
+        k0: Count = rd(cur, T_KILL)
+        wr(cur, T_KILL, 0)
+        h0: Count = rd(cur, T_HOME)
+        wr(cur, T_HOME, ptr_to_int(sched_w()))
+        c2: @Byte = sched_wait(kind, obj)
+        wr(c2, T_HOME, h0)
+        wr(c2, TASK_STATE, TASK_READY)
+        wr(c2, T_WAIT_KIND, 0)
+        wrp(c2, T_WAIT_OBJ, NONE)
+        wr(c2, T_KILL, raw_bit_or(k0, rd(c2, T_KILL)))
+        c: Count = rd(c2, T_CLOSED)
+        wr(c2, T_CLOSED, 0)
+        sched_unlock()
+        return c <> 0
+    end cb_local_wait
+
+    -- The foreign side puts v under the overflow policy. Returns the
+    -- entry's ticket, or 0 when the policy dropped it.
+    function cb_enqueue(cb: @Byte, v: Count) return Count is
+        home: Boolean = cb_at_home()
+        cb_lock(cb)
+        while cb_full(cb)
+            pol: Count = rd(cb, CB_POLICY)
+            if pol == 1
+                cb_unlock(cb)
+                return 0
+            end if
+            if pol == 2
+                cb_discard(cb, cb_ring_take(cb))
+            elsif home
+                cb_unlock(cb)
+                gave: Boolean = cb_local_wait(WAIT_ROOM, cb)
+                cb_lock(cb)
+                if gave
+                    cb_unlock(cb)
+                    return 0
+                end if
+            else
+                cb_sleep(cb)
+            end if
+        end while
+        t: Count = cb_ring_put(cb, v)
+        cb_unlock(cb)
+        cb_wake_all(cb)
+        return t
+    end cb_enqueue
+
+    -- The Brava side's view of a taken entry: a request becomes the one
+    -- being answered; several parameters become a multiple-value sequence.
+    function cb_finish(cb: @Byte, v: Count) return Count is
+        s: Count = v
+        if rd(cb, CB_KIND) == CB_KIND_REQUEST
+            rec: @Byte = int_to_ptr(v)
+            wrp(cb, CB_CURRENT, rec)
+            s = load_i64(rec)
+        end if
+        np: Count = rd(cb, CB_NPARAMS)
+        if np <= 1
+            return s
+        end if
+        arr: @Byte = int_to_ptr(s)
+        seq: @Byte = seq_new_raw()
+        i: Count = 0
+        while i < np
+            if not chan_q_append(seq, load_i64(ptr_add(arr, raw_shift_left(i, 3))))
+                fatal(0, "AllocationFailure inside the runtime's scheduler")
+            end if
+            i = raw_add(i, 1)
+        end while
+        free(arr)
+        return ptr_to_int(seq)
+    end cb_finish
+
+public
+
+    -- A pull callback fired (any thread): the oldest value Brava
+    -- supplied, or zero (silence) when there is none (R-16-CB-4). The
+    -- value handed out before this one is given back: the foreign side
+    -- pulling again is done with it.
+    function cb_get(cb: @Byte) return Count is
+        cb_lock(cb)
+        v: Count = 0
+        took: Boolean = FALSE
+        if cb_count(cb) <> 0
+            v = cb_ring_take(cb)
+            took = TRUE
+        end if
+        previous: Count = 0
+        if load_ptr(ptr_add(cb, CB_RELEASE))?
+            previous = load_i64(ptr_add(cb, CB_LAST_OUT))
+            store_i64(ptr_add(cb, CB_LAST_OUT), v)
+        end if
+        cb_unlock(cb)
+        if took
+            cb_wake_all(cb)
+        end if
+        if previous <> 0
+            cb_release_value(cb, previous)
+            -- a foreign thread never allocates through the Store, so it
+            -- would never drain the release queue its release joined
+            -- (R-00-PERF-4, release.brava): it gives back what it
+            -- released before returning
+            if not cb_at_home()
+                release_drain_all()
+            end if
+        end if
+        return v
+    end cb_get
+
+    -- cb_wake_all(cb): after a put or take, wake the foreign sleepers and
+    -- the idle workers (under the runtime lock, so a worker going to sleep
+    -- cannot miss it). The caller does not hold the runtime lock.
+    function cb_wake_all(cb: @Byte) is
+        Kernel32.wake_all_condition_variable(ptr_add(cb, CB_CV))
+        _ = Kernel32.set_event(sched_s().cb_wake)
+        sched_lock()
+        sched_unlock()
+    end cb_wake_all
+
+    -- A push callback fired (any thread): deliver its parameters. With
+    -- capacity 0 and overflow block the hand-off is unbuffered: return once
+    -- the Brava side has taken the value (R-16-CB-12).
+    function cb_put(cb: @Byte, args: @Byte) is
+        v: Count = cb_pack(cb, args)
+        t: Count = cb_enqueue(cb, v)
+        if t == 0
+            cb_free_args(cb, v)
+            return
+        end if
+        if rd(cb, CB_CAP) <> 0 or rd(cb, CB_POLICY) <> 0
+            return
+        end if
+        taken: @Byte = ptr_add(cb, CB_TAKEN)
+        if cb_at_home()
+            while raw_ult(atomic_load(taken), t)
+                if cb_local_wait(WAIT_DRAINED, cb)
+                    return
+                end if
+            end while
+            return
+        end if
+        cb_lock(cb)
+        while raw_ult(atomic_load(taken), t)
+            cb_sleep(cb)
+        end while
+        cb_unlock(cb)
+    end cb_put
+
+    -- A request-response callback fired (any thread): queue the request
+    -- and block until a Brava task responds (R-16-CB-5, R-16-CB-7).
+    -- Returns the reply's slot.
+    function cb_request(cb: @Byte, args: @Byte) return Count is
+        a: Count = cb_pack(cb, args)
+        rec: @Byte = try_acquire_zeroed(STORE_CALLBACK_ARGS, 24)
+        if not rec?
+            cb_free_args(cb, a)
+            return 0
+        end if
+        store_i64(rec, a)
+        if cb_enqueue(cb, ptr_to_int(rec)) == 0
+            cb_free_args(cb, a)
+            free(rec)
+            return 0
+        end if
+        done: @Byte = ptr_add(rec, 16)
+        if cb_at_home()
+            while atomic_load(done) == 0
+                if cb_local_wait(WAIT_REPLY, rec)
+                    -- Given up: the record stays allocated, a later respond
+                    -- may still write it.
+                    return 0
+                end if
+            end while
+        else
+            cb_lock(cb)
+            while atomic_load(done) == 0
+                cb_sleep(cb)
+            end while
+            cb_unlock(cb)
+        end if
+        r: Count = rd(rec, 8)
+        free(rec)
+        return r
+    end cb_request
+
+    -- Construct a callback value on the program's thread: its record, its
+    -- ring and the next entry of the image's table of callback entry points
+    -- (R-16-CB-18). Returns the entry's address, the function pointer the
+    -- foreign library receives. The entry's code is in the image and never
+    -- changes: it loads the record and the declaration's trampoline from
+    -- the entry's slots of two arrays, which this function fills in, and
+    -- jumps to the trampoline, which takes the record as its LLVM `nest`
+    -- parameter. A program that constructs more values than its build
+    -- declared fails here, as an allocation does: AllocationFailure.
+    function cb_new(cap: Count, policy: Count, kind: Count, np: Count, target: @Byte) return @Byte is
+        cb: @Byte = acquire_zeroed(STORE_CALLBACK, CB_BYTES)
+        wr(cb, CB_CAP, cap)
+        size: Count = cap
+        if size < 1
+            size = 1
+        end if
+        wr(cb, CB_SIZE, size)
+        ring: @Byte = try_acquire_zeroed(STORE_RING, raw_shift_left(size, 3))
+        if not ring?
+            free(cb)
+            panic_allocation_failure()
+            return NONE
+        end if
+        wrp(cb, CB_RING, ring)
+        wr(cb, CB_POLICY, policy)
+        wr(cb, CB_KIND, kind)
+        wr(cb, CB_NPARAMS, np)
+        sched_lock()
+        _ = sched_init()
+        s: @Sched = sched_s()
+        if not s.cb_wake?
+            s.cb_wake = Kernel32.create_event_w(NONE, 0, 0, NONE)
+        end if
+        index: Count = s.cb_used
+        if not raw_ult(index, cb_table_count())
+            sched_unlock_quiet()
+            free(ring)
+            free(cb)
+            panic_allocation_failure()
+            return NONE
+        end if
+        s.cb_used = raw_add(index, 1)
+        th: @Byte = int_to_ptr(raw_add(cb_table_base(), raw_shift_left(index, CB_ENTRY_SHIFT)))
+        wrp(int_to_ptr(raw_add(cb_records_base(), raw_shift_left(index, 3))), 0, cb)
+        wrp(int_to_ptr(raw_add(cb_targets_base(), raw_shift_left(index, 3))), 0, target)
+        wrp(cb, CB_THUNK, th)
+        sched_unlock_quiet()
+        return th
+    end cb_new
+
+    -- Brava-side operations (the program's thread). The record is read
+    -- from the value's table entry by the lowering (cb_obj).
+    function cb_try_receive(cb: @Byte, out: @Byte) return Boolean is
+        cb_lock(cb)
+        if cb_count(cb) == 0
+            cb_unlock(cb)
+            return FALSE
+        end if
+        v: Count = cb_ring_take(cb)
+        cb_unlock(cb)
+        cb_wake_all(cb)
+        store_i64(out, cb_finish(cb, v))
+        return TRUE
+    end cb_try_receive
+
+    function cb_receive(cb: @Byte) return Count is
+        while TRUE
+            cb_lock(cb)
+            if cb_count(cb) <> 0
+                v: Count = cb_ring_take(cb)
+                cb_unlock(cb)
+                cb_wake_all(cb)
+                return cb_finish(cb, v)
+            end if
+            cb_unlock(cb)
+            sched_lock()
+            cur: @Byte = sched_wait(WAIT_RECEIVE, cb)
+            sched_after_wait(cur, TRUE)
+            sched_unlock_quiet()
+        end while
+        return 0
+    end cb_receive
+
+    function cb_try_send(cb: @Byte, v: Count) return Boolean is
+        cb_lock(cb)
+        if cb_full(cb)
+            cb_discard(cb, v)
+            cb_unlock(cb)
+            return FALSE
+        end if
+        _ = cb_ring_put(cb, v)
+        cb_unlock(cb)
+        cb_wake_all(cb)
+        return TRUE
+    end cb_try_send
+
+    -- Brava supplies a value (a pull callback) under the overflow policy;
+    -- unbuffered, it waits until the C side has taken it. The ring takes
+    -- the sender's reference to v; a value it does not queue it gives back
+    -- (cb_discard).
+    function cb_send(cb: @Byte, v: Count) is
+        queued: Boolean = FALSE
+        while not queued
+            cb_lock(cb)
+            if not cb_full(cb)
+                queued = TRUE
+            else
+                pol: Count = rd(cb, CB_POLICY)
+                if pol == 1
+                    cb_discard(cb, v)
+                    cb_unlock(cb)
+                    return
+                end if
+                if pol == 2
+                    cb_discard(cb, cb_ring_take(cb))
+                    queued = TRUE
+                else
+                    cb_unlock(cb)
+                    sched_lock()
+                    cur: @Byte = sched_wait(WAIT_SEND, cb)
+                    code: Count = sched_after_wait_code(cur, TRUE)
+                    if code <> 0
+                        -- the wait ends in a panic: the value is given back
+                        -- (the runtime lock is released)
+                        cb_discard(cb, v)
+                        sched_raise_wait(code)
+                        return
+                    end if
+                    sched_unlock_quiet()
+                end if
+            end if
+        end while
+        _ = cb_ring_put(cb, v)
+        cb_unlock(cb)
+        cb_wake_all(cb)
+        if rd(cb, CB_CAP) <> 0 or rd(cb, CB_POLICY) <> 0
+            return
+        end if
+        while cb_count(cb) <> 0
+            sched_lock()
+            c2: @Byte = sched_wait(WAIT_DRAINED, cb)
+            sched_after_wait(c2, TRUE)
+            sched_unlock_quiet()
+        end while
+    end cb_send
+
+    -- respond (R-16-CB-6/7): reply to the request the last receive took
+    -- and unblock its C caller. Without a request being answered it does
+    -- nothing (R-16-CB-8 leaves the pairing to the program).
+    function cb_respond(cb: @Byte, v: Count) is
+        rec: @Byte = rdp(cb, CB_CURRENT)
+        if not rec?
+            return
+        end if
+        wrp(cb, CB_CURRENT, NONE)
+        cb_lock(cb)
+        wr(rec, 8, v)
+        atomic_store(ptr_add(rec, 16), 1)
+        cb_unlock(cb)
+        cb_wake_all(cb)
+    end cb_respond
+
+end Runtime.RtCallbacks

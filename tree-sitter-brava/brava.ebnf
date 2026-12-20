@@ -1,0 +1,735 @@
+# brava.ebnf — Extended BNF grammar for the brava programming language.
+#
+# Authoritative reference grammar. brava.lark and grammar.js must match this.
+#
+# Notation:
+#   { X }       zero or more
+#   [ X ]       optional
+#   X | Y       alternatives
+#   'kw'        keyword/literal terminal
+#   ( X )       grouping
+#   X , ...     comma-separated list (one or more)
+#
+# Identifiers:
+#   lc_id       = /[a-z][a-z0-9]*(_[a-z0-9]+)*/       # variable, function, parameter
+#   UC_ID       = /[A-Z]([A-Z0-9]|_[A-Z0-9])+/        # constant, two or more characters
+#                                                     # (also TRUE, FALSE, NONE)
+#   Type_id     = /[A-Z][A-Z0-9]*[a-z][A-Za-z0-9]*/   # type-category name: type, class,
+#                                                     # group, contract, package, variant
+#                                                     # (mixed case, no `_`, two or more
+#                                                     # characters)
+#   TYPE_PARAM  = /[A-Z]/                             # type parameter: a single capital
+#                                                     # letter, a whole token (R-01-IDENT_CASE-13)
+#   dotted_name = Type_id { '.' Type_id }
+#   type_name   = Type_id | dotted_name
+#   identifier  = lc_id | UC_ID | Type_id
+#
+#   Categories are read from letters only; digits have no case (§1.1).
+#   UC_ID, Type_id and TYPE_PARAM are disjoint: a single capital letter is
+#   always TYPE_PARAM, never a constant or a type name (ruling R50).
+#   Underscores appear singly between letters or digits (R-01-UNDERSCORE-1).
+#   Lowercase single-character names (legal only as `for` variables and
+#   parameters, R-01-SHORT_NAME-1), the letters `l`, `I` and `O`
+#   (R-01-SHORT_NAME-2) and name skeletons (R-01-SKELETON-*) are semantic
+#   checks, not lexical ones.
+#
+# Discard sink:
+#   `_` is a reserved lexical token denoting "discard this value". It is
+#   not classified by the identifier rules above (no letters). Legal in
+#   LHS / destructure / for-loop-variable positions; reading `_` in any
+#   expression position is a semantic error.
+#
+# Numeric literals — strict base-aware underscore grouping (§1):
+#   decimal int      : groups of 3 digits right-aligned (`1_000_000`).
+#   decimal real     : groups of 3 on each side of `.` (`1_234.567_890`).
+#   hexadecimal      : groups of 4 right-aligned from LSB (`0xFFFF_FFFF`).
+#   binary           : groups of 4 right-aligned from LSB (`0b1010_0101`).
+#   octal            : groups of 3 right-aligned from LSB (`0o4_755`).
+#   Hex/binary digits are case-insensitive. Non-conforming grouping
+#   (e.g. `1_0_00_000` or `0xFFF_FFFF`) is a compile error. The lexer
+#   enforces grouping; productions below ignore the detail.
+
+
+# ================================================================
+# 1. Source file and top-level
+# ================================================================
+#
+# A package source file contains exactly one package_decl. Files
+# inside a package directory (`Name/`) and stand-alone Name.brava
+# package files follow this rule. Free top-level declarations
+# outside the package_decl are rejected (E_PACKAGE_FREE_DECL).
+# Program entry-point files (containing `function main()`) follow
+# the looser program_unit form and are not packages; the driver
+# selects the form by file name and content.
+
+source_file     = package_decl | program_unit .
+
+program_unit    = { use_clause | declaration | function_def
+                  | typed_decl | named_number } .
+
+use_clause      = 'use' type_name { ',' type_name } .
+
+
+# ================================================================
+# 2. Declarations
+# ================================================================
+
+declaration     = type_decl | group_decl | class_decl
+                | contract_decl | package_decl | gateway_decl
+                | function_sig
+                | unit_decl | scale_decl .
+
+# 2.1 Types
+#
+# `type X is …` covers every kind: range, subtype-of-base, delta,
+# digits, enum, union. The `subtype` and `range` keywords have been
+# removed; subtype-ness is conveyed by the presence of a base
+# `Type_id` between `is` and the `..` literal. The decimal/i128
+# representation milestone (2026-05) shifted the surface to Ada
+# style: `delta D a..b` is fixed-point exact-decimal (D = 10^-K);
+# `digits N a..b` is IEEE float (range clause mandatory).
+#
+#   type Index           is 0..999                     # range
+#   type Currency        is delta 0.01 0.0..999_999.0  # fixed-point
+#   type Coord           is digits 6 -1e38..1e38       # IEEE float
+#   type PositiveIndex  is Index 1..999               # subtype of Index
+#
+# Parser disambiguation after `type X is Type_id`:
+#   numeric literal or `-` → subtype with base Type_id
+#   `..` or `(` glyph      → subset of an enumeration (R-02-SUBSET-1)
+#   `|`                    → union of existing types (R-05-SYNTAX-1)
+#   end of declaration     → E_TYPE_ALIAS: one name declares nothing (R-05-SYNTAX-2)
+#   anything else          → syntax error.
+# `(` directly after `is` starts a variant list (R-05-INLINE-1); `code`
+# a code enumeration (R-02-CODE-1); a string literal a CodePoint subset.
+
+type_decl       = 'type' Type_id [ type_params ] 'is' type_def .   # `type Result(T, E) is …`
+
+type_def        = range_def | subtype_def | delta_def | digits_def
+                | enum_def | code_enum_def | variant_list | union_def .
+
+# A range whose bounds are enumeration members (named, or glyph literals)
+# is a subset of that enumeration and may exclude members (R-02-SUBSET-1,
+# R-02-EXCEPT-1): `type Digit is "0".."9"`, `type Weekday is Monday..Friday`,
+# `type PurineRange is Base("A").."G"`. `except` is rejected on an integer
+# range (R-02-EXCEPT-3).
+# An integer range, `delta` or `digits` declaration may end with a
+# `measure` clause (§2.14): `unit U` makes its values quantities of the
+# unit U, `scale S` points on the scale S. A subtype has its base's.
+range_def       = expr '..' expr [ except_clause ] [ measure ] .
+subtype_def     = type_name expr '..' expr .
+# Ada-style fixed-point: D is a real literal of the form 10^-K for
+# non-negative integer K (R-02-DELTA-POWER-OF-10). Range optional at
+# parse; arithmetic-result range narrowing tightens at M5. On a modular
+# scale the type writes no range, and `scale S` follows the delta directly
+# (R-02-MOD-2).
+delta_def       = 'delta' real ( expr '..' expr [ measure ] | 'scale' type_name ) .
+# IEEE float: range clause is mandatory (R-02-FLOAT-RANGE) — every
+# stored value lies in a declared finite domain (±∞ has no
+# representation that survives a Brava operation). The one form without
+# bounds is `digits N scale S` on a modular scale S (R-02-MOD-2).
+digits_def      = 'digits' expr ( expr '..' expr [ measure ] | 'scale' type_name ) .
+# Enumeration (§2.5). An optional leading `Comparable` (the contract
+# name, not a reserved word) opts the enumeration into `<`, ordered by
+# declaration (R-02-ENUM-5): `type Rank is Comparable (Six, ..., As)`.
+# `Cyclic` stands in the same place and excludes `Comparable`: the members
+# form a circle (R-02-CYCLIC-1): `type Day is Cyclic (Monday, ..., Sunday)`.
+# Every enumeration (discrete union) has declaration order for
+# 'first/'last/'range; `Comparable` is permitted only here.
+# A variant is a name, a glyph, or both (`Clubs as "♣"`); a run of glyphs
+# `"a".."z"` lists consecutive code points (R-02-GLYPH-1..3). `as`, `code`
+# and `except` are contextual (R-01-CONTEXTUAL-1).
+enum_def        = [ 'Comparable' | 'Cyclic' ] '(' enum_entry , ... ')' .
+enum_entry      = Type_id [ 'as' string ]
+                | string [ '..' string ] .
+# `code` enumeration (R-02-CODE-1): members identified by number, member n
+# having the glyph U+n. Core's `CodePoint` is one (R-02-CODE-2).
+code_enum_def   = [ 'Comparable' ] 'code' '(' code_entry , ... ')' .
+code_entry      = integer [ '..' integer ] [ except_clause ]
+                | Type_id 'as' integer .
+# `except` takes one value or run, or a parenthesised list of them.
+except_clause   = 'except' ( expr | '(' expr , ... ')' ) .
+
+# 2.1a Units of measure (§2.14; specified, not yet implemented)
+#
+#   unit  Metre      as "m"                                    # base unit
+#   unit  Newton     as "N"  is Kilogram * Metre / Second ** 2  # defined unit
+#   unit  Foot       as "ft" is 0.3048 * Metre
+#   scale Celsius    as "°C" unit Kelvin
+#   scale Fahrenheit as "°F" unit Rankine from Celsius - 32 * Rankine
+#   type  Altitude   is delta 0.1 -500.0..20_000.0 unit Metre
+#   type  Cabin      is delta 0.1 -60.0..60.0 scale Celsius
+#
+# `unit`, `scale`, `to`, `pi`, `modulo` and `centred` are contextual
+# (R-01-CONTEXTUAL-1); no token is new. `unit` and `scale` open a
+# declaration when followed by a Type_id, and close a type declaration
+# after its bounds. The names of
+# units and scales are Type_ids in the namespace of types (R-02-UNIT-1).
+unit_decl       = 'unit' Type_id [ 'as' string ] [ 'is' unit_def ] .
+# `modulo P` makes the scale a circle of period P; `centred` puts its
+# residues in (-P/2, P/2] in place of [0, P) (R-02-MOD-1, §2.15.2).
+scale_decl      = 'scale' Type_id [ 'as' string ] 'unit' unit_expr
+                  [ 'modulo' unit_def [ 'centred' ] ]
+                  [ 'from' type_name ( '+' | '-' ) unit_def ] .
+measure         = 'unit' unit_expr | 'scale' type_name .
+
+# A unit expression names units (R-02-UNIT-4). Its only number is the
+# integer literal 1, the unit one; a multiple of a unit is declared and
+# named before it is used. An exponent is an integer or a fraction (p/q).
+unit_expr       = unit_term { ( '*' | '/' ) unit_term } .
+unit_term       = unit_atom [ '**' unit_power ] .
+unit_atom       = type_name                  # a unit; after `to`, a unit or a scale
+                | TYPE_PARAM                 # the unit of a type parameter (R-11-TYPEPARAM-5)
+                | '1'                        # the unit one
+                | '(' unit_expr ')' .
+unit_power      = [ '-' ] integer | '(' [ '-' ] integer '/' integer ')' .
+
+# The definition of a unit, and the offset of a scale (R-02-UNIT-2,
+# R-02-SCALE-1), also take exact numbers, named numbers and named
+# quantities (UC_ID), and `pi`; the arithmetic is exact, `1 / 100` included.
+unit_def        = def_term { ( '*' | '/' ) def_term } .
+def_term        = def_atom [ '**' unit_power ] .
+def_atom        = type_name | UC_ID | integer | real | 'pi'
+                | '(' unit_def ')' .
+# A union is a variant list `( ... )` of new variants (enum_def: none carry
+# data; variant_list: some do), or `A | B` of existing types (§5.1, §5.2);
+# the two never mix (R-05-INLINE-6). The block form `... end X` is gone.
+variant_list    = '(' variant , ... ')' .
+variant         = Type_id [ '(' field_def , ... ')' ] .
+union_def       = type_name '|' type_name { '|' type_name } .
+
+# 2.2 Groups
+
+group_decl      = 'group' Type_id [ type_params ] 'is'
+                  [ contract_list ]
+                  { field_def }
+                  { invariant_clause }
+                  'end' Type_id .
+
+field_def       = lc_id ':' type_expr [ '=' expr ] .
+
+# `invariant` is contextual: a line starting `invariant :` is a field. The
+# condition is over the group's fields by their bare names; it is stated as
+# contract clauses of the functions that take or return the group (§4.8).
+invariant_clause = 'invariant' expr .
+
+contract_list   = contract_item , ... .
+contract_item   = Type_id [ '(' identifier , ... ')' ] .
+
+# 2.3 Classes
+
+class_decl      = 'class' Type_id [ type_params ] [ 'is' [ contract_list ] ]
+                  [ 'external' ]
+                  { class_zone }
+                  'end' Type_id .
+
+class_zone      = 'private' { class_member }
+                | 'public'  { class_member } .
+
+class_member    = constructor_decl | field_def | function_def | yield_fn_def
+                | function_sig | typed_decl | type_decl | group_decl .
+
+# Constructors (§7.4). The name must be the enclosing class's; they come
+# first in their zone; `require` only, no `ensure` (R-07-CTOR-7). The body
+# assigns each field once, as a top-level `field = expr` statement, and has
+# no `return`. A first parameter written `from old: Name` makes a template
+# constructor (§7.4.2), called as `Name(from t, ...)`.
+constructor_decl = 'constructor' Type_id
+                   '(' [ ctor_param , ... ] ')'
+                   require_clause { require_clause }
+                   'is'
+                   { decl_or_stmt }
+                   'end' Type_id .
+ctor_param      = parameter | 'from' lc_id ':' Type_id .
+
+# 2.4 Contracts
+
+contract_decl   = 'contract' Type_id [ 'is' type_name , ... ] 'is'
+                  { function_sig | function_def }
+                  'end' Type_id .
+
+# 2.5 Packages
+
+# `provides P` (contextual, §12.14) makes the unit a provider of P's
+# `is separate` slots.
+package_decl    = 'package' type_name [ 'provides' type_name ] 'is'
+                  { use_clause }
+                  { package_zone }
+                  'end' type_name .
+
+package_zone    = 'public'   { package_member }
+                | 'internal' { package_member }
+                | 'private'  { package_member } .
+
+package_member  = declaration | function_def | separate_fn | typed_decl
+                | named_number | use_clause .
+
+# Named number (finding #232): a typeless UPPERCASE numeric constant at
+# module scope — Ada's named number. The initialiser is a static numeric
+# expression (static Integral or static real); it carries no type
+# mark and binds to the context type at each use, which must hold it
+# exactly (no silent rounding, E_NAMED_NUMBER_INEXACT). Numeric only — a
+# non-numeric untyped UC binding is rejected (E_NAMED_NUMBER_NON_NUMERIC);
+# non-numeric constants take the typed `typed_decl` form.
+named_number    = UC_ID '=' expr .
+
+# 2.6 Gateways
+
+gateway_decl    = 'gateway' Type_id [ 'provides' type_name ] 'is'
+                  { use_clause | declaration | function_def | function_sig
+                  | external_fn | separate_fn | callback_decl | typed_decl }
+                  'end' Type_id .
+
+# Gateway-only bindings.
+#   `is external [lib sym]`   — bind to a C function (or to the brava
+#                               runtime if both strings are omitted).
+#   `is intrinsic "name"`     — bind to an LLVM intrinsic (CPU instr).
+# A Brava-bodied gateway function becomes a C symbol only when marked
+# `is exported "symbol"` (function_def below, §16.8); its reachable call
+# graph is then checked panic-free (`panics none`) at compile time. An
+# explicit `panics none` clause is also accepted.
+external_fn     = 'function' fn_name param_list [ return_type ]
+                  [ panics_clause ]
+                  require_clause { require_clause }
+                  ensure_clause { ensure_clause }
+                  'is' ( 'external' [ string string ]
+                       | 'intrinsic' string ) .
+
+# `panics none`, or a list of catchable panic types. The list form is
+# legal only on `is separate` slots, where the clause is mandatory
+# (R-11-SEPARATE-3, E_PANICS_CLAUSE); `panics` is contextual.
+panics_clause   = 'panics' ( 'none' | type_name { '|' type_name } ) .
+
+# Separate body (§11.1.3): the body is supplied by a provider unit at
+# link (§12.14). `separate` is contextual after `is`.
+separate_fn     = 'function' fn_name param_list [ return_type ]
+                  panics_clause
+                  require_clause { require_clause }
+                  ensure_clause { ensure_clause }
+                  'is' 'separate' .
+
+callback_decl   = 'callback' lc_id '(' [ parameter , ... ] ')'
+                  [ 'return' type_expr ] .
+
+
+# ================================================================
+# 3. Functions
+# ================================================================
+
+# Signature only (forward declaration in public zone)
+function_sig    = 'function' fn_name param_list [ return_type ] .
+
+# Full definition with body.
+# Body is a single sequence of declarations and statements (§11.3);
+# no `begin` keyword separates them.
+# `require` and `ensure` are mandatory between the signature and `is`
+# for every function shipped in the Brava environment (stdlib,
+# self-hosted compiler, runtime, shipped tools, spec/book/rationale
+# code examples, tests for the above). User code may omit either or
+# both — that distinction is semantic (by source path), not
+# grammatical; the grammar accepts both forms.
+# `panics none` (§16.8) is permitted only on gateway functions
+# (compile-time-enforced; the grammar accepts it here so gateway-internal
+# definitions parse).
+# `is exported "symbol"` (§16.8, R-16-CEXP-1) is permitted only on a
+# gateway function whose parameters and return type are Hardware types;
+# it makes the function a C symbol under that name. `exported` is
+# contextual after `is`, not a reserved word.
+# A generic function has no type-parameter list: writing a TYPE_PARAM in
+# its signature introduces it (R-11-TYPEPARAM-3):
+# `function first(items: List(T)) return T`.
+function_def    = 'function' fn_name param_list [ return_type ]
+                  [ panics_clause ]
+                  { require_clause }
+                  { ensure_clause }
+                  'is' [ 'exported' string ]
+                  { decl_or_stmt }
+                  'end' fn_name .
+
+# Yield function
+yield_fn_def    = 'function' lc_id param_list 'yield' type_expr { ',' type_expr }
+                  { require_clause }
+                  [ 'ensure' 'none' ]                  # R-11-ENSURE-7
+                  'is'
+                  { decl_or_stmt }
+                  'end' lc_id .
+
+fn_name         = lc_id | operator_name .
+operator_name   = '"' ( '+' | '-' | '*' | '/' | '**'
+                      | '==' | '<>' | '<' | '>' | '<=' | '>='
+                      | '&' | '[]' ) '"' .
+
+param_list      = '(' [ parameter , ... ] ')' .
+# No parameter defaults (R-11-NODEFAULT-1). `name: type U` takes a type
+# argument (R-11-TYPEPARAM-1).
+parameter       = [ 'mutable' ] lc_id ':' type_expr
+                | lc_id ':' 'type' type_param_def .
+return_type     = 'return' type_expr , ... .
+
+# `require none` / `ensure none` are the literal forms used when the
+# function has no real precondition / postcondition. A function may
+# carry several `require` and several `ensure` clauses, each checked
+# independently (as if joined by `and`). In `ensure`, the result is
+# `f'result` (`f'result(n)`, 1-based, for multiple returns) and a
+# `mutable` parameter's entry value is `p'old` (§11.1.4); there are no
+# named return values.
+require_clause  = 'require' ( expr | 'none' ) .
+ensure_clause   = 'ensure'  ( expr | 'none' ) .
+
+
+# ================================================================
+# 4. Type expressions
+# ================================================================
+
+# A function type states its effects (R-11-FNTYPE-1): `impure`
+# (contextual) and a panics clause, both optional; omitted, the type is
+# pure and `panics none`, the strictest. `panics any` is legal only in a
+# function type (R-11-FNTYPE-3).
+# `Position(xs)` (ruling R51, R-02-POS-1) is a predefined type former whose
+# argument is a value: the name of a parameter or local of a `List` type,
+# hence its own alternative (an lc_id is not a type_param_arg). It nests
+# like any type (`@Position(xs)`, `Range(Position(xs))`). `xs'range` is the
+# ordinary attribute form of postfix_expr, and `Position(xs)'try(n)` the
+# total narrowing on a constructor_expr.
+type_expr       = Type_id
+                | dotted_name
+                | TYPE_PARAM [ ':' type_name [ 'unit' unit_expr ] ]
+                                                           # type parameter; a contract at
+                                                           # its first occurrence (R-07-PARAM-5),
+                                                           # and after it the unit required of
+                                                           # the argument (R-11-TYPEPARAM-5)
+                | Type_id '(' type_param_arg , ... ')'    # parameterised
+                | ( 'Iterable' | 'Iterator' ) '(' type_param_arg ')'
+                  [ 'impure' ] [ fn_type_panics ]       # effect-carrying iterable (R-06-ITER-EFFECT-1)
+                | 'Position' '(' lc_id ')'                 # positions of a List binding (§2.13)
+                | '@' type_expr                            # reference
+                | 'function' '(' [ type_expr , ... ] ')' [ 'return' type_expr ]
+                  [ 'impure' ] [ fn_type_panics ] .
+
+fn_type_panics  = 'panics' ( 'none' | 'any' | type_name { '|' type_name } ) .
+
+# A bounded collection type takes its capacity as a static integer
+# argument: a literal, or a named number (UC_ID, resolved by name) —
+# `BoundedList(Sample, 256)`, `BoundedString(MAX_NAME)` (§17.1.5).
+# The capacity is a value, not a type: it is never a TYPE_PARAM. Type
+# parameters are single capital letters (`List(T)`, `Map(K, V)`,
+# `List(T: Comparable)`, R-01-IDENT_CASE-13).
+type_param_arg  = type_expr | integer | UC_ID .
+
+# The parameter list of a generic class, group or type (`class List(T)`,
+# `type Result(T, E)`).
+type_params     = '(' type_param_def , ... ')' .
+type_param_def  = TYPE_PARAM [ ':' type_name [ 'unit' unit_expr ] ] .
+
+
+# ================================================================
+# 5. Statements
+# ================================================================
+
+decl_or_stmt    = statement | use_clause .
+
+statement       = typed_decl | assignment | mutable_decl
+                | compound_assign | destructure_assign
+                | if_stmt | case_stmt
+                | while_stmt | for_stmt
+                | return_stmt | yield_stmt | yield_from_stmt
+                | panic_stmt | assert_stmt
+                | exit_when | next_when
+                | try_stmt | with_stmt
+                | select_stmt | respond_stmt
+                | function_def | yield_fn_def
+                | expr_stmt .
+
+# Declarations and assignments.
+# Semantic pass distinguishes variables (lc_id) from constants (UC_ID).
+# `_` is legal in LHS / destructure / for-loop-variable positions only;
+# treated lexically as a distinct token (not classified by the lc_id /
+# UC_ID rules).
+typed_decl      = identifier ':' type_expr '=' expr .
+# Every declaration is annotated (R-04-ANNOT-1); a statement without
+# `:` is an assignment to an existing variable.
+assignment      = ( assign_target | '_' ) '=' expr .
+# A plain assignment updates a variable or one element (`xs[i] = v`,
+# sugar for `xs = set(xs, i, v)` on a List, `m = put(m, k, v)` on a Map, §17.1).
+assign_target   = identifier | postfix_expr '[' expr ']' .
+mutable_decl    = 'mutable' lc_id ':' type_expr '=' expr .
+
+# Destructuring: no parentheses (§11.2.2). `_` may appear as any of
+# the destructure targets to drop the matching return value.
+# A target with `: type` declares a new variable; a bare target
+# assigns an existing one; the two may be mixed (R-11-RET-4). One
+# target per result; each result binds to its target (R-02-CONV-1,
+# R-02-ARITH-4), else E_TYPE. `return f(…)` of a function with as many
+# results returns them as its own, each bound to its declared result
+# (R-11-RET-3).
+destructure_assign = lhs ',' lhs { ',' lhs } '=' expr .
+lhs             = identifier [ ':' type_expr ] | '_' .
+
+# Compound assignment (§1.5.3, R-01-OP_COMPOUND-6, decision of
+# 2026-11-16): `target op= e` is exactly `target = target op (e)`.
+# `/=` is not one: it is lexed only to report E_NEQ_OPERATOR.
+compound_assign = assign_target ( '+=' | '-=' | '*=' | '**=' | '&=' ) expr .
+
+if_stmt         = 'if' expr
+                  { decl_or_stmt }
+                  { 'elsif' expr { decl_or_stmt } }
+                  [ 'else' { decl_or_stmt } ]
+                  'end' 'if' .
+
+case_stmt       = 'case' expr 'is'
+                  { when_clause }+
+                  'end' 'case' .
+
+when_clause     = 'when' when_pattern { decl_or_stmt } .
+when_pattern    = when_values | type_name .
+when_values     = when_value { '|' when_value } .
+when_value      = expr [ '..' expr ] .
+
+# `invariant` is contextual (R-01-CONTEXTUAL-1): pure Boolean clauses on
+# the loop header, proven on entry and preserved by each iteration (§10.3.4).
+loop_invariant  = 'invariant' expr .
+while_stmt      = 'while' expr { loop_invariant } { decl_or_stmt }
+                  'end' 'while' .
+
+# `step` accepts any non-zero integer (positive or negative); the sign
+# sets the direction (§10.3.1): a positive step counts up from the
+# range's 'first, a negative step counts down from its 'last. Ranges
+# are always ascending (`a..b` with a > b is empty, never a panic);
+# there is no bounds-order rule. A zero step is a compile error if
+# constant; a computed step must be proven non-zero (§10.3.1).
+for_stmt        = 'for' for_vars 'in' expr [ 'step' expr ]
+                  { loop_invariant } { decl_or_stmt }
+                  'end' 'for' .
+for_vars        = ( lc_id | '_' )
+                | ( lc_id | '_' ) ',' ( lc_id | '_' )
+                    { ',' ( lc_id | '_' ) } .
+
+# return always requires a value. Void functions fall off the end (§11.1).
+# Multiple return values are comma-separated, no parentheses (§11.2.2).
+return_stmt     = 'return' expr { ',' expr } .
+yield_stmt      = 'yield' expr { ',' expr } .
+yield_from_stmt = 'yield' 'from' expr .
+panic_stmt      = 'panic' expr .
+assert_stmt     = 'assert' expr [ ',' expr ] .
+
+exit_when       = 'exit' 'when' expr .
+next_when       = 'next' 'when' expr .   # `next` contextual (R-01-CONTEXTUAL-1)
+
+try_stmt        = 'try'
+                  { decl_or_stmt }
+                  'when' 'panic' '(' lc_id [ ',' parameter ] ')'
+                  { decl_or_stmt }
+                  'end' 'try' .
+
+# A `with` binding is never rebound; `mutable` lets it be lent to
+# `mutable` parameters (R-15-WITH-16). Like every declaration it is
+# annotated (R-15-WITH-23); only `for` variables are inferred. A `with`
+# of one binding whose initialiser is an owning `Result(T, E)` or `@T`
+# takes it apart with a `when Err(name)` / `when NONE` arm
+# (R-15-WITH-33, R-15-WITH-26).
+with_stmt       = 'with' [ 'mutable' ] lc_id ':' type_expr
+                  { ',' [ 'mutable' ] lc_id ':' type_expr } '=' expr
+                  { decl_or_stmt }
+                  [ 'when' ( 'Err' '(' lc_id ')' | 'NONE' )
+                    { decl_or_stmt } ]
+                  [ 'when' 'panic' '(' lc_id ')'
+                    { decl_or_stmt } ]
+                  'end' 'with' .
+
+# `spawn` is gone. Concurrency is handled by the `Task` package's
+# functions: `Task.scope()`, `Task.start(parent, f, args…)`,
+# `Task.detach(parent, f, args…)`, `Task.join(t)`, `Task.kill(t)`,
+# `Task.is_complete(t)`, `Task.join_all(tasks)`. The `panic_to:` form
+# is now a named parameter on `start` / `detach`; binding a task
+# scope to a `with` statement is the standard pattern (§13.2).
+
+select_stmt     = 'select'
+                  { select_branch }+
+                  'end' 'select' .
+
+select_branch   = 'when' lc_id ':' type_expr '=' expr { decl_or_stmt }
+                | 'when' 'timeout' '(' expr ')' { decl_or_stmt } .
+
+respond_stmt    = 'respond' '(' expr ',' expr ')' .
+
+expr_stmt       = expr .
+
+
+# ================================================================
+# 6. Expressions (highest to lowest precedence)
+# ================================================================
+
+# Precedence (tightest binds first; ten tiers, R-09-PREC-1):
+#    14  CALL       function/constructor call
+#    13  POSTFIX    . [] ? '
+#    12  EXP        **                            (right-assoc)
+#    11  UNARY      +, - (prefix)
+#    10  MUL        * /                           (no mod / no div)
+#     9  ADD        + -
+#     8  TO         to                            (unit conversion, §2.14;
+#                                                  non-associative)
+#     7  CONCAT     &
+#     6  RANGE      ..                            (non-associative)
+#     5  COMPARE    == <> < > <= >= in            (non-chaining)
+#     4  NOT        not                           (cannot mix with binary
+#                                                  boolean without parens)
+#     3  BOOLEAN    and | or | xor | implies       (single tier; mixing
+#                                                  any two requires parens;
+#                                                  xor is non-short-circuit;
+#                                                  implies does not chain)
+#
+# Integer division and modulo are functions, not operators
+# (`Math.quotient`, `Math.remainder`).  Bitwise operations are
+# functions in package `Bits` (`Bits.bit_and`, `Bits.bit_or`,
+# `Bits.bit_xor`, `Bits.bit_not`, `Bits.shift_left`,
+# `Bits.shift_right`).  `if` and `case` are statements only — never
+# expressions.
+
+expr            = bool_expr .
+
+# Same-operator chains only; mixing two of {and, or, xor, implies} in a
+# single expression is a syntax error (parens force the precedence the
+# programmer wants). `implies` does not chain: one `implies` per
+# unparenthesised expression (R-09-IMPLIES-2), `a implies b` being
+# `(not a) or b` with `b` evaluated only when `a` is TRUE.
+bool_expr       = compare_expr ( 'and' compare_expr )+
+                | compare_expr ( 'or'  compare_expr )+
+                | compare_expr ( 'xor' compare_expr )+
+                | compare_expr 'implies' compare_expr
+                | compare_expr
+                | 'not' compare_expr .
+
+compare_expr    = range_expr [ ( '==' | '<>' | '<' | '>' | '<=' | '>=' | 'in' )
+                                range_expr ] .
+range_expr      = concat_expr [ '..' concat_expr ] .   # non-associative
+concat_expr     = to_expr { '&' to_expr } .
+# `x to U` (R-02-UNIT-9): the right operand is a unit expression, not an
+# expression, so it extends over every `*`, `/` and `**` that follows and
+# arithmetic continues only in parentheses. `to` is an operator only
+# between a complete operand and a unit expression: the argument name of
+# `round(x, to = T, mode = m)` is followed by `=` and stays a name.
+to_expr         = add_expr [ 'to' unit_expr ] .
+add_expr        = mul_expr { ( '+' | '-' ) mul_expr } .
+mul_expr        = unary_expr { ( '*' | '/' ) unary_expr } .
+unary_expr      = ( '-' | '+' ) unary_expr | exp_expr .
+exp_expr        = postfix_expr [ '**' unary_expr ] .      # right-assoc
+
+postfix_expr    = primary
+                | postfix_expr '.' ( lc_id | UC_ID | Type_id )  # member
+                | postfix_expr '[' expr ']'                 # index
+                | postfix_expr '?'                          # existence
+                | postfix_expr "'" lc_id                    # attribute
+                | postfix_expr "'" 'try' '(' expr ')'       # total narrowing T'try(x) -> @T (§2.9)
+                | postfix_expr '.' 'from' '(' lc_id { ',' lc_id } ')'  # query element binder (§9.6.3)
+                | call_expr
+                | constructor_expr .
+
+# `.from(name)` (§9.6.3) binds the query element for the rest of the
+# chain; the two-binder `.from(k, v)` form names a Map element's
+# key/value pair. It must be the first chain op and appear at most once.
+call_expr       = lc_id '(' [ argument , ... ] ')'                 # plain call
+                | postfix_expr '.' lc_id '(' [ argument , ... ] ')' . # method call
+
+# A type-name call; its meaning follows the kind of the callee, found by
+# lookup (R-02-CONV-9). The parenthesised type-argument list is allowed only
+# for a collection literal (R-07-LIT-*, e.g. `List(Quantity).fill(...)`); a
+# class constructor call takes no type arguments (R-07-CTOR-10).
+constructor_expr = ( type_name
+                   | TYPE_PARAM                             # `T(x)` in a generic body
+                   | type_name '(' type_param_arg , ... ')' )
+                   '(' [ argument , ... ] ')' .
+
+# `from t` (first argument only) is copy-with-changes (R-04-TEMPLATE-1,
+# R-07-TEMPLATE-1).
+argument        = expr | lc_id '=' expr | 'from' expr .     # positional, named or template
+
+primary         = identifier
+                | TYPE_PARAM                                # `T'first`, `T'try(x)`
+                | integer | real
+                | string | format_string
+                | multiline_string | multiline_format_string
+                | '(' expr ')'
+                | quantifier .
+
+# Quantifier expression (§9.4.2): `all` / `some` are contextual keywords,
+# recognised when followed by an identifier and `in` (R-01-CONTEXTUAL-1).
+# The body extends as far right as the expression goes, so a quantifier
+# that is an operand of an operator is parenthesised (R-09-QUANT-2); it
+# desugars to `xs.from(x).all(p)` / `xs.from(x).any(p)` (R-09-QUANT-1).
+quantifier      = ( 'all' | 'some' ) lc_id 'in' range_expr ':' expr .
+
+
+# ================================================================
+# 7. Literals
+# ================================================================
+
+# Underscore grouping is base-aware; see the lexer notes at the top
+# of this file. The productions below show only the digit alphabet.
+integer         = digit { digit | '_' }
+                | '0x' hex_digit { hex_digit | '_' }
+                | '0b' bin_digit { bin_digit | '_' }
+                | '0o' oct_digit { oct_digit | '_' } .
+real            = digit { digit | '_' } '.' digit { digit | '_' }
+                  [ ( 'e' | 'E' ) [ '+' | '-' ] digit { digit } ] .
+
+# No character literals (R-01-CHAR_STR-5): a one-glyph string literal
+# is a String or a single member, by context (R-02-GLYPH-4). A one-line
+# literal holds printable code points and the space only
+# (R-03-LITERAL-4), in NFC (R-03-LITERAL-5).
+string          = '"' { char | '""' } '"' .
+format_string   = 'f"' { char | '""' | interpolation } '"' .
+multiline_string = '"""' { any } '"""' .
+multiline_format_string = 'f"""' { any | interpolation } '"""' .
+interpolation   = '{' expr [ ':' format_spec ] '}' .
+format_spec     = { any except '}' } .
+
+comment         = '#' { any except newline } .
+
+
+# ================================================================
+# 8. Reserved words
+# ================================================================
+
+# and assert callback case class contract delta
+# digits else elsif end ensure exit external for from function gateway
+# group if in internal is layout mutable not or
+# package panic private public require respond return
+# select step timeout try type use when while
+# with xor yield implies
+#
+# Contextual (R-01-CONTEXTUAL-1; ordinary identifiers elsewhere):
+#   all, some          - quantifier expressions (spec 9.4.2): a keyword only
+#                        before an identifier and `in`; `all` and `some`
+#                        stay ordinary names and `xs.all(p)` stays the query.
+#   next               - moved from reserved 2026-11-18. A keyword only
+#                        as the first word of a statement followed by
+#                        `when` or by the end of the statement (the
+#                        next_when production); `next(mutable it)`
+#                        (§6.4.1) and `next(p)` (R-02-POS-4) are calls.
+#
+# Removed in the 2026-05 sweep:
+#   div mod rem        — division/modulo are functions
+#                        (`Math.quotient`, `Math.remainder`).
+#   subtype range      — unified `type X is …`; `..` carries range.
+#   band bor bxor bnot — bitwise are functions in `Bits`.
+#   shl shr            — likewise (`Bits.shift_left`, `Bits.shift_right`).
+#   spawn              — concurrency is the `Task` package.
+#   approximate        — retired by the decimal/i128 milestone
+#                        (2026-05 M0). `digits N a..b` is now the
+#                        IEEE-float surface; `delta D a..b` is the
+#                        Ada-style fixed-point surface.
+#
+# Added at the Oct-Nov 2026 decision integration:
+#   layout             - introducer of a layout declaration (spec 16.11);
+#                        the layout body grammar is provisional pending
+#                        its syntax review and has no production yet.
+#
+# Added 2026-12-09:
+#   implies            - boolean implication, `(not a) or b` with `b`
+#                        evaluated only when `a` is TRUE (spec 9.4.1).
+#
+# Added in the 2026-05 sweep:
+#   ensure             — postconditions (paired with `require`).
+#   xor                — boolean exclusive-or (non-short-circuit).
+#   delta              — Ada-style fixed-point declaration head
+#                        (decimal/i128 M0).

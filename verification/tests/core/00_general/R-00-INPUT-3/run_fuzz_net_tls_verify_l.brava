@@ -1,0 +1,276 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-net-tls-verify-l
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     CertificateVerify: rounds 13751..15000 of 20000 mutants, 127 parsed, 118 verified, 0 accepted, 3 unchanged
+#@run-seconds:       75
+
+# R-00-INPUT-3, the deterministic fuzz driver of #2067 over the TLS 1.3
+# client's CertificateVerify handling (finding #2218, gate B3): 20,000 mutants
+# (flip a byte to a hostile value, truncate, splice, rotate; one to three in a
+# row) of the Ed25519 CertificateVerify of a captured server flight.
+# certificate_verify is the client's parser; every mutant is parsed and mapped
+# to an offered scheme, and every changed mutant under an offered scheme is
+# verified over the seed transcript hash as RFC 8446 section 4.4.3 builds it:
+# no changed message verifies. The one LCG stream of 20,000 mutants (seed
+# 20261222) is split in 16 fixtures of 1,250 rounds so each fits the
+# verifier's run budget with room to spare (finding #2221; verifying the whole
+# stream takes 50 s, 461 s under the guarded heap): run_fuzz_net_tls_verify_a
+# runs rounds 1..1250, _b 1251..2500, _c 2501..3750, _d 3751..5000, _e
+# 5001..6250, _f 6251..7500, _g 7501..8750, _h 8751..10000, _i 10001..11250,
+# _j 11251..12500, _k 12501..13750, _l 13751..15000, _m 15001..16250, _n
+# 16251..17500, _o 17501..18750, _p 18751..20000. Each advances the state past
+# the earlier rounds first, so together they verify exactly the mutants of the
+# single run (20,000 mutants, 2,158 parsed, 1,992 verified, 0 accepted, 48
+# unchanged).
+
+use Bits
+use Collections
+use Discrete
+use Io
+use Memory
+use NetCertificateSignatures
+use NetTlsHandshakeWire
+use NetX509
+use Utf8
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+type Nibble is 0..15
+
+MASK: Wide = 2_147_483_647
+STREAM_ROUNDS: Tally = 20_000
+FIRST_ROUND: Tally = 13_751
+LAST_ROUND: Tally = 15_000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# One to three mutations in a row (the count drawn from the state), from the
+# corpus, each from the state before. One mutation keeps more mutants deep
+# inside the certificate grammar; three reach farther from it.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    depth: Place = place_in(bit_xor(state, 0x5A5A5A5A), 3)
+    if depth == 1
+        return once
+    end if
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    if depth == 2
+        return twice
+    end if
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function nibble(glyph: CodePoint) return Nibble require none ensure none is
+    code: @Byte = Byte'try(Discrete.code(glyph))
+    if not code?
+        panic "seed hexadecimal holds a non-ASCII character"
+    end if
+    value: Byte = code
+    if value >= 48 and value <= 57
+        return Nibble(value - 48)
+    end if
+    if value >= 97 and value <= 102
+        return Nibble(value - 87)
+    end if
+    panic "seed hexadecimal holds a non-hexadecimal character"
+end nibble
+
+function from_hex(text: String) return List(Byte) require none ensure none is
+    mutable out: List(Byte) = List()
+    mutable high: Nibble = 0
+    mutable odd: Boolean = FALSE
+    for glyph in text
+        value: Nibble = nibble(glyph)
+        if odd
+            out = append(out, Byte(high * 16 + value))
+        else
+            high = value
+        end if
+        odd = not odd
+    end for
+    result: List(Byte) = out
+    return result
+end from_hex
+
+
+# The seeds: verification/scenarios/net_tls/fuzz_flight_seeds.py (deterministic, reproducible).
+CERTIFICATE_HEX: String = "000001350001303082012c3081dfa00302010202020b7b300506032b6570301e311c301a06035504030c13427261766120544c532066757a7a20726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301c311a301806035504030c117365727665722e62726176612e74657374302a300506032b65700321006fbe35211b0f0bf637c85401fb6a2fe95e58b927aedd2f2d0744ad56dc1240a7a3433041300c0603551d130101ff04023000301c0603551d110415301382117365727665722e62726176612e7465737430130603551d25040c300a06082b06010505070301300506032b6570034100f0498737f68e98d49dae49a595625a7378df5e09d5999a593de295c316037558c4e5fcdfa3cb14f9f2e13a2040370719af3e2778fcd4a8bf39cc10bc29a468050000"
+VERIFY_HASH_HEX: String = "eeab7b6a4c84efa705260f20a8f8411053067398174791de390e5ab498f16a81"
+CERTIFICATE_VERIFY_HEX: String = "08070040c51b6c2cfb95a78316ac54f278f0f7fa27fc1f7ed423b08c216dddb50ea0f0e9b2d19f98675edeaaae7e8307e5665801ca3b56c8ad00f2ccb49bcf9f47f1fa06"
+
+# A hostile byte: a TLS boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 8)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when 5
+            return Byte(0x16)
+        when 6
+            return Byte(0x2B)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+function bump(tally: Tally) return Tally require none ensure none is
+    if tally < Tally'last
+        return tally + 1
+    end if
+    return tally
+end bump
+
+VERIFY_CONTEXT: String = "TLS 1.3, server CertificateVerify"
+
+function scheme_of(code: WireWord) return @VerificationScheme require none ensure none is
+    case code is
+        when RSA_PSS_RSAE_SHA256
+            return RsaPssSha256
+        when ECDSA_P256_SHA256
+            return EcdsaP256Sha256
+        when ED25519_SCHEME
+            return Ed25519
+        when others
+            return NONE
+    end case
+end scheme_of
+
+# Every CertificateVerify mutant parses or fails with no panic; one that
+# parses under an offered scheme is verified like the client verifies it
+# (RFC 8446 section 4.4.3), and only the seed signature verifies.
+function fuzz_verify(corpus: List(Byte), key: CertificateKey, hash: List(Byte), seed: Seed) return Tally, Tally, Tally, Tally
+    require none ensure none is
+    padding_byte: List(Byte) = List(Byte(0x20))
+    signed: List(Byte) = repeat(padding_byte, 64) & Utf8.encode(VERIFY_CONTEXT) & List(Byte(0)) & hash
+    original: @SignatureMessage = certificate_verify(corpus)
+    if not original?
+        panic "the seed CertificateVerify does not parse"
+    end if
+    seed_signature: List(Byte) = original.signature
+    seed_scheme: @VerificationScheme = scheme_of(original.scheme)
+    if not seed_scheme? or not verify_tls_signature(key, seed_scheme, signed, seed_signature)
+        panic "the seed CertificateVerify does not verify"
+    end if
+    mutable state: Seed = seed
+    for skipped in 1..FIRST_ROUND - 1
+        state = next_seed(state)
+    end for
+    mutable parsed: Tally = 0
+    mutable verified: Tally = 0
+    mutable accepted: Tally = 0
+    mutable unchanged: Tally = 0
+    for round in FIRST_ROUND..LAST_ROUND
+        state = next_seed(state)
+        wire: List(Byte) = mutant(corpus, state)
+        fields: @SignatureMessage = certificate_verify(wire)
+        if fields?
+            parsed = bump(parsed)
+            scheme: @VerificationScheme = scheme_of(fields.scheme)
+            # An unchanged mutant is the seed, which main verifies once.
+            if wire == corpus
+                unchanged = bump(unchanged)
+            elsif scheme?
+                verified = bump(verified)
+                if verify_tls_signature(key, scheme, signed, fields.signature)
+                    if wire <> corpus
+                        panic "a changed CertificateVerify was accepted"
+                    end if
+                    accepted = bump(accepted)
+                end if
+            else
+                # No offered scheme: the client rejects it before verifying.
+            end if
+        end if
+    end for
+    return parsed, verified, accepted, unchanged
+end fuzz_verify
+
+function main() require none ensure none is
+    chain: @List(List(Byte)) = certificate_chain(from_hex(CERTIFICATE_HEX))
+    if not chain?
+        panic "the seed Certificate does not decode"
+    end if
+    seed_chain: List(List(Byte)) = chain
+    leaf_bytes: @List(Byte) = get(seed_chain, 1)
+    if not leaf_bytes?
+        panic "the seed Certificate is empty"
+    end if
+    leaf: @Certificate = read_certificate(leaf_bytes)
+    if not leaf?
+        panic "the seed leaf does not parse"
+    end if
+    parsed: Tally, verified: Tally, accepted: Tally, unchanged: Tally =
+        fuzz_verify(from_hex(CERTIFICATE_VERIFY_HEX), leaf.public_key, from_hex(VERIFY_HASH_HEX), 20261222)
+    Io.print_line(f"CertificateVerify: rounds {FIRST_ROUND}..{LAST_ROUND} of {STREAM_ROUNDS} mutants, {parsed} parsed, {verified} verified, {accepted} accepted, {unchanged} unchanged")
+end main

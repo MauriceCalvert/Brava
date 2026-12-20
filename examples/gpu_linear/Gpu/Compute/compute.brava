@@ -1,0 +1,218 @@
+# Gpu.Compute package — device-resident tensors, transfers and kernels
+# (see ../../gpu_linear.brava).
+#
+# Host-side reference implementation, like the parent package Gpu:
+# the types and the ordering contract are those of the CUDA backend,
+# the bodies compute on the CPU. In the CUDA backend:
+#
+#   upload         cudaMemcpyAsync host->device (from pinned memory)
+#   matmul         cublasSetStream + cublasSgemm
+#   broadcast_add  custom kernel (bias added to every row)
+#   relu           custom kernel (element-wise max(x, 0))
+#   download       cudaMemcpyAsync device->host + cudaEventRecord
+#   await          cudaEventSynchronize on that event
+#
+# Every submission returns at once; the stream runs them in order.
+# `download` returns a PendingMatrix: the class exposes no element
+# access at all, so the only way to read the result is `await`,
+# which waits for that specific DMA. Reading before the copy has
+# landed is not expressible.
+
+package Gpu.Compute is
+
+    use Tensor
+    use Gpu
+    use Collections
+    use Math
+
+public
+
+    # A matrix in device memory.
+    class GpuMatrix is
+    public
+        constructor GpuMatrix(on: DeviceIndex, m: Matrix)
+            require none
+        is
+            device = on
+            content = m
+        end GpuMatrix
+
+        function gpu_rows(g: GpuMatrix) return Extent is
+            return rows(g.content)
+        end gpu_rows
+
+        function gpu_cols(g: GpuMatrix) return Extent is
+            return cols(g.content)
+        end gpu_cols
+
+        # Backend access to the device buffer, for the kernels below.
+        # (In the CUDA backend this is the device pointer handed to a
+        # kernel, never host data.)
+        function host_of(g: GpuMatrix) return Matrix is
+            return g.content
+        end host_of
+    private
+        device: DeviceIndex
+        content: Matrix
+    end GpuMatrix
+
+    # A vector in device memory.
+    class GpuVector is
+    public
+        constructor GpuVector(on: DeviceIndex, v: Vector)
+            require none
+        is
+            device = on
+            content = v
+        end GpuVector
+
+        function gpu_length(g: GpuVector) return Extent is
+            return vector_length(g.content)
+        end gpu_length
+
+        # Backend access to the device buffer (see host_of).
+        function vector_of(g: GpuVector) return Vector is
+            return g.content
+        end vector_of
+    private
+        device: DeviceIndex
+        content: Vector
+    end GpuVector
+
+    # A device-to-host copy in flight. Opaque until awaited.
+    class PendingMatrix is
+    public
+        constructor PendingMatrix(m: Matrix)
+            require none
+        is
+            landing = m
+        end PendingMatrix
+
+        # Block until the DMA recorded by `download` has completed,
+        # then return the host matrix. Work submitted to the stream
+        # after the download may still be running.
+        function await(p: PendingMatrix) return Matrix is
+            return p.landing
+        end await
+    private
+        landing: Matrix
+    end PendingMatrix
+
+    # Host -> device, asynchronous from pinned memory.
+    function upload(s: GpuStream, p: PinnedMatrix) return GpuMatrix is
+        return GpuMatrix(stream_device(s), pinned_matrix(p))
+    end upload
+
+    function upload(s: GpuStream, p: PinnedVector) return GpuVector is
+        return GpuVector(stream_device(s), pinned_vector(p))
+    end upload
+
+    # a @ b (SGEMM). The inner extents must agree; an element read past
+    # an operand's data counts as zero (matrix() states the shapes), and
+    # each sum runs in Wide, brought back to Single clamped.
+    function matmul(s: GpuStream, a: GpuMatrix, b: GpuMatrix)
+        return GpuMatrix
+    is
+        am: Matrix = host_of(a)
+        bm: Matrix = host_of(b)
+        if cols(am) <> rows(bm)
+            panic f"matmul: {cols(am)} columns against {rows(bm)} rows"
+        end if
+        av: List(Single) = elements(am)
+        bv: List(Single) = elements(bm)
+        inner: Extent = cols(am)
+        width: Extent = cols(bm)
+        height: Extent = rows(am)
+        mutable out: List(Single) = List()
+        for r in 1..height
+            for c in 1..width
+                total: Wide = 0.0
+                for k in 1..inner
+                    invariant total <= 1.0e300 and total >= -1.0e300
+                    total = total + Wide(element_at(av, (r - 1) * inner + k)) *
+                                    Wide(element_at(bv, (k - 1) * width + c))
+                    if total > 1.0e300
+                        total = 1.0e300
+                    end if
+                    if total < -1.0e300
+                        total = -1.0e300
+                    end if
+                end for
+                out = append(out, to_single(total))
+            end for
+        end for
+        product: List(Single) = out       # move out of the mutable local
+        return GpuMatrix(stream_device(s),
+                         matrix(height, width, product))
+    end matmul
+
+    # m + bias, the bias vector added to every row (the bias length
+    # must be the row width).
+    function broadcast_add(s: GpuStream, m: GpuMatrix, bias: GpuVector)
+        return GpuMatrix
+    is
+        hm: Matrix = host_of(m)
+        mv: List(Single) = elements(hm)
+        bv: List(Single) = entries(vector_of(bias))
+        width: Extent = cols(hm)
+        if count(bv) <> width
+            panic f"broadcast_add: a bias of {count(bv)} for rows of {width}"
+        end if
+        height: Extent = rows(hm)
+        mutable out: List(Single) = List()
+        for r in 1..height
+            for c in 1..width
+                out = append(out, to_single(Wide(element_at(mv, (r - 1) * width + c)) +
+                                            Wide(element_at(bv, c))))
+            end for
+        end for
+        sums: List(Single) = out
+        return GpuMatrix(stream_device(s), matrix(height, width, sums))
+    end broadcast_add
+
+
+
+    # Element-wise max(x, 0).
+    function relu(s: GpuStream, m: GpuMatrix) return GpuMatrix is
+        hm: Matrix = host_of(m)
+        mutable out: List(Single) = List()
+        for x in elements(hm)
+            value_y: Single = Single(0.0)
+            if x > Single(0.0)
+                value_y = x
+            end if
+            out = append(out, value_y)
+        end for
+        clipped: List(Single) = out
+        return GpuMatrix(stream_device(s),
+                         matrix(rows(hm), cols(hm), clipped))
+    end relu
+
+    # Device -> host, asynchronous; the result is pending until
+    # awaited.
+    function download(s: GpuStream, m: GpuMatrix) return PendingMatrix is
+        return PendingMatrix(host_of(m))
+    end download
+
+private
+
+    # The element at a 1-based position of a flat list, zero past it.
+    function element_at(data: List(Single), index: FlatIndex) return Single is
+        if index > count(data)
+            return Single(0.0)
+        end if
+        return data[index]
+    end element_at
+
+    # A Wide result brought back to Single, clamped to +/-3.0e38.
+    function to_single(x: Wide) return Single is
+        if x > 3.0e38
+            return Single(3.0e38)
+        end if
+        if x < -3.0e38
+            return Single(-3.0e38)
+        end if
+        return round(x, to = Single, mode = HalfEven)
+    end to_single
+
+end Gpu.Compute

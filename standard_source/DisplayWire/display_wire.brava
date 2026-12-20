@@ -1,0 +1,590 @@
+# display_wire.brava
+#
+# §17.49 Display: the message table that the browser host speaks with its
+# page and the Windows host with its worker (R-17-DISPLAY-WEB-4,
+# R-17-DISPLAY-WIN-0). Every message is a 32-bit type, the message's
+# whole length in bytes, then 32-bit fields (a frame number and a probe
+# token are 64-bit), all little-endian. This package encodes both
+# directions and decodes both, every length and value checked: a peer's
+# message is hostile input (R-17-DISPLAY-15).
+
+package DisplayWire is
+    use Collections
+    use Discrete
+    use Display
+    use Image
+    use Math
+    use Memory
+    use Si
+    use Utf8
+public
+    type Wide is -2 ** 62..2 ** 62
+
+    MESSAGE_LIMIT = 16_777_216   # the longest message either way
+    BAND          = 64           # a Tiles region is a band of this many rows
+    VERSION       = 1
+
+    HELLO    = 1
+    READY    = 2
+    TILES    = 3
+    SHOWN    = 8
+    INPUT    = 9
+    RESIZE   = 10
+    PING     = 11
+    PONG     = 12
+
+    # ---- Messages from the page or the worker -----------------------------
+
+    type PeerMessage is
+        (ReadyMessage(gpu: Boolean, side: Wide, size: Extent, scale: ScalePercent),
+         ShownMessage(number: Wide),
+         InputMessage(event: DisplayEvent),
+         ResizeMessage(size: Extent, scale: ScalePercent),
+         PingMessage(token: Wide),
+         PongMessage,
+         BadMessage(detail: ErrorText))
+
+    # A message from the peer, checked as hostile input. `closes` admits
+    # Input kind 9, CloseRequested, which the Windows worker sends and the
+    # page never does (the page closes its socket instead).
+    function peer_message(message: List(Byte), closes: Boolean) return PeerMessage
+        require none ensure none is
+        size: Wide = count(message)
+        if size < 8 or word32(message, 5) <> size
+            return bad("a message whose length is not its size")
+        end if
+        kind: Wide = word32(message, 1)
+        if kind == READY
+            if size <> 32
+                return bad("a Ready of the wrong length")
+            end if
+            gpu: Wide = word32(message, 9)
+            side: Wide = word32(message, 13)
+            scale: @ScalePercent = ScalePercent'try(word32(message, 21) * Percent)
+            size_read: @Extent = extent_at(message, 25)
+            if gpu > 1 or (not scale?) or (not size_read?)
+                return bad("a Ready with a value out of range")
+            end if
+            return PeerMessage.ReadyMessage(gpu = gpu == 1, side = side, size = size_read, scale = scale)
+        end if
+        if kind == SHOWN
+            if size <> 16 or word32(message, 13) >= 1_073_741_824
+                return bad("a Shown of the wrong length or number")
+            end if
+            return PeerMessage.ShownMessage(number = word32(message, 9) + 4_294_967_296 * word32(message, 13))
+        end if
+        if kind == RESIZE
+            if size <> 20
+                return bad("a Resize of the wrong length")
+            end if
+            scale: @ScalePercent = ScalePercent'try(word32(message, 17) * Percent)
+            size_read: @Extent = extent_at(message, 9)
+            if (not scale?) or (not size_read?)
+                return bad("a Resize with a value out of range")
+            end if
+            return PeerMessage.ResizeMessage(size = size_read, scale = scale)
+        end if
+        if kind == PING or kind == PONG
+            if size <> 16 or word32(message, 13) >= 1_073_741_824
+                return bad("a Ping or Pong of the wrong length")
+            end if
+            if kind == PONG
+                return PeerMessage.PongMessage
+            end if
+            return PeerMessage.PingMessage(token = word32(message, 9) + 4_294_967_296 * word32(message, 13))
+        end if
+        if kind == INPUT
+            if size < 12
+                return bad("an Input of the wrong length")
+            end if
+            event: @DisplayEvent = input_event(message, closes)
+            if not event?
+                return bad("an Input of the wrong length or with a value out of range")
+            end if
+            return PeerMessage.InputMessage(event = event)
+        end if
+        return bad("a message type the peer does not send")
+    end peer_message
+
+    # ---- Messages from the host -------------------------------------------
+
+    # `Hello`: version, backdrop, resizable, title; to the Windows worker
+    # (`sized`) also the initial client width and height after the title.
+    function hello_message(spec: WindowSpec, sized: Boolean) return List(Byte)
+        require none ensure none is
+        title: List(Byte) = Utf8.encode(spec.title)
+        mutable length: Wide = 24 + count(title)
+        if sized
+            length = length + 8
+        end if
+        mutable out: List(Byte) = put32(put32(List(), HELLO), length)
+        out = put32(out, VERSION)
+        out = append(append(append(append(out, spec.backdrop.red), spec.backdrop.green), spec.backdrop.blue), 255)
+        if spec.resizable
+            out = put32(out, 1)
+        else
+            out = put32(out, 0)
+        end if
+        out = put32(out, count(title)) & title
+        if sized
+            out = put32(put32(out, Wide(spec.size.width)), Wide(spec.size.height))
+        end if
+        result: List(Byte) = out
+        return result
+    end hello_message
+
+    function ping_message(token: Wide) return List(Byte)
+        require none ensure none is
+        return put64(put32(put32(List(), PING), 16), token)
+    end ping_message
+
+    function pong_message(token: Wide) return List(Byte)
+        require none ensure none is
+        return put64(put32(put32(List(), PONG), 16), token)
+    end pong_message
+
+    # ---- Tiles ---------------------------------------------------------------
+
+    # The regions of a frame to send: left, top, width and height of each
+    # band of BAND rows across the whole width that differs between the
+    # page's or worker's pixels `last` and the frame's `rgba` (every band
+    # when `last` is another size).
+    function changed_regions(last: List(Byte), rgba: List(Byte), width: Wide, height: Wide) return List(Wide)
+        require none ensure none is
+        whole: Boolean = count(last) <> count(rgba)
+        mutable picked: List(Wide) = List()
+        top: Wide = 0
+        while top < height
+            tall: Wide = Math.min(Wide(BAND), height - top)
+            if whole or band_changed(last, rgba, width, top, tall)
+                picked = append(append(append(append(picked, 0), top), width), tall)
+            end if
+            top = top + BAND
+        end while
+        result: List(Wide) = picked
+        return result
+    end changed_regions
+
+    # The first and last positions in `regions` (four words per region) of
+    # each Tiles message, so that no message exceeds MESSAGE_LIMIT: pairs
+    # of positions, one pair per message, at least one message.
+    function tiles_groups(regions: List(Wide)) return List(Wide)
+        require none ensure none is
+        mutable groups: List(Wide) = List()
+        first: Wide = 1
+        size_so_far: Wide = 32
+        place: Wide = 1
+        while place + 3 <= count(regions)
+            tile_bytes: Wide = 16 + 4 * regions[place + 2] * regions[place + 3]
+            if size_so_far + tile_bytes > MESSAGE_LIMIT
+                groups = append(append(groups, first), place - 1)
+                first = place
+                size_so_far = 32
+            end if
+            size_so_far = size_so_far + tile_bytes
+            place = place + 4
+        end while
+        groups = append(append(groups, first), count(regions))
+        result: List(Wide) = groups
+        return result
+    end tiles_groups
+
+    # The length of the Tiles message of the regions `first` .. `last`.
+    function tiles_size(regions: List(Wide), first: Wide, last: Wide) return Wide
+        require none ensure none is
+        mutable size: Wide = 32
+        place: Wide = first
+        while place + 3 <= last
+            size = size + 16 + 4 * regions[place + 2] * regions[place + 3]
+            place = place + 4
+        end while
+        result: Wide = size
+        return result
+    end tiles_size
+
+    # The 32 bytes that open a Tiles message: type, length, frame number,
+    # final, the raster's width and height, and its region count.
+    function tiles_head(regions: List(Wide), first: Wide, last: Wide, number: Wide, final: Boolean,
+                        width: Wide, height: Wide) return List(Byte)
+        require none ensure none is
+        final_word: Wide = 0
+        if final
+            final_word = 1
+        end if
+        message: List(Byte) = put64(put32(put32(List(), TILES), tiles_size(regions, first, last)), number)
+        return put32(put32(put32(put32(message, final_word), width), height), Math.quotient(last - first + 1, 4))
+    end tiles_head
+
+    # The 16 bytes that open the region at `place`: left, top, width, height.
+    function region_head(regions: List(Wide), place: Wide) return List(Byte)
+        require none ensure none is
+        return put32(put32(put32(put32(List(), regions[place]), regions[place + 1]), regions[place + 2]),
+                     regions[place + 3])
+    end region_head
+
+    # The position in a frame's RGBA bytes where row `top` begins.
+    function band_offset(width: Wide, top: Wide) return Wide
+        require none ensure none is
+        line: Coordinate = Coordinate(top)
+        across: Coordinate = Coordinate(width)
+        return 4 * line * across + 1
+    end band_offset
+
+    # ---- The worker's side (R-17-DISPLAY-WIN-0) -------------------------------
+
+    type HostMessage is
+        (HelloMessage(backdrop: Pixel, resizable: Boolean, title: String, size: Extent),
+         TilesMessage(number: Wide, final: Boolean, width: Side, height: Side, regions: Wide),
+         HostPing(token: Wide),
+         HostPong,
+         HostBad(detail: ErrorText))
+
+    # A message from the host to the worker, checked as the page checks
+    # the host's. `head` is the whole message of declared `length`, except
+    # a Tiles message, whose 32-byte head it is: the worker checks the
+    # regions as it copies them out of its buffer.
+    function host_message(head: List(Byte), length: Wide) return HostMessage
+        require none ensure none is
+        size: Wide = count(head)
+        if size < 8 or word32(head, 5) <> length or length > MESSAGE_LIMIT
+            return HostMessage.HostBad(detail = "a message whose length is not its size")
+        end if
+        message: List(Byte) = head
+        if word32(head, 1) <> TILES and size <> length
+            return HostMessage.HostBad(detail = "a message whose length is not its size")
+        end if
+        kind: Wide = word32(message, 1)
+        if kind == HELLO
+            if size < 32 or word32(message, 9) <> VERSION or message[16] <> 255 or word32(message, 17) > 1
+                return HostMessage.HostBad(detail = "a Hello of another version or with a value out of range")
+            end if
+            title_length: Wide = word32(message, 21)
+            if size <> 32 + title_length
+                return HostMessage.HostBad(detail = "a Hello of the wrong length")
+            end if
+            decoded: Result(String, Utf8.DecodeError) = Utf8.decode(part(message, 25, 24 + title_length))
+            size_read: @Extent = extent_at(message, 25 + title_length)
+            case decoded is
+                when Err
+                    return HostMessage.HostBad(detail = "a Hello whose title is not UTF-8")
+                when Ok
+                    if not size_read?
+                        return HostMessage.HostBad(detail = "a Hello with a size out of range")
+                    end if
+                    return HostMessage.HelloMessage(backdrop = Pixel(red = message[13], green = message[14],
+                                                                     blue = message[15], alpha = 255),
+                                                    resizable = word32(message, 17) == 1,
+                                                    title = decoded.value, size = size_read)
+            end case
+        end if
+        if kind == TILES
+            if size <> 32 or word32(message, 13) >= 1_073_741_824 or word32(message, 17) > 1
+                return HostMessage.HostBad(detail = "a Tiles of the wrong length or number")
+            end if
+            width: @Side = Side'try(word32(message, 21))
+            height: @Side = Side'try(word32(message, 25))
+            if (not width?) or (not height?)
+                return HostMessage.HostBad(detail = "a Tiles with a size out of range")
+            end if
+            return HostMessage.TilesMessage(number = word32(message, 9) + 4_294_967_296 * word32(message, 13),
+                                            final = word32(message, 17) == 1, width = width, height = height,
+                                            regions = word32(message, 29))
+        end if
+        if kind == PING or kind == PONG
+            if size <> 16 or word32(message, 13) >= 1_073_741_824
+                return HostMessage.HostBad(detail = "a Ping or Pong of the wrong length")
+            end if
+            if kind == PONG
+                return HostMessage.HostPong
+            end if
+            return HostMessage.HostPing(token = word32(message, 9) + 4_294_967_296 * word32(message, 13))
+        end if
+        return HostMessage.HostBad(detail = "a message type the host does not send")
+    end host_message
+
+    # `Ready` from the worker: no WebGPU, the largest side and no storage
+    # buffer, the scale and the client size.
+    function ready_message(side: Wide, size: Extent, scale: ScalePercent) return List(Byte)
+        require none ensure none is
+        head: List(Byte) = put32(put32(put32(put32(put32(List(), READY), 32), 0), side), 0)
+        return put32(put32(put32(head, Wide(scale / Percent)), Wide(size.width)), Wide(size.height))
+    end ready_message
+
+    function shown_message(number: Wide) return List(Byte)
+        require none ensure none is
+        return put64(put32(put32(List(), SHOWN), 16), number)
+    end shown_message
+
+    function resize_message(size: Extent, scale: ScalePercent) return List(Byte)
+        require none ensure none is
+        return put32(put32(put32(put32(put32(List(), RESIZE), 20), Wide(size.width)), Wide(size.height)),
+                     Wide(scale / Percent))
+    end resize_message
+
+    # `Input` for one event: the kinds of R-17-DISPLAY-WEB-4 and kind 9,
+    # CloseRequested. NONE for an event no peer reports.
+    function input_message(event: DisplayEvent) return @List(Byte)
+        require none ensure none is
+        case event is
+            when KeyPressed
+                repeated: Wide = 0
+                if event.repeated
+                    repeated = 1
+                end if
+                return input_head(24, 1) & put32(put32(put32(List(), Discrete.ordinal(event.key)),
+                                                       modifier_bits(event.modifiers)), repeated)
+            when KeyReleased
+                return input_head(20, 2) & put32(put32(List(), Discrete.ordinal(event.key)),
+                                                 modifier_bits(event.modifiers))
+            when TextEntered
+                text: List(Byte) = Utf8.encode(to_string(event.text))
+                return put32(input_head(16 + count(text), 3), count(text)) & text
+            when PointerMoved
+                return input_head(24, 4) & put32(position_bytes(event.at), modifier_bits(event.modifiers))
+            when PointerPressed
+                return input_head(28, 5) & put32(put32(position_bytes(event.at), Discrete.ordinal(event.button)),
+                                                 modifier_bits(event.modifiers))
+            when PointerReleased
+                return input_head(28, 6) & put32(put32(position_bytes(event.at), Discrete.ordinal(event.button)),
+                                                 modifier_bits(event.modifiers))
+            when Wheel
+                return input_head(28, 7) & put32(put32(position_bytes(event.at), Wide(event.horizontal)),
+                                                 Wide(event.vertical))
+            when FocusChanged
+                focused: Wide = 0
+                if event.focused
+                    focused = 1
+                end if
+                return put32(input_head(16, 8), focused)
+            when CloseRequested
+                return input_head(12, 9)
+            when Opened | Resized | FrameShown | Lost | EventsDropped
+                return NONE
+        end case
+    end input_message
+
+    # ---- Words -----------------------------------------------------------------
+
+    # The length a message at `at` in `buffer` declares, or -1 while its
+    # first eight bytes have not all arrived.
+    function declared_length(buffer: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        if at < 1 or at + 7 > count(buffer)
+            return -1
+        end if
+        return word32(buffer, at + 4)
+    end declared_length
+
+    function put32(out: List(Byte), value: Wide) return List(Byte)
+        require none ensure none is
+        word: Wide = Math.remainder(value, 4_294_967_296)
+        return append(append(append(append(out, Byte(Math.remainder(word, 256))),
+                                           Byte(Math.remainder(Math.quotient(word, 256), 256))),
+                                    Byte(Math.remainder(Math.quotient(word, 65_536), 256))),
+                      Byte(Math.quotient(word, 16_777_216)))
+    end put32
+
+    function put64(out: List(Byte), value: Wide) return List(Byte)
+        require none ensure none is
+        return put32(put32(out, Math.remainder(value, 4_294_967_296)), Math.quotient(value, 4_294_967_296))
+    end put64
+
+    function word32(bytes: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        return Wide(bytes[at]) + 256 * Wide(bytes[at + 1]) + 65_536 * Wide(bytes[at + 2]) +
+               16_777_216 * Wide(bytes[at + 3])
+    end word32
+
+    function signed32(bytes: List(Byte), at: Wide) return Wide
+        require none ensure none is
+        word: Wide = word32(bytes, at)
+        if word >= 2_147_483_648
+            return word - 4_294_967_296
+        end if
+        return word
+    end signed32
+
+    # The bytes `first` .. `last` of `xs` (empty when `last < first`).
+    function part(xs: List(Byte), first: Wide, last: Wide) return List(Byte)
+        require none ensure none is
+        if last < first
+            return List()
+        end if
+        return slice(xs, first..last)
+    end part
+
+private
+    type Coordinate is 0..65_535
+
+    function bad(detail: ErrorText) return PeerMessage
+        require none ensure none is
+        return PeerMessage.BadMessage(detail = detail)
+    end bad
+
+    # Whether rows `top` .. `top + tall - 1` differ between the two frames.
+    function band_changed(last: List(Byte), rgba: List(Byte), width: Wide, top: Wide, tall: Wide) return Boolean
+        require none ensure none is
+        start: Wide = band_offset(width, top)
+        finish: Wide = band_offset(width, top + tall) - 1
+        return slice(last, start..finish) <> slice(rgba, start..finish)
+    end band_changed
+
+    function input_head(size: Wide, kind: Wide) return List(Byte)
+        require none ensure none is
+        return put32(put32(put32(List(), INPUT), size), kind)
+    end input_head
+
+    function modifier_bits(held: Modifiers) return Wide
+        require none ensure none is
+        mutable bits: Wide = 0
+        if held.shift
+            bits = bits + 1
+        end if
+        if held.control
+            bits = bits + 2
+        end if
+        if held.alt
+            bits = bits + 4
+        end if
+        if held.super
+            bits = bits + 8
+        end if
+        result: Wide = bits
+        return result
+    end modifier_bits
+
+    function position_bytes(at: PointerPosition) return List(Byte)
+        require none ensure none is
+        return put32(put32(List(), Wide(at.column)), Wide(at.row))
+    end position_bytes
+
+    function extent_at(message: List(Byte), at: Wide) return @Extent
+        require none ensure none is
+        width: @Side = Side'try(word32(message, at))
+        height: @Side = Side'try(word32(message, at + 4))
+        if (not width?) or (not height?)
+            return NONE
+        end if
+        return Extent(width = width, height = height)
+    end extent_at
+
+    function modifiers_at(message: List(Byte), at: Wide) return @Modifiers
+        require none ensure none is
+        bits: Wide = word32(message, at)
+        if bits > 15
+            return NONE
+        end if
+        return Modifiers(shift = Math.remainder(bits, 2) == 1, control = Math.remainder(Math.quotient(bits, 2), 2) == 1,
+                         alt = Math.remainder(Math.quotient(bits, 4), 2) == 1, super = bits >= 8)
+    end modifiers_at
+
+    function position_at(message: List(Byte), at: Wide) return @PointerPosition
+        require none ensure none is
+        column: @PlacementCoordinate = PlacementCoordinate'try(signed32(message, at))
+        row: @PlacementCoordinate = PlacementCoordinate'try(signed32(message, at + 4))
+        if (not column?) or (not row?)
+            return NONE
+        end if
+        return PointerPosition(column = column, row = row)
+    end position_at
+
+    function button_at(message: List(Byte), at: Wide) return @PointerButton
+        require none ensure none is
+        number: Wide = word32(message, at)
+        if number < 1 or number > 5
+            return NONE
+        end if
+        return Discrete.try_val(PointerButton, number)
+    end button_at
+
+    function input_event(message: List(Byte), closes: Boolean) return @DisplayEvent
+        require none ensure none is
+        size: Wide = count(message)
+        kind: Wide = word32(message, 9)
+        if kind == 1 or kind == 2
+            if (kind == 1 and size <> 24) or (kind == 2 and size <> 20)
+                return NONE
+            end if
+            key: @Key = Discrete.try_val(Key, word32(message, 13))
+            held: @Modifiers = modifiers_at(message, 17)
+            if (not key?) or (not held?)
+                return NONE
+            end if
+            if kind == 2
+                return DisplayEvent.KeyReleased(key = key, modifiers = held)
+            end if
+            repeated: Wide = word32(message, 21)
+            if repeated > 1
+                return NONE
+            end if
+            return DisplayEvent.KeyPressed(key = key, modifiers = held, repeated = repeated == 1)
+        end if
+        if kind == 3
+            if size < 16 or word32(message, 13) <> size - 16
+                return NONE
+            end if
+            decoded: Result(String, Utf8.DecodeError) = Utf8.decode(part(message, 17, size))
+            case decoded is
+                when Err
+                    return NONE
+                when Ok
+                    if count(decoded.value) < 1 or count(decoded.value) > 64
+                        return NONE
+                    end if
+                    text: EventText = event_text(decoded.value)
+                    return DisplayEvent.TextEntered(text = text)
+            end case
+        end if
+        if kind == 4
+            if size <> 24
+                return NONE
+            end if
+            at: @PointerPosition = position_at(message, 13)
+            held: @Modifiers = modifiers_at(message, 21)
+            if (not at?) or (not held?)
+                return NONE
+            end if
+            return DisplayEvent.PointerMoved(at = at, modifiers = held)
+        end if
+        if kind == 5 or kind == 6
+            if size <> 28
+                return NONE
+            end if
+            at: @PointerPosition = position_at(message, 13)
+            button: @PointerButton = button_at(message, 21)
+            held: @Modifiers = modifiers_at(message, 25)
+            if (not at?) or (not button?) or (not held?)
+                return NONE
+            end if
+            if kind == 5
+                return DisplayEvent.PointerPressed(at = at, button = button, modifiers = held)
+            end if
+            return DisplayEvent.PointerReleased(at = at, button = button, modifiers = held)
+        end if
+        if kind == 7
+            if size <> 28
+                return NONE
+            end if
+            at: @PointerPosition = position_at(message, 13)
+            horizontal: @WheelSteps = WheelSteps'try(signed32(message, 21))
+            vertical: @WheelSteps = WheelSteps'try(signed32(message, 25))
+            if (not at?) or (not horizontal?) or (not vertical?)
+                return NONE
+            end if
+            return DisplayEvent.Wheel(at = at, horizontal = horizontal, vertical = vertical)
+        end if
+        if kind == 8
+            if size <> 16 or word32(message, 13) > 1
+                return NONE
+            end if
+            return DisplayEvent.FocusChanged(focused = word32(message, 13) == 1)
+        end if
+        if kind == 9 and closes
+            if size <> 12
+                return NONE
+            end if
+            return DisplayEvent.CloseRequested
+        end if
+        return NONE
+    end input_event
+end DisplayWire

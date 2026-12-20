@@ -1,0 +1,562 @@
+-- runtime/ryu64.brava — Ryū shortest-decimal float-to-string (f64).
+--
+-- Copyright 2018 Ulf Adams
+-- Modifications copyright 2019 Caleb Spare
+--
+-- The contents of this file may be used under the terms of the Apache
+-- License, Version 2.0 (see standard_source/to_string/LICENSE). This is a
+-- Brava translation of the f64 path of cespare/ryu (ryu64.go + ryu.go),
+-- itself a Go translation of Ulf Adams' reference C. Algorithm: Ulf Adams,
+-- "Ryū: Fast Float-to-String Conversion" (PLDI 2018).
+--
+-- real_to_string (convert.brava) calls ryu_format_f64 (and real_write
+-- calls ryu_write_f64, which allocates nothing) to produce the
+-- shortest decimal that round-trips to the same f64, formatted per
+-- R-17-FORMAT-2: plain when -6 < n <= 21 (0.5, 1500.0, 3.141592653589793),
+-- otherwise scientific (1.0e+100, 5.0e-324); NaN, +Inf, -Inf spelled out.
+--
+-- Everything works in raw 64-bit words via the internal raw_* / umul_hi /
+-- pow5_*_ptr intrinsics (intrinsics.brava): raw_shift_* are logical,
+-- raw_add / raw_mul wrap, raw_ult is the one unsigned compare (the
+-- mul_shift_64 carry). Values fed to raw_quotient / raw_remainder stay
+-- well under 2^60 and non-negative, so signed sdiv/srem agree with the
+-- unsigned division Ryū specifies.
+
+package Runtime.RtRyu64 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStrings
+    use Memory
+
+public
+
+    -- The bytes ryu_write_f64 / ryu_write_f32 work in: the text (48), the
+    -- decimal (m, e) record (32) and m's digits (24), rounded up.
+    RYU_SCRATCH: Count = 128
+
+    -- floor(log_10(2^e)) for e in [0, 1650].
+    function ryu_log10_pow2(e: Count) return Count is
+        return raw_shift_right(e * 78913, 18)
+    end ryu_log10_pow2
+
+    -- floor(log_10(5^e)) for e in [0, 2620].
+    function ryu_log10_pow5(e: Count) return Count is
+        return raw_shift_right(e * 732923, 20)
+    end ryu_log10_pow5
+
+    -- ceil(log_2(5^e)), or 1 when e == 0, for e in [0, 3528].
+    function ryu_pow5_bits(e: Count) return Count is
+        return raw_shift_right(e * 1217359, 19) + 1
+    end ryu_pow5_bits
+
+    -- Number of decimal digits of u (1..17). Loop is bounded; u <= ~1e17.
+    function ryu_decimal_len(u: Count) return Count is
+        n: Count = 1
+        v: Count = u
+        while TRUE
+            exit when v < 10
+            v = raw_quotient(v, 10)
+            n = n + 1
+        end while
+        return n
+    end ryu_decimal_len
+
+    -- Largest n such that 5^n divides v.
+    function ryu_pow5_factor(v: Count) return Count is
+        n: Count = 0
+        x: Count = v
+        while TRUE
+            exit when raw_remainder(x, 5) <> 0
+            x = raw_quotient(x, 5)
+            n = n + 1
+        end while
+        return n
+    end ryu_pow5_factor
+
+    function ryu_multiple_of_power_of_five(v: Count, p: Count) return Boolean is
+        return ryu_pow5_factor(v) >= p
+    end ryu_multiple_of_power_of_five
+
+    -- v has at least p trailing zero bits.
+    function ryu_multiple_of_power_of_two(v: Count, p: Count) return Boolean is
+        mask: Count = raw_sub(raw_shift_left(1, p), 1)
+        return raw_bit_and(v, mask) == 0
+    end ryu_multiple_of_power_of_two
+
+    -- (hi << (64-shift)) | (lo >>> shift), shift in [2, 59].
+    function ryu_shift_right_128(hi: Count, lo: Count, shift: Count) return Count is
+        left:  Count = raw_shift_left(hi, 64 - shift)
+        right: Count = raw_shift_right(lo, shift)
+        return raw_bit_or(left, right)
+    end ryu_shift_right_128
+
+    -- mulShift64: high bits of m * mul (a 128-bit constant {mul_lo, mul_hi}),
+    -- right-shifted by (shift - 64). Carry-propagated 128-bit accumulate.
+    function ryu_mul_shift(m: Count, mul_lo: Count, mul_hi: Count,
+                           shift: Count) return Count is
+        hihi: Count = umul_hi(m, mul_hi)
+        hilo: Count = raw_mul(m, mul_hi)
+        lohi: Count = umul_hi(m, mul_lo)
+        sum_lo: Count = raw_add(lohi, hilo)
+        sum_hi: Count = hihi
+        if raw_ult(sum_lo, lohi)
+            sum_hi = raw_add(sum_hi, 1)
+        end if
+        return ryu_shift_right_128(sum_hi, sum_lo, shift - 64)
+    end ryu_mul_shift
+
+    -- Read the lo / hi i64 words of pow5 table entry `idx` (entry = 16 bytes).
+    function ryu_pow5_split_lo(idx: Count) return Count is
+        return load_i64(ptr_add(pow5_split_ptr(), idx * 16))
+    end ryu_pow5_split_lo
+
+    function ryu_pow5_split_hi(idx: Count) return Count is
+        return load_i64(ptr_add(pow5_split_ptr(), idx * 16 + 8))
+    end ryu_pow5_split_hi
+
+    function ryu_pow5_inv_lo(idx: Count) return Count is
+        return load_i64(ptr_add(pow5_inv_split_ptr(), idx * 16))
+    end ryu_pow5_inv_lo
+
+    function ryu_pow5_inv_hi(idx: Count) return Count is
+        return load_i64(ptr_add(pow5_inv_split_ptr(), idx * 16 + 8))
+    end ryu_pow5_inv_hi
+
+    -- float64ToDecimalExactInt fast path. Returns the decimal mantissa in
+    -- out_m and exponent in out_e via a 3-slot scratch buffer:
+    --   slot 0 = ok (1 / 0), slot 1 = m, slot 2 = e.
+    -- mant is the raw 52-bit field, exp the raw 11-bit field (both nonzero
+    -- path: exp in [1, 2046]).
+    function ryu_exact_int(mant: Count, exp: Count, out: @Byte) return Boolean is
+        MANT_BITS: Count = 52
+        BIAS:      Count = 1023
+        -- Go computes `e := exp - bias64` in unsigned arithmetic, so for
+        -- exp < bias64 (any value < 1.0) e wraps to a huge value and the
+        -- `e > mantBits64` guard fires. We mirror that with an unsigned
+        -- compare: return false (not an exact integer) whenever e, read
+        -- unsigned, exceeds 52 — this both rejects sub-1.0 values and
+        -- avoids an out-of-range (UB) shift below.
+        e: Count = raw_sub(exp, BIAS)
+        if raw_ult(MANT_BITS, e)
+            return FALSE
+        end if
+        shift: Count = raw_sub(MANT_BITS, e)
+        -- mant | (1 << 52)  (restore the implicit leading 1)
+        full: Count = raw_bit_or(mant, raw_shift_left(1, MANT_BITS))
+        m: Count = raw_shift_right(full, shift)
+        -- Reject when the shift dropped set bits (value is not an integer).
+        if raw_shift_left(m, shift) <> full
+            return FALSE
+        end if
+        de: Count = 0
+        while TRUE
+            exit when raw_remainder(m, 10) <> 0
+            m = raw_quotient(m, 10)
+            de = de + 1
+        end while
+        store_i64(ptr_add(out, 8), m)
+        store_i64(ptr_add(out, 16), de)
+        return TRUE
+    end ryu_exact_int
+
+    -- float64ToDecimal: the main Ryū kernel. Writes decimal mantissa to
+    -- out slot 1 and exponent to out slot 2 (same scratch layout).
+    function ryu_to_decimal(mant: Count, exp: Count, out: @Byte) is
+        ryu_to_decimal_bits(mant, exp, 52, 1023, out)
+    end ryu_to_decimal
+
+    -- The kernel on the raw fields of an IEEE format with mant_bits
+    -- explicit mantissa bits and exponent bias `bias`: binary64 (52,
+    -- 1023), or binary32 (23, 127) for a digits 1..7 value, whose
+    -- rounding interval is the binary32 one (finding #606). The binary64
+    -- tables cover the binary32 exponents and mantissas.
+    function ryu_to_decimal_bits(mant: Count, exp: Count, mant_bits: Count, bias: Count, out: @Byte) is
+        e2: Count = 0
+        m2: Count = 0
+        if exp == 0
+            e2 = raw_sub(raw_sub(raw_sub(1, bias), mant_bits), 2)
+            m2 = mant
+        else
+            e2 = raw_sub(raw_sub(raw_sub(exp, bias), mant_bits), 2)
+            m2 = raw_bit_or(raw_shift_left(1, mant_bits), mant)
+        end if
+        even: Boolean = raw_bit_and(m2, 1) == 0
+        accept_bounds: Boolean = even
+
+        mv: Count = raw_mul(4, m2)
+        mm_shift: Count = 0
+        if mant <> 0 or exp <= 1
+            mm_shift = 1
+        end if
+
+        vr: Count = 0
+        vp: Count = 0
+        vm: Count = 0
+        e10: Count = 0
+        vm_trailing_zeros: Boolean = FALSE
+        vr_trailing_zeros: Boolean = FALSE
+
+        -- mv = 4*m2 (already computed); the +2 / -1-mm_shift neighbours
+        -- mp / mm of the rounding interval are precomputed once.
+        mvp:   Count = raw_add(mv, 2)
+        mvm:   Count = raw_sub(raw_sub(mv, 1), mm_shift)
+        if e2 >= 0
+            q: Count = ryu_log10_pow2(e2)
+            if e2 > 3
+                q = raw_sub(q, 1)
+            end if
+            e10 = q
+            -- pow5InvNumBits64 = 122
+            k: Count = raw_sub(raw_add(122, ryu_pow5_bits(q)), 1)
+            i: Count = raw_add(raw_add(raw_sub(0, e2), q), k)
+            lo: Count = ryu_pow5_inv_lo(q)
+            hi: Count = ryu_pow5_inv_hi(q)
+            vr = ryu_mul_shift(mv, lo, hi, i)
+            vp = ryu_mul_shift(mvp, lo, hi, i)
+            vm = ryu_mul_shift(mvm, lo, hi, i)
+            if q <= 21
+                if raw_remainder(mv, 5) == 0
+                    vr_trailing_zeros = ryu_multiple_of_power_of_five(mv, q)
+                elsif accept_bounds
+                    vm_trailing_zeros =
+                        ryu_multiple_of_power_of_five(raw_sub(raw_sub(mv, 1), mm_shift), q)
+                elsif ryu_multiple_of_power_of_five(raw_add(mv, 2), q)
+                    vp = raw_sub(vp, 1)
+                end if
+            end if
+        else
+            q: Count = ryu_log10_pow5(raw_sub(0, e2))
+            if raw_sub(0, e2) > 1
+                q = raw_sub(q, 1)
+            end if
+            e10 = raw_add(q, e2)
+            i: Count = raw_sub(raw_sub(0, e2), q)
+            -- pow5NumBits64 = 121
+            k: Count = raw_sub(ryu_pow5_bits(i), 121)
+            j: Count = raw_sub(q, k)
+            lo: Count = ryu_pow5_split_lo(i)
+            hi: Count = ryu_pow5_split_hi(i)
+            vr = ryu_mul_shift(mv, lo, hi, j)
+            vp = ryu_mul_shift(mvp, lo, hi, j)
+            vm = ryu_mul_shift(mvm, lo, hi, j)
+            if q <= 1
+                vr_trailing_zeros = TRUE
+                if accept_bounds
+                    vm_trailing_zeros = mm_shift == 1
+                else
+                    vp = raw_sub(vp, 1)
+                end if
+            elsif q < 63
+                vr_trailing_zeros = ryu_multiple_of_power_of_two(mv, raw_sub(q, 1))
+            end if
+        end if
+
+        -- Step 4: shortest representation in [vm, vp].
+        removed: Count = 0
+        last_removed: Count = 0
+        out_m: Count = 0
+        if vm_trailing_zeros or vr_trailing_zeros
+            while TRUE
+                vp_div10: Count = raw_quotient(vp, 10)
+                vm_div10: Count = raw_quotient(vm, 10)
+                exit when vp_div10 <= vm_div10
+                vm_mod10: Count = raw_remainder(vm, 10)
+                vr_div10: Count = raw_quotient(vr, 10)
+                vr_mod10: Count = raw_remainder(vr, 10)
+                vm_trailing_zeros = vm_trailing_zeros and vm_mod10 == 0
+                vr_trailing_zeros = vr_trailing_zeros and last_removed == 0
+                last_removed = vr_mod10
+                vr = vr_div10
+                vp = vp_div10
+                vm = vm_div10
+                removed = raw_add(removed, 1)
+            end while
+            if vm_trailing_zeros
+                while TRUE
+                    vm_mod10: Count = raw_remainder(vm, 10)
+                    exit when vm_mod10 <> 0
+                    vr_div10: Count = raw_quotient(vr, 10)
+                    vr_mod10: Count = raw_remainder(vr, 10)
+                    vr_trailing_zeros = vr_trailing_zeros and last_removed == 0
+                    last_removed = vr_mod10
+                    vr = vr_div10
+                    vp = raw_quotient(vp, 10)
+                    vm = raw_quotient(vm, 10)
+                    removed = raw_add(removed, 1)
+                end while
+            end if
+            if vr_trailing_zeros and last_removed == 5 and raw_remainder(vr, 2) == 0
+                last_removed = 4
+            end if
+            out_m = vr
+            if (vr == vm and ((not accept_bounds) or (not vm_trailing_zeros)))
+                    or last_removed >= 5
+                out_m = raw_add(out_m, 1)
+            end if
+        else
+            round_up: Boolean = FALSE
+            while raw_quotient(vp, 100) > raw_quotient(vm, 100)
+                round_up = raw_remainder(vr, 100) >= 50
+                vr = raw_quotient(vr, 100)
+                vp = raw_quotient(vp, 100)
+                vm = raw_quotient(vm, 100)
+                removed = raw_add(removed, 2)
+            end while
+            while raw_quotient(vp, 10) > raw_quotient(vm, 10)
+                round_up = raw_remainder(vr, 10) >= 5
+                vr = raw_quotient(vr, 10)
+                vp = raw_quotient(vp, 10)
+                vm = raw_quotient(vm, 10)
+                removed = raw_add(removed, 1)
+            end while
+            out_m = vr
+            if vr == vm or round_up
+                out_m = raw_add(out_m, 1)
+            end if
+        end if
+
+        store_i64(ptr_add(out, 8), out_m)
+        store_i64(ptr_add(out, 16), raw_add(e10, removed))
+    end ryu_to_decimal_bits
+
+    -- Format decimal mantissa m, exponent e (value = m * 10^e), with sign,
+    -- per R-17-FORMAT-2 (finding #454). With d the digits of m (length L)
+    -- and n = e + L, so that the value is 0.d x 10^n: plain notation when
+    -- -6 < n <= 21 (0.1, 1500.0, 0.000001), otherwise d.ddd + 'e' + signed
+    -- exponent (1.0e+22, 1.5e-7). A decimal point is always written, with
+    -- .0 when no fractional digit remains (3.0, 1.0e+22).
+    --
+    -- The text is written at buf (48 bytes: the worst case is sign + "0." +
+    -- 5 zeros + 17 digits, or 21 digits + ".0"), m's digits at dp (24
+    -- bytes); the result is the text's length. Nothing is allocated, so the
+    -- panic image can format a real value into its reserved block
+    -- (R-15-SINK-20).
+    function ryu_write_decimal(m: Count, e: Count, neg: Boolean,
+                               buf: @Byte, dp: @Byte) return Count is
+        pos:     Count = 0
+
+        if neg
+            store_byte(ptr_add(buf, pos), 45)            -- '-'
+            pos = pos + 1
+        end if
+
+        out_len: Count = ryu_decimal_len(m)
+        -- Digits of m, most significant first.
+        v:      Count = m
+        di:     Count = 0
+        while TRUE
+            exit when di >= out_len
+            masked: Count = raw_bit_and(raw_add(raw_remainder(v, 10), 48), 255)
+            store_byte(ptr_add(dp, out_len - 1 - di), Byte(masked))
+            v = raw_quotient(v, 10)
+            di = di + 1
+        end while
+
+        n: Count = raw_add(e, out_len)
+        k: Count = 0
+        if n > -6 and n <= 21
+            if n <= 0
+                -- 0.000ddd
+                store_byte(ptr_add(buf, pos), 48)
+                store_byte(ptr_add(buf, pos + 1), 46)
+                pos = pos + 2
+                k = 0
+                while TRUE
+                    exit when k >= raw_sub(0, n)
+                    store_byte(ptr_add(buf, pos), 48)
+                    pos = pos + 1
+                    k = k + 1
+                end while
+                k = 0
+                while TRUE
+                    exit when k >= out_len
+                    store_byte(ptr_add(buf, pos), load_byte(ptr_add(dp, k)))
+                    pos = pos + 1
+                    k = k + 1
+                end while
+            else
+                -- integer part: the first n digits, zero-padded past L
+                k = 0
+                while TRUE
+                    exit when k >= n
+                    if k < out_len
+                        store_byte(ptr_add(buf, pos), load_byte(ptr_add(dp, k)))
+                    else
+                        store_byte(ptr_add(buf, pos), 48)
+                    end if
+                    pos = pos + 1
+                    k = k + 1
+                end while
+                store_byte(ptr_add(buf, pos), 46)        -- '.'
+                pos = pos + 1
+                if n >= out_len
+                    store_byte(ptr_add(buf, pos), 48)    -- '.0'
+                    pos = pos + 1
+                else
+                    k = n
+                    while TRUE
+                        exit when k >= out_len
+                        store_byte(ptr_add(buf, pos), load_byte(ptr_add(dp, k)))
+                        pos = pos + 1
+                        k = k + 1
+                    end while
+                end if
+            end if
+            return pos
+        end if
+
+        -- Scientific: d.ddd (d.0 for one digit), 'e', sign, exponent n - 1.
+        store_byte(ptr_add(buf, pos), load_byte(dp))
+        store_byte(ptr_add(buf, pos + 1), 46)            -- '.'
+        pos = pos + 2
+        if out_len > 1
+            k = 1
+            while TRUE
+                exit when k >= out_len
+                store_byte(ptr_add(buf, pos), load_byte(ptr_add(dp, k)))
+                pos = pos + 1
+                k = k + 1
+            end while
+        else
+            store_byte(ptr_add(buf, pos), 48)
+            pos = pos + 1
+        end if
+        store_byte(ptr_add(buf, pos), 101)               -- 'e'
+        pos = pos + 1
+        exp: Count = raw_sub(n, 1)
+        if exp < 0
+            store_byte(ptr_add(buf, pos), 45)            -- '-'
+            exp = raw_sub(0, exp)
+        else
+            store_byte(ptr_add(buf, pos), 43)            -- '+'
+        end if
+        pos = pos + 1
+        d2: Count = raw_remainder(exp, 10)
+        exp = raw_quotient(exp, 10)
+        d1: Count = raw_remainder(exp, 10)
+        d0: Count = raw_quotient(exp, 10)
+        if d0 > 0
+            store_byte(ptr_add(buf, pos), Byte(raw_bit_and(raw_add(d0, 48), 255)))
+            pos = pos + 1
+        end if
+        if d0 > 0 or d1 > 0
+            store_byte(ptr_add(buf, pos), Byte(raw_bit_and(raw_add(d1, 48), 255)))
+            pos = pos + 1
+        end if
+        store_byte(ptr_add(buf, pos), Byte(raw_bit_and(raw_add(d2, 48), 255)))
+        pos = pos + 1
+
+        return pos
+    end ryu_write_decimal
+
+    -- ryu_put_text: writes the ASCII literal s at buf, a byte per code
+    -- point; its length.
+    function ryu_put_text(buf: @Byte, s: @Byte) return Count is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            masked: Count = raw_bit_and(seq_slot(s, i), 255)
+            store_byte(ptr_add(buf, i), Byte(masked))
+            i = raw_add(i, 1)
+        end while
+        return n
+    end ryu_put_text
+
+    -- ryu_format_f64: the shortest round-tripping decimal of an arbitrary
+    -- f64 bit pattern (R-17-FORMAT-2), as a String. real_to_string calls
+    -- this; the text is ryu_write_f64's (ASCII), one code point per byte.
+    function ryu_format_f64(value: Real64) return @Byte is
+        scratch: @Byte = heap_new(RYU_SCRATCH)
+        n:       Count = ryu_write_f64(value, scratch)
+        s:       @Byte = text_of_ascii(scratch, n)
+        free(scratch)
+        return s
+    end ryu_format_f64
+
+    -- ryu_format_f32: as ryu_format_f64, for a binary32 value.
+    function ryu_format_f32(value: Real64) return @Byte is
+        scratch: @Byte = heap_new(RYU_SCRATCH)
+        n:       Count = ryu_write_f32(value, scratch)
+        s:       @Byte = text_of_ascii(scratch, n)
+        free(scratch)
+        return s
+    end ryu_format_f32
+
+    -- ryu_write_f64: writes the shortest round-tripping decimal of value at
+    -- buf and returns its length. buf holds RYU_SCRATCH (128) bytes: the
+    -- text at +0 (48 bytes), the decimal (m, e) at +64, m's digits at +104.
+    function ryu_write_f64(value: Real64, buf: @Byte) return Count is
+        MANT_BITS: Count = 52
+        EXP_BITS:  Count = 11
+        bits: Count = real_bits(value)
+        -- sign = top bit; mant = low 52 bits; exp = next 11 bits.
+        neg:  Boolean = raw_bit_and(raw_shift_right(bits, MANT_BITS + EXP_BITS), 1) == 1
+        mant: Count = raw_bit_and(bits, raw_sub(raw_shift_left(1, MANT_BITS), 1))
+        exp:  Count = raw_bit_and(raw_shift_right(bits, MANT_BITS),
+                                  raw_sub(raw_shift_left(1, EXP_BITS), 1))
+
+        -- Special cases: all-ones exponent (NaN / Inf) or zero value.
+        if exp == 2047
+            if mant <> 0
+                return ryu_put_text(buf, "NaN")
+            end if
+            if neg
+                return ryu_put_text(buf, "-Inf")
+            end if
+            return ryu_put_text(buf, "+Inf")
+        end if
+        if exp == 0 and mant == 0
+            -- Zero prints 0.0; -0 never appears (R-02-FLOAT-ZERO-2).
+            return ryu_put_text(buf, "0.0")
+        end if
+
+        out: @Byte = ptr_add(buf, 64)
+        ok: Boolean = ryu_exact_int(mant, exp, out)
+        if not ok
+            ryu_to_decimal(mant, exp, out)
+        end if
+        dm: Count = load_i64(ptr_add(out, 8))
+        de: Count = load_i64(ptr_add(out, 16))
+        return ryu_write_decimal(dm, de, neg, buf, ptr_add(buf, 104))
+    end ryu_write_f64
+
+    -- ryu_write_f32: the shortest decimal that rounds to the same binary32
+    -- value (a digits 1..7 value, held as an exactly representable
+    -- binary64; finding #606), written as ryu_write_f64 writes. An integer
+    -- below 2 ** 24 prints exactly, as for binary64.
+    function ryu_write_f32(value: Real64, buf: @Byte) return Count is
+        bits: Count = real_bits(value)
+        neg:  Boolean = raw_bit_and(raw_shift_right(bits, 63), 1) == 1
+        mant: Count = raw_bit_and(bits, raw_sub(raw_shift_left(1, 52), 1))
+        exp:  Count = raw_bit_and(raw_shift_right(bits, 52), 2047)
+        if exp == 2047 or (exp == 0 and mant == 0)
+            return ryu_write_f64(value, buf)
+        end if
+        out: @Byte = ptr_add(buf, 64)
+        -- The exact-integer path is shortest only below 2 ** 24, where
+        -- adjacent binary32 values differ by at most 1 (biased binary64
+        -- exponent 1047); above it 1e15 printed 999999986991104.0 (FX14).
+        exact: Boolean = FALSE
+        if exp < 1047
+            exact = ryu_exact_int(mant, exp, out)
+        end if
+        if not exact
+            -- binary32 fields: a normal value has exponent 897..1150 in
+            -- binary64; below that it is a binary32 subnormal m * 2^-149.
+            if exp >= 897
+                ryu_to_decimal_bits(raw_shift_right(mant, 29), raw_sub(exp, 896), 23, 127, out)
+            else
+                full: Count = raw_bit_or(raw_shift_left(1, 52), mant)
+                ryu_to_decimal_bits(raw_shift_right(full, raw_add(29, raw_sub(897, exp))), 0, 23, 127, out)
+            end if
+        end if
+        dm: Count = load_i64(ptr_add(out, 8))
+        de: Count = load_i64(ptr_add(out, 16))
+        return ryu_write_decimal(dm, de, neg, buf, ptr_add(buf, 104))
+    end ryu_write_f32
+
+end Runtime.RtRyu64

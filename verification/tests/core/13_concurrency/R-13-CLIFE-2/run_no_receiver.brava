@@ -1,0 +1,63 @@
+#@test_id:           T-13-CLIFE-2-run_no_receiver
+#@spec:              R-13-CLIFE-1, R-13-CLIFE-2, R-13-CLIFE-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     send 1: ChannelClosed
+#@expect-stdout:     sent 1
+#@expect-stdout:     sent 2
+#@expect-stdout:     send 3: ChannelClosed
+#@requires-backend:  llvm
+
+# Sec. 13.8.1 (finding #587): a maker task creates a channel and returns
+# only its send end. When the maker ends, its reference to the receive
+# end is dropped and no receive end is left, so a send that would block
+# panics ChannelClosed (R-13-CLIFE-2): at once on an unbounded channel,
+# after the buffer fills on a bounded one (R-13-CLIFE-3).
+use Io
+use Panic
+use Task
+use Concurrent
+
+type Item is 0..9
+
+# The maker task creates a channel and hands back only its send end; when
+# it ends, the receive end's last reference is gone.
+function make_unbounded() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), unread: SharedReceiver(Item) = channel()
+    return out
+end make_unbounded
+
+function make_bounded() return SharedSender(Item) require none ensure none is
+    out: SharedSender(Item), unread: SharedReceiver(Item) = channel(capacity = 2)
+    return out
+end make_bounded
+
+function try_send_one(out: SharedSender(Item), v: Item) require none ensure none is
+    try
+        send(out, v)
+        Io.print_line(f"sent {v}")
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(f"send {v}: ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end try_send_one
+
+function main() require none ensure none is
+    with root: TaskScope = Task.scope()
+        value_m: Task(SharedSender(Item)) = Task.start(root, make_unbounded)
+        lone: SharedSender(Item) = Task.join(value_m)
+        try_send_one(lone, Item(1))
+        value_b: Task(SharedSender(Item)) = Task.start(root, make_bounded)
+        boxed: SharedSender(Item) = Task.join(value_b)
+        try_send_one(boxed, Item(1))
+        try_send_one(boxed, Item(2))
+        try_send_one(boxed, Item(3))
+    end with
+end main

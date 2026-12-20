@@ -1,0 +1,420 @@
+# Framing and bounded parsing of the TLS 1.3 server handshake flight.
+package NetTlsHandshakeWire is
+    use Collections
+    use Math
+    use Memory
+    use NetCertificateLimits
+    use NetTlsRecord
+
+public
+    CLIENT_HELLO: Byte = 1
+    SERVER_HELLO: Byte = 2
+    NEW_SESSION_TICKET: Byte = 4
+    ENCRYPTED_EXTENSIONS: Byte = 8
+    CERTIFICATE: Byte = 11
+    CERTIFICATE_REQUEST: Byte = 13
+    CERTIFICATE_VERIFY: Byte = 15
+    FINISHED: Byte = 20
+    KEY_UPDATE: Byte = 24
+    MESSAGE_HASH: Byte = 254
+
+    WIRE_WORD_BYTES = 2
+    type WireWord is 0..65_535
+    RSA_PSS_RSAE_SHA256: WireWord = 0x0804
+    ECDSA_P256_SHA256: WireWord = 0x0403
+    ED25519_SCHEME: WireWord = 0x0807
+    RSA_PKCS1_SHA256: WireWord = 0x0401
+
+    SERVER_NAME_EXTENSION: WireWord = 0
+    SUPPORTED_GROUPS_EXTENSION: WireWord = 10
+    SIGNATURE_ALGORITHMS_EXTENSION: WireWord = 13
+    ALPN_EXTENSION: WireWord = 16
+    EARLY_DATA_EXTENSION: WireWord = 42
+    SUPPORTED_VERSIONS_EXTENSION: WireWord = 43
+    COOKIE_EXTENSION: WireWord = 44
+    SIGNATURE_ALGORITHMS_CERT_EXTENSION: WireWord = 50
+    KEY_SHARE_EXTENSION: WireWord = 51
+    EXTENSION_HEADER_BYTES = WIRE_WORD_BYTES * 2
+    # A handshake record carries at least one byte (RFC 8446 section 5.1
+    # forbids empty handshake fragments), so a message the reader accepts,
+    # its 4-byte header and a body of at most 64 KiB (MAX_HANDSHAKE_BODY),
+    # spans at most this many records: any fragmentation of it is valid and
+    # a record bound below this would refuse a conformant peer.
+    MAX_HANDSHAKE_RECORDS = 4 + 64 * 1024
+
+    group TlsExtension is
+        kind: WireWord
+        value: List(Byte)
+    end TlsExtension
+
+    function parse_extensions(wire: List(Byte)) return @List(TlsExtension) require none ensure none is
+        advertised: @WireWord = read_wire_word(wire, 1)
+        if not advertised? or count(wire) <> advertised + WIRE_WORD_BYTES
+            return NONE
+        end if
+        mutable items: List(TlsExtension) = List()
+        position: ElementCount = WIRE_WORD_BYTES + 1
+        end_position: @ElementCount = ElementCount'try(count(wire) + 1)
+        if not end_position?
+            return NONE
+        end if
+        until: ElementCount = end_position
+        while position < until
+            if until - position < EXTENSION_HEADER_BYTES
+                return NONE
+            end if
+            kind: @WireWord = read_wire_word(wire, position)
+            size_position: @ElementCount = ElementCount'try(position + WIRE_WORD_BYTES)
+            start: @ElementCount = ElementCount'try(position + EXTENSION_HEADER_BYTES)
+            if not kind? or not size_position? or not start?
+                return NONE
+            end if
+            size: @WireWord = read_wire_word(wire, size_position)
+            position = start
+            if not size? or size > until - position
+                return NONE
+            end if
+            next: @ElementCount = ElementCount'try(position + size)
+            if not next?
+                return NONE
+            end if
+            value: List(Byte) = List()
+            if size > 0
+                end_byte: @ElementCount = ElementCount'try(next - 1)
+                if not end_byte?
+                    return NONE
+                end if
+                last: ElementCount = end_byte
+                if position < 1 or last < position or last > count(wire)
+                    return NONE
+                end if
+                value = slice(wire, position..last)
+            end if
+            items = append(items, TlsExtension(kind = kind, value = value))
+            position = next
+        end while
+        result: List(TlsExtension) = items
+        return result
+    end parse_extensions
+
+    function unique_extension_types(extensions: List(TlsExtension)) return Boolean require none ensure none is
+        mutable kinds: List(WireWord) = List()
+        for item in extensions
+            kinds = append(kinds, item.kind)
+        end for
+        unsorted: List(WireWord) = kinds
+        ordered: List(WireWord) = sort(unsorted)
+        previous: @WireWord = NONE
+        for kind in ordered
+            if previous? and previous == kind
+                return FALSE
+            end if
+            previous = kind
+        end for
+        return TRUE
+    end unique_extension_types
+
+    function check_new_session_ticket(ticket: List(Byte)) return @RecordAlert require none ensure none is
+        nonce_size: @Byte = get(ticket, TICKET_NONCE_COUNT_OFFSET)
+        if count(ticket) < TICKET_MIN_SIZE or not nonce_size?
+            return RecordDecodeError
+        end if
+        ticket_size_at: ElementCount = ElementCount(TICKET_NONCE_COUNT_OFFSET + 1 + nonce_size)
+        ticket_size: @WireWord = read_wire_word(ticket, ticket_size_at)
+        if not ticket_size? or ticket_size == 0 or
+           ticket_size > count(ticket) - ticket_size_at - TICKET_VECTOR_OVERHEAD + 1
+            return RecordDecodeError
+        end if
+        extension_offset: ElementCount = ElementCount(ticket_size_at + WIRE_WORD_BYTES + ticket_size - 1)
+        extensions: @List(TlsExtension) = parse_extensions(right(ticket, count(ticket) - extension_offset))
+        if not extensions? or count(ticket) - extension_offset > MAX_TICKET_EXTENSIONS_BYTES + WIRE_WORD_BYTES
+            return RecordDecodeError
+        end if
+        for item in extensions
+            case item.kind is
+                when EARLY_DATA_EXTENSION
+                    if count(item.value) <> TICKET_EARLY_DATA_BYTES
+                        return RecordDecodeError
+                    end if
+                when SERVER_NAME_EXTENSION | SUPPORTED_GROUPS_EXTENSION | SIGNATURE_ALGORITHMS_EXTENSION |
+                     ALPN_EXTENSION | SUPPORTED_VERSIONS_EXTENSION | COOKIE_EXTENSION |
+                     SIGNATURE_ALGORITHMS_CERT_EXTENSION | KEY_SHARE_EXTENSION
+                    return RecordIllegalParameter
+                when others
+                    # RFC 8446 section 4.6.1 permits unrecognized ticket extensions.
+            end case
+        end for
+        if not unique_extension_types(extensions)
+            return RecordIllegalParameter
+        end if
+        return NONE
+    end check_new_session_ticket
+
+    type HandshakeBodySize is 0..MAX_HANDSHAKE_BODY
+
+    function handshake_message(kind: Byte, payload: List(Byte)) return @List(Byte) require none ensure none is
+        size: @WireHandshakeLength = WireHandshakeLength'try(count(payload))
+        if not size?
+            return NONE
+        end if
+        high: Byte = Byte(Math.quotient(size, DOUBLE_OCTET_RADIX))
+        lower: WireWord = WireWord(Math.remainder(size, DOUBLE_OCTET_RADIX))
+        return List(kind, high) & encode_wire_word(lower) & payload
+    end handshake_message
+
+    function empty_client_certificate() return @List(Byte) require none ensure none is
+        zero: List(Byte) = List(Byte(0))
+        return handshake_message(CERTIFICATE, repeat(zero, CERTIFICATE_LIST_PREFIX))
+    end empty_client_certificate
+
+    function encode_wire_word(value: WireWord) return List(Byte)
+        require none ensure count(encode_wire_word'result) == WIRE_WORD_BYTES is
+        return List(Byte(Math.quotient(value, OCTET_RADIX)), Byte(Math.remainder(value, OCTET_RADIX)))
+    end encode_wire_word
+
+    function read_wire_word(bytes: List(Byte), offset: ElementCount) return @WireWord require none ensure none is
+        high: @Byte = octet_at(bytes, offset)
+        low: @Byte = octet_at(bytes, offset + 1)
+        if not high? or not low?
+            return NONE
+        end if
+        return WireWord(high * OCTET_RADIX + low)
+    end read_wire_word
+
+    group HandshakeMessage is
+        kind: Byte
+        body: List(Byte)
+        encoded: List(Byte)
+    end HandshakeMessage
+
+    type HandshakeStep is (HandshakeMore(next: HandshakeReader),
+                           HandshakeReady(message: HandshakeMessage, remainder: List(Byte)),
+                           InvalidHandshakeFrame)
+
+    class HandshakeReader is
+    public
+        function start_handshake() return HandshakeReader require none ensure none is
+            return HandshakeReader(List(), List(), 0, NONE)
+        end start_handshake
+
+        function read_handshake(reader: HandshakeReader, fragment: List(Byte)) return HandshakeStep
+            require none ensure none is
+            if count(fragment) > MAX_TLS_FRAGMENT
+                return InvalidHandshakeFrame
+            end if
+            target: @HandshakeBodySize = reader.expected
+            if target?
+                expected: HandshakeBodySize = target
+                return append_body(reader.header, reader.chunks, reader.received, expected, fragment)
+            end if
+            header_missing: @HeaderLength = HeaderLength'try(HANDSHAKE_HEADER_SIZE - count(reader.header))
+            if not header_missing?
+                return InvalidHandshakeFrame
+            end if
+            take: ElementCount = ElementCount(header_missing)
+            if take > count(fragment)
+                take = count(fragment)
+            end if
+            header: List(Byte) = reader.header & left(fragment, take)
+            if count(header) < HANDSHAKE_HEADER_SIZE
+                return HandshakeMore(next = HandshakeReader(header, List(), 0, NONE))
+            end if
+            advertised: @WireHandshakeLength = unsigned_triplet(header, HANDSHAKE_LENGTH_OFFSET)
+            if not advertised?
+                return InvalidHandshakeFrame
+            end if
+            expected: @HandshakeBodySize = HandshakeBodySize'try(advertised)
+            if expected?
+                return append_body(header, List(), 0, expected, right(fragment, count(fragment) - take))
+            end if
+            return InvalidHandshakeFrame
+        end read_handshake
+
+    private
+        constructor HandshakeReader(prefix: List(Byte), body_parts: List(List(Byte)), used: HandshakeBodySize,
+                                    target: @HandshakeBodySize) require none is
+            header = prefix
+            chunks = body_parts
+            received = used
+            expected = target
+        end HandshakeReader
+        header: List(Byte)
+        chunks: List(List(Byte))
+        received: HandshakeBodySize
+        expected: @HandshakeBodySize
+        function append_body(header: List(Byte), chunks: List(List(Byte)), received: HandshakeBodySize,
+                             expected: HandshakeBodySize, fragment: List(Byte)) return HandshakeStep require none ensure none is
+            needed: @HandshakeBodySize = HandshakeBodySize'try(expected - received)
+            if not needed?
+                return InvalidHandshakeFrame
+            end if
+            need: HandshakeBodySize = needed
+            if count(fragment) < need
+                parts: List(List(Byte)) = chunks
+                if count(fragment) > 0
+                    parts = append(parts, fragment)
+                end if
+                advanced: @HandshakeBodySize = HandshakeBodySize'try(received + count(fragment))
+                if not advanced?
+                    return InvalidHandshakeFrame
+                end if
+                return HandshakeMore(next = HandshakeReader(header, parts, advanced, expected))
+            end if
+            kind: @Byte = get(header, 1)
+            if not kind?
+                return InvalidHandshakeFrame
+            end if
+            last: List(Byte) = left(fragment, need)
+            parts: List(List(Byte)) = append(chunks, last)
+            empty: List(Byte) = List()
+            body: List(Byte) = join(parts, empty)
+            message: HandshakeMessage = HandshakeMessage(kind = kind, body = body, encoded = header & body)
+            return HandshakeReady(message = message, remainder = right(fragment, count(fragment) - need))
+        end append_body
+
+    end HandshakeReader
+
+    group SignatureMessage is
+        scheme: WireWord
+        signature: List(Byte)
+    end SignatureMessage
+
+    # The signature is opaque<0..2^16-1> (RFC 8446 section 4.4.3): an empty
+    # one is well formed and fails verification with decrypt_error.
+    function certificate_verify(body: List(Byte)) return @SignatureMessage require none ensure none is
+        if count(body) < CERTIFICATE_VERIFY_PREFIX
+            return NONE
+        end if
+        scheme: @WireWord = read_wire_word(body, 1)
+        size: @WireWord = read_wire_word(body, SIGNATURE_LENGTH_OFFSET)
+        if not scheme? or not size? or size <> count(body) - CERTIFICATE_VERIFY_PREFIX
+            return NONE
+        end if
+        return SignatureMessage(scheme = scheme,
+                                signature = right(body, count(body) - CERTIFICATE_VERIFY_PREFIX))
+    end certificate_verify
+
+    type ChainFailure is (ChainDecodeError, ChainIllegalParameter, ChainUnsupportedExtension)
+
+    function certificate_chain(body: List(Byte)) return @List(List(Byte)) require none ensure none is
+        decoded: Result(List(List(Byte)), ChainFailure) = decode_certificate_chain(body)
+        case decoded is
+            when Ok
+                return decoded.value
+            when Err
+                return NONE
+        end case
+    end certificate_chain
+
+    # The certificate_list of a server Certificate message (RFC 8446
+    # section 4.4.2). Framing errors take precedence. This client requests
+    # neither OCSP stapling nor SCTs, so any well-formed CertificateEntry
+    # extension is unsolicited: one recognized here and not defined for a
+    # CertificateEntry is illegal_parameter, any other is
+    # unsupported_extension (section 4.2).
+    function decode_certificate_chain(body: List(Byte)) return Result(List(List(Byte)), ChainFailure)
+        require none ensure none is
+        context_length: @Byte = get(body, 1)
+        list_size: @WireHandshakeLength = unsigned_triplet(body, CERTIFICATE_LIST_LENGTH_OFFSET)
+        if count(body) <= CERTIFICATE_LIST_PREFIX or count(body) > MAX_ENCODED_CERTIFICATE_CHAIN_BYTES or
+           not context_length? or context_length <> 0 or
+           not list_size? or list_size <> count(body) - CERTIFICATE_LIST_PREFIX
+            return Result.Err(error = ChainDecodeError)
+        end if
+        remaining: List(Byte) = right(body, count(body) - CERTIFICATE_LIST_PREFIX)
+        chain: List(List(Byte)) = List()
+        total: ElementCount = 0
+        unsolicited: @ChainFailure = NONE
+        while count(remaining) > 0
+            if count(chain) == MAX_CERTIFICATE_COUNT or count(remaining) < CERTIFICATE_ENTRY_OVERHEAD
+                return Result.Err(error = ChainDecodeError)
+            end if
+            size: @WireHandshakeLength = unsigned_triplet(remaining, 1)
+            if not size? or size == 0 or size > MAX_CERTIFICATE_BYTES or
+               size > MAX_CERTIFICATE_CHAIN_BYTES - total or size > count(remaining) - CERTIFICATE_ENTRY_OVERHEAD
+                return Result.Err(error = ChainDecodeError)
+            end if
+            extension_size: @WireWord = read_wire_word(remaining, TRIPLET_BYTES + size + 1)
+            if not extension_size? or extension_size > count(remaining) - size - CERTIFICATE_ENTRY_OVERHEAD
+                return Result.Err(error = ChainDecodeError)
+            end if
+            if extension_size > 0
+                block: List(Byte) = left(right(remaining, count(remaining) - TRIPLET_BYTES - size),
+                                         extension_size + WIRE_WORD_BYTES)
+                extensions: @List(TlsExtension) = parse_extensions(block)
+                if not extensions?
+                    return Result.Err(error = ChainDecodeError)
+                end if
+                if not unsolicited?
+                    unsolicited = entry_extension_failure(extensions)
+                end if
+            end if
+            accumulated: @ElementCount = ElementCount'try(total + size)
+            if not accumulated?
+                return Result.Err(error = ChainDecodeError)
+            end if
+            total = accumulated
+            chain = append(chain, left(right(remaining, count(remaining) - TRIPLET_BYTES), size))
+            remaining = right(remaining, count(remaining) - size - extension_size - CERTIFICATE_ENTRY_OVERHEAD)
+        end while
+        if unsolicited?
+            return Result.Err(error = unsolicited)
+        end if
+        return Result.Ok(value = chain)
+    end decode_certificate_chain
+
+private
+    HANDSHAKE_HEADER_SIZE = 4
+    MAX_HANDSHAKE_BODY = MAX_HANDSHAKE_RECORDS - HANDSHAKE_HEADER_SIZE
+    HANDSHAKE_LENGTH_OFFSET = 2
+    OCTET_RADIX = 256
+    DOUBLE_OCTET_RADIX = OCTET_RADIX * OCTET_RADIX
+    type WireHandshakeLength is 0..DOUBLE_OCTET_RADIX * OCTET_RADIX - 1
+    type HeaderLength is 0..HANDSHAKE_HEADER_SIZE
+    TRIPLET_BYTES = 3
+    CERTIFICATE_LIST_PREFIX = 4
+    CERTIFICATE_LIST_LENGTH_OFFSET = 2
+    CERTIFICATE_ENTRY_OVERHEAD = 5
+    MAX_ENCODED_CERTIFICATE_CHAIN_BYTES =
+        MAX_CERTIFICATE_CHAIN_BYTES + MAX_CERTIFICATE_COUNT * CERTIFICATE_ENTRY_OVERHEAD + CERTIFICATE_LIST_PREFIX
+    TICKET_NONCE_COUNT_OFFSET = 9
+    TICKET_VECTOR_OVERHEAD = 2 * WIRE_WORD_BYTES
+    TICKET_MIN_SIZE = TICKET_NONCE_COUNT_OFFSET + TICKET_VECTOR_OVERHEAD + 1
+    MAX_TICKET_EXTENSIONS_BYTES = WireWord'last - 1
+    TICKET_EARLY_DATA_BYTES = 4
+    CERTIFICATE_VERIFY_PREFIX = 4
+    SIGNATURE_LENGTH_OFFSET = 3
+
+    function entry_extension_failure(extensions: List(TlsExtension)) return ChainFailure
+        require none ensure none is
+        for item in extensions
+            case item.kind is
+                when SERVER_NAME_EXTENSION | SUPPORTED_GROUPS_EXTENSION | SIGNATURE_ALGORITHMS_EXTENSION |
+                     ALPN_EXTENSION | EARLY_DATA_EXTENSION | SUPPORTED_VERSIONS_EXTENSION | COOKIE_EXTENSION |
+                     SIGNATURE_ALGORITHMS_CERT_EXTENSION | KEY_SHARE_EXTENSION
+                    return ChainIllegalParameter
+                when others
+            end case
+        end for
+        return ChainUnsupportedExtension
+    end entry_extension_failure
+
+    function octet_at(bytes: List(Byte), offset: Integral) return @Byte require none ensure none is
+        position: @ElementCount = ElementCount'try(offset)
+        if not position?
+            return NONE
+        end if
+        return get(bytes, position)
+    end octet_at
+
+    function unsigned_triplet(bytes: List(Byte), offset: ElementCount) return @WireHandshakeLength
+        require none ensure none is
+        high: @Byte = octet_at(bytes, offset)
+        middle: @Byte = octet_at(bytes, offset + 1)
+        low: @Byte = octet_at(bytes, offset + 2)
+        if not high? or not middle? or not low?
+            return NONE
+        end if
+        return WireHandshakeLength(high * DOUBLE_OCTET_RADIX + middle * OCTET_RADIX + low)
+    end unsigned_triplet
+end NetTlsHandshakeWire

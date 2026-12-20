@@ -1,0 +1,177 @@
+# gps.brava
+#
+# Complete GPS receiver example.
+#
+# Demonstrates the layered architecture of a real brava application:
+#
+#   Serial package      (is separate — the trust boundary, provider-bound)
+#   GpsTypes package    (pure — protocol-exact range types)
+#   BitField package    (pure — bit-field access over bytes)
+#   GpsParse package    (pure — bit extraction and validation)
+#   Navigation package  (pure — coordinate maths)
+#   Receiver glue       (impure — reads from serial port)
+#   main                (impure — application entry point)
+#
+# The packages are directories (§12.6): Serial/ (with its provider
+# SerialMocked/), GpsTypes/, BitField/, GpsParse/, Navigation/. The
+# impure glue is in this program file.
+#
+# The protocol is a simplified binary position report inspired by
+# AIS message type 1 (ITU-R M.1371) and UBX (u-blox). The bit
+# layout is:
+#
+#   Bits  0-2:   message type       (3 bits unsigned)
+#   Bits  3-8:   satellite count    (6 bits unsigned)
+#   Bits  9-10:  fix quality        (2 bits unsigned: 0=none, 1=2D, 2=3D, 3=DGPS)
+#   Bits  11-35: latitude           (25 bits signed, units of 1/100_000 degree)
+#   Bits  36-61: longitude          (26 bits signed, units of 1/100_000 degree)
+#   Bits  62-73: altitude           (12 bits signed, metres above sea level)
+#   Bits  74-83: speed              (10 bits unsigned, units of 1/10 knot)
+#   Bits  84-92: heading            (9 bits unsigned, degrees true north)
+#   Bits  93-95: reserved           (3 bits)
+#   Total: 96 bits = 12 bytes per message.
+#
+# This is a teaching example. A real GPS receiver would handle
+# framing, checksums, multiple message types, and error recovery.
+
+
+use Collections
+use Format
+use GpsParse
+use GpsTypes
+use Io
+use Math
+use Memory
+use Navigation
+use Serial
+
+
+# ===============================================================
+# 1. Serial — the only impure dependency in the entire system
+# ===============================================================
+#
+# Serial/ declares the port operations as `is separate` slots; the
+# build manifest binds their provider (§12.14). This example binds
+# SerialMocked/, which replays a recorded receiver, so the program
+# runs without a device; a hardware build binds a provider gateway
+# over the platform serial API. The application code is identical.
+
+
+# ===============================================================
+# 2-4. Pure packages
+# ===============================================================
+#
+#   GpsTypes/gps_types.brava     range types matching the protocol's
+#                                bit fields exactly
+#   BitField/bit_field.brava     read/write signed and unsigned bit
+#                                fields in a List(Byte)
+#   GpsParse/gps_parse.brava     parse_position, encode_position,
+#                                is_valid
+#   Navigation/navigation.brava  decimal degrees, knots, distance
+
+
+# ===============================================================
+# 5. Receiver — impure glue, built on the Serial gateway
+# ===============================================================
+#
+# This is the thinnest possible layer between the serial port and
+# the pure parsing code. It reads bytes and calls GpsParse.
+# The compiler marks everything here as impure because it
+# transitively calls Serial gateway functions.
+
+# A GPS receiver connection.
+# Implements Releasable so 'with' can guarantee cleanup.
+class Receiver is Releasable
+public
+    constructor Receiver(port_value: Serial.PortHandle)
+        require none
+    is
+        port = port_value
+    end Receiver
+
+    function release(r: Receiver) is
+        Serial.close_port(r.port)
+    end release
+
+    # Read and parse one position message from the receiver.
+    # Blocks until 12 bytes are available.
+    # Returns Err if the message fails validation.
+    function read_position(r: Receiver) return Result(Position, String) is
+        raw: List(Byte) = Serial.read_bytes(r.port,
+            Serial.ReadLength(MSG_LENGTH_BYTES))
+        if count(raw) < MSG_LENGTH_BYTES
+            return Err(error = "short message")
+        end if
+        pos: Position = parse_position(raw)
+        if not is_valid(pos)
+            return Err(error = "invalid position")
+        end if
+        return Ok(value = pos)
+    end read_position
+private
+    port: Serial.PortHandle
+end Receiver
+
+# Open a serial port for a GPS receiver.
+# Standard GPS baud rate is 9600 for NMEA, 115_200 for UBX.
+# Returns the port handle; the caller moves it straight into a
+# Receiver owned by a `with` (a Releasable value is never held in a
+# Result payload, R-15-WITH-3).
+function open(port_name: String,
+              baud: Serial.BaudRate) return Result(Serial.PortHandle, String) is
+    handle: @Serial.PortHandle = Serial.open_port(port_name, baud)
+    if not handle?
+        return Err(error = "cannot open " & port_name)
+    end if
+    return Ok(value = handle)
+end open
+
+
+# ===============================================================
+# 6. Main — application entry point
+# ===============================================================
+#
+# Reads positions from a GPS receiver and prints distance from
+# a reference point. Uses 'with' for deterministic cleanup.
+
+type Iterations is 0..1000
+
+function main() is
+
+    BAUD: Serial.BaudRate = 115_200
+    PORT_NAME: String = "COM3"
+
+    # Reference point: Geneva, Pont du Mont-Blanc
+    REFERENCE: Coordinate = Coordinate(
+        latitude = Degrees(46.206_39),
+        longitude = Degrees(6.148_72),
+        altitude = Elevation(375.0))
+
+    result: Result(Serial.PortHandle, String) = open(PORT_NAME, BAUD)
+    case result is
+        when Err
+            Io.print_line(f"GPS error: {result.error}")
+        when Ok
+            iterations: Iterations = 0
+            with receiver: Receiver = Receiver(result.value)
+                while TRUE invariant iterations <= 4
+                    iterations = iterations + 1
+                    exit when iterations >= 5
+                    fix: Result(Position, String) = read_position(receiver)
+                    case fix is
+                        when Err
+                            Io.print_line(f"Bad fix: {fix.error}")
+                        when Ok
+                            pos: Position = fix.value
+                            coord: Coordinate = to_coordinate(pos)
+                            dist: Metres = distance(REFERENCE, coord)
+                            Io.print_line(f"{fixed(coord.latitude, 5, HalfEven)},{fixed(coord.longitude, 5, HalfEven)}" &
+                                f" alt {fixed(coord.altitude, 0, HalfEven)}m" &
+                                f" {fixed(to_knots(pos.speed), 1, HalfEven)}kn" &
+                                f" {fixed(dist, 0, HalfEven)}m from reference")
+                    end case
+                end while
+            end with
+    end case
+
+end main

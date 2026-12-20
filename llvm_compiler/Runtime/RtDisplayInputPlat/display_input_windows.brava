@@ -1,0 +1,161 @@
+package Runtime.RtDisplayInputPlat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessDeadlineL0
+    use Runtime.RtProcessLinkStdio
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+    -- The Windows display worker's input (R-17-DISPLAY-WIN-1): its linked
+    -- standard input, read one overlapped read at a time. The read's event
+    -- is what the worker waits on beside its message queue
+    -- (MsgWaitForMultipleObjectsEx), so frames and window messages are
+    -- served in turn without polling. The record:
+    --   0   OVERLAPPED (32 bytes; its hEvent at 24)
+    --   32  the claimed stdin's pipe owner (process_claim_link_stdio)
+    --   40  the byte sequence the pending read fills
+    --   48  the state: 0 idle, 1 a read pending, 2 the input ended
+    --   56  the count of bytes the read transferred
+    DISPLAY_INPUT_EVENT: Count = 24
+    DISPLAY_INPUT_OWNER: Count = 32
+    DISPLAY_INPUT_SEQ: Count = 40
+    DISPLAY_INPUT_STATE: Count = 48
+    DISPLAY_INPUT_DONE: Count = 56
+    DISPLAY_INPUT_BYTES: Count = 64
+    DISPLAY_INPUT_LIMIT: Count = 65_536
+    DISPLAY_INPUT_PENDING: Count = -4097
+
+    -- Claims the linked standard input and returns the record's token; 0
+    -- when no memory or event is left, -1 when the input is not a link
+    -- from the parent, -3 when it was claimed already.
+    function display_input_open() return Count is
+        owner: Count = process_claim_link_stdio(0)
+        if owner <= 0
+            return owner
+        end if
+        record: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, DISPLAY_INPUT_BYTES)
+        if not record?
+            process_pipe_release(owner)
+            return 0
+        end if
+        event: @Byte = Kernel32.create_event_w(NONE, 1, 0, NONE)
+        if not event?
+            process_pipe_release(owner)
+            free(record)
+            return 0
+        end if
+        store_ptr(ptr_add(record, DISPLAY_INPUT_EVENT), event)
+        store_i64(ptr_add(record, DISPLAY_INPUT_OWNER), owner)
+        return ptr_to_int(record)
+    end display_input_open
+
+    -- The event the pending read signals, as the integer value of its handle.
+    function display_input_event(token: Count) return Count is
+        return ptr_to_int(load_ptr(ptr_add(int_to_ptr(token), DISPLAY_INPUT_EVENT)))
+    end display_input_event
+
+    function display_input_pipe(record: @Byte) return @Byte is
+        return int_to_ptr(load_i64(int_to_ptr(load_i64(ptr_add(record, DISPLAY_INPUT_OWNER)))))
+    end display_input_pipe
+
+    -- Starts a read when none is pending: 1 while one is pending (or has
+    -- completed and waits to be taken), 0 once the input has ended, -1 on a
+    -- failure.
+    function display_input_arm(token: Count) return Count is
+        record: @Byte = int_to_ptr(token)
+        state: Count = load_i64(ptr_add(record, DISPLAY_INPUT_STATE))
+        if state == 1
+            return 1
+        end if
+        if state == 2
+            return 0
+        end if
+        bytes: @Byte = seq_new_cap_tag(STORE_RAW_SEQ, DISPLAY_INPUT_LIMIT, SEQ_TAG_BYTES)
+        store_ptr(ptr_add(record, DISPLAY_INPUT_SEQ), bytes)
+        started: Boolean = Kernel32.read_file(display_input_pipe(record), load_ptr(ptr_add(bytes, 16)),
+            DISPLAY_INPUT_LIMIT, NONE, record)
+        status: Count = 0
+        if not started
+            status = Kernel32.get_last_error()
+        end if
+        if status == 0 or status == 997  -- ERROR_IO_PENDING
+            store_i64(ptr_add(record, DISPLAY_INPUT_STATE), 1)
+            return 1
+        end if
+        store_ptr(ptr_add(record, DISPLAY_INPUT_SEQ), NONE)
+        seq_release(bytes)
+        if status == 109 or status == 232 or status == 233  -- the pipe ended
+            store_i64(ptr_add(record, DISPLAY_INPUT_STATE), 2)
+            return 0
+        end if
+        return -1
+    end display_input_arm
+
+    -- The bytes of a completed read (a byte sequence's token); 0 once the
+    -- input has ended; DISPLAY_INPUT_PENDING while the read is pending or
+    -- none was started; -1 on a failure. A taken read leaves the input
+    -- idle: the worker arms the next one.
+    function display_input_take(token: Count) return Count is
+        record: @Byte = int_to_ptr(token)
+        state: Count = load_i64(ptr_add(record, DISPLAY_INPUT_STATE))
+        if state == 2
+            return 0
+        end if
+        if state <> 1
+            return DISPLAY_INPUT_PENDING
+        end if
+        done: Boolean = Kernel32.get_overlapped_result(display_input_pipe(record), record,
+            ptr_add(record, DISPLAY_INPUT_DONE), FALSE)
+        status: Count = 0
+        if not done
+            status = Kernel32.get_last_error()
+            if status == 996  -- ERROR_IO_INCOMPLETE
+                return DISPLAY_INPUT_PENDING
+            end if
+        end if
+        bytes: @Byte = load_ptr(ptr_add(record, DISPLAY_INPUT_SEQ))
+        store_ptr(ptr_add(record, DISPLAY_INPUT_SEQ), NONE)
+        store_i64(ptr_add(record, DISPLAY_INPUT_STATE), 0)
+        if status <> 0
+            seq_release(bytes)
+            if status == 109 or status == 232 or status == 233
+                store_i64(ptr_add(record, DISPLAY_INPUT_STATE), 2)
+                return 0
+            end if
+            return -1
+        end if
+        got: Count = load_i64(ptr_add(record, DISPLAY_INPUT_DONE))
+        if got <= 0 or got > DISPLAY_INPUT_LIMIT
+            seq_release(bytes)
+            return DISPLAY_INPUT_PENDING
+        end if
+        store_i64(bytes, got)
+        return ptr_to_int(bytes)
+    end display_input_take
+
+    -- Cancels a pending read and releases the input, the event and the record.
+    function display_input_close(token: Count) is
+        if token <= 0
+            return
+        end if
+        record: @Byte = int_to_ptr(token)
+        if load_i64(ptr_add(record, DISPLAY_INPUT_STATE)) == 1
+            pipe: @Byte = display_input_pipe(record)
+            Kernel32.cancel_io_ex(pipe, record)
+            Kernel32.get_overlapped_result(pipe, record, ptr_add(record, DISPLAY_INPUT_DONE), TRUE)
+        end if
+        bytes: @Byte = load_ptr(ptr_add(record, DISPLAY_INPUT_SEQ))
+        if bytes?
+            seq_release(bytes)
+        end if
+        process_close_win(load_ptr(ptr_add(record, DISPLAY_INPUT_EVENT)))
+        process_pipe_release(load_i64(ptr_add(record, DISPLAY_INPUT_OWNER)))
+        free(record)
+    end display_input_close
+end Runtime.RtDisplayInputPlat

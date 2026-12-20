@@ -1,0 +1,65 @@
+#@test_id:           T-00-PERF-6-run_p6_kill_loop_memory_cap
+#@spec:              R-00-PERF-6, R-13-KILL-1, R-13-SCOPE-3
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@memory-limit:      128MB
+#@expect-stdout:     killed 5000
+#@prove:             off
+
+# R-00-PERF-6 under propagation by return (D-RC-14), the P6 memory-cap
+# fixture of a killed task (docs/implement/p6_cutover_plan.md precondition 7): five
+# thousand times a task starts, takes a List of 8000 elements and a class
+# object, reports, and blocks in a receive that never completes; releasing
+# the scope kills it (R-13-SCOPE-3), and the TaskCancelled panic leaves its
+# frame by return, which drops the List and the object as a normal exit
+# would. Kept, they would need 320 MB. (A channel per round stays until
+# P9's counted channel records; it fits the cap.)
+use Io
+use Task
+use Concurrent
+
+type Round is 0..1_000_000
+
+class Box is
+public
+    function box(v: Round) return Box require none ensure none is
+        return Box(v)
+    end box
+
+    function value_of(b: Box) return Round require none ensure none is
+        return b.amount
+    end value_of
+private
+    constructor Box(v: Round)
+        require none
+    is
+        amount = v
+    end Box
+
+    amount: Round
+end Box
+
+function hold(id: Round, up: SharedSender(Round), never: SharedReceiver(Round)) require none ensure none is
+    xs: List(Round) = List(Round).fill(8000, id)
+    held: Box = box(id)
+    send(up, value_of(held))
+    never_got: Round = receive(never)
+    send(up, count(xs))
+end hold
+
+function main() require none ensure none is
+    never_out: SharedSender(Round), never: SharedReceiver(Round) = channel()
+    total: Round = 0
+    for i in 1..5_000
+        up_out: SharedSender(Round), up: SharedReceiver(Round) = channel()
+        with root: TaskScope = Task.scope()
+            Task.detach(root, hold, Round(i), up_out, never)
+            got: Round = receive(up)
+            total = total + 1
+        end with
+    end for
+    Io.print_line(f"killed {total}")
+end main

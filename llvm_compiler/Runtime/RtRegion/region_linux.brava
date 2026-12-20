@@ -1,0 +1,126 @@
+-- runtime/region_linux.brava -- the memory calls of a Linux image
+-- (R-16-REGION-1): an arena from an anonymous mmap, its return by munmap,
+-- and the default ceiling from the control group's memory limit.
+--
+-- PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE: the
+-- kernel maps the arena at once and counts no swap against it, so the
+-- request fails only for want of address space or by the control group's
+-- limit (region_os_take returns NONE and the caller raises
+-- AllocationFailure, or ends the program at start-up, R-16-REGION-3), and
+-- the pages are fresh zero pages that cost physical memory only where the
+-- program touches them. munmap gives the whole arena back. These two are
+-- the runtime's only mappings of the region; a file of the platform shim
+-- (IsShimFile) is the one place a memory system call may be made, and this
+-- is the shim's request for the arenas.
+--
+-- The default ceiling is the control group's limit (cgroup v2
+-- /sys/fs/cgroup/memory.max, else v1
+-- /sys/fs/cgroup/memory/memory.limit_in_bytes) when the file is there and
+-- holds a number below 2**50, so the program raises AllocationFailure
+-- before the kernel's out-of-memory killer ends it (R-16-REGION-5). A file
+-- that is absent, says `max`, or holds an unbounded value gives none.
+
+package Runtime.RtRegion is
+    use Runtime.RtIntrinsics
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    function region_syscall6(n: Count, a: Count, b: Count, c: Count, d: Count, e: Count, f: Count) return Count
+        is intrinsic "brava.syscall"
+
+    REGION_SYS_READ:   Count = 0
+
+    REGION_SYS_OPEN:   Count = 2
+
+    REGION_SYS_CLOSE:  Count = 3
+
+    REGION_SYS_MMAP:   Count = 9
+
+    REGION_SYS_MUNMAP: Count = 11
+
+    -- PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+    REGION_PROT:   Count = 3
+
+    REGION_MAP:    Count = 16418
+
+    -- The largest limit that counts as a limit: 2**50 bytes (a kernel's
+    -- "no limit" is a number near 2**63).
+    REGION_CGROUP_MAX: Count = 1125899906842624
+
+    -- region_os_take(bytes): `bytes` bytes (a multiple of the page size) of
+    -- fresh zero pages, or NONE when the kernel refuses (a result in
+    -- -4095 .. -1 is -errno).
+    function region_os_take(bytes: Count) return @Byte is
+        r: Count = region_syscall6(REGION_SYS_MMAP, 0, bytes, REGION_PROT, REGION_MAP, -1, 0)
+        if r < 0 and r > -4096
+            return NONE
+        end if
+        return int_to_ptr(r)
+    end region_os_take
+
+    -- region_os_give(base, bytes): the arena `region_os_take` returned goes
+    -- back whole.
+    function region_os_give(base: @Byte, bytes: Count) is
+        _ = region_syscall6(REGION_SYS_MUNMAP, ptr_to_int(base), bytes, 0, 0, 0, 0)
+    end region_os_give
+
+    -- region_cgroup_read(buf): the number in the file whose NUL-terminated
+    -- path is at `buf` (8-aligned, 128 bytes of room beyond it are used),
+    -- or 0 when the file is absent, holds no digits first or a number of 2**50
+    -- or more.
+    function region_cgroup_read(buf: @Byte) return Count is
+        fd: Count = region_syscall6(REGION_SYS_OPEN, ptr_to_int(buf), 0, 0, 0, 0, 0)
+        if fd < 0
+            return 0
+        end if
+        text: @Byte = ptr_add(buf, 64)
+        got: Count = region_syscall6(REGION_SYS_READ, fd, ptr_to_int(text), 32, 0, 0, 0)
+        _ = region_syscall6(REGION_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+        if got <= 0
+            return 0
+        end if
+        n: Count = 0
+        at: Count = 0
+        while at < got
+            digit: Count = raw_sub(Count(load_byte(ptr_add(text, at))), 48)
+            if raw_ult(9, digit)
+                if at == 0
+                    return 0
+                end if
+                at = got
+            else
+                n = raw_add(raw_mul(n, 10), digit)
+                if raw_ult(REGION_CGROUP_MAX, n)
+                    return 0
+                end if
+                at = raw_add(at, 1)
+            end if
+        end while
+        return n
+    end region_cgroup_read
+
+    -- region_default_ceiling: the ceiling an elastic program has when its
+    -- build declares none: the control group's limit (cgroup v2, else v1),
+    -- 0 when there is none.
+    function region_default_ceiling() return Count is
+        buf: @Byte = ptr_add(static_block(), STATIC_TEXT)
+        store_i64(ptr_add(buf, 0), 0x2f73662f7379732f)
+        store_i64(ptr_add(buf, 8), 0x6d2f70756f726763)
+        store_i64(ptr_add(buf, 16), 0x616d2e79726f6d65)
+        store_i64(ptr_add(buf, 24), 0x0000000000000078)
+        n: Count = region_cgroup_read(buf)
+        if n <> 0
+            return n
+        end if
+        store_i64(ptr_add(buf, 0), 0x2f73662f7379732f)
+        store_i64(ptr_add(buf, 8), 0x6d2f70756f726763)
+        store_i64(ptr_add(buf, 16), 0x656d2f79726f6d65)
+        store_i64(ptr_add(buf, 24), 0x6d696c2e79726f6d)
+        store_i64(ptr_add(buf, 32), 0x79625f6e695f7469)
+        store_i64(ptr_add(buf, 40), 0x0000000000736574)
+        return region_cgroup_read(buf)
+    end region_default_ceiling
+
+end Runtime.RtRegion

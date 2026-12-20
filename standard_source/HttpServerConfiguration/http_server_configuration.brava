@@ -1,0 +1,1311 @@
+# The HttpServer configuration file (§17.50.1, R-17-HTTPD-3, R-17-HTTPD-4):
+# one strict JSON object read whole into one typed value.
+#
+# read_configuration checks the file's form: a JSON object (RFC 8259) of at
+# most 1 MiB with no duplicate member, no member the format does not name,
+# every required member present, every value of its kind and inside its
+# range, method tokens of Method, route patterns of literal and whole
+# {parameter} segments, DNS names where the format says so, IP literals
+# for addresses. The first failure, in the order of the format's members,
+# is refused with a message naming it, and nothing else is returned.
+#
+# cross_checks, called last, refuses what relates one member to another: a
+# route claimed by two services, a route host no listener serves, a plain
+# listener off loopback without public_plain, two listeners on one socket,
+# the CORS rules of R-17-HTTPD-10, and the rest listed there. The rule that
+# an HTTPS listener's hosts are named by its identities needs the
+# certificates, so the front end applies it (identity_coverage) when it
+# loads them. check_reload says whether a new version may replace the
+# running one.
+#
+# Pure and deterministic.
+package HttpServerConfiguration is
+    use Base64
+    use Collections
+    use Discrete
+    use HttpServerWire
+    use Json
+    use Memory
+    use NetAddress
+    use NetDns
+    use Parse
+    use Si
+    use Utf8
+public
+
+    MAX_CONFIGURATION_BYTES = 1_048_576
+    MAX_LISTENERS = 64
+    MAX_LISTENER_HOSTS = 64
+    MAX_IDENTITIES = 16
+    MAX_SERVICES = 256
+    MAX_SERVICE_FIELDS = 32             # HttpServer.MAX_FIELDS
+    MAX_ROUTE_PARAMETERS = 16           # HttpServer.MAX_ROUTE_PARAMETERS
+    MAX_NAME_LENGTH = 64
+    MAX_WHOLE = 2_147_483_647
+    ED25519_KEY_BYTES = 32
+
+    type WholeNumber is 0..MAX_WHOLE
+    type ConfigurationVersion is 1..MAX_WHOLE
+    type PortNumber is 1..65_535
+    type ListenerIndex is 1..MAX_LISTENERS
+    type FrontEndCount is 1..1_024
+    type DrainSeconds is 1..3_600 unit Second
+    type ClientConnections is 1..65_536
+    type FrontEndConnections is 1..1_048_576
+    type HandshakeRate is 1..10_000 unit 1 / Second
+    type HandshakeBurst is 1..100_000
+    type BucketCount is 1_024..16_777_216
+    type RequestRate is 1..100_000 unit 1 / Second
+    type RequestBurst is 1..100_000
+    type WorkerCount is 1..1_024
+    type QueueBound is 0..65_536
+    type DeadlineMilliseconds is 1..600_000 unit Millisecond
+    type CorsSeconds is 0..86_400 unit Second
+    type StreamSeconds is 1..86_400 unit Second
+
+    group IdentityFiles is
+        chain: String
+        key: String
+    end IdentityFiles
+
+    group Listener is
+        address: String                 # the IP literal, canonical
+        port: PortNumber
+        hosts: List(String)             # canonical DNS names
+        identities: List(IdentityFiles) # empty: plain HTTP
+        public_plain: Boolean
+    end Listener
+
+    group Endpoint is
+        address: String
+        port: PortNumber
+    end Endpoint
+
+    group Limits is
+        connections_per_client: ClientConnections = 64
+        connections: FrontEndConnections = 10_000
+        handshakes_per_second: HandshakeRate = 20
+        handshake_burst: HandshakeBurst = 40
+        buckets: BucketCount = 1_000_000
+    end Limits
+
+    type MediaType is (NoMediaType, JsonMedia, FormMedia, OctetMedia)
+
+    type Authentication is
+        (NoAuthentication,
+         TokenVerifier(key: List(Byte)),            # an Ed25519 public key, 32 bytes
+         ClientCertificate(anchors: String))        # a PEM file of anchors
+
+    group Rate is
+        per_second: RequestRate
+        burst: RequestBurst
+    end Rate
+
+    type RouteSegment is (LiteralSegment(text: String), ParameterSegment(name: String))
+
+    group Route is
+        host: String                    # canonical DNS name
+        path: String                    # the pattern as written
+        segments: List(RouteSegment)
+    end Route
+
+    group RemoteEndpoint is
+        host: String
+        port: PortNumber
+        peer_name: String
+    end RemoteEndpoint
+
+    type Backend is
+        (LocalPool(program: String, arguments: List(String), workers: WorkerCount,
+                   queue: QueueBound, queue_deadline_milliseconds: DeadlineMilliseconds),
+         RemotePool(remote: List(RemoteEndpoint), queue: QueueBound,
+                    queue_deadline_milliseconds: DeadlineMilliseconds),
+         StaticDirectory(directory: String))
+
+    group Cors is
+        origins: List(String)
+        methods: List(RequestMethod)
+        fields: List(String)
+        credentials: Boolean
+        max_age_seconds: CorsSeconds
+    end Cors
+
+    group EventRoute is
+        path: String
+        segments: List(RouteSegment)
+        lifetime_seconds: StreamSeconds
+    end EventRoute
+
+    group Service is
+        name: String
+        routes: List(Route)
+        methods: List(RequestMethod)
+        media_type: MediaType
+        fields: List(String)            # field names, lower case
+        body_limit: ContentLimit
+        authentication: Authentication
+        rate: @Rate
+        backend: Backend
+        reply_deadline_milliseconds: DeadlineMilliseconds
+        cors: @Cors
+        redirect_hosts: List(String)
+        events: List(EventRoute)
+    end Service
+
+    group Configuration is
+        version: ConfigurationVersion
+        listeners: List(Listener)
+        balancers: List(String)
+        front_ends: FrontEndCount
+        drain_seconds: DrainSeconds
+        counters: @Endpoint
+        limits: Limits
+        services: List(Service)
+    end Configuration
+
+    # The configuration, or the message naming the first failure.
+    function read_configuration(text: String) return Result(Configuration, String)
+        require none ensure none is
+        if Utf8.byte_length(text) > MAX_CONFIGURATION_BYTES
+            return Result.Err(error = "the configuration is larger than 1 MiB")
+        end if
+        parsed: ParseResult = Json.parse(text)
+        if count(parsed.errors) > 0
+            return Result.Err(error = "not strict JSON: " & format_error(parsed.errors[1]))
+        end if
+        mutable failure: String = ""
+        top: Map(String, JsonValue) = object_members(parsed.value, "configuration",
+            List("version", "listeners", "balancers", "front_ends", "drain_seconds", "counters",
+                 "limits", "services"), mutable failure)
+        version: ConfigurationVersion = ConfigurationVersion(whole(required(top, "version", "configuration", mutable failure),
+            "version", 1, MAX_WHOLE, 1, mutable failure))
+
+        mutable listeners: List(Listener) = List()
+        listener_values: List(JsonValue) = elements(required(top, "listeners", "configuration", mutable failure),
+                                                    "listeners", 1, MAX_LISTENERS, mutable failure)
+        position: WholeNumber = 0
+        for value in listener_values
+            position = WholeNumber(position + 1)
+            listener: Listener = read_listener(value, f"listeners[{position}]", mutable failure)
+            listeners = append(listeners, listener)
+        end for
+
+        mutable balancers: List(String) = List()
+        position = 0
+        for value in elements(get(top, "balancers"), "balancers", 0, MAX_WHOLE, mutable failure)
+            position = WholeNumber(position + 1)
+            balancer: String = ip_literal(value, f"balancers[{position}]", mutable failure)
+            balancers = append(balancers, balancer)
+        end for
+
+        front_ends: FrontEndCount = FrontEndCount(whole(get(top, "front_ends"), "front_ends", 1, 1_024, 1,
+                                                        mutable failure))
+        drain: DrainSeconds = DrainSeconds(whole(get(top, "drain_seconds"), "drain_seconds", 1, 3_600, 30,
+                                                 mutable failure) * Second)
+        counters: @Endpoint = NONE
+        counters_value: @JsonValue = get(top, "counters")
+        if counters_value?
+            counters = read_counters(counters_value, mutable failure)
+        end if
+        limits: Limits = read_limits(get(top, "limits"), mutable failure)
+
+        mutable services: List(Service) = List()
+        position = 0
+        for value in elements(required(top, "services", "configuration", mutable failure), "services", 1,
+                              MAX_SERVICES, mutable failure)
+            position = WholeNumber(position + 1)
+            service: Service = read_service(value, f"services[{position}]", mutable failure)
+            services = append(services, service)
+        end for
+
+        if count(failure) > 0
+            refused: String = failure
+            return Result.Err(error = refused)
+        end if
+        configuration: Configuration = Configuration(version = version, listeners = listeners,
+            balancers = balancers, front_ends = front_ends, drain_seconds = drain, counters = counters,
+            limits = limits, services = services)
+        cross: String = cross_checks(configuration)
+        if count(cross) > 0
+            return Result.Err(error = cross)
+        end if
+        return Result.Ok(value = configuration)
+    end read_configuration
+
+    # The segments of a path pattern: "/" then segments separated by "/",
+    # each literal or a whole {parameter} segment (R-17-HTTPD-4). NONE when
+    # the pattern is not one: a literal holds unreserved and sub-delimiter
+    # characters, ":" and "@" only (no "%", no braces) and is not "." or
+    # "..", a parameter is a lower_snake word of at most 64 characters,
+    # used once, and there are at most MAX_ROUTE_PARAMETERS of them.
+    function route_segments(path: String) return @List(RouteSegment) require none ensure none is
+        if not starts_with(path, "/") or count(path) > MAX_TARGET_BYTES
+            return NONE
+        end if
+        mutable segments: List(RouteSegment) = List()
+        mutable names: List(String) = List()
+        for part in split(right(path, count(path) - 1), "/")
+            if starts_with(part, "{")
+                if not ends_with(part, "}") or count(part) < 3
+                    return NONE
+                end if
+                name: String = slice(part, 2..count(part) - 1)
+                if not lower_snake(name) or has_text(names, name) or count(names) == MAX_ROUTE_PARAMETERS
+                    return NONE
+                end if
+                names = append(names, name)
+                segments = append(segments, ParameterSegment(name = name))
+            else
+                if part == "." or part == ".." or not literal_segment(part)
+                    return NONE
+                end if
+                segments = append(segments, LiteralSegment(text = part))
+            end if
+        end for
+        result: List(RouteSegment) = segments
+        return result
+    end route_segments
+
+    # Whether two route patterns match the same paths (the names of
+    # parameters do not matter).
+    function same_route_pattern(first: List(RouteSegment), second: List(RouteSegment)) return Boolean
+        require none ensure none is
+        return same_pattern(first, second)
+    end same_route_pattern
+
+    # Whether a new version may replace the running one (R-17-HTTPD-3): its
+    # version grows, and it keeps the running listeners and counters
+    # endpoint, since changing the set of listeners needs a restart. Host
+    # lists and identity files may change: certificate rotation is a
+    # reload. The empty text accepts.
+    function check_reload(running: Configuration, candidate: Configuration) return String
+        require none ensure none is
+        if candidate.version <= running.version
+            return f"version {candidate.version} does not grow from the running version {running.version}"
+        end if
+        if count(candidate.listeners) <> count(running.listeners)
+            return "the listeners changed: changing the set of listeners needs a restart"
+        end if
+        position: Position = 0
+        for listener in candidate.listeners
+            position = Position(position + 1)
+            before: @Listener = get(running.listeners, position)
+            if not before?
+                return "the listeners changed: changing the set of listeners needs a restart"
+            end if
+            if before.address <> listener.address or before.port <> listener.port or
+               (count(before.identities) == 0) <> (count(listener.identities) == 0)
+                return f"listeners[{position}] changed: changing the set of listeners needs a restart"
+            end if
+        end for
+        old_counters: @Endpoint = running.counters
+        new_counters: @Endpoint = candidate.counters
+        if old_counters? <> new_counters?
+            return "counters changed: changing the set of listeners needs a restart"
+        end if
+        if old_counters? and new_counters?
+            if old_counters.address <> new_counters.address or old_counters.port <> new_counters.port
+                return "counters changed: changing the set of listeners needs a restart"
+            end if
+        end if
+        return ""
+    end check_reload
+
+    # The rule of §17.50.1 that each host of an HTTPS listener is named by
+    # one of its identities, given the DNS names each identity's leaf
+    # certificate carries (R-17-NET-15), in the order of `identities`. The
+    # empty text accepts.
+    function identity_coverage(listener: Listener, position: ListenerIndex, names: List(List(String)))
+        return String require none ensure none is
+        at: Position = 0
+        for host in listener.hosts
+            at = Position(at + 1)
+            named: Boolean = FALSE
+            for identity in names
+                for name in identity
+                    if names_host(lower_ascii(name), host)
+                        named = TRUE
+                    end if
+                end for
+            end for
+            if not named
+                return f"listeners[{position}].hosts[{at}]: " & quoted(host) & " is named by none of its identities"
+            end if
+        end for
+        return ""
+    end identity_coverage
+
+private
+    type Position is 0..MAX_WHOLE
+
+    function fail(mutable failure: String, message: String) require none ensure none is
+        if count(failure) == 0
+            failure = message
+        end if
+    end fail
+
+    # The members of an object, refusing any member outside allowed.
+    function object_members(value: JsonValue, path: String, allowed: List(String), mutable failure: String)
+        return Map(String, JsonValue) require none ensure none is
+        case value is
+            when JsonObject
+                for name in keys(value.members)
+                    if not has_text(allowed, name)
+                        fail(mutable failure, path & ": unknown member " & quoted(name))
+                    end if
+                end for
+                members: Map(String, JsonValue) = value.members
+                return members
+            when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                fail(mutable failure, path & ": must be an object")
+                return Map()
+        end case
+    end object_members
+
+    function members_of(value: @JsonValue, path: String, allowed: List(String), mutable failure: String)
+        return Map(String, JsonValue) require none ensure none is
+        if not value?
+            return Map()
+        end if
+        found: JsonValue = value
+        return object_members(found, path, allowed, mutable failure)
+    end members_of
+
+    function required(object: Map(String, JsonValue), name: String, path: String, mutable failure: String)
+        return @JsonValue require none ensure none is
+        found: @JsonValue = get(object, name)
+        if not found?
+            fail(mutable failure, path & ": missing member " & quoted(name))
+        end if
+        return found
+    end required
+
+    # A whole number in low .. high; otherwise when the member is absent or
+    # refused (the failure is then recorded).
+    function whole(value: @JsonValue, path: String, low: WholeNumber, high: WholeNumber,
+                   otherwise: WholeNumber, mutable failure: String)
+        return WholeNumber require none ensure none is
+        if not value?
+            return otherwise
+        end if
+        found: JsonValue = value
+        digits: @String = number_text(found)
+        if not digits?
+            fail(mutable failure, path & ": must be a whole number")
+            return otherwise
+        end if
+        number: WholeNumber = 0
+        for glyph in digits
+            code: @DigitValue = DigitValue'try(Discrete.code(glyph) - DIGIT_ZERO)
+            if not code?
+                fail(mutable failure, path & ": must be a whole number")
+                return otherwise
+            end if
+            next: @WholeNumber = WholeNumber'try(number * 10 + code)
+            if not next?
+                fail(mutable failure, path & ": " & digits & f" is outside {low} .. {high}")
+                return otherwise
+            end if
+            number = next
+        end for
+        if number < low or number > high
+            fail(mutable failure, path & ": " & digits & f" is outside {low} .. {high}")
+            return otherwise
+        end if
+        return number
+    end whole
+
+    type DigitValue is 0..9
+    DIGIT_ZERO = 48
+
+    function string_member(value: @JsonValue, path: String, mutable failure: String) return String
+        require none ensure none is
+        if not value?
+            return ""
+        end if
+        found: JsonValue = value
+        content: @String = string_text(found)
+        if not content?
+            fail(mutable failure, path & ": must be a string")
+            return ""
+        end if
+        result: String = content
+        return result
+    end string_member
+
+    function nonempty_text(value: @JsonValue, path: String, mutable failure: String) return String
+        require none ensure none is
+        result: String = string_member(value, path, mutable failure)
+        if value? and count(result) == 0
+            fail(mutable failure, path & ": must not be empty")
+        end if
+        return result
+    end nonempty_text
+
+    function flag(value: @JsonValue, path: String, otherwise: Boolean, mutable failure: String)
+        return Boolean require none ensure none is
+        if not value?
+            return otherwise
+        end if
+        found: JsonValue = value
+        case found is
+            when JsonBool
+                return found.value
+            when JsonObject | JsonArray | JsonString | JsonNumber | JsonNull
+                fail(mutable failure, path & ": must be true or false")
+                return otherwise
+        end case
+    end flag
+
+    # The elements of an array of low .. high elements; none when the
+    # member is absent.
+    function elements(value: @JsonValue, path: String, low: WholeNumber, high: WholeNumber,
+                      mutable failure: String)
+        return List(JsonValue) require none ensure none is
+        if not value?
+            return List()
+        end if
+        found: JsonValue = value
+        case found is
+            when JsonArray
+                if count(found.elements) < low or count(found.elements) > high
+                    fail(mutable failure, path & f": must hold {low} .. {high} elements")
+                end if
+                result: List(JsonValue) = found.elements
+                return result
+            when JsonObject | JsonString | JsonNumber | JsonBool | JsonNull
+                fail(mutable failure, path & ": must be an array")
+                return List()
+        end case
+    end elements
+
+    # A list of strings, each kept by keep (DNS names, field names, ...).
+    function strings(value: @JsonValue, path: String, low: WholeNumber, high: WholeNumber,
+                     mutable failure: String)
+        return List(String) require none ensure none is
+        mutable result: List(String) = List()
+        position: Position = 0
+        for element in elements(value, path, low, high, mutable failure)
+            position = Position(position + 1)
+            item: String = string_member(element, path & f"[{position}]", mutable failure)
+            result = append(result, item)
+        end for
+        found: List(String) = result
+        return found
+    end strings
+
+    # DNS names, canonical (lower case, no trailing dot), each once.
+    function dns_names(value: @JsonValue, path: String, low: WholeNumber, high: WholeNumber,
+                       mutable failure: String)
+        return List(String) require none ensure none is
+        mutable names: List(String) = List()
+        position: Position = 0
+        for name in strings(value, path, low, high, mutable failure)
+            position = Position(position + 1)
+            canonical: String = dns_name(name, path & f"[{position}]", mutable failure)
+            if has_text(names, canonical)
+                fail(mutable failure, path & f"[{position}]: " & quoted(name) & " is named twice")
+            end if
+            names = append(names, canonical)
+        end for
+        result: List(String) = names
+        return result
+    end dns_names
+
+    function dns_name(name: String, path: String, mutable failure: String) return String
+        require none ensure none is
+        canonical: @String = canonical_host(name)
+        if not canonical? or ends_with(name, ".")
+            fail(mutable failure, path & ": " & quoted(name) & " is not a DNS name")
+            return name
+        end if
+        return lower_ascii(canonical)
+    end dns_name
+
+    function ip_literal(value: @JsonValue, path: String, mutable failure: String) return String
+        require none ensure none is
+        written: String = string_member(value, path, mutable failure)
+        if not value?
+            return written
+        end if
+        literal: @IpLiteral = parse_ip(written)
+        if not literal? or literal.zone?
+            fail(mutable failure, path & ": " & quoted(written) & " is not an IP literal")
+            return written
+        end if
+        return format_ip(literal.address)
+    end ip_literal
+
+    function read_listener(value: JsonValue, path: String, mutable failure: String) return Listener
+        require none ensure none is
+        fields: Map(String, JsonValue) = object_members(value, path,
+            List("address", "port", "hosts", "identities", "public_plain"), mutable failure)
+        address: String = ip_literal(required(fields, "address", path, mutable failure), path & ".address",
+                                     mutable failure)
+        port: PortNumber = PortNumber(whole(required(fields, "port", path, mutable failure), path & ".port", 1,
+                                            65_535, 1, mutable failure))
+        hosts: List(String) = dns_names(required(fields, "hosts", path, mutable failure), path & ".hosts", 1,
+                                        MAX_LISTENER_HOSTS, mutable failure)
+        mutable identities: List(IdentityFiles) = List()
+        identity_values: @JsonValue = get(fields, "identities")
+        position: Position = 0
+        for element in elements(identity_values, path & ".identities", 1, MAX_IDENTITIES, mutable failure)
+            position = Position(position + 1)
+            where: String = path & f".identities[{position}]"
+            pair: Map(String, JsonValue) = object_members(element, where, List("chain", "key"), mutable failure)
+            chain: String = nonempty_text(required(pair, "chain", where, mutable failure), where & ".chain",
+                                          mutable failure)
+            key: String = nonempty_text(required(pair, "key", where, mutable failure), where & ".key",
+                                        mutable failure)
+            identities = append(identities, IdentityFiles(chain = chain, key = key))
+        end for
+        public_plain: Boolean = flag(get(fields, "public_plain"), path & ".public_plain", FALSE, mutable failure)
+        files: List(IdentityFiles) = identities
+        return Listener(address = address, port = port, hosts = hosts, identities = files,
+                        public_plain = public_plain)
+    end read_listener
+
+    function read_counters(value: JsonValue, mutable failure: String) return Endpoint
+        require none ensure none is
+        fields: Map(String, JsonValue) = object_members(value, "counters", List("address", "port"),
+                                                        mutable failure)
+        address: String = ip_literal(required(fields, "address", "counters", mutable failure),
+                                     "counters.address", mutable failure)
+        if count(failure) == 0 and not loopback(address)
+            fail(mutable failure, "counters.address: " & quoted(address) & " is not a loopback address")
+        end if
+        port: PortNumber = PortNumber(whole(required(fields, "port", "counters", mutable failure),
+                                            "counters.port", 1, 65_535, 1, mutable failure))
+        return Endpoint(address = address, port = port)
+    end read_counters
+
+    function loopback(address: String) return Boolean require none ensure none is
+        return starts_with(address, "127.") or address == "::1"
+    end loopback
+
+    function read_limits(value: @JsonValue, mutable failure: String) return Limits
+        require none ensure none is
+        fields: Map(String, JsonValue) = members_of(value, "limits",
+            List("connections_per_client", "connections", "handshakes_per_second", "handshake_burst",
+                 "buckets"), mutable failure)
+        return Limits(
+            connections_per_client = ClientConnections(whole(get(fields, "connections_per_client"),
+                "limits.connections_per_client", 1, 65_536, 64, mutable failure)),
+            connections = FrontEndConnections(whole(get(fields, "connections"), "limits.connections", 1,
+                1_048_576, 10_000, mutable failure)),
+            handshakes_per_second = HandshakeRate(whole(get(fields, "handshakes_per_second"),
+                "limits.handshakes_per_second", 1, 10_000, 20, mutable failure) / Second),
+            handshake_burst = HandshakeBurst(whole(get(fields, "handshake_burst"), "limits.handshake_burst",
+                1, 100_000, 40, mutable failure)),
+            buckets = BucketCount(whole(get(fields, "buckets"), "limits.buckets", 1_024, 16_777_216,
+                1_000_000, mutable failure)))
+    end read_limits
+
+    function read_methods(value: @JsonValue, path: String, low: WholeNumber, mutable failure: String)
+        return List(RequestMethod) require none ensure none is
+        mutable methods: List(RequestMethod) = List()
+        position: Position = 0
+        for name in strings(value, path, low, 7, mutable failure)
+            position = Position(position + 1)
+            method: @RequestMethod = method_of_name(name)
+            if not method?
+                fail(mutable failure, path & f"[{position}]: " & quoted(name) & " is not a method of Method")
+            else
+                if has_method(methods, method)
+                    fail(mutable failure, path & f"[{position}]: " & quoted(name) & " is named twice")
+                end if
+                methods = append(methods, method)
+            end if
+        end for
+        result: List(RequestMethod) = methods
+        return result
+    end read_methods
+
+    function read_service(value: JsonValue, path: String, mutable failure: String) return Service
+        require none ensure none is
+        fields: Map(String, JsonValue) = object_members(value, path,
+            List("name", "routes", "methods", "media_type", "fields", "body_limit", "authentication", "rate",
+                 "pool", "reply_deadline_milliseconds", "cors", "redirect_hosts", "static", "events"),
+            mutable failure)
+        name: String = string_member(required(fields, "name", path, mutable failure), path & ".name", mutable failure)
+        if count(name) > MAX_NAME_LENGTH or not lower_snake(name)
+            fail(mutable failure, path & ".name: " & quoted(name) & " is not a lower_snake word of 1 .. 64 characters")
+        end if
+
+        mutable routes: List(Route) = List()
+        position: Position = 0
+        for element in elements(required(fields, "routes", path, mutable failure), path & ".routes", 1,
+                                MAX_WHOLE, mutable failure)
+            position = Position(position + 1)
+            where: String = path & f".routes[{position}]"
+            pair: Map(String, JsonValue) = object_members(element, where, List("host", "path"), mutable failure)
+            host: String = dns_name(string_member(required(pair, "host", where, mutable failure), where & ".host",
+                                         mutable failure), where & ".host", mutable failure)
+            pattern: String = string_member(required(pair, "path", where, mutable failure), where & ".path", mutable failure)
+            segments: @List(RouteSegment) = route_segments(pattern)
+            if not segments?
+                fail(mutable failure, where & ".path: " & quoted(pattern) & " is not a route pattern")
+                routes = append(routes, Route(host = host, path = pattern, segments = List()))
+            else
+                routes = append(routes, Route(host = host, path = pattern, segments = segments))
+            end if
+        end for
+
+        methods: List(RequestMethod) = read_methods(required(fields, "methods", path, mutable failure),
+                                                    path & ".methods", 1, mutable failure)
+        media: MediaType = NoMediaType
+        media_value: @JsonValue = get(fields, "media_type")
+        if media_value?
+            media_name: String = string_member(media_value, path & ".media_type", mutable failure)
+            if media_name == "application/json"
+                media = JsonMedia
+            elsif media_name == "application/x-www-form-urlencoded"
+                media = FormMedia
+            elsif media_name == "application/octet-stream"
+                media = OctetMedia
+            else
+                fail(mutable failure, path & ".media_type: " & quoted(media_name) & " is not a media type the front end checks")
+            end if
+        end if
+
+        mutable field_names: List(String) = List()
+        position = 0
+        for field_name in strings(get(fields, "fields"), path & ".fields", 0, MAX_SERVICE_FIELDS, mutable failure)
+            position = Position(position + 1)
+            if not valid_field_name(field_name) or count(field_name) > MAX_NAME_LENGTH
+                fail(mutable failure, path & f".fields[{position}]: " & quoted(field_name) & " is not a field name")
+            end if
+            lowered: String = lower_ascii(field_name)
+            if has_text(field_names, lowered)
+                fail(mutable failure, path & f".fields[{position}]: " & quoted(field_name) & " is named twice")
+            end if
+            field_names = append(field_names, lowered)
+        end for
+
+        body_limit: ContentLimit = ContentLimit(whole(get(fields, "body_limit"), path & ".body_limit", 0,
+                                                      MAX_DECLARED_CONTENT, 0, mutable failure))
+        authentication: Authentication = read_authentication(get(fields, "authentication"),
+                                                             path & ".authentication", mutable failure)
+        rate: @Rate = NONE
+        rate_value: @JsonValue = get(fields, "rate")
+        if rate_value?
+            rate_fields: Map(String, JsonValue) = object_members(rate_value, path & ".rate",
+                                                                 List("per_second", "burst"), mutable failure)
+            rate = Rate(per_second = RequestRate(whole(required(rate_fields, "per_second", path & ".rate",
+                                                                mutable failure), path & ".rate.per_second",
+                                                       1, 100_000, 1, mutable failure) / Second),
+                        burst = RequestBurst(whole(required(rate_fields, "burst", path & ".rate", mutable failure),
+                                                  path & ".rate.burst", 1, 100_000, 1, mutable failure)))
+        end if
+
+        backend: Backend = StaticDirectory(directory = "")
+        pool_value: @JsonValue = get(fields, "pool")
+        static_value: @JsonValue = get(fields, "static")
+        if pool_value? and static_value?
+            fail(mutable failure, path & ": has both " & quoted("pool") & " and " & quoted("static"))
+        elsif pool_value?
+            backend = read_pool(pool_value, path & ".pool", mutable failure)
+        elsif static_value?
+            backend = StaticDirectory(directory = nonempty_text(static_value, path & ".static", mutable failure))
+        else
+            fail(mutable failure, path & ": needs " & quoted("pool") & " or " & quoted("static"))
+        end if
+
+        reply_deadline: DeadlineMilliseconds = DeadlineMilliseconds(whole(get(fields,
+            "reply_deadline_milliseconds"), path & ".reply_deadline_milliseconds", 1, 600_000, 60_000,
+            mutable failure) * Millisecond)
+
+        cors: @Cors = NONE
+        cors_value: @JsonValue = get(fields, "cors")
+        if cors_value?
+            where: String = path & ".cors"
+            cors_fields: Map(String, JsonValue) = object_members(cors_value, where,
+                List("origins", "methods", "fields", "credentials", "max_age_seconds"), mutable failure)
+            cors = Cors(origins = strings(required(cors_fields, "origins", where, mutable failure),
+                                          where & ".origins", 0, MAX_WHOLE, mutable failure),
+                        methods = read_methods(required(cors_fields, "methods", where, mutable failure),
+                                               where & ".methods", 0, mutable failure),
+                        fields = strings(required(cors_fields, "fields", where, mutable failure),
+                                         where & ".fields", 0, MAX_WHOLE, mutable failure),
+                        credentials = flag(required(cors_fields, "credentials", where, mutable failure),
+                                           where & ".credentials", FALSE, mutable failure),
+                        max_age_seconds = CorsSeconds(whole(required(cors_fields, "max_age_seconds", where,
+                            mutable failure), where & ".max_age_seconds", 0, 86_400, 0, mutable failure) * Second))
+        end if
+
+        redirect_hosts: List(String) = dns_names(get(fields, "redirect_hosts"), path & ".redirect_hosts", 0,
+                                                 MAX_WHOLE, mutable failure)
+
+        mutable events: List(EventRoute) = List()
+        position = 0
+        for element in elements(get(fields, "events"), path & ".events", 0, MAX_WHOLE, mutable failure)
+            position = Position(position + 1)
+            where: String = path & f".events[{position}]"
+            event_fields: Map(String, JsonValue) = object_members(element, where, List("path", "lifetime_seconds"),
+                                                                  mutable failure)
+            pattern: String = string_member(required(event_fields, "path", where, mutable failure), where & ".path",
+                                   mutable failure)
+            segments: @List(RouteSegment) = route_segments(pattern)
+            lifetime: StreamSeconds = StreamSeconds(whole(required(event_fields, "lifetime_seconds", where,
+                mutable failure), where & ".lifetime_seconds", 1, 86_400, 1, mutable failure) * Second)
+            if not segments?
+                fail(mutable failure, where & ".path: " & quoted(pattern) & " is not a route pattern")
+                events = append(events, EventRoute(path = pattern, segments = List(), lifetime_seconds = lifetime))
+            else
+                events = append(events, EventRoute(path = pattern, segments = segments,
+                                                   lifetime_seconds = lifetime))
+            end if
+        end for
+
+        declared_routes: List(Route) = routes
+        declared_fields: List(String) = field_names
+        declared_events: List(EventRoute) = events
+        return Service(name = name, routes = declared_routes, methods = methods, media_type = media,
+                       fields = declared_fields, body_limit = body_limit, authentication = authentication,
+                       rate = rate, backend = backend, reply_deadline_milliseconds = reply_deadline, cors = cors,
+                       redirect_hosts = redirect_hosts, events = declared_events)
+    end read_service
+
+    function read_authentication(value: @JsonValue, path: String, mutable failure: String)
+        return Authentication require none ensure none is
+        if not value?
+            return NoAuthentication
+        end if
+        fields: Map(String, JsonValue) = members_of(value, path, List("token_verifier", "client_certificate"),
+                                                    mutable failure)
+        if count(fields) <> 1
+            fail(mutable failure, path & ": must hold exactly one of " & quoted("token_verifier") & " and " &
+                 quoted("client_certificate"))
+            return NoAuthentication
+        end if
+        key_value: @JsonValue = get(fields, "token_verifier")
+        if key_value?
+            encoded: String = string_member(key_value, path & ".token_verifier", mutable failure)
+            decoded: Result(List(Byte), Base64.DecodeError) = Base64.decode(encoded)
+            case decoded is
+                when Ok
+                    if count(decoded.value) <> ED25519_KEY_BYTES
+                        fail(mutable failure, path & ".token_verifier: not a base64 Ed25519 public key of 32 bytes")
+                    end if
+                    key: List(Byte) = decoded.value
+                    return TokenVerifier(key = key)
+                when Err
+                    fail(mutable failure, path & ".token_verifier: not base64")
+                    return NoAuthentication
+            end case
+        end if
+        return ClientCertificate(anchors = nonempty_text(get(fields, "client_certificate"),
+                                                         path & ".client_certificate", mutable failure))
+    end read_authentication
+
+    function read_pool(value: JsonValue, path: String, mutable failure: String) return Backend
+        require none ensure none is
+        fields: Map(String, JsonValue) = object_members(value, path,
+            List("program", "arguments", "workers", "remote", "queue", "queue_deadline_milliseconds"),
+            mutable failure)
+        queue: QueueBound = QueueBound(whole(required(fields, "queue", path, mutable failure), path & ".queue", 0,
+                                             65_536, 0, mutable failure))
+        deadline: DeadlineMilliseconds = DeadlineMilliseconds(whole(required(fields,
+            "queue_deadline_milliseconds", path, mutable failure), path & ".queue_deadline_milliseconds", 1,
+            600_000, 1, mutable failure) * Millisecond)
+        remote_value: @JsonValue = get(fields, "remote")
+        if remote_value?
+            if contains_key(fields, "program") or contains_key(fields, "arguments") or contains_key(fields, "workers")
+                fail(mutable failure, path & ": " & quoted("remote") & " stands instead of " & quoted("program") &
+                     ", " & quoted("arguments") & " and " & quoted("workers"))
+            end if
+            mutable remote: List(RemoteEndpoint) = List()
+            position: Position = 0
+            for element in elements(remote_value, path & ".remote", 1, MAX_WHOLE, mutable failure)
+                position = Position(position + 1)
+                where: String = path & f".remote[{position}]"
+                endpoint: Map(String, JsonValue) = object_members(element, where, List("host", "port", "peer_name"),
+                                                                  mutable failure)
+                host: String = dns_name(string_member(required(endpoint, "host", where, mutable failure), where & ".host",
+                                             mutable failure), where & ".host", mutable failure)
+                port: PortNumber = PortNumber(whole(required(endpoint, "port", where, mutable failure),
+                                                    where & ".port", 1, 65_535, 1, mutable failure))
+                peer: String = nonempty_text(required(endpoint, "peer_name", where, mutable failure),
+                                             where & ".peer_name", mutable failure)
+                remote = append(remote, RemoteEndpoint(host = host, port = port, peer_name = peer))
+            end for
+            endpoints: List(RemoteEndpoint) = remote
+            return RemotePool(remote = endpoints, queue = queue, queue_deadline_milliseconds = deadline)
+        end if
+        program: String = nonempty_text(required(fields, "program", path, mutable failure), path & ".program",
+                                        mutable failure)
+        arguments: List(String) = strings(required(fields, "arguments", path, mutable failure),
+                                          path & ".arguments", 0, MAX_WHOLE, mutable failure)
+        workers: WorkerCount = WorkerCount(whole(required(fields, "workers", path, mutable failure),
+                                                 path & ".workers", 1, 1_024, 1, mutable failure))
+        return LocalPool(program = program, arguments = arguments, workers = workers, queue = queue,
+                         queue_deadline_milliseconds = deadline)
+    end read_pool
+
+    # The refusals that relate members to one another (R-17-HTTPD-3,
+    # R-17-HTTPD-4, R-17-HTTPD-10, R-17-HTTPD-12, R-17-HTTPD-14), in the
+    # order of the format's members; the empty text accepts. The rule that
+    # each host of an HTTPS listener is named by one of its identities
+    # needs the certificate files, so the front end checks it when it loads
+    # them (identity_coverage), and the scripted front end does not.
+    function cross_checks(configuration: Configuration) return String require none ensure none is
+        mutable failure: String = ""
+        position: Position = 0
+        for listener in configuration.listeners
+            position = Position(position + 1)
+            where: String = f"listeners[{position}]"
+            plain: Boolean = count(listener.identities) == 0
+            if plain and not loopback(listener.address) and not listener.public_plain
+                fail(mutable failure, where & ": plain HTTP on " & quoted(listener.address) &
+                     " is not on a loopback address and needs " & quoted("public_plain") & ": true")
+            end if
+            if (not plain) and listener.public_plain
+                fail(mutable failure, where & ".public_plain: applies only to a listener without identities")
+            end if
+            other: Position = 0
+            for earlier in configuration.listeners
+                other = Position(other + 1)
+                if other < position and same_socket(earlier.address, earlier.port, listener.address, listener.port)
+                    fail(mutable failure, where & f": listens on the address and port of listeners[{other}]")
+                end if
+            end for
+        end for
+
+        mutable seen: List(String) = List()
+        position = 0
+        for balancer in configuration.balancers
+            position = Position(position + 1)
+            if has_text(seen, balancer)
+                fail(mutable failure, f"balancers[{position}]: " & quoted(balancer) & " is named twice")
+            end if
+            seen = append(seen, balancer)
+        end for
+
+        counters: @Endpoint = configuration.counters
+        if counters?
+            position = 0
+            for listener in configuration.listeners
+                position = Position(position + 1)
+                if same_socket(listener.address, listener.port, counters.address, counters.port)
+                    fail(mutable failure, f"counters: listens on the address and port of listeners[{position}]")
+                end if
+            end for
+        end if
+
+        position = 0
+        for service in configuration.services
+            position = Position(position + 1)
+            check_service(configuration, service, position, mutable failure)
+        end for
+        result: String = failure
+        return result
+    end cross_checks
+
+
+    # The relational checks of one service, in the order of its members.
+    function check_service(configuration: Configuration, service: Service, position: Position,
+                           mutable failure: String) require none ensure none is
+        where: String = f"services[{position}]"
+        earlier: Position = 0
+        for other in configuration.services
+            earlier = Position(earlier + 1)
+            if earlier < position and other.name == service.name
+                fail(mutable failure, where & ".name: " & quoted(service.name) & f" is also the name of services[{earlier}]")
+            end if
+        end for
+
+        route_position: Position = 0
+        for route in service.routes
+            route_position = Position(route_position + 1)
+            at: String = where & f".routes[{route_position}]"
+            if not served_host(configuration, route.host)
+                fail(mutable failure, at & ".host: " & quoted(route.host) & " is not among the hosts of any listener")
+            end if
+            claimant: String = route_claimant(configuration, position, route_position, route)
+            if count(claimant) > 0
+                fail(mutable failure, at & ": " & quoted(route.path) & " on " & quoted(route.host) &
+                     " is also claimed by " & claimant)
+            end if
+        end for
+
+        static: Boolean = FALSE
+        case service.backend is
+            when StaticDirectory
+                static = TRUE
+            when LocalPool | RemotePool
+        end case
+        if static
+            for method in service.methods
+                if method <> MethodGet and method <> MethodHead
+                    fail(mutable failure, where & ".methods: a static service accepts GET and HEAD only, not " &
+                         method_name(method))
+                end if
+            end for
+        end if
+
+        media: Boolean = has_media(service.media_type)
+        if static and media
+            fail(mutable failure, where & ".media_type: a static service takes no content")
+        end if
+        if static and service.body_limit > 0
+            fail(mutable failure, where & ".body_limit: a static service takes no content")
+        end if
+        if (not static) and media and service.body_limit == 0
+            fail(mutable failure, where & ".body_limit: a service with a media_type needs a body_limit above 0")
+        end if
+        if (not media) and service.body_limit > 0
+            fail(mutable failure, where & ".body_limit: a service without a media_type takes no content")
+        end if
+
+        token: Boolean = FALSE
+        case service.authentication is
+            when TokenVerifier
+                token = TRUE
+            when NoAuthentication | ClientCertificate
+        end case
+        field_position: Position = 0
+        for name in service.fields
+            field_position = Position(field_position + 1)
+            if token and name == "authorization"
+                fail(mutable failure, where & f".fields[{field_position}]: " & quoted("Authorization") &
+                     " carries the token, which never reaches a worker")
+            end if
+        end for
+
+        rate: @Rate = service.rate
+        if rate?
+            if rate.burst < configuration.front_ends
+                fail(mutable failure, where & f".rate.burst: {rate.burst} is below front_ends " &
+                     f"({configuration.front_ends}), so a front end would hold less than one request")
+            end if
+        end if
+
+        cors: @Cors = service.cors
+        if cors?
+            check_cors(service, cors, where & ".cors", mutable failure)
+        end if
+
+        event_position: Position = 0
+        for event in service.events
+            event_position = Position(event_position + 1)
+            at: String = where & f".events[{event_position}]"
+            if static
+                fail(mutable failure, at & ": a static service has no event stream")
+            end if
+            declared: Boolean = FALSE
+            for route in service.routes
+                if same_pattern(route.segments, event.segments)
+                    declared = TRUE
+                end if
+            end for
+            if not declared
+                fail(mutable failure, at & ".path: " & quoted(event.path) & " is not a route of the service")
+            end if
+            before: Position = 0
+            for other in service.events
+                before = Position(before + 1)
+                if before < event_position and same_pattern(other.segments, event.segments)
+                    fail(mutable failure, at & ".path: " & quoted(event.path) & " is named twice")
+                end if
+            end for
+        end for
+    end check_service
+
+    # The CORS rules of R-17-HTTPD-10: exact origins only (never `null` or
+    # `*`, so credentials always come with an explicit list), methods the
+    # service declares, field names each once.
+    function check_cors(service: Service, cors: Cors, where: String, mutable failure: String)
+        require none ensure none is
+        if count(cors.origins) == 0
+            fail(mutable failure, where & ".origins: must name at least one origin")
+        end if
+        mutable origins: List(String) = List()
+        position: Position = 0
+        for origin in cors.origins
+            position = Position(position + 1)
+            at: String = where & f".origins[{position}]"
+            if lower_ascii(origin) == "null"
+                fail(mutable failure, at & ": the null origin is never allowed")
+            elsif origin == "*"
+                fail(mutable failure, at & ": " & quoted("*") & " is not an exact origin, and credentials are " &
+                     "never allowed with it")
+            elsif not exact_origin(origin)
+                fail(mutable failure, at & ": " & quoted(origin) & " is not an exact origin " &
+                     "(http or https, a lower-case host, a port only when not the default)")
+            else
+            end if
+            if has_text(origins, origin)
+                fail(mutable failure, at & ": " & quoted(origin) & " is named twice")
+            end if
+            origins = append(origins, origin)
+        end for
+        position = 0
+        for method in cors.methods
+            position = Position(position + 1)
+            if not has_method(service.methods, method)
+                fail(mutable failure, where & f".methods[{position}]: " & method_name(method) &
+                     " is not a method the service declares")
+            end if
+        end for
+        mutable names: List(String) = List()
+        position = 0
+        for name in cors.fields
+            position = Position(position + 1)
+            if not valid_field_name(name) or count(name) > MAX_NAME_LENGTH
+                fail(mutable failure, where & f".fields[{position}]: " & quoted(name) & " is not a field name")
+            end if
+            lowered: String = lower_ascii(name)
+            if has_text(names, lowered)
+                fail(mutable failure, where & f".fields[{position}]: " & quoted(name) & " is named twice")
+            end if
+            names = append(names, lowered)
+        end for
+    end check_cors
+
+    # A serialised origin (RFC 6454 section 6.2) as a browser sends it:
+    # `http` or `https`, "://", a canonical host (a lower-case DNS name, an
+    # IPv4 literal or a bracketed IPv6 literal, each in canonical form),
+    # and a port only when it is not the scheme's default; nothing else.
+    function exact_origin(origin: String) return Boolean require none ensure none is
+        rest: String = ""
+        default_port: String = ""
+        if starts_with(origin, "https://")
+            rest = right(origin, count(origin) - 8)
+            default_port = "443"
+        elsif starts_with(origin, "http://")
+            rest = right(origin, count(origin) - 7)
+            default_port = "80"
+        else
+            return FALSE
+        end if
+        if count(rest) == 0 or includes(rest, "/") or includes(rest, "?") or includes(rest, "#") or
+           includes(rest, "@")
+            return FALSE
+        end if
+        host: String = rest
+        port: String = ""
+        if starts_with(rest, "[")
+            close: ElementCount = 0
+            at: ElementCount = 0
+            for glyph in rest
+                at = ElementCount(at + 1)
+                if glyph == "]" and close == 0
+                    close = at
+                end if
+            end for
+            if close < 3
+                return FALSE
+            end if
+            inside: String = slice(rest, 2..close - 1)
+            after: String = right(rest, count(rest) - close)
+            literal: @IpLiteral = parse_ip(inside)
+            if not literal? or literal.zone? or not includes(inside, ":") or format_ip(literal.address) <> inside
+                return FALSE
+            end if
+            if count(after) > 0
+                if not starts_with(after, ":")
+                    return FALSE
+                end if
+                port = right(after, count(after) - 1)
+                if count(port) == 0
+                    return FALSE
+                end if
+            end if
+        else
+            parts: List(String) = split(rest, ":")
+            if count(parts) > 2 or count(parts) == 0
+                return FALSE
+            end if
+            host = parts[1]
+            if count(parts) == 2
+                port = parts[2]
+                if count(port) == 0
+                    return FALSE
+                end if
+            end if
+            literal: @IpLiteral = parse_ip(host)
+            if literal?
+                if format_ip(literal.address) <> host
+                    return FALSE
+                end if
+            else
+                canonical: @String = canonical_host(host)
+                if not canonical? or ends_with(host, ".") or lower_ascii(canonical) <> host
+                    return FALSE
+                end if
+            end if
+        end if
+        if count(port) > 0
+            if port == default_port or starts_with(port, "0") or count(port) > 5
+                return FALSE
+            end if
+            number: WholeNumber = 0
+            for glyph in port
+                code: @DigitValue = DigitValue'try(Discrete.code(glyph) - DIGIT_ZERO)
+                if not code?
+                    return FALSE
+                end if
+                number = WholeNumber(number * 10 + code)
+            end for
+            if number < 1 or number > 65_535
+                return FALSE
+            end if
+        end if
+        return TRUE
+    end exact_origin
+
+    function has_media(media: MediaType) return Boolean require none ensure none is
+        case media is
+            when NoMediaType
+                return FALSE
+            when JsonMedia | FormMedia | OctetMedia
+                return TRUE
+        end case
+    end has_media
+
+    # Whether two listening sockets collide: the same port on the same
+    # address, or on the wildcard address of either.
+    function same_socket(first: String, first_port: PortNumber, second: String, second_port: PortNumber)
+        return Boolean require none ensure none is
+        if first_port <> second_port
+            return FALSE
+        end if
+        return first == second or wildcard(first) or wildcard(second)
+    end same_socket
+
+    function wildcard(address: String) return Boolean require none ensure none is
+        return address == "0.0.0.0" or address == "::"
+    end wildcard
+
+    function served_host(configuration: Configuration, host: String) return Boolean require none ensure none is
+        for listener in configuration.listeners
+            if has_text(listener.hosts, host)
+                return TRUE
+            end if
+        end for
+        return FALSE
+    end served_host
+
+    # Two patterns match the same paths: the same length, and at each
+    # position the same literal or a parameter in both (the parameter's
+    # name does not matter).
+    function same_pattern(first: List(RouteSegment), second: List(RouteSegment)) return Boolean
+        require none ensure none is
+        if count(first) <> count(second)
+            return FALSE
+        end if
+        at: ElementCount = 0
+        for segment in first
+            at = ElementCount(at + 1)
+            other: @RouteSegment = get(second, at)
+            if not other?
+                return FALSE
+            end if
+            case segment is
+                when LiteralSegment
+                    case other is
+                        when LiteralSegment
+                            if other.text <> segment.text
+                                return FALSE
+                            end if
+                        when ParameterSegment
+                            return FALSE
+                    end case
+                when ParameterSegment
+                    case other is
+                        when LiteralSegment
+                            return FALSE
+                        when ParameterSegment
+                    end case
+            end case
+        end for
+        return TRUE
+    end same_pattern
+
+    # The first route declared before services[position].routes[at] with
+    # the same host and pattern, as "services[i].routes[j]"; "" when none.
+    function route_claimant(configuration: Configuration, position: Position, at: Position, route: Route)
+        return String require none ensure none is
+        service_position: Position = 0
+        for service in configuration.services
+            service_position = Position(service_position + 1)
+            route_position: Position = 0
+            for other in service.routes
+                route_position = Position(route_position + 1)
+                before: Boolean = service_position < position or
+                                  (service_position == position and route_position < at)
+                if before and other.host == route.host and same_pattern(other.segments, route.segments)
+                    return f"services[{service_position}].routes[{route_position}]"
+                end if
+            end for
+        end for
+        return ""
+    end route_claimant
+
+    # A certificate name names a host when it is the host, or a wildcard
+    # "*." label standing for exactly the host's first label (RFC 6125
+    # section 6.4.3).
+    function names_host(name: String, host: String) return Boolean require none ensure none is
+        if name == host
+            return TRUE
+        end if
+        if not starts_with(name, "*.") or count(name) < 3
+            return FALSE
+        end if
+        suffix: String = right(name, count(name) - 1)
+        if not ends_with(host, suffix) or count(host) <= count(suffix)
+            return FALSE
+        end if
+        label: String = left(host, count(host) - count(suffix))
+        return not includes(label, ".")
+    end names_host
+
+    # [a-z][a-z0-9]*(_[a-z0-9]+)*
+    function lower_snake(word: String) return Boolean require none ensure none is
+        if count(word) == 0 or count(word) > MAX_NAME_LENGTH
+            return FALSE
+        end if
+        previous_underscore: Boolean = TRUE
+        for glyph in word
+            code: @Byte = Byte'try(Discrete.code(glyph))
+            if not code?
+                return FALSE
+            end if
+            case code is
+                when 95
+                    if previous_underscore
+                        return FALSE
+                    end if
+                    previous_underscore = TRUE
+                when 97..122 | 48..57
+                    previous_underscore = FALSE
+                when others
+                    return FALSE
+            end case
+        end for
+        first: @Byte = Byte'try(Discrete.code(word[1]))
+        if not first? or first < LOWER_A or first > LOWER_Z
+            return FALSE
+        end if
+        return not previous_underscore
+    end lower_snake
+
+    LOWER_A = 97
+    LOWER_Z = 122
+
+    # unreserved, sub-delims, ":" and "@" (RFC 3986), no "%".
+    function literal_segment(part: String) return Boolean require none ensure none is
+        for glyph in part
+            if not includes(LITERAL_CHARACTERS, "" & glyph)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end literal_segment
+
+    LITERAL_CHARACTERS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@"
+
+    function quoted(word: String) return String require none ensure none is
+        return """" & word & """"
+    end quoted
+end HttpServerConfiguration

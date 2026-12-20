@@ -1,0 +1,56 @@
+package Runtime.RtSmtpFloorPlat is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtSmtpFloorL0Plat
+    use Runtime.RtSmtpFloorL1
+    use Memory
+
+public
+
+    function smtp_wait(endpoint: Count, io: @Byte, deadline: Count, writing: Boolean) return Boolean is
+        -- pollfd is four bytes of fd followed by two shorts.
+        event: Count = 1  -- POLLIN
+        if writing
+            event = 4  -- POLLOUT
+        end if
+        wr(io, 0, raw_bit_or(endpoint, raw_shift_left(event, 32)))
+        while TRUE
+            left: Count = smtp_remaining(deadline)
+            if left <= 0
+                return FALSE
+            end if
+            status: Count = syscall3(SMTP_SYS_POLL, ptr_to_int(io), 1, left)
+            if status <> SMTP_EINTR
+                return status == 1
+            end if
+        end while
+        return FALSE
+    end smtp_wait
+
+    function smtp_connect(io: @Byte, deadline: Count, address: @Byte, size: Count) return Count is
+        family: Count = Count(load_byte(address))
+        -- SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC.
+        endpoint: Count = syscall3(SMTP_SYS_SOCKET, family, 0x0008_0801, 0)
+        if endpoint < 0
+            return -1
+        end if
+        connected: Count = syscall3(SMTP_SYS_CONNECT, endpoint, ptr_to_int(address), size)
+        if connected == 0
+            return endpoint
+        end if
+        -- Linux reports EINPROGRESS for a nonblocking handshake.
+        if connected == -115 and smtp_wait(endpoint, io, deadline, TRUE)
+            wr(io, 0, 0)
+            wr(io, 8, 4)
+            -- SOL_SOCKET, SO_ERROR.
+            status: Count = syscall6(SMTP_SYS_GETSOCKOPT, endpoint, 1, 4, ptr_to_int(io), ptr_to_int(ptr_add(io, 8)), 0)
+            if status == 0 and rd(io, 0) == 0
+                return endpoint
+            end if
+        end if
+        smtp_close(endpoint)
+        return -1
+    end smtp_connect
+
+end Runtime.RtSmtpFloorPlat

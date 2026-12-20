@@ -1,0 +1,895 @@
+-- runtime/collections_l0.brava -- a layer of collections.brava, mapindex.brava, mapindex_str.brava, panic_state.brava, release.brava, sequences.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtCollectionsL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMapindexL0
+    use Runtime.RtMapindexStrL0
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtReleaseL0
+    use Runtime.RtReleaseL1
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreCount
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+public
+
+    -- The key kind + 1 the Map's descriptor names; 0 for none.
+    function coll_okind(coll: @Byte) return Count is
+        d: Count = store_descriptor(coll)
+        if raw_ult(d, STORE_KINDS)
+            return 0
+        end if
+        return load_i64(ptr_add(int_to_ptr(d), 128))
+    end coll_okind
+
+public
+
+    function coll_tail(coll: @Byte) return Count is
+        return raw_shift_right(raw_bit_and(load_i64(ptr_add(coll, 8)), SEQ_TAIL_MASK), SEQ_TAIL_SHIFT)
+    end coll_tail
+
+public
+
+    function coll_tail_set(coll: @Byte, t: Count) is
+        capw: Count = load_i64(ptr_add(coll, 8))
+        keep: Count = raw_bit_and(capw, raw_sub(raw_sub(0, 1), SEQ_TAIL_MASK))
+        store_i64(ptr_add(coll, 8), raw_bit_or(keep, raw_shift_left(t, SEQ_TAIL_SHIFT)))
+    end coll_tail_set
+
+public
+
+    -- a < b in the Map's key order.
+    function coll_less(coll: @Byte, a: Count, b: Count, kind: Count) return Boolean is
+        if kind == COLL_ORD_FN
+            return raw_call_less(load_i64(ptr_add(int_to_ptr(store_descriptor(coll)), 136)), a, b)
+        end if
+        return seq_less(a, b, kind)
+    end coll_less
+
+public
+
+    -- coll_lower for a String / List-of-scalar key (kind 2) by the
+    -- longest-common-prefix binary search (Manber and Myers): the keys
+    -- before the window are below key and those from its end are not, so a
+    -- middle key shares at least min(l, r) leading elements with key, the
+    -- two prefix lengths the window's ends have, and its compare starts
+    -- there. A lookup costs O(k + log n) element compares for a key of k
+    -- elements, independent of the Map's size beyond the log, the cost
+    -- bound of the Patricia trie of compiler_notes_18 §2.2 over the sorted
+    -- run.
+    function coll_lower_str(coll: @Byte, key: Count, lo: Count, hi: Count) return Count is
+        kp: @Byte = int_to_ptr(key)
+        kn: Count = seq_length(kp)
+        a: Count = raw_shift_right(lo, 1)
+        b: Count = raw_shift_right(hi, 1)
+        l: Count = 0
+        r: Count = 0
+        while a < b
+            mid: Count = raw_add(a, raw_shift_right(raw_sub(b, a), 1))
+            mp: @Byte = int_to_ptr(seq_slot(coll, raw_shift_left(mid, 1)))
+            mn: Count = seq_length(mp)
+            lim: Count = kn
+            if mn < lim
+                lim = mn
+            end if
+            i: Count = l
+            if r < i
+                i = r
+            end if
+            while i < lim and seq_slot(mp, i) == seq_slot(kp, i)
+                i = raw_add(i, 1)
+            end while
+            below: Boolean = mn < kn
+            if i < lim
+                below = seq_slot(mp, i) < seq_slot(kp, i)
+            end if
+            if below
+                a = raw_add(mid, 1)
+                l = i
+            else
+                b = mid
+                r = i
+            end if
+        end while
+        return raw_shift_left(a, 1)
+    end coll_lower_str
+
+public
+
+    -- first pair slot in [lo, hi) (even slot indexes) whose key is not
+    -- less than key; hi when there is none.
+    function coll_lower(coll: @Byte, key: Count, kind: Count, lo: Count, hi: Count) return Count is
+        if kind == 2
+            return coll_lower_str(coll, key, lo, hi)
+        end if
+        a: Count = raw_shift_right(lo, 1)
+        b: Count = raw_shift_right(hi, 1)
+        if kind == 0
+            -- word keys: the compare inline, the data block read once
+            d: @Byte = load_ptr(ptr_add(coll, 16))
+            while a < b
+                mid: Count = raw_add(a, raw_shift_right(raw_sub(b, a), 1))
+                if load_i64(ptr_add(d, raw_shift_left(mid, 4))) < key
+                    a = raw_add(mid, 1)
+                else
+                    b = mid
+                end if
+            end while
+            return raw_shift_left(a, 1)
+        end if
+        while a < b
+            mid: Count = raw_add(a, raw_shift_right(raw_sub(b, a), 1))
+            if coll_less(coll, seq_slot(coll, raw_shift_left(mid, 1)), key, kind)
+                a = raw_add(mid, 1)
+            else
+                b = mid
+            end if
+        end while
+        return raw_shift_left(a, 1)
+    end coll_lower
+
+public
+
+    -- the slot of key's pair in the run [lo, hi), or -1.
+    function coll_run_find(coll: @Byte, key: Count, kind: Count, lo: Count, hi: Count) return Count is
+        p: Count = coll_lower(coll, key, kind, lo, hi)
+        if p < hi
+            if not coll_less(coll, key, seq_slot(coll, p), kind)
+                return p
+            end if
+        end if
+        return -1
+    end coll_run_find
+
+public
+
+    -- the slot of key's pair, or -1.
+    function coll_find_ord(coll: @Byte, key: Count, kind: Count) return Count is
+        n: Count = seq_length(coll)
+        t: Count = coll_tail(coll)
+        if t >= TREE_DIRTY
+            return tree_find(tree_aux(coll), key, kind, coll_tree_fnc(coll, kind))
+        end if
+        pos: Count = raw_sub(n, raw_shift_left(t, 1))
+        p: Count = coll_run_find(coll, key, kind, 0, pos)
+        if p >= 0 or t == 0
+            return p
+        end if
+        c: Count = raw_shift_right(t, COLL_BUF_SHIFT)
+        i: Count = 12
+        while i >= 0
+            if raw_bit_and(raw_shift_right(c, i), 1) == 1
+                e: Count = raw_add(pos, raw_shift_left(raw_shift_left(COLL_BUF, i), 1))
+                p = coll_run_find(coll, key, kind, pos, e)
+                if p >= 0
+                    return p
+                end if
+                pos = e
+            end if
+            i = raw_sub(i, 1)
+        end while
+        if pos < n
+            return coll_run_find(coll, key, kind, pos, n)
+        end if
+        return -1
+    end coll_find_ord
+
+public
+
+    -- merge2: the two ascending runs [astart, mid) and [mid, e) (slot
+    -- indexes, whole pairs) become one ascending run [astart, e). The
+    -- second run is copied aside and the merge walks backwards; when no
+    -- scratch can be had (the release walk may not raise) each pair of
+    -- the second run is inserted by binary search and a shift instead.
+    function coll_merge2(coll: @Byte, kind: Count, astart: Count, mid: Count, e: Count) is
+        if mid <= astart or e <= mid
+            return
+        end if
+        if not coll_less(coll, seq_slot(coll, mid), seq_slot(coll, raw_sub(mid, 2)), kind)
+            return                              -- already in order
+        end if
+        xl: Count = raw_sub(e, mid)
+        data: @Byte = load_ptr(ptr_add(coll, 16))
+        scratch: @Byte = acquire_or_none(STORE_UNDESCRIBED, raw_shift_left(xl, 3), FALSE)
+        if not scratch?
+            m: Count = mid
+            while m < e
+                k: Count = seq_slot(coll, m)
+                v: Count = seq_slot(coll, raw_add(m, 1))
+                q: Count = coll_lower(coll, k, kind, astart, m)
+                Kernel32.rtl_move_memory(ptr_add(data, raw_shift_left(raw_add(q, 2), 3)),
+                                         ptr_add(data, raw_shift_left(q, 3)),
+                                         raw_shift_left(raw_sub(m, q), 3))
+                seq_slot_set(coll, q, k)
+                seq_slot_set(coll, raw_add(q, 1), v)
+                m = raw_add(m, 2)
+            end while
+            return
+        end if
+        Kernel32.rtl_move_memory(scratch, ptr_add(data, raw_shift_left(mid, 3)), raw_shift_left(xl, 3))
+        i: Count = raw_sub(mid, 2)
+        j: Count = raw_sub(xl, 2)
+        w: Count = raw_sub(e, 2)
+        if kind == 0
+            -- word keys: loads, compare and stores inline
+            while j >= 0
+                jk: Count = load_i64(ptr_add(scratch, raw_shift_left(j, 3)))
+                if i >= astart and jk < load_i64(ptr_add(data, raw_shift_left(i, 3)))
+                    store_i64(ptr_add(data, raw_shift_left(w, 3)), load_i64(ptr_add(data, raw_shift_left(i, 3))))
+                    store_i64(ptr_add(data, raw_shift_left(raw_add(w, 1), 3)), load_i64(ptr_add(data, raw_shift_left(raw_add(i, 1), 3))))
+                    i = raw_sub(i, 2)
+                else
+                    store_i64(ptr_add(data, raw_shift_left(w, 3)), jk)
+                    store_i64(ptr_add(data, raw_shift_left(raw_add(w, 1), 3)), load_i64(ptr_add(scratch, raw_shift_left(raw_add(j, 1), 3))))
+                    j = raw_sub(j, 2)
+                end if
+                w = raw_sub(w, 2)
+            end while
+            free(scratch)
+            return
+        end if
+        while j >= 0
+            jk: Count = load_i64(ptr_add(scratch, raw_shift_left(j, 3)))
+            if i >= astart and coll_less(coll, jk, seq_slot(coll, i), kind)
+                seq_slot_set(coll, w, seq_slot(coll, i))
+                seq_slot_set(coll, raw_add(w, 1), seq_slot(coll, raw_add(i, 1)))
+                i = raw_sub(i, 2)
+            else
+                seq_slot_set(coll, w, jk)
+                seq_slot_set(coll, raw_add(w, 1), load_i64(ptr_add(scratch, raw_shift_left(raw_add(j, 1), 3))))
+                j = raw_sub(j, 2)
+            end if
+            w = raw_sub(w, 2)
+        end while
+        free(scratch)
+    end coll_merge2
+
+public
+
+    -- coll_settle: merges the tail into the main run, smallest run first
+    -- (a no-op when there is no tail).
+    function coll_settle(coll: @Byte) is
+        t: Count = coll_tail(coll)
+        if t == 0
+            return
+        end if
+        if t >= TREE_DIRTY
+            coll_tree_flatten(coll)
+            return
+        end if
+        kind: Count = raw_sub(coll_okind(coll), 1)
+        n: Count = seq_length(coll)
+        c: Count = raw_shift_right(t, COLL_BUF_SHIFT)
+        cur: Count = raw_sub(n, raw_shift_left(raw_bit_and(t, COLL_BUF_MASK), 1))   -- start of the run built so far
+        i: Count = 0
+        while i <= 12
+            if raw_bit_and(raw_shift_right(c, i), 1) == 1
+                rs: Count = raw_sub(cur, raw_shift_left(raw_shift_left(COLL_BUF, i), 1))
+                coll_merge2(coll, kind, rs, cur, n)
+                cur = rs
+            end if
+            i = raw_add(i, 1)
+        end while
+        coll_merge2(coll, kind, 0, cur, n)
+        coll_tail_set(coll, 0)
+    end coll_settle
+
+public
+
+    -- gives back the copy coll_ordered made for coll, if it made one
+    function coll_ordered_done(coll: @Byte, view: @Byte) is
+        if ptr_to_int(view) <> ptr_to_int(coll)
+            seq_free(view)
+        end if
+    end coll_ordered_done
+
+public
+
+    -- the tail's bound for a Map of `pairs` pairs: an eighth of them, at
+    -- least 64 and at most 32768 (the tail's pair count lives in 16 bits).
+    function coll_tail_limit(pairs: Count) return Count is
+        lim: Count = raw_shift_right(pairs, 3)
+        if lim < 64
+            return 64
+        end if
+        if lim > 32768
+            return 32768
+        end if
+        return lim
+    end coll_tail_limit
+
+public
+
+    -- Finding #101 — Set / Map merge primitives.
+    --
+    -- Set is seq-backed with one slot per element (no de-dup at
+    -- construction time, per the prototype-runtime comment at the
+    -- top of this file). Map is coll-backed with two slots per
+    -- entry (key, value). The set operations below de-dup the
+    -- output even when the input contains duplicates, so the
+    -- result satisfies the §7.8.5 set semantics regardless of
+    -- whether the upstream constructor enforced uniqueness.
+
+public
+
+    -- seq_value_present reports whether v appears at any slot of s.
+    -- O(n) linear scan over i64 slots — matches the comparison
+    -- shape coll_get already uses for non-string keys.
+    function seq_value_present(s: @Byte, v: Count) return Boolean is
+        n: Count = seq_length(s)
+        i: Count = 0
+        while i < n
+            if seq_slot(s, i) == v
+                return TRUE
+            end if
+            i = raw_add(i, 1)  -- (i < n)
+        end while
+        return FALSE
+    end seq_value_present
+
+public
+
+    -- Finding #148 — Set.contains (membership query). TRUE when v is
+    -- an element of s. Element comparison is i64 equality, matching
+    -- the seq-backed Set storage used by set_add / set_remove /
+    -- set_merge; this is exactly seq_value_present specialised to the
+    -- Set shape. Set(String) is out of scope (same gap as set_add /
+    -- set_remove, which coerce the element to i64); a set_contains_seq
+    -- variant would mirror coll_contains_seq when Set(String) lands.
+    function set_contains(s: @Byte, v: Count) return Boolean is
+        return seq_value_present(s, v)
+    end set_contains
+
+public
+
+    -- Equality of two ordered Maps (both settled, one key type): the same
+    -- keys in the same ascending positions and an equal value at each;
+    -- val_seq 1 compares the values by content.
+    function coll_eq_ord(a: @Byte, b: @Byte, kind: Count, val_seq: Count) return Boolean is
+        na: Count = seq_length(a)
+        if na <> seq_length(b)
+            return FALSE
+        end if
+        i: Count = 0
+        while i < na
+            ka: Count = seq_slot(a, i)
+            kb: Count = seq_slot(b, i)
+            if coll_less(a, ka, kb, kind) or coll_less(a, kb, ka, kind)
+                return FALSE
+            end if
+            va: Count = seq_slot(a, raw_add(i, 1))
+            vb: Count = seq_slot(b, raw_add(i, 1))
+            if val_seq == 1
+                if not seq_eq(int_to_ptr(va), int_to_ptr(vb))
+                    return FALSE
+                end if
+            else
+                if va <> vb
+                    return FALSE
+                end if
+            end if
+            i = raw_add(i, 2)
+        end while
+        return TRUE
+    end coll_eq_ord
+
+    # Finding #407: kind-aware Map equality. coll_eq compared VALUES as
+    # raw slots, so String values matched by pointer identity only.
+    # key_seq / val_seq select content comparison per side (1 = the
+    # slot holds a String pointer).
+
+public
+
+    -- A put of a key and value copied from another Map (merge) into a
+    -- fresh result (phase P3): both take the result's reference first
+    -- (coll_put_take returns the result's slot count); the in-place put
+    -- keeps the value, and the key only when it adds the entry: it gives
+    -- a not-stored key's reference back itself (coll_put_settle is
+    -- empty).
+    function coll_put_take(coll: @Byte, key: @Byte, v: Count) return Count is
+        seq_dup_slot(coll, 0, ptr_to_int(key))
+        seq_dup_slot(coll, 1, v)
+        return seq_length(coll)
+    end coll_put_take
+
+public
+
+    function coll_put_settle(coll: @Byte, n: Count, key: @Byte) is
+        -- The put itself gives a not-stored key's reference back.
+        return
+    end coll_put_settle
+
+public
+
+    -- coll_contains: TRUE when key is bound in the Map (regardless
+    -- of value, including NONE / null). Key comparison is i64
+    -- equality — matches coll_get's non-string lookup shape.
+    -- Finding #104.
+    function coll_contains(coll: @Byte, key: @Byte) return Boolean is
+        ok: Count = coll_okind(coll)
+        if ok > 0
+            return coll_find_ord(coll, ptr_to_int(key), raw_sub(ok, 1)) >= 0
+        end if
+        n: Count = seq_length(coll)
+        key_int: Count = ptr_to_int(key)
+        i: Count = 0
+        while i < n
+            if seq_slot(coll, i) == key_int
+                return TRUE
+            end if
+            i = raw_add(i, 2)  -- (i < n, n even)
+        end while
+        return FALSE
+    end coll_contains
+
+public
+
+    -- Finding #408 / R-07-COLL-4 — every Map iterates in ascending key
+    -- order. The coll seq holds (key, value) pairs at even/odd slots;
+    -- coll_sort orders the pairs by key in place, comparing keys with
+    -- seq_less under the List.sort key_kind discriminant (set by the
+    -- lowerer from the key type). Stable insertion sort: the lowerer
+    -- calls it after every operation that adds a key, when the pairs
+    -- are already sorted but for the new ones, so it is near-linear.
+    -- Keys are unique, so stability is moot for correctness. It raises
+    -- nothing (finding #1165): i and j stay even, 2 <= j <= i < n inside
+    -- the inner loop, so every slot it reads or writes is in range, and
+    -- seq_less raises nothing.
+    function coll_sort(coll: @Byte, key_kind: Count) is
+        n: Count = seq_length(coll)
+        i: Count = 2
+        while i < n
+            k: Count = seq_slot(coll, i)
+            v: Count = seq_slot(coll, raw_add(i, 1))
+            j: Count = i
+            while j > 0
+                exit when not seq_less(k, seq_slot(coll, raw_sub(j, 2)), key_kind)
+                seq_slot_set(coll, j, seq_slot(coll, raw_sub(j, 2)))
+                seq_slot_set(coll, raw_add(j, 1), seq_slot(coll, raw_sub(j, 1)))
+                j = raw_sub(j, 2)
+            end while
+            seq_slot_set(coll, j, k)
+            seq_slot_set(coll, raw_add(j, 1), v)
+            i = raw_add(i, 2)
+        end while
+    end coll_sort
+
+public
+
+    -- Orders the pairs of an ordered Map that were appended in any order
+    -- (a conversion's rebuild): settles, then a bottom-up merge sort of
+    -- insertion-sorted blocks of 32 pairs, O(n log n), O(n) when already
+    -- ascending.
+    function coll_sort_ord(coll: @Byte) is
+        coll_settle(coll)
+        ok: Count = coll_okind(coll)
+        if ok == 0
+            return
+        end if
+        kind: Count = raw_sub(ok, 1)
+        n: Count = seq_length(coll)
+        blk: Count = raw_shift_left(COLL_BUF, 1)
+        b0: Count = 0
+        while b0 < n
+            e: Count = raw_add(b0, blk)
+            if e > n
+                e = n
+            end if
+            i: Count = raw_add(b0, 2)
+            while i < e
+                k: Count = seq_slot(coll, i)
+                v: Count = seq_slot(coll, raw_add(i, 1))
+                j: Count = i
+                while j > b0
+                    exit when not coll_less(coll, k, seq_slot(coll, raw_sub(j, 2)), kind)
+                    seq_slot_set(coll, j, seq_slot(coll, raw_sub(j, 2)))
+                    seq_slot_set(coll, raw_add(j, 1), seq_slot(coll, raw_sub(j, 1)))
+                    j = raw_sub(j, 2)
+                end while
+                seq_slot_set(coll, j, k)
+                seq_slot_set(coll, raw_add(j, 1), v)
+                i = raw_add(i, 2)
+            end while
+            b0 = raw_add(b0, blk)
+        end while
+        w: Count = blk
+        while w < n
+            st: Count = 0
+            while st < n
+                mid: Count = raw_add(st, w)
+                if mid < n
+                    e2: Count = raw_add(mid, w)
+                    if e2 > n
+                        e2 = n
+                    end if
+                    coll_merge2(coll, kind, st, mid, e2)
+                end if
+                st = raw_add(st, raw_shift_left(w, 1))
+            end while
+            w = raw_shift_left(w, 1)
+        end while
+    end coll_sort_ord
+
+public
+
+    -- frees every node of the tree and its header block, level by level
+    -- (the nodes of a level are chained by their next words)
+    function tree_free(coll: @Byte, aux: @Byte) is
+        if coll_okind(coll) == 3
+            trie_walk(coll, aux, NONE)
+            free(aux)
+            return
+        end if
+        nd: @Byte = load_ptr(aux)
+        while nd?
+            down: @Byte = NONE
+            if not tn_is_leaf(nd)
+                down = tn_child(nd, 0)
+            end if
+            cur: @Byte = nd
+            while cur?
+                if not tn_is_leaf(cur)
+                    ki: Count = 0
+                    while ki < tn_count(cur)
+                        seq_drop_slot(coll, 0, tn_key(cur, ki))
+                        ki = raw_add(ki, 1)
+                    end while
+                end if
+                nx: @Byte = tn_next(cur)
+                free(cur)
+                cur = nx
+            end while
+            nd = down
+        end while
+        free(aux)
+    end tree_free
+
+public
+
+    -- the tree of coll given back, its tail field cleared; the pairs stay as they are
+    function coll_tree_free(coll: @Byte) is
+        tree_free(coll, tree_aux(coll))
+        coll_tail_set(coll, 0)
+    end coll_tree_free
+
+public
+
+    -- ends tree mode: the pairs laid out in key order along the leaves (when
+    -- their order was free) and the tree freed
+    function coll_tree_flatten(coll: @Byte) is
+        if coll_tail(coll) == TREE_CLEAN
+            coll_tree_free(coll)
+            return
+        end if
+        aux: @Byte = tree_aux(coll)
+        n: Count = seq_length(coll)
+        scratch: @Byte = acquire_or_none(STORE_UNDESCRIBED, raw_shift_left(n, 3), FALSE)
+        if not scratch?
+            -- no memory: the pairs stay and are sorted in place
+            coll_tree_free(coll)
+            coll_sort_ord(coll)
+            return
+        end if
+        if coll_okind(coll) == 3
+            trie_walk(coll, aux, scratch)
+            free(aux)
+            Kernel32.rtl_move_memory(load_ptr(ptr_add(coll, 16)), scratch, raw_shift_left(n, 3))
+            free(scratch)
+            coll_tail_set(coll, 0)
+            return
+        end if
+        leaf: @Byte = load_ptr(ptr_add(aux, 16))
+        j: Count = 0
+        while leaf?
+            k: Count = tn_count(leaf)
+            i: Count = 0
+            while i < k
+                s: Count = tn_slot(leaf, i)
+                store_i64(ptr_add(scratch, raw_shift_left(j, 3)), seq_slot(coll, s))
+                store_i64(ptr_add(scratch, raw_shift_left(raw_add(j, 1), 3)), seq_slot(coll, raw_add(s, 1)))
+                j = raw_add(j, 2)
+                i = raw_add(i, 1)
+            end while
+            leaf = tn_next(leaf)
+        end while
+        Kernel32.rtl_move_memory(load_ptr(ptr_add(coll, 16)), scratch, raw_shift_left(n, 3))
+        free(scratch)
+        coll_tree_free(coll)
+    end coll_tree_flatten
+
+public
+
+    -- walks the trie in key order, freeing every node (the label's
+    -- reference given back, the children array and the node freed); with a
+    -- scratch block, each key's pair is copied into it in key order first.
+    function trie_walk(coll: @Byte, aux: @Byte, scratch: @Byte) is
+        nd: @Byte = load_ptr(aux)
+        j: Count = 0
+        while nd?
+            st: Count = tr_word(nd, 8)
+            if st == 0
+                s: Count = tr_word(nd, 5)
+                if scratch? and s >= 0
+                    store_i64(ptr_add(scratch, raw_shift_left(j, 3)), seq_slot(coll, s))
+                    store_i64(ptr_add(scratch, raw_shift_left(raw_add(j, 1), 3)), seq_slot(coll, raw_add(s, 1)))
+                    j = raw_add(j, 2)
+                end if
+            end if
+            if st < tr_word(nd, 0)
+                tr_set(nd, 8, raw_add(st, 1))
+                nd = tr_child(nd, st)
+            else
+                up: @Byte = load_ptr(ptr_add(nd, 56))
+                if tr_word(nd, 4) > 0
+                    seq_drop_slot(coll, 0, tr_word(nd, 2))
+                end if
+                if tr_word(nd, 1) > 0
+                    free(load_ptr(ptr_add(nd, 48)))
+                end if
+                free(nd)
+                nd = up
+            end if
+        end while
+    end trie_walk
+
+public
+
+    -- store_release(v): gives back one reference to the counted heap value
+    -- v, by its header (store_kinds.brava): the last frees the references
+    -- it holds (its descriptor's drop_children, a collection's parts) and
+    -- its storage. A Wide box is freed, a seq of a built-in kind (the
+    -- runtime's own: a String it built, a StringBuilder) is freed with what
+    -- its slots own; any other built-in kind is left.
+    function store_release(v: @Byte) is
+        if not v?
+            return
+        end if
+        if not drop(v)
+            return
+        end if
+        d: Count = store_descriptor(v)
+        if raw_ult(d, STORE_KINDS)
+            if d == STORE_WIDE
+                free(v)
+            elsif d == STORE_SEQ_SEQ or d == STORE_RAW_SEQ
+                seq_free(v)  -- a seq the runtime built (a String, split's pieces)
+            elsif d == STORE_PANIC_RECORD
+                panic_record_release(v)
+            end if
+            return
+        end if
+        rec: @Byte = int_to_ptr(d)
+        if load_i64(rec) == STORE_COLLECTION
+            seq_free(v)
+            return
+        end if
+        -- (the references it holds are given back through the release
+        -- queue, release.brava, whole: a Releasable object's release is
+        -- explicit, and its fields may hold channel ends)
+        release_object_now(v, load_ptr(ptr_add(rec, 24)))
+    end store_release
+
+public
+
+    -- panic_record_release(v): the last reference to a PanicRecord, a
+    -- PanicRecordInfo or a PanicSuppressed (a task's panic_to record,
+    -- sched_panic_record) went: the references its fields hold are given
+    -- back, then it is freed. Its tag word says which it is.
+    function panic_record_release(v: @Byte) is
+        tag: Count = load_i64(ptr_add(v, 40))
+        if tag == 1
+            store_release(load_ptr(v))
+            store_release(load_ptr(ptr_add(v, 8)))
+            store_release(load_ptr(ptr_add(v, 16)))
+            store_release(load_ptr(ptr_add(v, 24)))
+        elsif tag == 2
+            store_release(load_ptr(v))
+            store_release(load_ptr(ptr_add(v, 16)))
+            store_release(load_ptr(ptr_add(v, 32)))
+        elsif tag == 3
+            store_release(load_ptr(v))
+            store_release(load_ptr(ptr_add(v, 16)))
+        end if
+        free(v)
+    end panic_record_release
+
+    -- One step on the entry v, already taken off the queue: an object's
+    -- references, or up to `left` slots of a collection (re-queued while
+    -- slots remain). The steps it took.
+    function release_step(v: @Byte, left: Count) return Count is
+        w: Count = load_i64(ptr_add(v, raw_sub(0, 16)))
+        if raw_bit_and(w, RELEASE_FN_FLAG) <> 0
+            call_part(int_to_ptr(raw_bit_and(w, RELEASE_LOW_MASK)), ptr_to_int(v))
+            free(v)
+            return 1
+        end if
+        if raw_bit_and(load_i64(ptr_add(v, 8)), SEQ_TAIL_MASK) >= TREE_DIRTY_BITS
+            coll_tree_flatten(v)
+        end if
+        n: Count = load_i64(v)
+        stop: Count = 0
+        if n > left
+            stop = raw_sub(n, left)
+        end if
+        data: @Byte = load_ptr(ptr_add(v, 16))
+        texts: Boolean = store_descriptor(v) == STORE_SEQ_SEQ
+        f0: @Byte = NONE
+        f1: @Byte = NONE
+        if not texts
+            f0 = seq_part_fn(v, 0, 8)
+            f1 = seq_part_fn(v, 1, 8)
+        end if
+        i: Count = n
+        while i > stop
+            i = raw_sub(i, 1)
+            -- the length shrinks first: the slot is no longer the seq's
+            store_i64(v, i)
+            slot: Count = load_i64(ptr_add(data, raw_shift_left(i, 3)))
+            if texts
+                store_release(int_to_ptr(slot))
+            else
+                f: @Byte = f0
+                if raw_bit_and(i, 1) == 1
+                    f = f1
+                end if
+                if f?
+                    call_part(f, slot)
+                end if
+            end if
+        end while
+        if stop > 0
+            release_push(v)
+        else
+            if data? and not seq_data_inline(v)
+                free(data)
+            end if
+            free(v)
+        end if
+        return raw_sub(n, stop)
+    end release_step
+
+    -- The entries pushed since the head was `saved` (a value released
+    -- whole and everything its release queues) are drained, iteratively.
+    -- Within another whole release the outer loop finishes them; within
+    -- a bounded drain this loop runs (depth 2 at most: a whole release
+    -- inside it only pushes).
+    function release_now_from(saved: @Byte) is
+        q: @Byte = release_queue()
+        before: Count = load_i64(ptr_add(q, RQ_BUSY))
+        if before == RQ_WHOLE
+            return
+        end if
+        store_i64(ptr_add(q, RQ_BUSY), RQ_WHOLE)
+        while ptr_to_int(load_ptr(q)) <> ptr_to_int(saved)
+            v: @Byte = load_ptr(q)
+            store_ptr(q, load_ptr(ptr_add(v, raw_sub(0, 8))))
+            _ = release_step(v, RELEASE_ALL)
+        end while
+        store_i64(ptr_add(q, RQ_BUSY), before)
+    end release_now_from
+
+    -- release_run(q, left): up to `left` steps of the queue q, whose drain
+    -- the caller has marked running (RQ_BOUNDED); the mark is cleared at
+    -- the end.
+    function release_run(q: @Byte, left: Count) is
+        budget: Count = left
+        while budget > 0
+            v: @Byte = load_ptr(q)
+            exit when not v?
+            store_ptr(q, load_ptr(ptr_add(v, raw_sub(0, 8))))
+            budget = raw_sub(budget, release_step(v, budget))
+        end while
+        store_i64(ptr_add(q, RQ_BUSY), 0)
+    end release_run
+
+public
+
+    -- release_object_now(v, children): as release_object, for a value
+    -- that can hold a channel end: dropping the last end is observable
+    -- (the channel closes, R-13-CLIFE), so v is released whole here,
+    -- iteratively through the queue (never recursively).
+    function release_object_now(v: @Byte, children: @Byte) is
+        if not children?
+            free(v)
+            return
+        end if
+        store_queued(v)
+        at: @Byte = ptr_add(v, raw_sub(0, 16))
+        w: Count = raw_shift_left(raw_shift_right(load_i64(at), RELEASE_TAG_SHIFT), RELEASE_TAG_SHIFT)
+        store_i64(at, raw_bit_or(w, raw_bit_or(RELEASE_FN_FLAG, ptr_to_int(children))))
+        saved: @Byte = load_ptr(release_queue())
+        release_push(v)
+        release_now_from(saved)
+    end release_object_now
+
+public
+
+    -- release_seq(s): the seq s's last reference went: freed at once when
+    -- its slots own nothing (or it is empty), else queued, its slots given
+    -- back by the drain (sequences.brava seq_free); released whole when a
+    -- slot can hold a channel end.
+    function release_seq(s: @Byte) is
+        if raw_bit_and(load_i64(ptr_add(s, 8)), SEQ_TAIL_MASK) >= TREE_DIRTY_BITS
+            coll_tree_flatten(s)    -- a Map in tree mode gives its index back, its pairs in key order
+        end if
+        if load_i64(s) == 0 or not release_seq_owns(s)
+            data: @Byte = load_ptr(ptr_add(s, 16))
+            if data? and not seq_data_inline(s)
+                free(data)
+            end if
+            free(s)
+            return
+        end if
+        store_queued(s)
+        if release_seq_eager(s)
+            saved: @Byte = load_ptr(release_queue())
+            release_push(s)
+            release_now_from(saved)
+            return
+        end if
+        q: @Byte = release_queue()
+        if not load_ptr(q)? and load_i64(ptr_add(q, RQ_BUSY)) == 0
+            -- the fast path, as release_object's: s's first step at once
+            -- (it re-queues itself while slots remain), then the steps left
+            store_i64(ptr_add(q, RQ_BUSY), RQ_BOUNDED)
+            release_run(q, raw_sub(RELEASE_K, release_step(s, RELEASE_K)))
+            return
+        end if
+        release_push(s)
+        release_drain(RELEASE_K)
+    end release_seq
+
+public
+
+    -- release_drain(budget): up to `budget` steps of the thread's queue
+    -- (none while the thread already drains).
+    function release_drain(budget: Count) is
+        q: @Byte = release_queue()
+        if not load_ptr(q)?
+            return
+        end if
+        if load_i64(ptr_add(q, RQ_BUSY)) <> 0
+            return
+        end if
+        store_i64(ptr_add(q, RQ_BUSY), RQ_BOUNDED)
+        release_run(q, budget)
+    end release_drain
+
+public
+
+    -- seq_drop_slot(s, i, v): the value v, leaving s's slot i, gives its
+    -- reference back.
+    function seq_drop_slot(s: @Byte, i: Count, v: Count) is
+        if store_descriptor(s) == STORE_SEQ_SEQ
+            store_release(int_to_ptr(v))
+            return
+        end if
+        f: @Byte = seq_part_fn(s, i, 8)
+        if f?
+            call_part(f, v)
+        end if
+    end seq_drop_slot
+
+public
+
+    -- Findings #769, #784 — frees a List / Set / Map value's storage: its
+    -- data buffer and its header. The lowerer's release walk calls it when
+    -- the last holder of the value drops it (lower/held.go heldWalkFnF).
+    -- Every slot first gives back the reference it holds, by the seq's
+    -- descriptor (phase P3, D-RC-2): the same record that made each copy
+    -- of a slot take one.
+    function seq_free(s: @Byte) is
+        if s?
+            -- its slots are given back by the release queue, a bounded
+            -- number per step (release.brava, R-00-PERF-4); a seq whose
+            -- slots own nothing is freed at once
+            release_seq(s)
+        end if
+    end seq_free
+
+end Runtime.RtCollectionsL0

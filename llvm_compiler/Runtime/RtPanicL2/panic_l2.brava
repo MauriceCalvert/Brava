@@ -1,0 +1,207 @@
+-- runtime/panic_l2.brava -- a layer of panic.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicL2 is
+    use Runtime.RtDeadline
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtPanicInfoL2
+    use Runtime.RtPanicL0
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPanicStateL1
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSchedL4
+    use Memory
+
+public
+
+public
+
+    -- panic(message, location_id): the string-form raise of a catalogue
+    -- panic (its message names it). Propagation by return: the state is
+    -- stored and the word set (panic_state.brava's raise entries).
+    function panic(message: @Byte, location_id: Count) is
+        panic_raise(message, NONE)
+    end panic
+
+public
+
+    -- panic_value(value, info): a typed raise with no type name (the
+    -- typed entry's form without dispatch name, formatter or ownership).
+    function panic_value(value: @Byte, info: @Byte) is
+        panic_typed(value, info, NONE, NONE, 0)
+    end panic_value
+
+public
+
+    -- panic_deliver_prepare(value, kind): called when delivery starts
+    -- (panic_walk, panic_walk_task; R-15-PANIC-6, finding #1320). The
+    -- record the sinks get is first built from the fallback image, which
+    -- runs no user code (the payload's type name: panic_image answers it
+    -- while no image was built); the payload's formatter then runs under
+    -- the walk's time budget (panic_format_payload) and its image replaces
+    -- the fallback when it returns in time.
+    function panic_deliver_prepare(value: @Byte, kind: Count) is
+        info: @Byte = load_ptr(wp(PS_INFO))
+        if info?
+            store_i64(ptr_add(info, PB_WALK_COUNT), 0)
+        end if
+        panic_make_record(value, kind)
+        panic_format_payload(value, kind)
+    end panic_deliver_prepare
+
+public
+
+    -- panic_format_payload(value, kind): for a typed panic whose payload has
+    -- a formatter, clears the reserved block's image and calls the
+    -- formatter (call_status: its panic comes back as its status, D-RC-14)
+    -- under a deadline of the walk's budget (panic_walk_budget). It writes
+    -- the image into the block, at most 256 bytes cut at a UTF-8 boundary,
+    -- and the block marks it built when the formatter returned: the record
+    -- is made again from it. A payload whose form is derived all the way
+    -- down is written with nothing allocated; one with a declared
+    -- to_string runs it (R-14-NOALLOC-7 rejects that in the steady state).
+    -- If the formatter panics, the image stays the fallback and its panic
+    -- is recorded in the info's `suppressed` list, in the block (nothing
+    -- allocated); if it used up its budget (the deadline's kill ended it),
+    -- a SinkTimeout is recorded instead, and the kill's TaskCancelled is
+    -- not (R-15-SINK-15). The walked panic's state and block are put back
+    -- (R-15-SINK-20, -5).
+    function panic_format_payload(value: @Byte, kind: Count) is
+        info: @Byte = load_ptr(wp(PS_INFO))
+        if not info? or kind <> 1
+            return
+        end if
+        fmt: @Byte = load_ptr(ptr_add(info, PB_FMT))
+        if not fmt?
+            if deadlock_record(value)
+                deadlock_image(info, value)
+                panic_make_record(value, kind)
+            end if
+            return
+        end if
+        -- the formatter's panic takes the same block: the walked panic's
+        -- state and its block up to the nested entry (info, raise site,
+        -- call chain, payload) are kept
+        sv: @Byte = load_ptr(wp(PS_VALUE))
+        st: @Byte = load_ptr(wp(PS_TYPE))
+        sk: Count = load_i64(wp(PS_KIND))
+        so: Boolean = state_owned()
+        keep: @Byte = panic_save_area(info)
+        Kernel32.rtl_move_memory(keep, info, PB_NESTED)
+        ilen: @Byte = image_reset(info)
+        d: @Byte = deadline_begin(panic_walk_budget())
+        failed: Boolean = call_status_void2(fmt, value, ilen)
+        expired: Boolean = deadline_end(d)
+        if failed
+            -- the nested panic's PanicInfo (the block's first 40 bytes, as
+            -- its raise left them) goes into `suppressed`, in the block; its
+            -- stack is an empty List (the frames its raise captured are the
+            -- walked panic's cells); its payload is released (#1066)
+            nested: @Byte = ptr_add(info, PB_NESTED)
+            Kernel32.rtl_move_memory(nested, info, PANIC_INFO_BYTES)
+            store_ptr(ptr_add(nested, PB_STACK), interior_seq(ptr_add(info, PB_NESTED_STACK_HDR), 0, 0, NONE))
+            store_ptr(ptr_add(nested, PB_SUPPRESSED), NONE)
+            panic_release_current()
+            store_ptr(wp(PS_VALUE), sv)
+            store_ptr(wp(PS_INFO), info)
+            store_ptr(wp(PS_TYPE), st)
+            store_i64(wp(PS_KIND), sk)
+            set_state_owned(so)
+            set_in_progress(FALSE)
+            Kernel32.rtl_move_memory(info, keep, PB_NESTED)
+            if expired
+                panic_walk_suppress(info, "SinkTimeout")
+            else
+                -- info.suppressed: the one-entry List in the block
+                cell: @Byte = ptr_add(info, PB_SUP_CELL)
+                store_ptr(cell, nested)
+                store_ptr(ptr_add(info, PB_SUPPRESSED), interior_seq(ptr_add(info, PB_SUP_HDR), 1, 1, cell))
+            end if
+        else
+            store_i64(ptr_add(info, PB_BUILT), 1)
+        end if
+        panic_make_record(value, kind)
+    end panic_format_payload
+
+public
+
+    -- panic_sink_invoke_protected_slot(i): the deliver of the sink at slot
+    -- i of the snapshot taken at the raise (R-15-SINK-4: not the live
+    -- stack, which a `with`'s release may have changed since), called with
+    -- the sink's instance and the record the walk made, through
+    -- call_status: a panic of the sink comes back as its status and does
+    -- not restart the walk (its payload is released, the walked panic's
+    -- state and block are put back, the outcome is Continue). The outcome
+    -- otherwise: Continue 0, Stop 1, StopSuppressPropagation 2 (bravac's
+    -- SinkOutcome tags). A sink's panic takes the same reserved block, so
+    -- the block is kept in its save area meanwhile; the annotations the
+    -- sink merged into the record's Map are the walk's and outlive the
+    -- restore.
+    function panic_sink_invoke_protected_slot(i: Count) return Count is
+        info: @Byte = load_ptr(wp(PS_INFO))
+        sv: @Byte = load_ptr(wp(PS_VALUE))
+        st: @Byte = load_ptr(wp(PS_TYPE))
+        sk: Count = load_i64(wp(PS_KIND))
+        so: Boolean = state_owned()
+        keep: @Byte = panic_save_area(panic_info_of(sched_current_task()))
+        out: @Byte = ptr_add(keep, PANIC_BLOCK_BYTES)
+        rec: @Byte = NONE
+        if info?
+            Kernel32.rtl_move_memory(keep, info, PANIC_BLOCK_BYTES)
+            rec = ptr_add(info, PB_RECORD)
+        end if
+        at: @Byte = ptr_add(wp(PS_SITE_STACK), raw_shift_left(i, 6))
+        store_ptr(out, NONE)
+        d: @Byte = deadline_begin(load_i64(ptr_add(at, 24)))
+        failed: Boolean = call_status_ptr2(load_ptr(ptr_add(at, 8)), out, load_ptr(at), rec)
+        expired: Boolean = deadline_end(d)
+        if failed
+            panic_release_current()
+            store_ptr(wp(PS_VALUE), sv)
+            store_ptr(wp(PS_INFO), info)
+            store_ptr(wp(PS_TYPE), st)
+            store_i64(wp(PS_KIND), sk)
+            set_state_owned(so)
+            set_in_progress(FALSE)
+            if info?
+                Kernel32.rtl_move_memory(info, keep, PANIC_BLOCK_BYTES)
+                if expired
+                    -- the sink used up its budget and was killed: it made no
+                    -- result; the record the next sinks get lists the
+                    -- SinkTimeout (R-15-SINK-15)
+                    panic_walk_suppress(info, "SinkTimeout")
+                    panic_record_info(info, ptr_add(info, PB_REC_AREA))
+                end if
+            end if
+            return 0
+        end if
+        outcome: Count = ptr_to_int(load_ptr(out))
+        if info?
+            Kernel32.rtl_move_memory(ptr_add(keep, PB_ANNOTATIONS), ptr_add(info, PB_ANNOTATIONS), PB_ANNOTATIONS_BYTES)
+            Kernel32.rtl_move_memory(info, keep, PANIC_BLOCK_BYTES)
+        end if
+        return outcome
+    end panic_sink_invoke_protected_slot
+
+    -- ── Registration and release (R-15-SINK-1, -9) ──────────────────────
+    --
+    -- The live sink stack (wp(PS_SINK_STACK), SINK_SLOTS slots of
+    -- SINK_SLOT_BYTES): +0 the sink instance, +8 its deliver (a status
+    -- entry, docs/spec/design/p6_status_abi.md section 4), +16 its priority, +24 its budget
+    -- in microseconds, +32 the slot's generation (bumped at each
+    -- registration, so a stale handle never matches). Slots are kept in
+    -- descending priority value; the walk runs from the top slot down, so
+    -- the lowest value runs first and, within a tie, the most recently
+    -- registered (R-15-SINK-9).
+    --
+    -- +40 the owned word: set when the instance word is a counted
+    -- reference the registry holds (a function sink's scalar configuration
+    -- is raw bits and is not); the registry gives it back when the handle
+    -- is released, and each copy of the stack (a task's, a raise's
+    -- snapshot) holds one of its own (panic_state.brava sinks_dup).
+    --
+    -- A handle (16 bytes, the Store's): +0 the slot, +8 its generation.
+
+end Runtime.RtPanicL2

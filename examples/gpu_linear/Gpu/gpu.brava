@@ -1,0 +1,173 @@
+# Gpu package — devices, streams, events and pinned host memory
+# (see ../gpu_linear.brava).
+#
+# The standard library has no Gpu package. This example ships the
+# API it uses as a host-side reference implementation: every type,
+# signature and ownership rule is the one a CUDA backend would have
+# (each resource is `Releasable` and lives in a `with`), but the
+# bodies run on the CPU. A CUDA backend replaces the bodies with
+# calls through a gateway (§16) to cudart / cuBLAS:
+#
+#   gpu_device   cudaSetDevice + cublasCreate     release: cublasDestroy
+#   gpu_stream   cudaStreamCreate                 release: cudaStreamSynchronize
+#                                                          + cudaStreamDestroy
+#   record       cudaEventCreate + cudaEventRecord release: cudaEventDestroy
+#   elapsed      cudaEventElapsedTime
+#                (host: the HostClock package, ../HostClock/)
+#   pin          cudaMallocHost + memcpy          release: cudaFreeHost
+
+package Gpu is
+
+    use Tensor
+    use HostClock
+
+public
+
+    # CUDA device ordinal.
+    type DeviceIndex is 0..15
+
+    # An event-to-event interval in whole milliseconds (up to ~4.6
+    # hours; exactly representable in Single).
+    type SpanMs is 0..16_777_216
+
+    # A physical GPU. Owns the cuBLAS handle: one handle per device,
+    # shared by every stream on it (cublasSetStream rebinds it to the
+    # active stream before each SGEMM).
+    class GpuDevice is Releasable
+    public
+        constructor GpuDevice(index: DeviceIndex)
+            require none
+        is
+            ordinal = index
+        end GpuDevice
+
+        function device_index(d: GpuDevice) return DeviceIndex is
+            return d.ordinal
+        end device_index
+
+        function release(d: GpuDevice) is
+            # cublasDestroy(handle)
+        end release
+    private
+        ordinal: DeviceIndex
+    end GpuDevice
+
+    # An in-order queue of work on one device.
+    class GpuStream is Releasable
+    public
+        constructor GpuStream(index: DeviceIndex)
+            require none
+        is
+            ordinal = index
+        end GpuStream
+
+        function stream_device(s: GpuStream) return DeviceIndex is
+            return s.ordinal
+        end stream_device
+
+        function release(s: GpuStream) is
+            # cudaStreamSynchronize(stream); cudaStreamDestroy(stream)
+        end release
+    private
+        ordinal: DeviceIndex
+    end GpuStream
+
+    # A point in a stream's timeline, for timing without draining
+    # the whole stream.
+    class GpuEvent is Releasable
+    public
+        constructor GpuEvent(at: Millis)
+            require none
+        is
+            recorded = at
+        end GpuEvent
+
+        # Milliseconds between two recorded events.
+        # A clock that went back reads as no time; a span past SpanMs
+        # (some 4.6 hours) as SpanMs'last.
+        function elapsed(start: GpuEvent, finish: GpuEvent) return Single is
+            began: Millis = start.recorded
+            ended: Millis = finish.recorded
+            span: SpanMs = 0
+            if ended >= began
+                if ended - began <= SpanMs'last
+                    span = ended - began
+                else
+                    span = SpanMs'last
+                end if
+            end if
+            return Single(span)
+        end elapsed
+
+        function release(e: GpuEvent) is
+            # cudaEventDestroy(event)
+        end release
+    private
+        recorded: Millis
+    end GpuEvent
+
+    # Host memory the DMA engine can read directly (page-locked).
+    class PinnedMatrix is Releasable
+    public
+        constructor PinnedMatrix(m: Matrix)
+            require none
+        is
+            host = m
+        end PinnedMatrix
+
+        function pinned_matrix(p: PinnedMatrix) return Matrix is
+            return p.host
+        end pinned_matrix
+
+        function release(p: PinnedMatrix) is
+            # cudaFreeHost(buffer)
+        end release
+    private
+        host: Matrix
+    end PinnedMatrix
+
+    class PinnedVector is Releasable
+    public
+        constructor PinnedVector(v: Vector)
+            require none
+        is
+            host = v
+        end PinnedVector
+
+        function pinned_vector(p: PinnedVector) return Vector is
+            return p.host
+        end pinned_vector
+
+        function release(p: PinnedVector) is
+            # cudaFreeHost(buffer)
+        end release
+    private
+        host: Vector
+    end PinnedVector
+
+    # Open device `index` and create its cuBLAS handle.
+    function gpu_device(index: DeviceIndex) return GpuDevice is
+        return GpuDevice(index)
+    end gpu_device
+
+    # Create a stream on device `d` (a borrow: the stream does not
+    # own the device).
+    function gpu_stream(d: GpuDevice) return GpuStream is
+        return GpuStream(device_index(d))
+    end gpu_stream
+
+    # Record an event at the current end of stream `s`.
+    function record(s: GpuStream) return GpuEvent is
+        return GpuEvent(milliseconds())
+    end record
+
+    # Pin a host tensor for truly asynchronous DMA.
+    function pin(m: Matrix) return PinnedMatrix is
+        return PinnedMatrix(m)
+    end pin
+
+    function pin(v: Vector) return PinnedVector is
+        return PinnedVector(v)
+    end pin
+
+end Gpu

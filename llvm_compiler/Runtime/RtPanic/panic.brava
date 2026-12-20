@@ -1,0 +1,133 @@
+-- runtime/panic.brava — panic delivery and the sink machinery (R-15-SINK-*,
+-- R-15-FLOOR-*, R-15-EXIT-*; D-RC-19: runtime_panic.ll is ported, R11a).
+--
+-- An unrecovered panic reaches panic_unwound (panic_state.brava), which
+-- runs panic_walk: the task's sink stack from the snapshot taken at the
+-- raise, then the floor sink the build selected, then the process's end
+-- with the panic exit code. The sink stack lives in the running thread's
+-- panic state (wp, PS_SINK_*); the exit code in the static block
+-- (STATIC_EXIT_CODE*).
+
+package Runtime.RtPanic is
+    use Runtime.RtCollections
+    use Runtime.RtCollectionsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStoreCount
+    use Memory
+
+public
+
+    -- panic_merge_annotations: adds the annotations a sink returned to the
+    -- record's Map (a key already present is replaced; R-15-SINK-6). The
+    -- Map is a flat sequence of key, value pairs.
+    --
+    -- The record's annotations are a BoundedMap(PanicText, PanicText, 16)
+    -- (§17.26, R-13-SEND-6): a key or value over 256 code points is cut
+    -- and an annotation that would be the seventeenth distinct key is
+    -- dropped. The Map owns one reference to each key and value it holds
+    -- (the sink's own String, one reference taken, or a fresh String of its
+    -- first 256 code points): the sink's result is released when the sink
+    -- returns. The references are given back by panic_annotations_release
+    -- (a task's block at its reclaim) or with the sent record's Map.
+    function panic_merge_annotations(rec: @Byte, extra: @Byte) is
+        if rec?
+            if extra?
+                -- the sink's Map in ascending key order (R-15-SINK-21), no
+                -- shared value written (finding #2091)
+                ordered: @Byte = coll_ordered(extra)
+                dst: @Byte = load_ptr(ptr_add(rec, 24))
+                -- the scratch view the key under comparison is cut in
+                view: @Byte = ptr_add(load_ptr(ptr_add(rec, 16)), RA_ANN_SCRATCH)
+                n: Count = seq_length(ordered)
+                i: Count = 0
+                while i < n
+                    pairs: Count = raw_shift_right(seq_length(dst), 1)
+                    origk: @Byte = int_to_ptr(seq_at(ordered, i))
+                    origv: @Byte = int_to_ptr(seq_at(ordered, i + 1))
+                    key: @Byte = text_bounded(view, origk)
+                    at: Count = 0
+                    found: Boolean = FALSE
+                    while at < pairs and not found
+                        if seq_eq(int_to_ptr(seq_at(dst, raw_shift_left(at, 1))), key)
+                            found = TRUE
+                        else
+                            at = raw_add(at, 1)
+                        end if
+                    end while
+                    if found
+                        old: @Byte = int_to_ptr(seq_at(dst, raw_add(raw_shift_left(at, 1), 1)))
+                        seq_set(dst, raw_add(raw_shift_left(at, 1), 1), ptr_to_int(text_owned(origv)))
+                        store_release(old)
+                    elsif pairs < ANN_MAX
+                        kept: @Byte = text_owned(origk)
+                        vkept: @Byte = text_owned(origv)
+                        seq_append2(dst, ptr_to_int(kept), ptr_to_int(vkept))
+                    end if
+                    i = i + 2
+                end while
+                coll_ordered_done(extra, ordered)
+            end if
+        end if
+    end panic_merge_annotations
+
+    -- text_owned(s): a String the caller owns a reference to, holding s
+    -- when it has at most PANIC_TEXT_CAP code points (one more reference to
+    -- s), else its first PANIC_TEXT_CAP code points (a fresh String). NONE
+    -- gives the empty text.
+    function text_owned(s: @Byte) return @Byte is
+        if not s?
+            return ""
+        end if
+        if raw_ult(PANIC_TEXT_CAP, seq_length(s))
+            return seq_slice(s, 1, PANIC_TEXT_CAP)
+        end if
+        dup(s)
+        return s
+    end text_owned
+
+    -- panic_register_impl: the sink entered at the first slot whose
+    -- priority value is below the new one (after every slot of the same
+    -- or a higher value); the slots above it move up one.
+    function panic_register_impl(instance: @Byte, fn: @Byte,
+                                  priority: Count, budget_us: Count, owned: Count) return @Byte is
+        count0: Count = load_i64(wp(PS_SINK_COUNT))
+        if count0 >= SINK_SLOTS
+            panic("Sink stack overflow at register", 0)
+            return NONE
+        end if
+        k: Count = 0
+        while k < count0
+            exit when load_i64(ptr_add(sink_slot(k), 16)) < priority
+            k = raw_add(k, 1)
+        end while
+        j: Count = count0
+        while j > k
+            Kernel32.rtl_move_memory(sink_slot(j), sink_slot(raw_sub(j, 1)), SINK_SLOT_BYTES)
+            j = raw_sub(j, 1)
+        end while
+        at: @Byte = sink_slot(k)
+        store_ptr(at, instance)
+        store_ptr(ptr_add(at, 8), fn)
+        store_i64(ptr_add(at, 16), priority)
+        store_i64(ptr_add(at, 24), budget_us)
+        store_i64(ptr_add(at, SINK_OWNED), owned)
+        gen: Count = raw_add(load_i64(ptr_add(at, 32)), 1)
+        store_i64(ptr_add(at, 32), gen)
+        store_i64(wp(PS_SINK_COUNT), raw_add(count0, 1))
+        h: @Byte = heap_new(16)
+        store_i64(h, k)
+        store_i64(ptr_add(h, 8), gen)
+        return h
+    end panic_register_impl
+
+end Runtime.RtPanic

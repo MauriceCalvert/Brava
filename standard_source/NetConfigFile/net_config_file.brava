@@ -1,0 +1,120 @@
+# Read one bounded configuration snapshot through the standard File stream.
+package NetConfigFile is
+    use Clock
+    use Time
+    use Collections
+    use Concurrent
+    use File
+    use Information
+    use Memory
+    use NetCertificateLimits
+    use Streams
+    use Task
+
+public
+    type ConfigByteLimit is 1..MAX_TRUST_BUNDLE_BYTES
+    type ConfigFileFailure is (ConfigOpenFailed, ConfigReadFailed, ConfigTooLarge, ConfigTimedOut)
+
+    function load_config_file(path: String, maximum: ConfigByteLimit, deadline: Instant)
+        return Result(List(Byte), ConfigFileFailure)
+        require none ensure none is
+        if Clock.remaining(deadline) == Time.ZERO_DURATION
+            return Result.Err(error = ConfigTimedOut)
+        end if
+        ready: SharedSender(Boolean), completion: SharedReceiver(Boolean) = channel()
+        with work: TaskScope = Task.scope()
+            reader: Task(ConfigSnapshot) = Task.start(work, read_and_signal, path, maximum, ready)
+            select
+                when finished: Boolean = receive(completion)
+                    result: ConfigSnapshot = Task.join(reader)
+                    if Clock.remaining(deadline) == Time.ZERO_DURATION
+                        return Result.Err(error = ConfigTimedOut)
+                    end if
+                    case result is
+                        when SnapshotReady
+                            return Result.Ok(value = result.bytes)
+                        when SnapshotFailed
+                            return Result.Err(error = result.failure)
+                    end case
+                when timeout(Clock.remaining(deadline))
+                    # Leaving the scope cancels the pending File wait. The
+                    # native worker retains its own reference to the job.
+                    Concurrent.kill(reader)
+            end select
+        end with
+        return Result.Err(error = ConfigTimedOut)
+    end load_config_file
+
+    # The bytes of the file at `path`, at most `maximum` of them, read in the
+    # calling task (no worker task and no deadline): a caller that reads a
+    # secret in a secret-memory scope keeps every buffer of the read inside
+    # it (R-17-NET-15).
+    function read_config_bytes(path: String, maximum: ConfigByteLimit)
+        return Result(List(Byte), ConfigFileFailure)
+        require none ensure none is
+        result: ConfigSnapshot = read_snapshot(path, maximum)
+        case result is
+            when SnapshotReady
+                return Result.Ok(value = result.bytes)
+            when SnapshotFailed
+                return Result.Err(error = result.failure)
+        end case
+    end read_config_bytes
+
+private
+    type ConfigSnapshot is (SnapshotReady(bytes: List(Byte)), SnapshotFailed(failure: ConfigFileFailure))
+    type ConfigBytesRemaining is 0..MAX_TRUST_BUNDLE_BYTES
+
+    function read_and_signal(path: String, maximum: ConfigByteLimit, ready: SharedSender(Boolean))
+        return ConfigSnapshot
+        require none ensure none is
+        result: ConfigSnapshot = read_snapshot(path, maximum)
+        send(ready, true)
+        return result
+    end read_and_signal
+
+    function read_snapshot(path: String, maximum: ConfigByteLimit)
+        return ConfigSnapshot
+        require none ensure none is
+        with mutable source: FileReader = File.open_reader(path)
+            mutable snapshot: List(Byte) = List()
+            while true
+                used: ElementCount = count(snapshot)
+                if used > maximum
+                    return SnapshotFailed(failure = ConfigTooLarge)
+                end if
+                # Read at most one byte past the limit to distinguish exact
+                # EOF from extra data in this same opened file.
+                remaining: ConfigBytesRemaining = ConfigBytesRemaining(maximum - used)
+                request: ReadLimit = MAX_CHUNK_BYTES
+                if remaining * Octet < MAX_CHUNK_BYTES
+                    request = ReadLimit((remaining + 1) * Octet)
+                end if
+                read: Result(ReadStep, StreamError) = File.read_bytes(mutable source, request)
+                case read is
+                    when Err
+                        return SnapshotFailed(failure = ConfigReadFailed)
+                    when Ok
+                        step: ReadStep = read.value
+                        case step is
+                            when EndOfStream
+                                exit
+                            when Data
+                                got: ElementCount = count(step.bytes)
+                                if got == 0 or got * Octet > request
+                                    return SnapshotFailed(failure = ConfigReadFailed)
+                                end if
+                                if got > remaining
+                                    return SnapshotFailed(failure = ConfigTooLarge)
+                                end if
+                                snapshot = snapshot & step.bytes
+                        end case
+                end case
+            end while
+            bytes: List(Byte) = snapshot
+            return SnapshotReady(bytes = bytes)
+        when Err(failure)
+            return SnapshotFailed(failure = ConfigOpenFailed)
+        end with
+    end read_snapshot
+end NetConfigFile

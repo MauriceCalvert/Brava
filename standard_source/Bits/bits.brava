@@ -1,0 +1,161 @@
+# bits.brava
+#
+# Bit-level operations on integer types. Surface per §9 (bitwise
+# operations) and §17.4a (Bits package). The Bits package replaces
+# the removed operator forms (`band`, `bor`, `bxor`, `bnot`, `shl`,
+# `shr`).
+#
+# Each operation is an `is intrinsic` declaration (R-16-INTR-PURE-1): the
+# compiler lowers the call to the matching LLVM bitwise instruction. The
+# package declares no `is external`.
+#
+# Generic over `T: Discrete`. The compiler generates a specialised
+# version for each instantiation; range-checked against the type's
+# bounds on bounded range subtypes.
+#
+# Usage:
+#   use Bits
+#
+#   flags: Byte = bit_and(value, MASK)
+#   value: Byte = shift_left(seed, 3)
+#
+# §17.21 Hardware (gateway-only, R-12-PRELUDE-5) provides the wider
+# fixed-width family (rotate, wrap_add/sub/mul, single-bit access, bit
+# counting). Bits is the generic-Discrete subset usable anywhere.
+
+package Bits is
+public
+
+    # Exact wide-word types (R-17-BITS-3). Word64 is an ordinary named
+    # range stored as the unsigned 64-bit word: it orders, prints,
+    # converts and does exact arithmetic by its unsigned value (finding
+    # #506).
+    type Word64         is 0..18_446_744_073_709_551_615   # 2 ** 64 - 1
+    type CarryBit       is 0..1
+    type Word64BitCount is 0..64
+
+    # Bitwise AND. Result has the same type as the operands. On a
+    # non-negative operand the result is non-negative and at most that
+    # operand (it has no bit the operand lacks).
+    function bit_and(a: T: Discrete, b: T) return T
+        require none
+        ensure  a < 0 or (bit_and'result >= 0 and bit_and'result <= a)
+        ensure  b < 0 or (bit_and'result >= 0 and bit_and'result <= b)
+        is intrinsic "brava.bit_and"
+
+    # Bitwise OR. Result has the same type as the operands. On two
+    # non-negative operands it is at least each and at most their sum.
+    function bit_or(a: T: Discrete, b: T) return T
+        require none
+        ensure  a < 0 or b < 0 or
+                (bit_or'result >= a and bit_or'result >= b and bit_or'result <= a + b)
+        is intrinsic "brava.bit_or"
+
+    # Bitwise XOR. Result has the same type as the operands. On two
+    # non-negative operands it is non-negative and at most their sum.
+    function bit_xor(a: T: Discrete, b: T) return T
+        require none
+        ensure  a < 0 or b < 0 or (bit_xor'result >= 0 and bit_xor'result <= a + b)
+        is intrinsic "brava.bit_xor"
+
+    # Bitwise complement.
+    function bit_not(a: T: Discrete) return T
+        require none
+        ensure  none
+        is intrinsic "brava.bit_not"
+
+    # Shift left: the exact value a * 2 ** shift_amount, which must lie
+    # in T (R-17-BITS-5): a set bit shifted out is RangeOverflow, as for
+    # ordinary integer arithmetic, never dropped. To keep the low bits,
+    # mask first: shift_left(bit_and(a, mask), n) (R-17-BITS-5).
+    function shift_left(a: T: Discrete, shift_amount: Integral) return T
+        require shift_amount >= 0 and shift_amount < T'bits
+        require a * 2 ** shift_amount >= T'first and a * 2 ** shift_amount <= T'last
+        ensure  shift_left'result == a * 2 ** shift_amount
+        is intrinsic "brava.shift_left"
+
+    # Logical (zero-fill) on Byte and non-negative Count, arithmetic
+    # (sign-extend) on signed Count; dispatched by left-operand type.
+    # Panics RangeOverflow when shift_amount >= bit_width(a).
+    # On a non-negative operand the result is non-negative and at most
+    # the operand. The result is a / 2 ** shift_amount rounded down
+    # (R-17-BITS-4), so shifted back it is at most the operand.
+    function shift_right(a: T: Discrete, shift_amount: Integral) return T
+        require shift_amount >= 0 and shift_amount < T'bits
+        ensure  a < 0 or (shift_right'result >= 0 and shift_right'result <= a)
+        ensure  shift_right'result * 2 ** shift_amount <= a
+        is intrinsic "brava.shift_right"
+
+    # Exact wide-word primitives (R-17-BITS-3): total, pure, never
+    # panic; the `ensure` identity is the definition. They are ordinary
+    # functions of the package (not `is intrinsic` bindings) over the
+    # private single-instruction helpers below.
+
+    # high * 2**64 + low = a * b. (The identity's intermediates reach
+    # 2**128 - 2**65 + 1, past the signed 128-bit evaluation width, so
+    # it is stated here rather than checked at run time.)
+    function multiply_wide(a: Word64, b: Word64) return Word64, Word64
+        require none
+        ensure  none
+    is
+        return multiply_high(a, b), multiply_low(a, b)
+    end multiply_wide
+
+    # carry_out * 2**64 + sum = a + b + carry_in
+    function add_with_carry(a: Word64, b: Word64, carry_in: CarryBit)
+            return Word64, CarryBit
+        require none
+        ensure  add_with_carry'result(2) * 2 ** 64 + add_with_carry'result(1) ==
+                a + b + carry_in
+    is
+        # each result is returned as the expression over `total`, so that the
+        # prover relates it to a, b and carry_in through the one local (R-00-VERIFY-5)
+        total: WordSum = a + b + carry_in
+        if total > Word64'last
+            return total - 2 ** 64, 1
+        end if
+        return total, 0
+    end add_with_carry
+
+    # difference - borrow_out * 2**64 = a - b - borrow_in
+    function subtract_with_borrow(a: Word64, b: Word64, borrow_in: CarryBit)
+            return Word64, CarryBit
+        require none
+        ensure  subtract_with_borrow'result(1) - subtract_with_borrow'result(2) * 2 ** 64 ==
+                a - b - borrow_in
+    is
+        if a >= b + borrow_in
+            return a - b - borrow_in, 0
+        end if
+        return 2 ** 64 - (b + borrow_in - a), 1
+    end subtract_with_borrow
+
+    # Number of leading zero bits of a 64-bit word; 64 for zero:
+    #   (a == 0) == (leading_zeros'result == 64), and otherwise
+    #   2 ** (63 - leading_zeros'result) <= a < 2 ** (64 - leading_zeros'result).
+    # The ensure states the upper half (R-17-BITS-4): shifted left by
+    # its count the word loses no set bit. llvm.ctlz with zero-is-poison
+    # false.
+    function leading_zeros(a: Word64) return Word64BitCount
+        require none
+        ensure  a * 2 ** leading_zeros'result <= Word64'last
+        is intrinsic "brava.ctlz_i64"
+
+private
+
+    # The exact sum of two words and a carry: 0..2 ** 65 - 1.
+    type WordSum is 0..36_893_488_147_419_103_231
+
+    # High 64 bits of the unsigned 128-bit product.
+    function multiply_high(a: Word64, b: Word64) return Word64
+        require none
+        ensure  none
+        is intrinsic "brava.umul_hi"
+
+    # Low 64 bits of the product (the product modulo 2**64).
+    function multiply_low(a: Word64, b: Word64) return Word64
+        require none
+        ensure  none
+        is intrinsic "brava.mul_i64"
+
+end Bits

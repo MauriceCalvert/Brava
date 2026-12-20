@@ -1,0 +1,288 @@
+# RFC 7468 certificate bundles. Contents remain raw DER for the PKIX reader.
+package NetPem is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+    use NetBase64
+    use NetCertificateLimits
+    use NetConfigText
+    use Utf8
+
+public
+    # A trust bundle read entry by entry. A malformed entry (bad base64,
+    # an over-long line or certificate, a BEGIN inside an entry, a stray END,
+    # an entry left open at the end) is skipped and counted: skipping only
+    # removes certificates, so it cannot widen trust. Only the resource
+    # limits refuse the whole bundle (NONE): more than MAX_TRUST_BUNDLE_BYTES
+    # or more than MAX_TRUST_STORE_CERTIFICATES entries.
+    group PemBundle is
+        certificates: List(List(Byte))
+        malformed: ElementCount
+    end PemBundle
+
+    function read_bundle(bytes: List(Byte)) return @PemBundle require none ensure none is
+        if count(bytes) > MAX_TRUST_BUNDLE_BYTES
+            return NONE
+        end if
+        maximum_encoded: ElementCount = BASE64_GLYPHS_PER_QUARTET *
+            Math.quotient(MAX_CERTIFICATE_BYTES + BASE64_BYTES_PER_QUARTET - 1, BASE64_BYTES_PER_QUARTET)
+        mutable certificates: List(List(Byte)) = List()
+        mutable encoded: String = ""
+        inside: Boolean = FALSE
+        damaged: Boolean = FALSE
+        entries: ElementCount = 0
+        malformed: ElementCount = 0
+        for untrimmed in config_lines(bytes, AnyNewline)
+            if untrimmed.overlong
+                if inside
+                    damaged = TRUE
+                else
+                    malformed = count_one(malformed)
+                end if
+            else
+                line: String = trim_line(untrimmed.text)
+                if line == BEGIN_CERTIFICATE
+                    if inside
+                        malformed = count_one(malformed)
+                    end if
+                    if entries >= MAX_TRUST_STORE_CERTIFICATES
+                        return NONE
+                    end if
+                    entries = ElementCount(entries + 1)
+                    inside = TRUE
+                    damaged = FALSE
+                    encoded = ""
+                elsif line == END_CERTIFICATE
+                    if not inside
+                        malformed = count_one(malformed)
+                    else
+                        cert: @List(Byte) = NONE
+                        if not damaged
+                            cert = decode_base64(encoded, MAX_CERTIFICATE_BYTES)
+                        end if
+                        if cert? and count(cert) <> 0
+                            certificates = append(certificates, cert)
+                        else
+                            malformed = count_one(malformed)
+                        end if
+                        inside = FALSE
+                        encoded = ""
+                    end if
+                elsif inside and not damaged
+                    clean: String = strip_space(line)
+                    if count(encoded) + count(clean) > maximum_encoded
+                        damaged = TRUE
+                        encoded = ""
+                    else
+                        encoded = encoded & clean
+                    end if
+                else
+                    # Text outside an entry, or the rest of a damaged entry.
+                end if
+            end if
+        end for
+        if inside
+            malformed = count_one(malformed)
+        end if
+        result: List(List(Byte)) = certificates
+        return PemBundle(certificates = result, malformed = malformed)
+    end read_bundle
+
+    # The certificates of read_bundle, for callers that need no count.
+    function certificate_bundle(bytes: List(Byte)) return @List(List(Byte)) require none ensure none is
+        bundle: @PemBundle = read_bundle(bytes)
+        if not bundle?
+            return NONE
+        end if
+        return bundle.certificates
+    end certificate_bundle
+
+
+    # A file that must hold PEM blocks and nothing malformed (R-17-NET-15:
+    # the chain and key files of a server identity). Unlike read_bundle,
+    # which skips a malformed entry of a trust bundle, one malformed block
+    # refuses the whole file.
+    type PemFailure is (PemMalformed, PemTooManyBlocks)
+
+    group PemBlock is
+        label: String
+        der: List(Byte)
+    end PemBlock
+
+    # The blocks of `bytes` in file order, read by RFC 7468: a block is a
+    # line `-----BEGIN label-----`, base64 text, and a line
+    # `-----END label-----` with the same label (RFC 7468 section 3 label
+    # syntax); a boundary line starts at the start of its line and may end
+    # in spaces, tabs or a carriage return. Inside a block, whitespace
+    # (space, tab, vertical tab, form feed, carriage return) within a line
+    # is ignored, as RFC 7468's lax parser grammar allows, a blank line is
+    # malformed (in RFC 1421 it ends a header section), and the rest must be
+    # canonical padded base64 (RFC 4648: no character outside the alphabet,
+    # no header line, no nonzero padding bits) decoding to at least one
+    # octet. Text outside blocks is explanatory text and is ignored (RFC 7468
+    # section 5.2), except a line that starts like a boundary and is not
+    # one, an END line outside a block and a BEGIN line inside one, which
+    # are malformed, as is a block left open at the end. PemTooManyBlocks
+    # when the file opens more than `most` blocks.
+    function read_pem_blocks(bytes: List(Byte), most: ElementCount) return Result(List(PemBlock), PemFailure)
+        require none ensure none is
+        mutable blocks: List(PemBlock) = List()
+        mutable encoded: String = ""
+        label: String = ""
+        inside: Boolean = FALSE
+        for raw in split(bytes, PEM_LINE_FEED)
+            line: String = Utf8.decode_replacing(raw)
+            if inside
+                closing: @String = boundary_label(line, END_PREFIX)
+                if closing?
+                    if closing <> label
+                        return Result.Err(error = PemMalformed)
+                    end if
+                    der: @List(Byte) = decode_base64(encoded)
+                    if not der? or count(der) == 0
+                        return Result.Err(error = PemMalformed)
+                    end if
+                    blocks = append(blocks, PemBlock(label = label, der = der))
+                    inside = FALSE
+                    encoded = ""
+                elsif starts_with(line, BEGIN_PREFIX) or starts_with(line, END_PREFIX)
+                    return Result.Err(error = PemMalformed)
+                else
+                    before: ElementCount = count(encoded)
+                    for glyph in line
+                        if not pem_space(glyph)
+                            encoded = encoded & glyph
+                        end if
+                    end for
+                    if count(encoded) == before
+                        # A blank line: RFC 1421's end of headers, never
+                        # inside RFC 7468 base64 text.
+                        return Result.Err(error = PemMalformed)
+                    end if
+                end if
+            else
+                opening: @String = boundary_label(line, BEGIN_PREFIX)
+                if opening?
+                    if count(blocks) >= most
+                        return Result.Err(error = PemTooManyBlocks)
+                    end if
+                    label = opening
+                    inside = TRUE
+                elsif starts_with(line, BEGIN_PREFIX) or starts_with(line, END_PREFIX)
+                    return Result.Err(error = PemMalformed)
+                else
+                    # Explanatory text (RFC 7468 section 5.2).
+                end if
+            end if
+        end for
+        if inside
+            return Result.Err(error = PemMalformed)
+        end if
+        result: List(PemBlock) = blocks
+        return Result.Ok(value = result)
+    end read_pem_blocks
+
+private
+    function count_one(tally: ElementCount) return ElementCount require none ensure none is
+        if tally == ElementCount'last
+            return tally
+        end if
+        return ElementCount(tally + 1)
+    end count_one
+
+    BEGIN_PREFIX: String = "-----BEGIN "
+    END_PREFIX: String = "-----END "
+    BOUNDARY_SUFFIX: String = "-----"
+    PEM_LINE_FEED: List(Byte) = List(0x0A)
+    type GlyphCode is 0..1_114_111
+    CODE_TAB = 9
+    CODE_CARRIAGE_RETURN = 13
+    CODE_SPACE = 32
+    CODE_HYPHEN = 45
+    CODE_LAST_PRINTABLE = 126
+
+    # RFC 7468 section 3 `W`: space, tab and the line breaks.
+    function pem_space(glyph: CodePoint) return Boolean require none ensure none is
+        code: GlyphCode = GlyphCode(Discrete.code(glyph))
+        return code == CODE_SPACE or (code >= CODE_TAB and code <= CODE_CARRIAGE_RETURN)
+    end pem_space
+
+    # The label of a boundary line `prefix label-----`, trailing spaces, tabs
+    # and carriage returns removed; NONE when the line is not one or the
+    # label breaks RFC 7468's syntax (printable ASCII but `-`, joined by
+    # single hyphens or spaces).
+    function boundary_label(line: String, prefix: String) return @String require none ensure none is
+        trimmed: String = trim_end(line)
+        if not starts_with(trimmed, prefix) or not ends_with(trimmed, BOUNDARY_SUFFIX) or
+           count(trimmed) < count(prefix) + count(BOUNDARY_SUFFIX)
+            return NONE
+        end if
+        label: String = left(right(trimmed, count(trimmed) - count(prefix)),
+                              count(trimmed) - count(prefix) - count(BOUNDARY_SUFFIX))
+        joined: Boolean = TRUE
+        for glyph in label
+            code: GlyphCode = GlyphCode(Discrete.code(glyph))
+            separator: Boolean = code == CODE_HYPHEN or code == CODE_SPACE
+            if separator and joined
+                return NONE
+            end if
+            if (not separator) and (code <= CODE_SPACE or code > CODE_LAST_PRINTABLE)
+                return NONE
+            end if
+            joined = separator
+        end for
+        if joined and count(label) <> 0
+            return NONE
+        end if
+        return label
+    end boundary_label
+
+    function trim_end(line: String) return String require none ensure none is
+        kept: ElementCount = 0
+        at: ElementCount = 0
+        for glyph in line
+            at = ElementCount(at + 1)
+            code: GlyphCode = GlyphCode(Discrete.code(glyph))
+            if code <> CODE_SPACE and code <> CODE_TAB and code <> CODE_CARRIAGE_RETURN
+                kept = at
+            end if
+        end for
+        return left(line, kept)
+    end trim_end
+
+    BEGIN_CERTIFICATE: String = "-----BEGIN CERTIFICATE-----"
+    END_CERTIFICATE: String = "-----END CERTIFICATE-----"
+
+    function trim_line(line: String) return String require none ensure none is
+        first: ElementCount = 0
+        last: ElementCount = 0
+        at: ElementCount = 0
+        for character in line
+            if at < ElementCount'last
+                at = ElementCount(at + 1)
+            end if
+            if character <> Tab and ("" & character) <> " "
+                if first == 0 or first > last or last > count(line)
+                    first = at
+                end if
+                last = at
+            end if
+        end for
+        if first == 0 or first > last or last > count(line)
+            return ""
+        end if
+        return slice(line, first..last)
+    end trim_line
+
+    function strip_space(line: String) return String require none ensure none is
+        mutable clean: String = ""
+        for char in line
+            if char <> Tab and ("" & char) <> " "
+                clean = clean & char
+            end if
+        end for
+        result: String = clean
+        return result
+    end strip_space
+end NetPem

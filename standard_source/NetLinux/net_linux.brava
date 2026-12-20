@@ -1,0 +1,164 @@
+# Bind NetSystem to the native Linux socket gateway.
+package NetLinux provides NetSystem is
+    use NetCertificateLimits
+    use NetConfigFile
+    use NetAddress
+    use Memory
+    use NetResolverConfig
+    use Clock
+    use Time
+    use NetSystem
+    use Collections
+    use NetPem
+    use NetLinuxNative
+
+public
+    function resolver_native_settings(deadline: Instant) return Result(ResolverSettings, ResolverSettingsFailure) require none ensure none is
+        HOST_MAPPINGS_PATH: String = "/etc/hosts"
+        RESOLVER_SETTINGS_PATH: String = "/etc/resolv.conf"
+        hosts: Result(List(Byte), ConfigFileFailure) = load_config_file(HOST_MAPPINGS_PATH, MAX_RESOLVER_FILE_BYTES, deadline)
+        case hosts is
+            when Err
+                if hosts.error == ConfigTimedOut
+                    return Result.Err(error = ResolverSettingsTimedOut)
+                end if
+                return Result.Err(error = ResolverHostsUnavailable)
+            when Ok
+                config: Result(List(Byte), ConfigFileFailure) = load_config_file(RESOLVER_SETTINGS_PATH, MAX_RESOLVER_FILE_BYTES, deadline)
+                case config is
+                    when Err
+                        if config.error == ConfigTimedOut
+                            return Result.Err(error = ResolverSettingsTimedOut)
+                        end if
+                        return Result.Err(error = ResolverNameserversUnavailable)
+                    when Ok
+                        parsed_hosts: HostsConfig = read_hosts(hosts.value)
+                        if Clock.remaining(deadline) == Time.ZERO_DURATION
+                            return Result.Err(error = ResolverSettingsTimedOut)
+                        end if
+                        nameservers: NameserverConfig = read_nameservers(config.value)
+                        return Result.Ok(value = ResolverSettings(hosts = parsed_hosts, nameservers = nameservers))
+                end case
+        end case
+    end resolver_native_settings
+
+    function native_scope_index(name: String) return @IpScope require none ensure none is
+        return NetLinuxNative.scope_index(name)
+    end native_scope_index
+
+    # R-17-NET-4: the first bundle that opens, in this fixed order. The
+    # environment (SSL_CERT_FILE, SSL_CERT_DIR) is never consulted, so trust
+    # cannot be redirected through it. Linux has no standard distrust source.
+    # A malformed PEM entry is skipped by certificate_bundle.
+    function trust_native_settings(deadline: Instant) return TrustSettings require none ensure none is
+        bundle_paths: List(String) = List("/etc/ssl/certs/ca-certificates.crt",
+                                         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                                         "/etc/pki/tls/certs/ca-bundle.crt",
+                                         "/etc/ssl/cert.pem")
+        empty: List(List(Byte)) = List()
+        for path in bundle_paths
+            bundle: Result(List(Byte), ConfigFileFailure) = load_config_file(path, MAX_TRUST_BUNDLE_BYTES, deadline)
+            case bundle is
+                when Err
+                    exit when bundle.error <> ConfigOpenFailed
+                when Ok
+                    certs: @List(List(Byte)) = certificate_bundle(bundle.value)
+                    if certs? and count(certs) <> 0
+                        return TrustSettings(anchors = certs, distrusted = empty)
+                    end if
+                    exit
+            end case
+        end for
+        return TrustSettings(anchors = empty, distrusted = empty)
+    end trust_native_settings
+
+    function open_socket(family: SocketFamily, kind: SocketKind)
+        return NativeSocket, SocketStatus
+        require none ensure none is
+        endpoint: NativeSocket, status: SocketStatus = NetLinuxNative.open_socket(family, kind)
+        return endpoint, status
+    end open_socket
+
+    function accept_native_socket(endpoint: NativeSocket) return NativeSocket, SocketStatus
+        require none ensure none is
+        connection: NativeSocket, status: SocketStatus = NetLinuxNative.accept_native_socket(endpoint)
+        return connection, status
+    end accept_native_socket
+
+    function bind_native_address(endpoint: NativeSocket, address: SocketEndpoint)
+        return SocketStatus
+        require none ensure none is
+        return NetLinuxNative.bind_native_address(endpoint, address)
+    end bind_native_address
+
+    function start_native_connect(endpoint: NativeSocket, destination: SocketEndpoint)
+        return ConnectStatus
+        require none ensure none is
+        return NetLinuxNative.start_native_connect(endpoint, destination)
+    end start_native_connect
+
+    function finish_native_connect(endpoint: NativeSocket) return ConnectStatus
+        require none ensure none is
+        return NetLinuxNative.finish_native_connect(endpoint)
+    end finish_native_connect
+
+    function wait_native(endpoint: NativeSocket, interest: Readiness, timeout: WaitMilliseconds)
+        return NativeWaitCode
+        require none ensure none is
+        return NetLinuxNative.wait_native(endpoint, interest, timeout)
+    end wait_native
+
+    function send_native_stream(endpoint: NativeSocket, data: List(Byte), limit: SocketTransferCount)
+        return SocketTransferCount, TransferStatus
+        require none ensure none is
+        sent: SocketTransferCount, status: TransferStatus = NetLinuxNative.send_native_stream(endpoint, data, limit)
+        return sent, status
+    end send_native_stream
+
+    function receive_native_stream(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(List(Byte), TransferStatus)
+        require none ensure none is
+        return NetLinuxNative.receive_native_stream(endpoint, limit)
+    end receive_native_stream
+
+    function send_native_datagram(endpoint: NativeSocket, destination: SocketEndpoint,
+                                  data: List(Byte), size: SocketTransferCount)
+        return TransferStatus
+        require none ensure none is
+        return NetLinuxNative.send_native_datagram(endpoint, destination, data, size)
+    end send_native_datagram
+
+    function receive_native_datagram(endpoint: NativeSocket, limit: SocketTransferCount)
+        return Result(SocketDatagram, TransferStatus)
+        require none ensure none is
+        return NetLinuxNative.receive_native_datagram(endpoint, limit)
+    end receive_native_datagram
+
+    function listen_native(endpoint: NativeSocket) return SocketStatus require none ensure none is
+        return NetLinuxNative.listen_native(endpoint)
+    end listen_native
+
+    function query_native_port(endpoint: NativeSocket) return SocketPort, SocketStatus
+        require none ensure none is
+        port: SocketPort, status: SocketStatus = NetLinuxNative.query_native_port(endpoint)
+        return port, status
+    end query_native_port
+
+    function shutdown_native_output(endpoint: NativeSocket) return Boolean
+        require none ensure none is
+        return NetLinuxNative.shutdown_output(endpoint)
+    end shutdown_native_output
+
+    function reset_native_on_close(endpoint: NativeSocket)
+        require none ensure none is
+        NetLinuxNative.reset_on_close(endpoint)
+    end reset_native_on_close
+
+    function shut_down_socket(endpoint: NativeSocket) require none ensure none is
+        NetLinuxNative.shut_down_socket(endpoint)
+    end shut_down_socket
+
+    function close_socket(endpoint: NativeSocket) require none ensure none is
+        NetLinuxNative.close_socket(endpoint)
+    end close_socket
+end NetLinux

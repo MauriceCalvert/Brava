@@ -1,0 +1,107 @@
+-- runtime/process_deadline_l0.brava -- a layer of process_deadline.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessDeadlineL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessScript
+    use Runtime.RtProcessScriptL0
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtSchedL4
+    use Runtime.RtStoreCount
+    use Memory
+
+public
+
+    PROCESS_TIMED_OUT: Count = -4097
+
+    PROCESS_RESTRICTION_UNAVAILABLE: Count = -4098
+
+    PROCESS_UNREPRESENTABLE_BASE: Count = -8_589_934_592
+
+    PROCESS_CONTROL_LOCK: Count = 8
+
+    function process_budget_expired(start: Count, budget: Count) return Boolean is
+        return budget >= 0 and raw_sub(dos_stream_now(), start) >= budget
+    end process_budget_expired
+
+    -- A cancelled task skips the remaining grace and proceeds to forced
+    -- termination. Cleanup itself never raises the cancellation again.
+    function process_grace_elapsed(token: Count, grace: Count) is
+        start: Count = dos_stream_now()
+        while not process_budget_expired(start, grace) and dos_stream_poll(token) == -2
+            if not sched_pause_cleanup(2)
+                return
+            end if
+        end while
+    end process_grace_elapsed
+
+    function process_control_poll(token: Count) return Count is
+        cell: @Byte = int_to_ptr(token)
+        Kernel32.acquire_srw_lock_exclusive(ptr_add(cell, PROCESS_CONTROL_LOCK))
+        child: Count = load_i64(cell)
+        status: Count = -1
+        if child > 0
+            status = dos_stream_poll(child)
+        elsif child < 0
+            status = process_script_poll(int_to_ptr(raw_sub(0, child)))
+        else
+        end if
+        Kernel32.release_srw_lock_exclusive(ptr_add(cell, PROCESS_CONTROL_LOCK))
+        return status
+    end process_control_poll
+
+    function process_pipe_open(token: Count) return Boolean is
+        return token > 0 and load_i64(int_to_ptr(token)) >= 0
+    end process_pipe_open
+
+    function process_pipe_close(token: Count) is
+        if process_pipe_open(token)
+            owner: @Byte = int_to_ptr(token)
+            pipe: Count = load_i64(owner)
+            store_i64(owner, -1)
+            script: @Byte = load_ptr(ptr_add(owner, PROCESS_PIPE_SCRIPT))
+            if script?
+                if pipe == 0
+                    process_script_input_closed(script, load_i64(ptr_add(owner, PROCESS_PIPE_OFFSET)))
+                end if
+                process_script_drop(script)
+            else
+                dos_stream_close_pipe(pipe)
+            end if
+        end if
+    end process_pipe_close
+
+    function process_pipe_release(token: Count) is
+        if token > 0 and drop(int_to_ptr(token))
+            process_pipe_close(token)
+            free(int_to_ptr(token))
+        end if
+    end process_pipe_release
+
+    function process_pipe_keep(token: Count) is
+        if token > 0
+            dup(int_to_ptr(token))
+        end if
+    end process_pipe_keep
+
+    function process_pipe_adopt_bytes(token: Count) return @Byte is
+        return int_to_ptr(token)
+    end process_pipe_adopt_bytes
+
+    function process_control_keep(token: Count) is
+        dup(int_to_ptr(token))
+    end process_control_keep
+
+    function process_control_drop(token: Count) is
+        cell: @Byte = int_to_ptr(token)
+        if drop(cell)
+            free(cell)
+        end if
+    end process_control_drop
+
+    function process_cleanup_pause() return Boolean is
+        return sched_pause_cleanup(2)
+    end process_cleanup_pause
+
+end Runtime.RtProcessDeadlineL0

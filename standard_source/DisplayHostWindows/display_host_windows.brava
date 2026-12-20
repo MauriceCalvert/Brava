@@ -1,0 +1,402 @@
+# display_host_windows.brava
+#
+# §17.49 Display, the Windows host (R-17-DISPLAY-WIN-0): the window is
+# drawn by a worker process, `brava-display-windows`, so that the
+# program's own process never runs the code Windows loads into a thread
+# that owns a window. The host launches the worker with linked standard
+# input and output and speaks the display protocol (DisplayWire) over
+# them, validating every worker message as hostile input.
+
+package DisplayHostWindows provides Display is
+    use Channel
+    use Clock
+    use Collections
+    use Concurrent
+    use Display
+    use DisplayWire
+    use File
+    use Image
+    use Math
+    use Memory
+    use Panic
+    use ProcessHost
+    use Si
+    use Streams
+    use Time
+public
+
+    # Launches the worker (`settings.windows_worker`, else
+    # brava-display-windows.exe beside the program's executable), sends
+    # Hello and waits 10 seconds for Ready, then serves the window until
+    # the program drops its frame end, the worker is lost, or the window
+    # is released (R-17-DISPLAY-WIN-0).
+    function host_serve(spec: WindowSpec, frames: Receiver(FramePart), input: Sender(HostInput))
+        require none ensure none is
+        located: @OsName = worker_program(spec.settings.windows_worker)
+        if not located?
+            _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                    detail = "the worker program's path is not a path")))
+            return
+        end if
+        program: OsName = located
+        if probe_program(program) <> ExecutableFile
+            _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                detail = error_text("no worker program at " & display_replacing(program)))))
+            return
+        end if
+        with worker: Worker = start_worker(program)
+            with from_worker: PipeLease = output_of(worker)
+                serve(worker, from_worker, spec, frames, input)
+            when Err(failure)
+                _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                                                        detail = "the worker's output cannot be read")))
+            end with
+        when Err(failure)
+            _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Unavailable,
+                detail = error_text(f"the worker program cannot be started (native code {failure})"))))
+        end with
+    end host_serve
+
+private
+    READY_SECONDS    = 10
+    PROBE_SECONDS    = 10
+    SILENT_SECONDS   = 30
+    GRACE_MILLISECONDS = 2_000
+    WORKER_NAME: String = "brava-display-windows.exe"
+    CHUNK            = 65_536
+
+    # The worker process and the input end the host writes to. Releasing
+    # it closes the worker's input, waits up to 2 seconds for the worker
+    # to exit, then terminates and reaps it (R-16-SVC-2).
+    class Worker is Releasable
+    public
+        constructor Worker(child: ChildLease, sink: PipeLease)
+            require none is
+            lease = child
+            input = sink
+        end Worker
+
+        # The worker's output, which the host reads.
+        function output_of(worker: Worker) return Result(PipeLease, NativeErrorCode)
+            require none ensure none is
+            return take_pipe(worker.lease, 1)
+        end output_of
+
+        # Writes `bytes` (at most CHUNK of them) from `offset`.
+        function write_part(worker: Worker, bytes: List(Byte), offset: PipeOffset) return PipeWrite
+            require none ensure none is
+            return write_pipe_bytes(worker.input, bytes, offset)
+        end write_part
+
+        function release(worker: Worker)
+            require none ensure none is
+            close_pipe(worker.input)
+            started: Instant = mark()
+            while poll_child(worker.lease) == -2 and elapsed(started) < milliseconds(GRACE_MILLISECONDS)
+                if not pause_cleanup()
+                    exit
+                end if
+            end while
+            _ = terminate_child(worker.lease)
+            ProcessHost.release(worker.input)
+            ProcessHost.release(worker.lease)
+        end release
+    private
+        lease: ChildLease
+        input: PipeLease
+    end Worker
+
+    # Launches the worker with linked standard input and output, its
+    # standard error the program's, in the program's containment.
+    function start_worker(program: OsName) return Result(Worker, NativeErrorCode)
+        require none ensure none is
+        with lease: ChildLease = launch(program, List(), NONE, NONE, 4, 4, 0, TRUE, READY_SECONDS * 1_000)
+            with to_worker: PipeLease = take_pipe(lease, 0)
+                with worker: Worker = Worker(lease, to_worker)
+                    return Result.Ok(value = worker)
+                end with
+            when Err(failure)
+                return Result.Err(error = failure)
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end start_worker
+
+    # What the host knows of the window.
+    group Session is
+        ready:       Boolean
+        outstanding: Boolean
+        shown:       ShownCount
+        size:        Extent
+        scale:       ScalePercent
+        last:        List(List(Byte))  # the tiles the worker has, as sent
+        buffer:      List(Byte)      # the worker's bytes not yet taken as messages
+        gone:        Boolean         # the worker's output or input closed
+    end Session
+
+    function serve(worker: Worker, from_worker: PipeLease, spec: WindowSpec, frames: Receiver(FramePart),
+                   input: Sender(HostInput))
+        require none ensure none is
+        mutable session: Session = Session(ready = FALSE, outstanding = FALSE, shown = 0, size = spec.size,
+                                           scale = 100 * Percent, last = List(), buffer = List(), gone = FALSE)
+        ready_by: Instant = Clock.mark() + seconds(READY_SECONDS)
+        # the last bytes from the worker, and whether a ping is unanswered
+        # since (G-DISPLAY-12: a probe after 10 s, lost after 30 s)
+        mutable heard: Instant = Clock.mark()
+        mutable probed: Boolean = FALSE
+        send_all(worker, from_worker, mutable session, hello_message(spec, TRUE))
+        while TRUE
+            if session.gone
+                lost(input, session, Protocol, "the worker exited or closed its input")
+                return
+            end if
+            # Every whole message from the worker.
+            while TRUE
+                length: Wide = declared_length(session.buffer, 1)
+                if length < 0
+                    exit
+                end if
+                if length < 8 or length > MESSAGE_LIMIT
+                    lost(input, session, Protocol, "a worker message of a length outside the protocol")
+                    return
+                end if
+                if count(session.buffer) < length
+                    exit
+                end if
+                message: List(Byte) = part(session.buffer, 1, length)
+                session = Session(from session, buffer = part(session.buffer, length + 1, count(session.buffer)))
+                decoded: PeerMessage = peer_message(message, TRUE)
+                case decoded is
+                    when BadMessage
+                        lost(input, session, Protocol, decoded.detail)
+                        return
+                    when ReadyMessage
+                        if session.ready
+                            lost(input, session, Protocol, "a second Ready")
+                            return
+                        end if
+                        largest: Wide = Math.max(Wide(1), Math.min(decoded.side, Wide(Image.MAX_SIDE)))
+                        session = Session(from session, ready = TRUE, size = decoded.size, scale = decoded.scale)
+                        capabilities: Capabilities = Capabilities(gpu_kernels = FALSE, input = TRUE,
+                                                                  native_vector = FALSE,
+                                                                  largest = Extent(width = Side(largest),
+                                                                                   height = Side(largest)))
+                        if not report(input, HostInput.HostReady(size = decoded.size, scale = decoded.scale,
+                                                                 capabilities = capabilities))
+                            return
+                        end if
+                    when ShownMessage
+                        if (not session.ready) or (not session.outstanding) or decoded.number <> session.shown + 1
+                            lost(input, session, Protocol, "Shown for a frame not sent")
+                            return
+                        end if
+                        number: FrameNumber = FrameNumber(decoded.number)
+                        session = Session(from session, outstanding = FALSE, shown = ShownCount(number))
+                        if not report(input, HostInput.HostShown(number = number))
+                            return
+                        end if
+                    when InputMessage
+                        if not session.ready
+                            lost(input, session, Protocol, "input before Ready")
+                            return
+                        end if
+                        if not report(input, HostInput.HostEvent(event = decoded.event))
+                            return
+                        end if
+                    when ResizeMessage
+                        if not session.ready
+                            lost(input, session, Protocol, "Resize before Ready")
+                            return
+                        end if
+                        session = Session(from session, size = decoded.size, scale = decoded.scale, last = List())
+                        if not report(input, HostInput.HostEvent(event = DisplayEvent.Resized(
+                                          size = decoded.size, scale = decoded.scale)))
+                            return
+                        end if
+                    when PingMessage
+                        send_all(worker, from_worker, mutable session, pong_message(decoded.token))
+                    when PongMessage
+                end case
+            end while
+            # A frame, when the worker can show one (R-17-DISPLAY-5).
+            if session.ready and (not session.outstanding)
+                mutable first: @FramePart = NONE
+                frames_closed: Boolean = FALSE
+                try
+                    select
+                        when part_in: FramePart = receive(frames)
+                            first = part_in
+                        when timeout(milliseconds(1))
+                    end select
+                when panic(failure)
+                    case failure is
+                        when ChannelClosed
+                            frames_closed = TRUE
+                        when others
+                            panic failure
+                    end case
+                end try
+                if frames_closed
+                    return
+                end if
+                if first?
+                    assembly: Assembly = frame_after(frames, first)
+                    case assembly is
+                        when Abandoned
+                            return
+                        when Broken
+                            _ = report(input, HostInput.HostFailed(error = assembly.error))
+                            return
+                        when Assembled
+                            show(worker, from_worker, mutable session, assembly.image, spec.backdrop)
+                            session = Session(from session, outstanding = TRUE)
+                    end case
+                    next when TRUE
+                end if
+            end if
+            # The worker's bytes: a read waits at most a few milliseconds.
+            before: Wide = count(session.buffer)
+            read_worker(from_worker, mutable session)
+            if count(session.buffer) > before
+                heard = Clock.mark()
+                probed = FALSE
+                next when TRUE
+            end if
+            if (not session.ready) and Clock.remaining(ready_by) == Time.ZERO_DURATION
+                _ = report(input, HostInput.HostFailed(error = DisplayError(kind = Timeout,
+                                                        detail = "the worker sent no Ready within 10 seconds")))
+                return
+            end if
+            silence: Duration = Clock.elapsed(heard)
+            if silence >= seconds(SILENT_SECONDS)
+                lost(input, session, Timeout, "the worker was silent for 30 seconds")
+                return
+            end if
+            if silence >= seconds(PROBE_SECONDS) and (not probed)
+                send_all(worker, from_worker, mutable session, ping_message(1))
+                probed = TRUE
+            end if
+        end while
+    end serve
+
+    # Loses the window (or fails to open it, before Ready) with `kind`.
+    function lost(input: Sender(HostInput), session: Session, kind: DisplayErrorKind, detail: ErrorText)
+        require none ensure none is
+        _ = report(input, HostInput.HostFailed(error = DisplayError(kind = kind, detail = detail)))
+    end lost
+
+    # One read of the worker's output into the session's buffer.
+    function read_worker(from_worker: PipeLease, mutable session: Session)
+        require none ensure none is
+        outcome: PipeRead = read_pipe(from_worker)
+        case outcome is
+            when PipeData
+                if count(session.buffer) + count(outcome.bytes) > MESSAGE_LIMIT + CHUNK
+                    session = Session(from session, gone = TRUE)
+                    return
+                end if
+                session = Session(from session, buffer = session.buffer & outcome.bytes)
+            when PipeReadWaiting
+            when PipeEof | PipeReadFailed
+                session = Session(from session, gone = TRUE)
+        end case
+    end read_worker
+
+    # Writes `bytes` whole to the worker, reading its output meanwhile so
+    # that neither side waits on the other with a full pipe.
+    function send_all(worker: Worker, from_worker: PipeLease, mutable session: Session, bytes: List(Byte))
+        require none ensure none is
+        mutable start: Wide = 1
+        while start <= count(bytes) and not session.gone
+            piece: List(Byte) = part(bytes, start, Math.min(start + CHUNK - 1, Wide(count(bytes))))
+            mutable written: Wide = 0
+            while written < count(piece) and not session.gone
+                outcome: PipeWrite = write_part(worker, piece, PipeOffset(written))
+                case outcome is
+                    when PipeProgress
+                        written = written + Wide(outcome.written)
+                    when PipeWriteWaiting
+                        read_worker(from_worker, mutable session)
+                    when PipeWriteClosed | PipeWriteFailed
+                        session = Session(from session, gone = TRUE)
+                end case
+            end while
+            start = start + count(piece)
+        end while
+    end send_all
+
+    # Sends `image` over the backdrop at the window size as the tiles that
+    # differ from what the worker has, each a region of its own
+    # (R-17-DISPLAY-WEB-4's Tiles, R-17-DISPLAY-WIN-0); every tile when the
+    # worker has nothing or another size.
+    function show(worker: Worker, from_worker: PipeLease, mutable session: Session, image: Raster, backdrop: Pixel)
+        require none ensure none is
+        size: Extent = session.size
+        tiles: List(List(Byte)) = backdrop_tiles(image, size, backdrop)
+        width: Wide = Wide(size.width)
+        height: Wide = Wide(size.height)
+        number: Wide = session.shown + 1
+        across: Wide = Math.quotient(width + TILE_SIDE - 1, TILE_SIDE)
+        whole: Boolean = count(session.last) <> count(tiles)
+        # four words per changed tile (left, top, width, height), and the
+        # tile's number beside them
+        mutable regions: List(Wide) = List()
+        mutable numbers: List(Wide) = List()
+        for number_of_tile in 1..count(tiles)
+            if whole or session.last[number_of_tile] <> tiles[number_of_tile]
+                left: Wide = Math.remainder(number_of_tile - 1, across) * TILE_SIDE
+                top: Wide = Math.quotient(number_of_tile - 1, across) * TILE_SIDE
+                regions = append(append(append(append(regions, left), top), Math.min(Wide(TILE_SIDE), width - left)),
+                                 Math.min(Wide(TILE_SIDE), height - top))
+                numbers = append(numbers, number_of_tile)
+            end if
+        end for
+        picked: List(Wide) = regions
+        chosen: List(Wide) = numbers
+        # (at least one message: an unchanged frame is one final Tiles with
+        # no region, so that it is shown)
+        groups: List(Wide) = tiles_groups(picked)
+        place: Wide = 1
+        while place + 1 <= count(groups)
+            first: Wide = groups[place]
+            last: Wide = groups[place + 1]
+            send_all(worker, from_worker, mutable session,
+                      tiles_head(picked, first, last, number, place + 1 == count(groups), width, height))
+            at: Wide = first
+            while at + 3 <= last
+                send_all(worker, from_worker, mutable session, region_head(picked, at))
+                which: Wide = Math.quotient(at - 1, 4) + 1
+                if which <= count(chosen) and chosen[which] >= 1 and chosen[which] <= count(tiles)
+                    send_all(worker, from_worker, mutable session, tiles[chosen[which]])
+                end if
+                at = at + 4
+            end while
+            place = place + 2
+        end while
+        session = Session(from session, last = tiles)
+    end show
+
+    # The worker's path: the setting resolved against the working
+    # directory, or brava-display-windows.exe beside the program's
+    # executable. NONE for a setting that is no path.
+    function worker_program(setting: String) return @OsName
+        require none ensure none is
+        if setting <> ""
+            name: @OsName = from_string(setting)
+            if not name?
+                return NONE
+            end if
+            return materialize_path(name, NONE)
+        end if
+        own: OsName = program_file()
+        parts: List(OsName) = List(File.directory_name(own), file_name(WORKER_NAME))
+        return join_path(parts)
+    end worker_program
+
+    function program_file() return OsName
+        require none ensure none is external "" "brava_rt_program_file"
+
+    function pause_cleanup() return Boolean
+        require none ensure none is external "" "brava_rt_process_cleanup_pause"
+end DisplayHostWindows

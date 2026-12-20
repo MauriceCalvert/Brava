@@ -1,0 +1,223 @@
+# Windows ICU adapter for ClockWindows. No native pointer escapes this gateway.
+gateway ClockZoneWindows is
+    use Clock
+    use Time
+    use Math
+    use Hardware
+    use Bits
+    use Discrete
+    use Memory
+    use Utf8
+
+    type ZoneMillisecond is -1_000_000_000_000_000..1_000_000_000_000_000
+
+    function allocate_zone_buffer(bytes: Hardware.Int64) return Hardware.Pointer
+        is external "" "brava_rt_alloc"
+
+    function release_zone_buffer(p: Hardware.Pointer)
+        is external "" "brava_rt_free"
+
+    function load_local_zone() return Zone require none ensure none is
+        status: Hardware.Pointer = allocate_zone_buffer(8)
+        name_buffer: Hardware.Pointer = allocate_zone_buffer(256)
+        store_word(status, 0)
+        length: Hardware.Int32 = default_zone(name_buffer, 128, status)
+        result: Result(Zone, String) = Result.Err(error = "could not read local time zone")
+        if not failed(status) and length > 0 and length < 128
+            name: String = read_ascii(name_buffer, 2)
+            result = read_rules(name, name_buffer, length, status)
+        end if
+        release_zone_buffer(name_buffer)
+        release_zone_buffer(status)
+        case result is
+            when Ok
+                return result.value
+            when Err
+                return utc()
+        end case
+    end load_local_zone
+
+    function load_named_zone(name: String) return Result(Zone, String) require none ensure none is
+        if name == "UTC"
+            return Result.Ok(value = utc())
+        end if
+        if name.count() == 0 or name.count() >= 128
+            return Result.Err(error = "unknown time zone: " & name)
+        end if
+        for cp in name
+            if Discrete.code(cp) < 33 or Discrete.code(cp) > 126
+                return Result.Err(error = "unknown time zone: " & name)
+            end if
+        end for
+        octets: List(Byte) = Utf8.encode(name)
+        if count(octets) >= 128
+            return Result.Err(error = "unknown time zone: " & name)
+        end if
+        input: Hardware.Pointer = allocate_zone_buffer(256)
+        canonical: Hardware.Pointer = allocate_zone_buffer(256)
+        status: Hardware.Pointer = allocate_zone_buffer(8)
+        system_id: Hardware.Pointer = allocate_zone_buffer(8)
+        length: Hardware.Int32 = Hardware.Int32(count(octets))
+        for index in 1..count(octets)
+            store_byte(pointer_add(input, Hardware.Size((index - 1) * 2)), Hardware.Uint8(octets[index]))
+            store_byte(pointer_add(input, Hardware.Size((index - 1) * 2 + 1)), 0)
+        end for
+        store_word(status, 0)
+        store_word(system_id, 0)
+        canonical_length: Hardware.Int32 = canonical_zone(input, length, canonical, 128, system_id, status)
+        known: Boolean = not failed(status) and load_byte(system_id) <> 0 and
+                         canonical_length > 0 and canonical_length < 128
+        release_zone_buffer(system_id)
+        release_zone_buffer(input)
+        result: Result(Zone, String) = Result.Err(error = "unknown time zone: " & name)
+        if known
+            result = read_rules(name, canonical, canonical_length, status)
+        end if
+        release_zone_buffer(canonical)
+        release_zone_buffer(status)
+        return result
+    end load_named_zone
+
+    # ICU exports these unversioned entry points on Windows. UBool is
+    # an 8-bit integer, UDate is a double, and UErrorCode is a 32-bit enum.
+    function default_zone(out: Hardware.Pointer, capacity: Hardware.Int32, status: Hardware.Pointer)
+        return Hardware.Int32 is external "icu.dll" "ucal_getDefaultTimeZone"
+
+    function canonical_zone(name: Hardware.Pointer, length: Hardware.Int32,
+                            out: Hardware.Pointer, capacity: Hardware.Int32,
+                            system_id: Hardware.Pointer, status: Hardware.Pointer)
+        return Hardware.Int32 is external "icu.dll" "ucal_getCanonicalTimeZoneID"
+
+    function tzdata_version(status: Hardware.Pointer) return Hardware.Pointer
+        is external "icu.dll" "ucal_getTZDataVersion"
+
+    function open_calendar(name: Hardware.Pointer, length: Hardware.Int32,
+                           locale: Hardware.Pointer, kind: Hardware.Int32, status: Hardware.Pointer)
+        return Hardware.Pointer is external "icu.dll" "ucal_open"
+
+    function close_calendar(calendar: Hardware.Pointer)
+        is external "icu.dll" "ucal_close"
+
+    function set_milliseconds(calendar: Hardware.Pointer, value: Hardware.Float64, status: Hardware.Pointer)
+        is external "icu.dll" "ucal_setMillis"
+
+    function transition_date(calendar: Hardware.Pointer, direction: Hardware.Int32,
+                             out: Hardware.Pointer, status: Hardware.Pointer)
+        return Hardware.Int8 is external "icu.dll" "ucal_getTimeZoneTransitionDate"
+
+    function calendar_field(calendar: Hardware.Pointer, field: Hardware.Int32, status: Hardware.Pointer)
+        return Hardware.Int32 is external "icu.dll" "ucal_get"
+
+    function pointer_add(base: Hardware.Pointer, displacement: Hardware.Size) return Hardware.Pointer
+        is intrinsic "brava.ptr_add"
+
+    function load_byte(p: Hardware.Pointer) return Hardware.Uint8 is intrinsic "brava.load_byte"
+    function store_byte(p: Hardware.Pointer, value: Hardware.Uint8) is intrinsic "brava.store_byte"
+    function store_word(p: Hardware.Pointer, value: Hardware.Uint64) is intrinsic "brava.store_i64"
+
+    function failed(status: Hardware.Pointer) return Boolean require none ensure none is
+        # ICU warnings are negative and still indicate success. The
+        # upper four bytes remain zero after the C call writes its enum.
+        code: Hardware.Int64 = load_signed_word(status)
+        return code > 0 and code < 2_147_483_648
+    end failed
+
+    function load_signed_word(p: Hardware.Pointer) return Hardware.Int64 is intrinsic "brava.load_i64"
+
+    function read_ascii(source: Hardware.Pointer, stride: Hardware.Size) return String require none ensure none is
+        value: String = ""
+        for index in 0..127
+            octet: Hardware.Uint8 = load_byte(pointer_add(source, Hardware.Size(index) * stride))
+            exit when octet == 0
+            cp: @CodePoint = CodePoint'code(octet)
+            if cp?
+                value = append(value, cp)
+            end if
+        end for
+        return value
+    end read_ascii
+
+    function read_rules(name: String, identifier: Hardware.Pointer, length: Hardware.Int32,
+                        status: Hardware.Pointer) return Result(Zone, String) require none ensure none is
+        store_word(status, 0)
+        calendar: Hardware.Pointer = open_calendar(identifier, length, Hardware.Pointer(0), 1, status)
+        if calendar == Hardware.Pointer(0)
+            return Result.Err(error = "could not open time zone: " & name)
+        end if
+        transition: Hardware.Pointer = allocate_zone_buffer(8)
+        version_address: Hardware.Pointer = tzdata_version(status)
+        result: Result(Zone, String) = Result.Err(error = "could not read time zone: " & name)
+        if not failed(status) and version_address <> Hardware.Pointer(0)
+            result = collect_rules(name, read_ascii(version_address, 1), calendar, transition, status)
+        end if
+        release_zone_buffer(transition)
+        close_calendar(calendar)
+        return result
+    end read_rules
+
+    function collect_rules(name: String, version: String, calendar: Hardware.Pointer,
+                           transition: Hardware.Pointer, status: Hardware.Pointer)
+        return Result(Zone, String) require none ensure none is
+        # Include two days on either side of years 1 through 9999 so
+        # local conversions at the edges can still resolve their rules.
+        LOWER_LIMIT: ZoneMillisecond = -62_135_769_600_000
+        UPPER_LIMIT: ZoneMillisecond = 253_402_473_600_000
+        position: ZoneMillisecond = LOWER_LIMIT
+        rules: List(ZoneRule) = List()
+        while TRUE
+            invariant position >= -62_135_769_600_000
+            invariant position <= 253_402_473_600_000
+            set_milliseconds(calendar, Hardware.Float64(position), status)
+            raw: Hardware.Int32 = calendar_field(calendar, 15, status)
+            seasonal: Hardware.Int32 = calendar_field(calendar, 16, status)
+            shift: ClockInt = ClockInt(raw) + ClockInt(seasonal)
+            if failed(status) or shift < -86_400_000 or shift > 86_400_000
+                return Result.Err(error = "could not read time zone: " & name)
+            end if
+            rules = append(rules, ZoneRule(at: ZoneSecond(Math.quotient(position, 1000)),
+                                           shift: ZoneShift(Math.quotient(shift, 1000)),
+                                           dst: seasonal <> 0))
+            has_next: Hardware.Int8 = transition_date(calendar, 0, transition, status)
+            if failed(status)
+                return Result.Err(error = "could not read time zone transition: " & name)
+            end if
+            exit when has_next == 0
+            following: ZoneMillisecond = integral_milliseconds(transition)
+            exit when following > UPPER_LIMIT
+            if following <= position
+                return Result.Err(error = "non-increasing time zone transition: " & name)
+            end if
+            position = following
+        end while
+        return Result.Ok(value = Zone(name: name, database_version: version, rules: rules))
+    end collect_rules
+
+    # The gateway's raw load reads a word. Decode ICU's binary64 out
+    # value as an integer, which is exact throughout the calendar range.
+    function integral_milliseconds(address: Hardware.Pointer) return ZoneMillisecond require none ensure none is
+        word: Hardware.Int64 = load_signed_word(address)
+        negative: Boolean = word < 0
+        if word < 0
+            word -= -9_223_372_036_854_775_808
+        end if
+        encoding: Word64 = Word64(word)
+        exponent: ClockInt = ClockInt(Bits.bit_and(Bits.shift_right(encoding, 52), Word64(2047)))
+        if exponent < 1023
+            return 0
+        end if
+        if exponent > 1071
+            return 1_000_000_000_000_000
+        end if
+        significand: Word64 = Bits.bit_and(encoding, Word64(0x000F_FFFF_FFFF_FFFF)) + 0x0010_0000_0000_0000
+        magnitude: Word64 = Bits.shift_right(significand, 1075 - exponent)
+        if magnitude > 1_000_000_000_000_000
+            return 1_000_000_000_000_000
+        end if
+        result: ZoneMillisecond = ZoneMillisecond(magnitude)
+        if negative
+            return -result
+        end if
+        return result
+    end integral_milliseconds
+
+end ClockZoneWindows

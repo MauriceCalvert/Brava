@@ -1,0 +1,173 @@
+#@test_id:           T-00-PERF-6-run_generic_instance_arguments_distinct
+#@spec:              R-00-PERF-6, R-07-PARAM-1
+#@kind:              rule
+#@category:          boundary
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@heap-live-max:     10
+#@expect-stdout:     done 1200
+#@prove:             off
+
+# R-00-PERF-6 (finding #2263): a generic function has one instance per
+# type argument, also when the argument is itself an instance of a
+# generic class or group. Shelf(T) is instantiated over instances of two
+# generic classes with the same argument (Bag(Small) and Pile(Small),
+# whose layouts differ), two instances of one generic class (Bag(Small)
+# and Bag(Word)) and a generic group (Entry(Small)). Each instance's
+# put releases the element it replaces with that element's own release
+# walk. When these instances shared one name, a Pile was released as a
+# Bag (its Bag pointer freed as a List) and the heap was corrupted: the
+# AWFY Havlak port's Vector(Vector(T)) next to Vector(IdentitySet(T)).
+use Io
+use Collections
+use Memory
+use Math
+use Discrete
+
+type Small is 0..1000
+type Word is 0..100000
+type Tally is 0..100000000
+
+class Shelf(T) is
+public
+    constructor Shelf() require none is
+        slots = List()
+    end Shelf
+    function add(shelf: Shelf(T), item: T) return Shelf(T) require none ensure none is
+        items: List(T) = shelf.slots
+        return Shelf(merge(items, List(item)))
+    end add
+    function slot(shelf: Shelf(T), index: Small) return @T require none ensure none is
+        items: List(T) = shelf.slots
+        position: @Position(items) = Position(items)'try(index)
+        if position?
+            return items[position]
+        end if
+        return NONE
+    end slot
+    function item(shelf: Shelf(T), index: Small, fallback: T) return T require none ensure none is
+        items: List(T) = shelf.slots
+        position: @Position(items) = Position(items)'try(index)
+        if position?
+            return items[position]
+        end if
+        return fallback
+    end item
+    function put(shelf: Shelf(T), index: Small, item: T) return Shelf(T) require none ensure none is
+        items: List(T) = shelf.slots
+        position: @Position(items) = Position(items)'try(index)
+        if position?
+            items[position] = item
+        end if
+        return Shelf(items)
+    end put
+private
+    constructor Shelf(values: List(T)) require none is
+        slots = values
+    end Shelf
+    slots: List(T)
+end Shelf
+
+# Like Som's Vector: a List and a word.
+class Bag(T) is
+public
+    constructor Bag() require none is
+        items = List()
+        first = 0
+    end Bag
+    function grown(bag: Bag(T), item: T) return Bag(T) require none ensure none is
+        held: List(T) = bag.items
+        return Bag(merge(held, List(item)), bag.first)
+    end grown
+    function size(bag: Bag(T)) return Small require none ensure none is
+        if count(bag.items) > 1000
+            return 1000
+        end if
+        return Small(count(bag.items))
+    end size
+private
+    constructor Bag(values: List(T), start: Small) require none is
+        items = values
+        first = start
+    end Bag
+    items: List(T)
+    first: Small
+end Bag
+
+# Like Som's IdentitySet: one field, a Bag.
+class Pile(T) is
+public
+    constructor Pile() require none is
+        inner = Bag()
+    end Pile
+    function piled(pile: Pile(T), item: T) return Pile(T) require none ensure none is
+        return Pile(grown(pile.inner, item))
+    end piled
+    function height(pile: Pile(T)) return Small require none ensure none is
+        return size(pile.inner)
+    end height
+private
+    constructor Pile(content: Bag(T)) require none is
+        inner = content
+    end Pile
+    inner: Bag(T)
+end Pile
+
+group Entry(K) is
+    key: K
+    tags: List(K)
+end Entry
+
+function one_round() return Tally require none ensure none is
+    bags: Shelf(Bag(Small)) = Shelf()
+    words: Shelf(Bag(Word)) = Shelf()
+    piles: Shelf(Pile(Small)) = Shelf()
+    entries: Shelf(Entry(Small)) = Shelf()
+    no_tags: List(Small) = List()
+    blank: Entry(Small) = Entry(key = 0, tags = no_tags)
+    for i in 1..4
+        bags = add(bags, Bag())
+        words = add(words, Bag())
+        piles = add(piles, Pile())
+        entries = add(entries, blank)
+    end for
+    for k in 1..20
+        index: Small = Math.remainder(Small(k), 4) + 1
+        bag: @Bag(Small) = slot(bags, index)
+        if bag?
+            bags = put(bags, index, grown(bag, Small(k)))
+        end if
+        word: @Bag(Word) = slot(words, index)
+        if word?
+            words = put(words, index, grown(word, Word(k * 1000)))
+        end if
+        pile: @Pile(Small) = slot(piles, index)
+        if pile?
+            piles = put(piles, index, piled(pile, Small(k)))
+        end if
+        entry: Entry(Small) = item(entries, index, blank)
+        tags: List(Small) = merge(entry.tags, List(Small(k)))
+        fresh: Entry(Small) = Entry(key = Small(k), tags = tags)
+        entries = put(entries, index, fresh)
+    end for
+    total: Tally = 0
+    for i in 1..4
+        bag: @Bag(Small) = slot(bags, Small(i))
+        word: @Bag(Word) = slot(words, Small(i))
+        pile: @Pile(Small) = slot(piles, Small(i))
+        entry: Entry(Small) = item(entries, Small(i), blank)
+        if bag? and word? and pile?
+            total = total + size(bag) + size(word) + height(pile) + count(entry.tags)
+        end if
+    end for
+    return total
+end one_round
+
+function main() require none ensure none is
+    sum: Tally = 0
+    for n in 1..15
+        sum = sum + one_round()
+    end for
+    Io.print_line("done " & Discrete.image(sum))
+end main

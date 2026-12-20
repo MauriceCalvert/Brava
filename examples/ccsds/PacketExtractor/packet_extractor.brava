@@ -1,0 +1,75 @@
+# PacketExtractor package — yield / yield from for lazy extraction.
+# See ../ccsds.brava.
+#
+# Extracts space packets from a stream of transfer frames.
+# Uses yield to produce packets lazily — no intermediate
+# list is materialised.
+
+package PacketExtractor is
+
+    use CcsdsTypes
+    use FrameParser
+
+public
+
+    # Yield transfer frames from a raw byte stream.
+    # The stream is consumed frame by frame. 'pos' counts the bytes
+    # already consumed; the next frame is bytes pos + 1 ..
+    # pos + TM_FRAME_LENGTH (lists are 1-based).
+    function read_frames(data: List(Byte))
+        yield TransferFrame is
+        pos: ByteLength = 0
+        while pos + TM_FRAME_LENGTH <= count(data)
+            frame_bytes: List(Byte) =
+                slice(data, pos + 1..pos + TM_FRAME_LENGTH)
+            yield parse_frame(frame_bytes)
+            pos = pos + TM_FRAME_LENGTH
+        end while
+    end read_frames
+
+    # Extract packets from a single frame's data zone.
+    # Packets may not span frames in this simplified version.
+    function extract_packets(frame: TransferFrame)
+        yield SpacePacket is
+        data: List(Byte) = frame.data
+        total: ByteLength = count(data)
+        fhp: HeaderWord = frame.header.first_header_pointer
+        # fhp = 0x7FF (2047) means no packet starts in this frame;
+        # the first packet header follows the first fhp bytes.
+        if fhp <> NO_PACKET_START and fhp < total
+            pos: ByteLength = ByteLength(fhp)
+            while pos + PACKET_HEADER_LENGTH <= count(data)
+                header: PacketHeader = parse_packet_header(
+                    slice(data, pos + 1..pos + PACKET_HEADER_LENGTH))
+
+                # A packet that would run past the frame ends the frame.
+                exit when pos + PACKET_HEADER_LENGTH + header.data_length > count(data)
+                packet_end: ByteLength = pos + PACKET_HEADER_LENGTH +
+                                         header.data_length
+
+                packet_data: List(Byte) =
+                    slice(data, pos + PACKET_HEADER_LENGTH + 1..packet_end)
+
+                # Skip idle packets.
+                if header.apid <> IDLE_APID
+                    yield SpacePacket(
+                        header = header,
+                        data = packet_data)
+                end if
+
+                pos = packet_end
+            end while
+        end if
+    end extract_packets
+
+    # Extract all packets from all frames in a byte stream.
+    # Uses yield from to delegate to per-frame extraction,
+    # producing a flat stream of packets.
+    function extract_all_packets(raw: List(Byte))
+        yield SpacePacket is
+        for frame in read_frames(raw)
+            yield from extract_packets(frame)
+        end for
+    end extract_all_packets
+
+end PacketExtractor

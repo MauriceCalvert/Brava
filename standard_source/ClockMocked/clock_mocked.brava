@@ -1,0 +1,114 @@
+# clock_mocked.brava
+#
+# The deterministic test provider for Clock's `is separate` slots
+# (§12.14, §17.14.6 R-17-CLOCK-21). `package ClockMocked provides Clock`
+# supplies virtual time: the Instant count is the runtime's virtual
+# clock, which starts at zero and advances only when every task of the
+# program is blocked (time then jumps to the earliest pending wake-up,
+# R-13-SLEEP-3) or when a test
+# advances it (ClockControl, bound to ClockControlMocked). Mock Timestamp
+# starts at 2025-06-15 12:00:00 UTC and advances in step with mock
+# Instant unless a test sets it (ClockControl.set_timestamp). Timeout
+# logic is therefore deterministic under test and never waits in real
+# time. The granularity is 1 us and the rate bound zero. The time-zone
+# slots answer UTC.
+#
+# This is plain Brava scaffolding, not a purity claim: an `is separate`
+# slot is impure by form (§0.2, R-00-PURITY-3), so binding this provider
+# does not make Clock pure — it makes Clock deterministic. The provider's
+# public surface is exactly Clock's separate set, no more and no less
+# (R-12-IMPL-2). It is bound by the build manifest, never `use`d
+# directly (R-12-IMPL-4):
+#
+#   providers = List(ProviderBinding(consumer = "Clock", provider = "ClockMocked"))
+
+package ClockMocked provides Clock is
+
+    use Time
+    use Clock
+    use Si
+
+public
+
+    function timer_granularity() return Duration
+        require none ensure timer_granularity'result > ZERO_DURATION is
+        return microseconds(1)
+    end timer_granularity
+
+    function rate_bound() return RatePpm require none ensure none is
+        return RatePpm(0 * PartPerMillion)
+    end rate_bound
+
+    function monotonic_count() return InstantCount
+        require none ensure monotonic_count'result <= MICROSECOND_SPAN is
+        reading: DurationCount = virtual_count()
+        return InstantCount(reading)
+    end monotonic_count
+
+    # The base Timestamp, plus the virtual count, plus the offset a test
+    # set (in microseconds, signed). The sum saturates at the ends of the
+    # Timestamp range: a reading past the last representable instant is
+    # that instant, one before TAI second 0 is TAI second 0.
+    function now() return Timestamp require none ensure none is
+        # 2025-06-15 12:00:00 UTC: TAI seconds 739_416 days * 86_400 + 43_200,
+        # plus TAI - UTC 37 less the pre-1972 offset 10.
+        base: Timestamp = from_tai_seconds(63_885_585_627, 0)
+        shift: MockShift = MockShift(virtual_count()) + MockShift(timestamp_offset())
+        if shift >= 0
+            if shift <= MICROSECOND_SPAN
+                step: Duration = microseconds(shift)
+                if tai_seconds(base) + whole_seconds(step) < TAI_SECONDS_SPAN
+                    return base + step
+                end if
+            end if
+            return from_tai_seconds(TAI_SECONDS_SPAN - 1, 999_999)
+        end if
+        back: Duration = microseconds(-shift)
+        if tai_seconds(base) > whole_seconds(back)
+            return base - back
+        end if
+        return from_tai_seconds(0, 0)
+    end now
+
+    # The program is blocked on this wait: virtual time jumps to it.
+    # The task waits until virtual time reaches the deadline. The
+    # scheduler moves virtual time to the earliest pending deadline once
+    # every task is blocked (R-13-SLEEP-3); a task alone in the program
+    # is such a blocked program, so its wait completes at once.
+    function wait_until(deadline: Instant) require none ensure none is
+        left: DurationCount = total_microseconds(remaining(deadline))
+        reading: DurationCount = virtual_count()
+        # The virtual clock stops at the end of the span.
+        target: DurationCount = 315_537_898_600_000_000
+        if reading + left <= 315_537_898_600_000_000
+            target = reading + left
+        end if
+        wait_virtual_until(target)
+    end wait_until
+
+    function local_zone() return Zone require none ensure none is
+        return Zone(name: "UTC")
+    end local_zone
+
+    function zone(name: String) return Result(Zone, String) require none ensure none is
+        return Result.Ok(value = Zone(name: name))
+    end zone
+
+private
+
+    # A virtual count plus a signed offset.
+    type MockShift is -MICROSECOND_SPAN .. 2 * MICROSECOND_SPAN
+
+    # The runtime's virtual clock (runtime_panic.ll): a microsecond count
+    # that only moves forward.
+    function virtual_count() return DurationCount require none ensure none
+        is external "" "brava_rt_mock_clock_read"
+
+    function wait_virtual_until(t: DurationCount) require none ensure none
+        is external "" "brava_rt_sched_wait_mock"
+
+    # The signed microsecond offset ClockControlMocked.set_timestamp keeps.
+    function timestamp_offset() return SignedDurationCount require none ensure none
+        is external "" "brava_rt_mock_timestamp_offset_read"
+
+end ClockMocked

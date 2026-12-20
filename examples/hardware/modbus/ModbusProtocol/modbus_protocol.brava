@@ -1,0 +1,166 @@
+# ModbusProtocol — pure packet construction and parsing.
+#
+# Every function here is pure. No gateway. No I/O. Fully testable:
+# construct a request, serialise it, parse a response, check the
+# values.
+#
+# Frame layout (List positions are 1-based):
+#   1..2  transaction ID      3..4  protocol ID
+#   5..6  length              7     unit ID
+#   8     function code       9..   function data
+
+package ModbusProtocol is
+
+    use Math
+    use ModbusTypes
+
+public
+
+    # Build a "read holding registers" request.
+    # Pure: returns a byte list ready to send.
+    function build_read_holding(unit: UnitId,
+                                txn: TransactionId,
+                                start: RegisterAddress,
+                                quantity: RegisterCount) return List(Byte)
+        require quantity >= 1
+        require quantity <= MAX_REGISTERS_PER_READ
+    is
+        # PDU: function code (1) + start address (2) + quantity (2) = 5
+        PDU_LENGTH: FrameLength = 5
+        TOTAL_LENGTH: FrameLength = PDU_LENGTH + 1  # +1 for unit ID
+        mutable msg: List(Byte) = List()
+        # MBAP header: transaction ID (2 bytes, big-endian)
+        msg = append(msg, high_byte(txn))
+        msg = append(msg, low_byte(txn))
+        # Protocol ID (2 bytes, always 0)
+        msg = append(msg, Byte(0))
+        msg = append(msg, Byte(0))
+        # Length (2 bytes): unit ID + PDU
+        msg = append(msg, high_byte(TOTAL_LENGTH))
+        msg = append(msg, low_byte(TOTAL_LENGTH))
+        # Unit ID
+        msg = append(msg, Byte(unit))
+        # Function code
+        msg = append(msg, Byte(READ_HOLDING_REGISTERS))
+        # Start address (2 bytes, big-endian)
+        msg = append(msg, high_byte(start))
+        msg = append(msg, low_byte(start))
+        # Quantity (2 bytes, big-endian)
+        msg = append(msg, high_byte(quantity))
+        msg = append(msg, low_byte(quantity))
+        result: List(Byte) = msg
+        return result
+    end build_read_holding
+
+    # Parse a response to a "read holding registers" request.
+    # Returns a RegisterBlock with the decoded values, or the
+    # device's error report.
+    # The caller has checked the header (validate_response); a register
+    # past the end of a short response is not decoded. Panics if the
+    # function code is not the one asked for.
+    function parse_read_holding_response(data: List(Byte))
+        return Result(RegisterBlock, ModbusError)
+        require count(data) >= MBAP_HEADER_LENGTH + 2
+    is
+        fc: Byte = data[MBAP_HEADER_LENGTH + 1]
+        byte_count: Byte = data[MBAP_HEADER_LENGTH + 2]
+        unit: UnitId = UnitId(data[7])
+        # Check for error response (function code has high bit set over
+        # the code asked for, 1..127).
+        if fc >= 129
+            return Result.Err(error = ModbusError(
+                unit_id = unit,
+                function_code = FunctionCode(fc - 128),
+                error = error_code(byte_count)))
+        end if
+
+        if fc <> Byte(READ_HOLDING_REGISTERS)
+            panic f"unexpected function code {fc}, expected {READ_HOLDING_REGISTERS}"
+        end if
+
+        if byte_count > 250
+            panic f"byte count {byte_count} past 125 registers"
+        end if
+        register_count: RegisterCount = RegisterCount(Math.quotient(byte_count, 2))
+        mutable values: List(RegisterValue) = List()
+        for i in 1..register_count
+            offset: FrameOffset = MBAP_HEADER_LENGTH + 1 + i * 2
+            exit when offset + 1 > count(data)
+            values = append(values, word(data[offset], data[offset + 1]))
+        end for
+        decoded: List(RegisterValue) = values
+
+        return Result.Ok(value = RegisterBlock(
+            start_address = RegisterAddress(0),
+            values = decoded))
+    end parse_read_holding_response
+
+    # Parse the MBAP header from raw bytes.
+    function parse_header(data: List(Byte)) return MbapHeader
+        require count(data) >= MBAP_HEADER_LENGTH
+    is
+        return MbapHeader(
+            transaction_id = TransactionId(word(data[1], data[2])),
+            protocol_id = ProtocolId(word(data[3], data[4])),
+            length = FrameLength(word(data[5], data[6])),
+            unit_id = UnitId(data[7]))
+    end parse_header
+
+    # Validate that a response matches a request.
+    function validate_response(request: List(Byte),
+                               response: List(Byte))
+        return Boolean is
+        if count(request) < MBAP_HEADER_LENGTH or count(response) < MBAP_HEADER_LENGTH + 2
+            return FALSE              # too short to carry a header and a function code
+        end if
+        req_hdr: MbapHeader = parse_header(request)
+        rsp_hdr: MbapHeader = parse_header(response)
+        return req_hdr.transaction_id == rsp_hdr.transaction_id and
+           rsp_hdr.protocol_id == PROTOCOL_MODBUS and
+           req_hdr.unit_id == rsp_hdr.unit_id
+    end validate_response
+
+private
+
+    # Big-endian 16-bit helpers. Pure arithmetic on named ranges.
+    function high_byte(v: Integral) return Byte
+        require v >= 0 and v <= 65_535
+    is
+        return Byte(Math.quotient(v, 256))
+    end high_byte
+
+    function low_byte(v: Integral) return Byte
+        require v >= 0 and v <= 65_535
+    is
+        return Byte(Math.remainder(v, 256))
+    end low_byte
+
+    function word(high: Byte, low: Byte) return RegisterValue is
+        return RegisterValue(high * 256 + low)
+    end word
+
+    # Map the wire error code (1..8) to its enumeration member.
+    function error_code(code: Byte) return ErrorCode is
+        case code is
+            when 1
+                return ErrorCode.IllegalFunction
+            when 2
+                return ErrorCode.IllegalDataAddress
+            when 3
+                return ErrorCode.IllegalDataValue
+            when 4
+                return ErrorCode.ServerDeviceFailure
+            when 5
+                return ErrorCode.Acknowledge
+            when 6
+                return ErrorCode.ServerDeviceBusy
+            when 10
+                return ErrorCode.GatewayPathUnavailable
+            when 11
+                return ErrorCode.GatewayTargetFailed
+            when others
+                panic f"unknown Modbus exception code {code}"
+        end case
+    end error_code
+
+end ModbusProtocol

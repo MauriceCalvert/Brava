@@ -1,0 +1,1083 @@
+# png.brava
+#
+# §17.45 ImageCodec, PNG (R-17-CODEC-PNG-1..6): ISO/IEC 15948 decoding of
+# every colour type and depth, both interlace methods, and a
+# deterministic encoder. The image data is a zlib stream (§17.42).
+
+package ImageCodec is
+    use Bits
+    use Collections
+    use Image
+    use Inflate
+    use Math
+    use Memory
+public
+
+    type PngColour is (AlwaysRgba, Smallest)
+
+    group PngOptions is Equatable, Formattable
+        colour: PngColour      = Smallest
+        effort: Inflate.Effort = Inflate.Effort.Fast
+    end PngOptions
+
+    function decode_png(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        if count(bytes) < 8
+            return Result.Err(error = fail(CodecErrorKind.Truncated, count(bytes), "PNG: the signature is 8 bytes"))
+        end if
+        if not png_signature(bytes)
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "PNG: the signature is 89 50 4E 47 0D 0A 1A 0A"))
+        end if
+        header: PngHeader = PngHeader(width = 0, height = 0, depth = 0, colour = 0, interlaced = FALSE)
+        have_header: Boolean = FALSE
+        palette: List(Byte) = List()
+        have_palette: Boolean = FALSE
+        alphas: List(Byte) = List()
+        have_alphas: Boolean = FALSE
+        mutable compressed: List(Byte) = List()
+        data_state: PngWide = 0          # 0 before IDAT, 1 inside the run, 2 after it
+        data_at: PngWide = 0
+        metadata: PngWide = 0
+        at: PngWide = 8
+        while TRUE
+            if at + 8 > count(bytes)
+                return Result.Err(error = fail(CodecErrorKind.Truncated, count(bytes), "PNG: the file ends inside a chunk header"))
+            end if
+            length: PngWide = PngWide(be32(bytes, at))
+            if length > 2_147_483_647
+                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: a chunk length is at most 2^31 - 1"))
+            end if
+            kind: PngWide = PngWide(be32(bytes, at + 4))
+            data_first: PngWide = at + 8
+            crc_at: PngWide = data_first + length
+            if crc_at + 4 > count(bytes)
+                return Result.Err(error = fail(CodecErrorKind.Truncated, count(bytes), "PNG: the file ends inside a chunk"))
+            end if
+            covered: List(Byte) = slice_from(bytes, at + 4, length + 4)
+            if crc_32(covered) <> be32(bytes, crc_at)
+                return Result.Err(error = fail(CodecErrorKind.ChecksumMismatch, crc_at, "PNG: a chunk CRC-32 does not match"))
+            end if
+            if (not have_header) and kind <> CHUNK_IHDR
+                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: IHDR is the first chunk"))
+            end if
+            if data_state == 1 and kind <> CHUNK_IDAT
+                data_state = 2
+            end if
+            case kind is
+                when CHUNK_IHDR
+                    if have_header or length <> 13
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: one IHDR, of 13 bytes"))
+                    end if
+                    read: Result(PngHeader, CodecError) = png_header(bytes, data_first, options)
+                    case read is
+                        when Err
+                            return Result.Err(error = read.error)
+                        when Ok
+                            header = read.value
+                    end case
+                    have_header = TRUE
+                when CHUNK_PLTE
+                    if have_palette or data_state <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: at most one PLTE, before IDAT"))
+                    end if
+                    if header.colour == 0 or header.colour == 4
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: grey images have no PLTE"))
+                    end if
+                    if length == 0 or length > 768 or Math.remainder(length, 3) <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: PLTE holds 1 to 256 entries of 3 bytes"))
+                    end if
+                    if header.colour == 3 and Math.quotient(length, 3) > png_levels(header.depth)
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: PLTE has more entries than the depth indexes"))
+                    end if
+                    palette = slice_from(bytes, data_first, length)
+                    have_palette = TRUE
+                when CHUNK_IDAT
+                    if data_state == 2
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: IDAT chunks are consecutive"))
+                    end if
+                    if data_state == 0
+                        data_at = data_first
+                    end if
+                    data_state = 1
+                    compressed = compressed & slice_from(bytes, data_first, length)
+                when CHUNK_IEND
+                    if length <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: IEND is empty"))
+                    end if
+                    if data_state == 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: the image has no IDAT"))
+                    end if
+                    if header.colour == 3 and not have_palette
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: a palette image has a PLTE"))
+                    end if
+                    if crc_at + 4 < count(bytes)
+                        return Result.Err(error = fail(CodecErrorKind.TrailingData, crc_at + 4, "PNG: nothing follows IEND"))
+                    end if
+                    exit
+                when CHUNK_TRNS
+                    if have_alphas or data_state <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: at most one tRNS, before IDAT"))
+                    end if
+                    case header.colour is
+                        when 0
+                            if length <> 2
+                                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: a grey tRNS is 2 bytes"))
+                            end if
+                        when 2
+                            if length <> 6
+                                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: an RGB tRNS is 6 bytes"))
+                            end if
+                        when 3
+                            if (not have_palette) or length > Math.quotient(count(palette), 3)
+                                return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: tRNS follows PLTE and is no longer than it"))
+                            end if
+                        when others
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, at, "PNG: an image with alpha has no tRNS"))
+                    end case
+                    alphas = slice_from(bytes, data_first, length)
+                    have_alphas = TRUE
+                when others
+                    if png_critical(kind)
+                        return Result.Err(error = fail(CodecErrorKind.Unsupported, at, "PNG: an unknown critical chunk"))
+                    end if
+                    metadata = metadata + length
+                    if metadata > options.limits.metadata
+                        return Result.Err(error = fail(CodecErrorKind.TooLarge, at, "PNG: the ancillary chunks pass the metadata limit"))
+                    end if
+            end case
+            at = crc_at + 4
+        end while
+        stream: List(Byte) = compressed
+        return png_pixels(header, palette, alphas, have_alphas, stream, data_at, options)
+    end decode_png
+
+    function encode_png(image: Raster, options: PngOptions) return List(Byte)
+        require none
+        ensure  none
+    is
+        size: Extent = extent(image)
+        rgba: List(Byte) = to_rgba(image)
+        colour: PngWide = 6
+        mutable palette: List(Byte) = List()
+        mutable palette_alpha: List(Byte) = List()
+        mutable indexes: Map(Word32, PngWide) = Map()
+        case options.colour is
+            when AlwaysRgba
+                colour = 6
+            when Smallest
+                grey: Boolean = TRUE
+                opaque: Boolean = TRUE
+                fits: Boolean = TRUE
+                upto_p: PngWide = count(rgba)
+                place: PngWide = 1
+                while place + 3 <= upto_p
+                    red: PngWide = wide_flat(rgba, place)
+                    green: PngWide = wide_flat(rgba, place + 1)
+                    blue: PngWide = wide_flat(rgba, place + 2)
+                    alpha: PngWide = wide_flat(rgba, place + 3)
+                    if red <> green or green <> blue
+                        grey = FALSE
+                    end if
+                    if alpha <> 255
+                        opaque = FALSE
+                    end if
+                    if fits
+                        key: Word32 = Word32(red * 16_777_216 + green * 65_536 + blue * 256 + alpha)
+                        if not contains_key(indexes, key)
+                            if count(indexes) >= 256
+                                fits = FALSE
+                            else
+                                indexes = put(indexes, key, count(indexes))
+                                palette = append(palette, byte_clamped(red))
+                                palette = append(palette, byte_clamped(green))
+                                palette = append(palette, byte_clamped(blue))
+                                palette_alpha = append(palette_alpha, byte_clamped(alpha))
+                            end if
+                        end if
+                    end if
+                    place = place + 4
+                end while
+                if grey and opaque
+                    colour = 0
+                elsif grey
+                    colour = 4
+                elsif fits
+                    colour = 3
+                elsif opaque
+                    colour = 2
+                else
+                    colour = 6
+                end if
+        end case
+        table: Map(Word32, PngWide) = indexes
+        raw: List(Byte) = png_scanlines(rgba, size, colour, table)
+        compressed: List(Byte) = zlib_encode(raw, options.effort)
+        mutable out: List(Byte) = List(137, 80, 78, 71, 13, 10, 26, 10)
+        mutable header: List(Byte) = List()
+        header = append_be32(header, size.width)
+        header = append_be32(header, size.height)
+        header = append(header, 8)
+        header = append(header, byte_clamped(colour))
+        header = append(header, 0)
+        header = append(header, 0)
+        header = append(header, 0)
+        header_data: List(Byte) = header
+        out = out & png_chunk(CHUNK_IHDR, header_data)
+        if colour == 3
+            entries: List(Byte) = palette
+            out = out & png_chunk(CHUNK_PLTE, entries)
+            all_alpha: List(Byte) = palette_alpha
+            if not every_opaque(all_alpha)
+                out = out & png_chunk(CHUNK_TRNS, all_alpha)
+            end if
+        end if
+        total: PngWide = count(compressed)
+        first: PngWide = 0
+        while first < total
+            piece: PngWide = total - first
+            if piece > 65_536
+                piece = 65_536
+            end if
+            out = out & png_chunk(CHUNK_IDAT, slice_from(compressed, first, piece))
+            first = first + piece
+        end while
+        empty: List(Byte) = List()
+        out = out & png_chunk(CHUNK_IEND, empty)
+        result: List(Byte) = out
+        return result
+    end encode_png
+
+private
+    type PngWide is -2 ** 62..2 ** 62
+
+    CHUNK_IHDR = 1_229_472_850      # "IHDR"
+    CHUNK_PLTE = 1_347_179_589      # "PLTE"
+    CHUNK_IDAT = 1_229_209_940      # "IDAT"
+    CHUNK_IEND = 1_229_278_788      # "IEND"
+    CHUNK_TRNS = 1_951_551_059      # "tRNS"
+
+    function wide_flat(bytes: List(Byte), at: Integral) return PngWide
+        require none
+        ensure  none
+    is
+        return PngWide(flat_byte(bytes, at))
+    end wide_flat
+
+    function wide_at(bytes: List(Byte), at: Integral) return PngWide
+        require none
+        ensure  none
+    is
+        return PngWide(byte_at(bytes, at))
+    end wide_at
+
+    group PngHeader is
+        width:      PngWide
+        height:     PngWide
+        depth:      PngWide
+        colour:     PngWide
+        interlaced: Boolean
+    end PngHeader
+
+    function png_signature(bytes: List(Byte)) return Boolean
+        require none
+        ensure  none
+    is
+        return wide_at(bytes, 0) == 137 and wide_at(bytes, 1) == 80 and wide_at(bytes, 2) == 78
+            and wide_at(bytes, 3) == 71 and wide_at(bytes, 4) == 13 and wide_at(bytes, 5) == 10
+            and wide_at(bytes, 6) == 26 and wide_at(bytes, 7) == 10
+    end png_signature
+
+    # A chunk type is critical when bit 5 of its first byte is clear.
+    function png_critical(kind: PngWide) return Boolean
+        require none
+        ensure  none
+    is
+        first: PngWide = Math.quotient(kind, 16_777_216)
+        return Math.remainder(Math.quotient(first, 32), 2) == 0
+    end png_critical
+
+    # 2 ** depth for the depths 1, 2, 4, 8, 16.
+    function png_levels(depth: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        case depth is
+            when 1
+                return 2
+            when 2
+                return 4
+            when 4
+                return 16
+            when 8
+                return 256
+            when others
+                return 65_536
+        end case
+    end png_levels
+
+    function png_channels(colour: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        case colour is
+            when 2
+                return 3
+            when 4
+                return 2
+            when 6
+                return 4
+            when others
+                return 1
+        end case
+    end png_channels
+
+    function slice_from(bytes: List(Byte), first: PngWide, length: PngWide) return List(Byte)
+        require none
+        ensure  none
+    is
+        if length <= 0 or first < 0 or first + length > count(bytes)
+            return List()
+        end if
+        return slice(bytes, first + 1..first + length)
+    end slice_from
+
+    function png_header(bytes: List(Byte), at: PngWide, options: DecodeOptions) return Result(PngHeader, CodecError)
+        require none
+        ensure  none
+    is
+        width: PngWide = PngWide(be32(bytes, at))
+        height: PngWide = PngWide(be32(bytes, at + 4))
+        depth: PngWide = PngWide(wide_at(bytes, at + 8))
+        colour: PngWide = PngWide(wide_at(bytes, at + 9))
+        valid: Boolean = FALSE
+        case colour is
+            when 0
+                valid = depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16
+            when 3
+                valid = depth == 1 or depth == 2 or depth == 4 or depth == 8
+            when 2 | 4 | 6
+                valid = depth == 8 or depth == 16
+            when others
+                valid = FALSE
+        end case
+        if not valid
+            return Result.Err(error = fail(CodecErrorKind.Malformed, at + 8, "PNG: the colour type and bit depth are a pair of table 11.1"))
+        end if
+        if wide_at(bytes, at + 10) <> 0 or wide_at(bytes, at + 11) <> 0
+            return Result.Err(error = fail(CodecErrorKind.Malformed, at + 10, "PNG: compression and filter methods are 0"))
+        end if
+        interlace: PngWide = PngWide(wide_at(bytes, at + 12))
+        if interlace > 1
+            return Result.Err(error = fail(CodecErrorKind.Malformed, at + 12, "PNG: the interlace method is 0 or 1"))
+        end if
+        checked: Result(Extent, CodecError) = checked_size(width, height, options, at)
+        case checked is
+            when Err
+                return Result.Err(error = checked.error)
+            when Ok
+        end case
+        if depth == 16
+            case options.depth is
+                when RejectOtherDepths
+                    return Result.Err(error = fail(CodecErrorKind.DepthNotAllowed, at + 8, "PNG: 16-bit samples under RejectOtherDepths"))
+                when Scale
+            end case
+        end if
+        return Result.Ok(value = PngHeader(width = width, height = height, depth = depth, colour = colour,
+                                           interlaced = interlace == 1))
+    end png_header
+
+    # Adam7 pass geometry: first column and row (0-based) and steps.
+    function pass_column(pass: PngWide) return PngWide require none ensure none is
+        case pass is
+            when 2
+                return 4
+            when 4
+                return 2
+            when 6
+                return 1
+            when others
+                return 0
+        end case
+    end pass_column
+
+    function pass_row(pass: PngWide) return PngWide require none ensure none is
+        case pass is
+            when 3
+                return 4
+            when 5
+                return 2
+            when 7
+                return 1
+            when others
+                return 0
+        end case
+    end pass_row
+
+    function pass_column_step(pass: PngWide) return PngWide require none ensure none is
+        case pass is
+            when 1 | 2
+                return 8
+            when 3 | 4
+                return 4
+            when 5 | 6
+                return 2
+            when others
+                return 1
+        end case
+    end pass_column_step
+
+    function pass_row_step(pass: PngWide) return PngWide require none ensure none is
+        case pass is
+            when 1 | 2 | 3
+                return 8
+            when 4 | 5
+                return 4
+            when others
+                return 2
+        end case
+    end pass_row_step
+
+    function pass_span(side: PngWide, first: PngWide, step: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        if side <= first or step <= 0
+            return 0
+        end if
+        return Math.quotient(side - first + step - 1, step)
+    end pass_span
+
+    function row_bytes(columns: PngWide, header: PngHeader) return PngWide
+        require none
+        ensure  none
+    is
+        per_pixel: PngWide = png_channels(header.colour) * header.depth
+        bits: PngWide = columns * per_pixel
+        return Math.quotient(bits + 7, 8)
+    end row_bytes
+
+    function png_pixels(header: PngHeader, palette: List(Byte), alphas: List(Byte), keyed: Boolean,
+                        stream: List(Byte), data_at: PngWide, options: DecodeOptions)
+        return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        last_pass: PngWide = 1
+        if header.interlaced
+            last_pass = 7
+        end if
+        total: PngWide = 0
+        for pass in 1..last_pass
+            columns: PngWide = header.width
+            rows: PngWide = header.height
+            if header.interlaced
+                columns = pass_span(header.width, pass_column(pass), pass_column_step(pass))
+                rows = pass_span(header.height, pass_row(pass), pass_row_step(pass))
+            end if
+            if columns > 0 and rows > 0
+                line: PngWide = 1 + row_bytes(columns, header)
+                pass_bytes: PngWide = rows * line
+                total = total + pass_bytes
+            end if
+        end for
+        if total > Inflate.MAX_OUTPUT
+            return Result.Err(error = fail(CodecErrorKind.TooLarge, data_at, "PNG: the image data passes the longest list"))
+        end if
+        decoded: Result(List(Byte), InflateError) = zlib_decode(stream, OutputLimit(total))
+        mutable data: List(Byte) = List()
+        case decoded is
+            when Err
+                if decoded.error.kind == InflateErrorKind.ChecksumMismatch
+                    return Result.Err(error = fail(CodecErrorKind.ChecksumMismatch, data_at, "PNG: the image data's Adler-32 does not match"))
+                end if
+                return Result.Err(error = fail(CodecErrorKind.Compression, data_at, "PNG: the image data is not a valid zlib stream"))
+            when Ok
+                data = decoded.value
+        end case
+        if count(data) < total
+            return Result.Err(error = fail(CodecErrorKind.Malformed, data_at, "PNG: the image data is shorter than the image"))
+        end if
+        pixel_total: PngWide = header.width * header.height
+        if pixel_total > Image.MAX_PIXELS or header.width < 1 or header.height < 1
+            or header.width > Image.MAX_SIDE or header.height > Image.MAX_SIDE
+            return Result.Err(error = fail(CodecErrorKind.TooLarge, data_at, "PNG: the image has more pixels than a raster holds"))
+        end if
+        size: Extent = Extent(width = Side(header.width), height = Side(header.height))
+        mutable rgba: List(Byte) = repeat(List(Byte(0)), 4 * pixel_total)
+        step: PngWide = Math.quotient(png_channels(header.colour) * header.depth + 7, 8)
+        offset: PngWide = 0          # 0-based start of the pass's first row in data
+        for pass in 1..last_pass
+            columns: PngWide = header.width
+            rows: PngWide = header.height
+            first_column: PngWide = 0
+            first_row: PngWide = 0
+            column_step: PngWide = 1
+            row_step: PngWide = 1
+            if header.interlaced
+                first_column = pass_column(pass)
+                first_row = pass_row(pass)
+                column_step = pass_column_step(pass)
+                row_step = pass_row_step(pass)
+                columns = pass_span(header.width, first_column, column_step)
+                rows = pass_span(header.height, first_row, row_step)
+            end if
+            if columns > 0 and rows > 0
+                stride: PngWide = row_bytes(columns, header)
+                # Undo the filters of this pass, row by row, in place.
+                for row in 1..rows
+                    start: PngWide = offset + (row - 1) * (stride + 1)
+                    filter: PngWide = wide_flat(data, start + 1)
+                    if filter > 4
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, data_at, "PNG: a filter type is 0 to 4"))
+                    end if
+                    above_first: PngWide = 0
+                    if row > 1
+                        above_first = start - stride + 1
+                    end if
+                    unfilter_row(mutable data, start + 2, stride, step, filter, above_first)
+                end for
+                # Expand the pass's samples into RGBA at their places: a
+                # flat loop for 8-bit samples, the general path otherwise.
+                direct: Boolean = header.depth == 8 and header.colour <> 3
+                if direct
+                    for row in 1..rows
+                        expand_row8(mutable rgba, data, offset + (row - 1) * (stride + 1) + 2, columns,
+                                    4 * ((first_row + (row - 1) * row_step) * header.width + first_column) + 1,
+                                    4 * column_step, header.colour, keyed, alphas)
+                    end for
+                end if
+                for row in 1..rows
+                    if direct
+                        exit
+                    end if
+                    start: PngWide = offset + (row - 1) * (stride + 1) + 1   # 0-based first sample byte
+                    target_row: PngWide = first_row + (row - 1) * row_step
+                    for column in 1..columns
+                        target_column: PngWide = first_column + (column - 1) * column_step
+                        target: PngWide = 4 * (target_row * header.width + target_column) + 1
+                        red: PngWide = 0
+                        green: PngWide = 0
+                        blue: PngWide = 0
+                        alpha: PngWide = 255
+                        case header.colour is
+                            when 0
+                                level: PngWide = png_sample(data, start, column - 1, 0, header)
+                                grey: PngWide = png_narrow(level, header.depth, options)
+                                red = grey
+                                green = grey
+                                blue = grey
+                                if keyed and level == be16(alphas, 0)
+                                    alpha = 0
+                                end if
+                            when 2
+                                red_level: PngWide = png_sample(data, start, column - 1, 0, header)
+                                green_level: PngWide = png_sample(data, start, column - 1, 1, header)
+                                blue_level: PngWide = png_sample(data, start, column - 1, 2, header)
+                                red = png_narrow(red_level, header.depth, options)
+                                green = png_narrow(green_level, header.depth, options)
+                                blue = png_narrow(blue_level, header.depth, options)
+                                if keyed and red_level == be16(alphas, 0) and green_level == be16(alphas, 2) and blue_level == be16(alphas, 4)
+                                    alpha = 0
+                                end if
+                            when 3
+                                entry: PngWide = png_sample(data, start, column - 1, 0, header)
+                                if 3 * entry + 3 > count(palette)
+                                    return Result.Err(error = fail(CodecErrorKind.Malformed, data_at, "PNG: a palette index is past the palette"))
+                                end if
+                                red = wide_at(palette, 3 * entry)
+                                green = wide_at(palette, 3 * entry + 1)
+                                blue = wide_at(palette, 3 * entry + 2)
+                                if entry < count(alphas)
+                                    alpha = wide_at(alphas, entry)
+                                end if
+                            when 4
+                                grey_level: PngWide = png_narrow(png_sample(data, start, column - 1, 0, header), header.depth, options)
+                                red = grey_level
+                                green = grey_level
+                                blue = grey_level
+                                alpha = png_narrow(png_sample(data, start, column - 1, 1, header), header.depth, options)
+                            when others
+                                red = png_narrow(png_sample(data, start, column - 1, 0, header), header.depth, options)
+                                green = png_narrow(png_sample(data, start, column - 1, 1, header), header.depth, options)
+                                blue = png_narrow(png_sample(data, start, column - 1, 2, header), header.depth, options)
+                                alpha = png_narrow(png_sample(data, start, column - 1, 3, header), header.depth, options)
+                        end case
+                        if target >= 1 and target + 3 <= count(rgba)
+                            rgba[target] = byte_clamped(red)
+                            rgba[target + 1] = byte_clamped(green)
+                            rgba[target + 2] = byte_clamped(blue)
+                            rgba[target + 3] = byte_clamped(alpha)
+                        end if
+                    end for
+                end for
+                offset = offset + rows * (stride + 1)
+            end if
+        end for
+        pixels_out: List(Byte) = rgba
+        return built(size, pixels_out, data_at)
+    end png_pixels
+
+    # Reverses one row's filter in place. The row's samples are the bytes
+    # first..first + stride - 1 (1-based) of data; the previous row's start
+    # at above_first, 0 when there is none (it reads as zeros). One flat
+    # loop per filter type, the bounds checked once.
+    function unfilter_row(mutable data: List(Byte), first: PngWide, stride: PngWide, step: PngWide,
+                          filter: PngWide, above_first: PngWide)
+        require none
+        ensure  none
+    is
+        last: PngWide = first + stride - 1
+        if first < 1 or last > count(data) or stride < 1 or step < 1
+            return
+        end if
+        if above_first <> 0 and (above_first < 1 or above_first + stride - 1 > count(data))
+            return
+        end if
+        shift: PngWide = above_first - first      # from a byte to the one above it
+        case filter is
+            when 1
+                for place in first + step..last
+                    value: PngWide = PngWide(data[place]) + PngWide(data[place - step])
+                    if value >= 256
+                        value = value - 256
+                    end if
+                    data[place] = Byte(value)
+                end for
+            when 2
+                if above_first <> 0
+                    for place in first..last
+                        value: PngWide = PngWide(data[place]) + PngWide(data[place + shift])
+                        if value >= 256
+                            value = value - 256
+                        end if
+                        data[place] = Byte(value)
+                    end for
+                end if
+            when 3
+                for place in first..last
+                    left: PngWide = 0
+                    if place - step >= first
+                        left = PngWide(data[place - step])
+                    end if
+                    up: PngWide = 0
+                    if above_first <> 0
+                        up = PngWide(data[place + shift])
+                    end if
+                    value: PngWide = PngWide(data[place]) + Math.quotient(left + up, 2)
+                    if value >= 256
+                        value = value - 256
+                    end if
+                    data[place] = Byte(value)
+                end for
+            when 4
+                for place in first..last
+                    left: PngWide = 0
+                    up: PngWide = 0
+                    corner: PngWide = 0
+                    if place - step >= first
+                        left = PngWide(data[place - step])
+                    end if
+                    if above_first <> 0
+                        up = PngWide(data[place + shift])
+                        if place - step >= first
+                            corner = PngWide(data[place + shift - step])
+                        end if
+                    end if
+                    estimate: PngWide = left + up - corner
+                    to_left: PngWide = estimate - left
+                    if to_left < 0
+                        to_left = 0 - to_left
+                    end if
+                    to_up: PngWide = estimate - up
+                    if to_up < 0
+                        to_up = 0 - to_up
+                    end if
+                    to_corner: PngWide = estimate - corner
+                    if to_corner < 0
+                        to_corner = 0 - to_corner
+                    end if
+                    predicted: PngWide = corner
+                    if to_left <= to_up and to_left <= to_corner
+                        predicted = left
+                    elsif to_up <= to_corner
+                        predicted = up
+                    else
+                        predicted = corner
+                    end if
+                    value: PngWide = PngWide(data[place]) + predicted
+                    if value >= 256
+                        value = value - 256
+                    end if
+                    data[place] = Byte(value)
+                end for
+            when others
+                return
+        end case
+    end unfilter_row
+
+    # Expands one row of 8-bit grey, grey-alpha, RGB or RGBA samples
+    # starting at 1-based `first` of data into rgba from 1-based `target`,
+    # `advance` bytes apart. The bounds are checked once.
+    function expand_row8(mutable rgba: List(Byte), data: List(Byte), first: PngWide, columns: PngWide,
+                         target: PngWide, advance: PngWide, colour: PngWide, keyed: Boolean, alphas: List(Byte))
+        require none
+        ensure  none
+    is
+        channels: PngWide = png_channels(colour)
+        if columns < 1 or first < 1 or first + columns * channels - 1 > count(data)
+            return
+        end if
+        if target < 1 or advance < 4 or target + (columns - 1) * advance + 3 > count(rgba)
+            return
+        end if
+        key_red: PngWide = -1
+        key_green: PngWide = -1
+        key_blue: PngWide = -1
+        if keyed and count(alphas) >= 2
+            key_red = PngWide(be16(alphas, 0))
+            key_green = key_red
+            key_blue = key_red
+            if count(alphas) >= 6
+                key_green = PngWide(be16(alphas, 2))
+                key_blue = PngWide(be16(alphas, 4))
+            end if
+        end if
+        source: PngWide = first
+        place: PngWide = target
+        case colour is
+            when 0
+                for _ in 1..columns
+                    grey: Byte = data[source]
+                    rgba[place] = grey
+                    rgba[place + 1] = grey
+                    rgba[place + 2] = grey
+                    if PngWide(grey) == key_red
+                        rgba[place + 3] = 0
+                    else
+                        rgba[place + 3] = 255
+                    end if
+                    source = source + 1
+                    place = place + advance
+                end for
+            when 4
+                for _ in 1..columns
+                    grey: Byte = data[source]
+                    rgba[place] = grey
+                    rgba[place + 1] = grey
+                    rgba[place + 2] = grey
+                    rgba[place + 3] = data[source + 1]
+                    source = source + 2
+                    place = place + advance
+                end for
+            when 2
+                for _ in 1..columns
+                    red: Byte = data[source]
+                    green: Byte = data[source + 1]
+                    blue: Byte = data[source + 2]
+                    rgba[place] = red
+                    rgba[place + 1] = green
+                    rgba[place + 2] = blue
+                    if PngWide(red) == key_red and PngWide(green) == key_green and PngWide(blue) == key_blue
+                        rgba[place + 3] = 0
+                    else
+                        rgba[place + 3] = 255
+                    end if
+                    source = source + 3
+                    place = place + advance
+                end for
+            when others
+                for _ in 1..columns
+                    rgba[place] = data[source]
+                    rgba[place + 1] = data[source + 1]
+                    rgba[place + 2] = data[source + 2]
+                    rgba[place + 3] = data[source + 3]
+                    source = source + 4
+                    place = place + advance
+                end for
+        end case
+    end expand_row8
+
+    # The raw sample `channel` (0-based) of pixel `column` (0-based) of the
+    # row whose first sample byte is at 0-based `start`, at the file's depth.
+    function png_sample(data: List(Byte), start: PngWide, column: PngWide, channel: PngWide, header: PngHeader)
+        return PngWide
+        require none
+        ensure  none
+    is
+        depth: PngWide = header.depth
+        index: PngWide = column * png_channels(header.colour) + channel
+        case depth is
+            when 8
+                return wide_at(data, start + index)
+            when 16
+                return PngWide(be16(data, start + 2 * index))
+            when others
+                bit: PngWide = index * depth
+                packed: Word64 = Word64(wide_at(data, start + Math.quotient(bit, 8)))
+                shift: PngWide = 8 - depth - Math.remainder(bit, 8)
+                if shift < 0 or shift > 7
+                    return 0
+                end if
+                mask: Word64 = Word64(png_levels(depth) - 1)
+                return PngWide(bit_and(shift_right(packed, shift), mask))
+        end case
+    end png_sample
+
+    # A sample at the file's depth as a Byte (R-17-CODEC-6): depths below 8
+    # scale exactly, 16 by the options' rounding.
+    function png_narrow(level: PngWide, depth: PngWide, options: DecodeOptions) return PngWide
+        require none
+        ensure  none
+    is
+        case depth is
+            when 8
+                return level
+            when 1
+                return level * 255
+            when 2
+                return level * 85
+            when 4
+                return level * 17
+            when others
+                policy: DepthPolicy = options.depth
+                case policy is
+                    when Scale
+                        return PngWide(scale_sample(level, 65_535, policy.mode))
+                    when RejectOtherDepths
+                        return 0
+                end case
+        end case
+    end png_narrow
+
+    function paeth(left: PngWide, up: PngWide, corner: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        estimate: PngWide = left + up - corner
+        to_left: PngWide = estimate - left
+        if to_left < 0
+            to_left = 0 - to_left
+        end if
+        to_up: PngWide = estimate - up
+        if to_up < 0
+            to_up = 0 - to_up
+        end if
+        to_corner: PngWide = estimate - corner
+        if to_corner < 0
+            to_corner = 0 - to_corner
+        end if
+        if to_left <= to_up and to_left <= to_corner
+            return left
+        end if
+        if to_up <= to_corner
+            return up
+        end if
+        return corner
+    end paeth
+
+    function every_opaque(alphas: List(Byte)) return Boolean
+        require none
+        ensure  none
+    is
+        for value in alphas
+            if value <> 255
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end every_opaque
+
+    function png_chunk(kind: PngWide, data: List(Byte)) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable typed: List(Byte) = List()
+        typed = append_be32(typed, kind)
+        typed = typed & data
+        covered: List(Byte) = typed
+        mutable out: List(Byte) = List()
+        out = append_be32(out, count(data))
+        out = out & covered
+        out = append_be32(out, crc_32(covered))
+        result: List(Byte) = out
+        return result
+    end png_chunk
+
+    # The filtered scanlines of the image in the chosen colour type, depth 8:
+    # each row's filter is the type with the least sum of |signed byte|, the
+    # lowest type on a tie (R-17-CODEC-PNG-6).
+    function png_scanlines(rgba: List(Byte), size: Extent, colour: PngWide, indexes: Map(Word32, PngWide))
+        return List(Byte)
+        require none
+        ensure  none
+    is
+        step: PngWide = png_channels(colour)
+        width: PngWide = PngWide(size.width)
+        stride: PngWide = width * step
+        mutable out: List(Byte) = List()
+        previous: List(Byte) = repeat(List(Byte(0)), stride)
+        upto_r: PngWide = PngWide(size.height)
+        for row in 1..upto_r
+            mutable line: List(Byte) = List()
+            for column in 1..width
+                place: PngWide = 4 * ((row - 1) * width + (column - 1)) + 1
+                red: PngWide = wide_flat(rgba, place)
+                green: PngWide = wide_flat(rgba, place + 1)
+                blue: PngWide = wide_flat(rgba, place + 2)
+                alpha: PngWide = wide_flat(rgba, place + 3)
+                case colour is
+                    when 0
+                        line = append(line, byte_clamped(red))
+                    when 4
+                        line = append(line, byte_clamped(red))
+                        line = append(line, byte_clamped(alpha))
+                    when 3
+                        key: Word32 = Word32(red * 16_777_216 + green * 65_536 + blue * 256 + alpha)
+                        entry: @PngWide = get(indexes, key)
+                        index: PngWide = 0
+                        if entry?
+                            index = entry
+                        end if
+                        line = append(line, byte_clamped(index))
+                    when 2
+                        line = append(line, byte_clamped(red))
+                        line = append(line, byte_clamped(green))
+                        line = append(line, byte_clamped(blue))
+                    when others
+                        line = append(line, byte_clamped(red))
+                        line = append(line, byte_clamped(green))
+                        line = append(line, byte_clamped(blue))
+                        line = append(line, byte_clamped(alpha))
+                end case
+            end for
+            current: List(Byte) = line
+            best: PngWide = best_filter(current, previous, stride, step)
+            out = append(out, byte_clamped(best))
+            for index in 1..stride
+                out = append(out, byte_clamped(filtered(current, previous, index, step, best)))
+            end for
+            previous = current
+        end for
+        result: List(Byte) = out
+        return result
+    end png_scanlines
+
+    # The filter type with the least sum of |signed filtered byte| over the
+    # row, the lowest type on a tie (R-17-CODEC-PNG-6): one flat pass that
+    # scores all five types.
+    function best_filter(current: List(Byte), previous: List(Byte), stride: PngWide, step: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        if stride < 1 or count(current) < stride or count(previous) < stride
+            return 0
+        end if
+        cost_none: PngWide = 0
+        cost_sub: PngWide = 0
+        cost_up: PngWide = 0
+        cost_average: PngWide = 0
+        cost_paeth: PngWide = 0
+        for index in 1..stride
+            raw: PngWide = PngWide(current[index])
+            up: PngWide = PngWide(previous[index])
+            left: PngWide = 0
+            corner: PngWide = 0
+            if index > step
+                left = PngWide(current[index - step])
+                corner = PngWide(previous[index - step])
+            end if
+            estimate: PngWide = left + up - corner
+            to_left: PngWide = estimate - left
+            if to_left < 0
+                to_left = 0 - to_left
+            end if
+            to_up: PngWide = estimate - up
+            if to_up < 0
+                to_up = 0 - to_up
+            end if
+            to_corner: PngWide = estimate - corner
+            if to_corner < 0
+                to_corner = 0 - to_corner
+            end if
+            predicted: PngWide = corner
+            if to_left <= to_up and to_left <= to_corner
+                predicted = left
+            elsif to_up <= to_corner
+                predicted = up
+            else
+                predicted = corner
+            end if
+            cost_none = cost_none + signed_size(raw)
+            cost_sub = cost_sub + signed_size(raw - left)
+            cost_up = cost_up + signed_size(raw - up)
+            cost_average = cost_average + signed_size(raw - Math.quotient(left + up, 2))
+            cost_paeth = cost_paeth + signed_size(raw - predicted)
+        end for
+        best: PngWide = 0
+        least: PngWide = cost_none
+        if cost_sub < least
+            best = 1
+            least = cost_sub
+        end if
+        if cost_up < least
+            best = 2
+            least = cost_up
+        end if
+        if cost_average < least
+            best = 3
+            least = cost_average
+        end if
+        if cost_paeth < least
+            best = 4
+        end if
+        return best
+    end best_filter
+
+    # |b| of a filtered byte taken as signed (-128..127), from a difference
+    # in -255..255.
+    function signed_size(difference: PngWide) return PngWide
+        require none
+        ensure  none
+    is
+        value: PngWide = difference
+        if value < 0
+            value = value + 256
+        end if
+        if value >= 128
+            return 256 - value
+        end if
+        return value
+    end signed_size
+
+    function filtered(current: List(Byte), previous: List(Byte), index: PngWide, step: PngWide, filter: PngWide)
+        return PngWide
+        require none
+        ensure  none
+    is
+        raw: PngWide = wide_flat(current, index)
+        left: PngWide = 0
+        corner: PngWide = 0
+        if index > step
+            left = wide_flat(current, index - step)
+            corner = wide_flat(previous, index - step)
+        end if
+        up: PngWide = wide_flat(previous, index)
+        predicted: PngWide = 0
+        case filter is
+            when 1
+                predicted = left
+            when 2
+                predicted = up
+            when 3
+                predicted = Math.quotient(left + up, 2)
+            when 4
+                predicted = paeth(left, up, corner)
+            when others
+                predicted = 0
+        end case
+        return Math.remainder(raw - predicted, 256)
+    end filtered
+end ImageCodec

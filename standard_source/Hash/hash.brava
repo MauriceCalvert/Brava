@@ -1,0 +1,734 @@
+# hash.brava
+#
+# Cryptographic and general-purpose hash functions.
+#
+# All hash functions are pure: they compute a deterministic digest
+# from input bytes. No gateway required — the implementation is a
+# pure algorithm on bytes, written in Brava below (R-17-HASH-2,
+# finding #1125): SHA-256 and SHA-512 of FIPS 180-4, HMAC-SHA-256 of
+# RFC 2104. The 32-bit words of SHA-256 are held in Word64 and reduced
+# with a mask; the 64-bit words of SHA-512 add with
+# Bits.add_with_carry (R-17-BITS-3), the carry dropped: the modular
+# word arithmetic is written out, every operation exact.
+#
+# Two hash families are provided:
+#   SHA-256 (32 bytes) — the standard choice for data integrity,
+#     content addressing, and most authentication uses.
+#   SHA-512 (64 bytes) — higher security margin, sometimes faster
+#     on 64-bit hardware due to wider internal state.
+#
+# SHA-1 (20 bytes, R-17-HASH-SHA1-1) is also provided. SHA-1 is broken
+# for collision resistance: two different messages with the same
+# SHA-1 digest can be computed. It exists only for protocols that fix
+# it, such as the WebSocket opening handshake (RFC 6455 §1.3); no Brava
+# library uses it for security, and no program should.
+#
+# HMAC (keyed hashing) is provided for message authentication:
+# verifying that data was produced by someone who knows the key.
+#
+# For non-cryptographic hashing (hash tables, bloom filters),
+# the compiler generates hash functions automatically for all
+# Equatable types. This package is for cryptographic use only.
+#
+# Usage:
+#   use Hash
+#
+#   # Hash a string:
+#   D: Digest = sha_256("hello world")
+#   Io.print_line(to_hex(D))
+#
+#   # Verify a file's integrity:
+#   case read_bytes("firmware.bin") is
+#       when Ok =>
+#           if sha_256(result.value) == EXPECTED_HASH
+#               install(result.value)
+#           end if
+#       when Err =>
+#           log(result.error)
+#   end case
+#
+#   # Authenticate an API request:
+#   token: Digest = hmac_256(secret_key, request_body)
+#   if not constant_time_equal(token, received_token)
+#       reject()
+#   end if
+
+package Hash is
+
+    use Collections
+    use Bits
+    use Utf8
+    use Memory
+
+public
+
+    # ===================================================================
+    # 1. Digest type
+    # ===================================================================
+
+    # A computed hash digest as a fixed-length byte sequence.
+    # The length depends on the algorithm: 32 bytes for SHA-256,
+    # 64 bytes for SHA-512.
+    group Digest is Equatable, Formattable
+
+        bytes: List(Byte)
+    end Digest
+
+    # ===================================================================
+    # 2. SHA-256
+    # ===================================================================
+
+    # Compute the SHA-256 digest (32 bytes) of a byte sequence.
+    function sha_256(data: List(Byte)) return Digest require none ensure none is
+        return Digest(bytes = sha_256_bytes(data))
+    end sha_256
+
+    # Compute the SHA-256 digest of a string's UTF-8 encoding.
+    function sha_256(s: String) return Digest require none ensure none is
+        return Digest(bytes = sha_256_bytes(Utf8.encode(s)))
+    end sha_256
+
+    # ===================================================================
+    # 3. SHA-512
+    # ===================================================================
+
+    # Compute the SHA-512 digest (64 bytes) of a byte sequence.
+    function sha_512(data: List(Byte)) return Digest require none ensure none is
+        return Digest(bytes = sha_512_bytes(data))
+    end sha_512
+
+    # Compute the SHA-512 digest of a string's UTF-8 encoding.
+    function sha_512(s: String) return Digest require none ensure none is
+        return Digest(bytes = sha_512_bytes(Utf8.encode(s)))
+    end sha_512
+
+    # Compute the SHA-1 digest (20 bytes, FIPS 180-4 6.1) of a byte
+    # sequence. Broken for collision resistance: for protocols that fix
+    # SHA-1 (the WebSocket handshake), never for security.
+    function sha_1(data: List(Byte)) return Digest require none ensure none is
+        return Digest(bytes = sha_1_input(data, EMPTY_BYTES, EMPTY_BYTES, EMPTY_BYTES))
+    end sha_1
+
+    # ===================================================================
+    # 4. HMAC
+    # ===================================================================
+
+    # Compute HMAC-SHA-256: a keyed hash for message authentication.
+    # The key and data are both byte sequences (RFC 2104: a key longer
+    # than the 64-byte block is hashed first, a shorter one padded with
+    # zero bytes).
+    function hmac_256(key: List(Byte),
+                      data: List(Byte)) return Digest require none ensure none is
+        return hmac_256(key, EMPTY_BYTES, data, EMPTY_BYTES)
+    end hmac_256
+
+    function hmac_256(key: List(Byte), prefix: List(Byte), data: List(Byte), suffix: List(Byte))
+        return Digest require none ensure none is
+        block_key: List(Byte) = key
+        if count(key) > SHA_256_BLOCK
+            block_key = sha_256_bytes(key)
+        end if
+        pads: HmacPads = hmac_pads(block_key, SHA_256_BLOCK)
+        inner_hash: List(Byte) = sha_256_input(pads.inner, prefix, data, suffix)
+        return Digest(bytes = sha_256_input(pads.outer, inner_hash, EMPTY_BYTES, EMPTY_BYTES))
+    end hmac_256
+
+    function hmac_512(key: List(Byte), prefix: List(Byte), data: List(Byte), suffix: List(Byte))
+        return Digest require none ensure none is
+        block_key: List(Byte) = key
+        if count(key) > SHA_512_BLOCK
+            block_key = sha_512_bytes(key)
+        end if
+        pads: HmacPads = hmac_pads(block_key, SHA_512_BLOCK)
+        inner_hash: List(Byte) = sha_512_input(pads.inner, prefix, data, suffix)
+        return Digest(bytes = sha_512_input(pads.outer, inner_hash, EMPTY_BYTES, EMPTY_BYTES))
+    end hmac_512
+
+    function sha_512(first: List(Byte), second: List(Byte), third: List(Byte))
+        return Digest require none ensure none is
+        return Digest(bytes = sha_512_input(first, second, third, EMPTY_BYTES))
+    end sha_512
+
+    # ===================================================================
+    # 5. Utilities
+    # ===================================================================
+
+    # Return the lowercase hex string representation of a digest.
+    # e.g. "e3b0c44298fc1c149afbf4c8996fb924..."
+    function to_hex(d: Digest) return String require none ensure none is
+        mutable text: String = ""
+        for byte_value in d.bytes
+            text = text & hex_digit(shift_right(Word64(byte_value), 4)) &
+                hex_digit(bit_and(Word64(byte_value), Word64(0xF)))
+        end for
+        result: String = text
+        return result
+    end to_hex
+
+    # Compare two digests in constant time. Prevents timing
+    # side-channel attacks when verifying authentication tokens
+    # or message signatures. Use this instead of == when comparing
+    # digests received from untrusted sources. Every byte is read
+    # whatever the first difference; only the lengths, which are
+    # not secret, decide early.
+    function constant_time_equal(a: Digest, b: Digest) return Boolean require none ensure none is
+        if count(a.bytes) <> count(b.bytes)
+            return FALSE
+        end if
+        mutable difference: Word64 = 0
+        length: Offset = count(a.bytes)
+        for i in 1..length
+            difference = bit_or(difference, bit_xor(byte_at(a.bytes, i), byte_at(b.bytes, i)))
+        end for
+        return difference == 0
+    end constant_time_equal
+
+private
+
+    # A count of blocks or bytes of a message (a List holds at most
+    # 2 ** 32 elements), a byte position computed from one, and a
+    # position read near it.
+    type Offset is 0 .. 17_179_869_184
+
+    # The code points of '0' and the gap from '9' + 1 to 'a'.
+    HEX_ZERO = 0x30
+    HEX_LETTER_GAP = 39
+    type HexNibble is 0..15
+    type HexLetter is 0..1
+    type HexCode is HEX_ZERO..HEX_ZERO + 15 + HEX_LETTER_GAP
+    type Position is 0 .. 140_737_488_355_328
+    type Place is 0 .. 281_474_976_710_656
+
+    # A rotation of a 32-bit and of a 64-bit word.
+    type Rotation32 is 1 .. 31
+    type Rotation64 is 1 .. 63
+
+    SHA_256_BLOCK: Offset = 64
+    SHA_512_BLOCK: Offset = 128
+    EMPTY_BYTES: List(Byte) = List()
+
+    group SegmentEnds is
+        first_end: Offset
+        second_end: Offset
+        third_end: Offset
+        length: Offset
+    end SegmentEnds
+
+    group HmacPads is
+        inner: List(Byte)
+        outer: List(Byte)
+    end HmacPads
+
+    function segment_ends(first: List(Byte), second: List(Byte), third: List(Byte), fourth: List(Byte))
+        return SegmentEnds require none ensure none is
+        second_end: Offset = count(first) + count(second)
+        third_end: Offset = count(first) + count(second) + count(third)
+        length: Offset = count(first) + count(second) + count(third) + count(fourth)
+        return SegmentEnds(first_end = count(first), second_end = second_end, third_end = third_end,
+                           length = length)
+    end segment_ends
+
+    # Each comparison uses a public byte offset and a public segment length.
+    function input_byte(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                        fourth_part: List(Byte), ends: SegmentEnds, index: Place) return Word64
+        require none ensure input_byte'result <= 255 is
+        if index <= ends.first_end
+            return byte_at(first_part, index)
+        end if
+        if index <= ends.second_end
+            return byte_at(second_part, index - ends.first_end)
+        end if
+        if index <= ends.third_end
+            return byte_at(third_part, index - ends.second_end)
+        end if
+        return byte_at(fourth_part, index - ends.third_end)
+    end input_byte
+
+    function hmac_pads(key: List(Byte), width: Offset) return HmacPads require none ensure none is
+        mutable inner: List(Byte) = List()
+        mutable outer: List(Byte) = List()
+        for i in 1..width
+            octet: Word64 = byte_at(key, i)
+            inner = append(inner, low_byte(bit_xor(octet, Word64(0x36))))
+            outer = append(outer, low_byte(bit_xor(octet, Word64(0x5C))))
+        end for
+        return HmacPads(inner = inner, outer = outer)
+    end hmac_pads
+
+    # The low eight bits of w as a Byte.
+    function low_byte(w: Word64) return Byte require none ensure none is
+        return Byte(bit_and(w, Word64(0xFF)))
+    end low_byte
+
+    # Byte k (1-based) of xs as a word; 0 past the end. Every read of a
+    # message, key or digest goes through it.
+    function byte_at(xs: List(Byte), k: Place) return Word64
+        require none
+        ensure  byte_at'result <= 255
+    is
+        value: @Byte = get(xs, k)
+        if value?
+            return Word64(value)
+        end if
+        return 0
+    end byte_at
+
+    # Word k (1-based) of xs; 0 past the end.
+    function word_at(xs: List(Word64), k: Place) return Word64 require none ensure none is
+        value: @Word64 = get(xs, k)
+        if value?
+            return value
+        end if
+        return 0
+    end word_at
+
+    # The lowercase hex digit of n (0..15).
+    # The lowercase hexadecimal digit of the low nibble of `n`, computed
+    # without a table or a branch on the nibble (R-00-INPUT-7): '0' + n for
+    # 0..9, and 39 more ('a' - '0' - 10) when n + 6 reaches 16.
+    function hex_digit(n: Word64) return String require none ensure none is
+        nibble: HexNibble = HexNibble(bit_and(n, Word64(0xF)))
+        letter: HexLetter = HexLetter(shift_right(Word64(nibble) + 6, 4))
+        code: HexCode = HexCode(HEX_ZERO + nibble + HEX_LETTER_GAP * letter)
+        glyph: @CodePoint = CodePoint'code(code)
+        if glyph?
+            return List(glyph)
+        end if
+        return "0"
+    end hex_digit
+
+    # Byte p (1-based) of the padded message of FIPS 180-4 5.1, total
+    # bytes long, of the data (n bytes, bit_count bits): the data, the
+    # byte 0x80, zero bytes, and bit_count as a big-endian integer
+    # ending the message (its bytes past the eight a Word64 holds are
+    # zero). The message is never built: each byte is computed where
+    # it is read, and the data is only read.
+    function padded_byte(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte), ends: SegmentEnds, n: Offset, total: Position, bit_count: Word64,
+                         p: Place) return Word64
+        require none
+        ensure  padded_byte'result <= 255
+    is
+        if p <= n
+            return input_byte(first_part, second_part, third_part, fourth_part, ends, p)
+        end if
+        if p == n + 1
+            return 128
+        end if
+        if p == total
+            return low_byte_word(bit_count)
+        end if
+        if p + 1 == total
+            return low_byte_word(shift_right(bit_count, 8))
+        end if
+        if p + 2 == total
+            return low_byte_word(shift_right(bit_count, 16))
+        end if
+        if p + 3 == total
+            return low_byte_word(shift_right(bit_count, 24))
+        end if
+        if p + 4 == total
+            return low_byte_word(shift_right(bit_count, 32))
+        end if
+        if p + 5 == total
+            return low_byte_word(shift_right(bit_count, 40))
+        end if
+        if p + 6 == total
+            return low_byte_word(shift_right(bit_count, 48))
+        end if
+        if p + 7 == total
+            return low_byte_word(shift_right(bit_count, 56))
+        end if
+        return 0
+    end padded_byte
+
+    # The low eight bits of w.
+    function low_byte_word(w: Word64)
+        return Word64
+        require none
+        ensure  low_byte_word'result <= 255
+    is
+        return bit_and(w, Word64(0xFF))
+    end low_byte_word
+
+    # The big-endian 32-bit word of the four padded-message bytes from
+    # first.
+    function word_32_at(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte), ends: SegmentEnds, n: Offset, total: Position, bit_count: Word64,
+                        first: Position) return Word64 require none ensure none is
+        return padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, Place(first)) * 16_777_216 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 1) * 65_536 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 2) * 256 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 3)
+    end word_32_at
+
+    # The big-endian 64-bit word of the eight padded-message bytes from
+    # first.
+    function word_64_at(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte), ends: SegmentEnds, n: Offset, total: Position, bit_count: Word64,
+                        first: Position) return Word64 require none ensure none is
+        return padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, Place(first)) * 72_057_594_037_927_936 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 1) * 281_474_976_710_656 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 2) * 1_099_511_627_776 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 3) * 4_294_967_296 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 4) * 16_777_216 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 5) * 65_536 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 6) * 256 +
+            padded_byte(first_part, second_part, third_part, fourth_part, ends, n, total, bit_count, first + 7)
+    end word_64_at
+
+    # The big-endian bytes of the low 32 bits of each word.
+    function words_32_bytes(words: List(Word64)) return List(Byte) require none ensure none is
+        mutable out: List(Byte) = List()
+        for word_value in words
+            out = append(out, low_byte(shift_right(word_value, 24)))
+            out = append(out, low_byte(shift_right(word_value, 16)))
+            out = append(out, low_byte(shift_right(word_value, 8)))
+            out = append(out, low_byte(word_value))
+        end for
+        result: List(Byte) = out
+        return result
+    end words_32_bytes
+
+    # The big-endian bytes of each 64-bit word.
+    function words_64_bytes(words: List(Word64)) return List(Byte) require none ensure none is
+        mutable out: List(Byte) = List()
+        for word_value in words
+            out = append(out, low_byte(shift_right(word_value, 56)))
+            out = append(out, low_byte(shift_right(word_value, 48)))
+            out = append(out, low_byte(shift_right(word_value, 40)))
+            out = append(out, low_byte(shift_right(word_value, 32)))
+            out = append(out, low_byte(shift_right(word_value, 24)))
+            out = append(out, low_byte(shift_right(word_value, 16)))
+            out = append(out, low_byte(shift_right(word_value, 8)))
+            out = append(out, low_byte(word_value))
+        end for
+        result: List(Byte) = out
+        return result
+    end words_64_bytes
+
+    # ---- SHA-256 (FIPS 180-4 6.2) ------------------------------------
+
+    # The low 32 bits of w.
+    function low_32(w: Word64) return Word64
+        require none
+        ensure  low_32'result <= 4_294_967_295
+    is
+        return bit_and(w, Word64(0xFFFF_FFFF))
+    end low_32
+
+    # a + b modulo 2 ** 32 (of their low 32 bits).
+    function add_32(a: Word64, b: Word64) return Word64 require none ensure none is
+        return low_32(low_32(a) + low_32(b))
+    end add_32
+
+    # Rotate the 32-bit word x right by n: its low n bits, masked,
+    # move to the top of the 32 (R-17-BITS-5).
+    function rotr_32(x: Word64, n: Rotation32) return Word64 require none ensure none is
+        low: Word64 = low_32(x)
+        return bit_or(shift_right(low, n),
+            shift_left(bit_and(low, shift_right(Word64(0xFFFF_FFFF), 32 - n)), 32 - n))
+    end rotr_32
+
+    function k_256() return List(Word64) require none ensure none is
+        return List(
+            Word64(0x428A_2F98), Word64(0x7137_4491), Word64(0xB5C0_FBCF), Word64(0xE9B5_DBA5),
+            Word64(0x3956_C25B), Word64(0x59F1_11F1), Word64(0x923F_82A4), Word64(0xAB1C_5ED5),
+            Word64(0xD807_AA98), Word64(0x1283_5B01), Word64(0x2431_85BE), Word64(0x550C_7DC3),
+            Word64(0x72BE_5D74), Word64(0x80DE_B1FE), Word64(0x9BDC_06A7), Word64(0xC19B_F174),
+            Word64(0xE49B_69C1), Word64(0xEFBE_4786), Word64(0x0FC1_9DC6), Word64(0x240C_A1CC),
+            Word64(0x2DE9_2C6F), Word64(0x4A74_84AA), Word64(0x5CB0_A9DC), Word64(0x76F9_88DA),
+            Word64(0x983E_5152), Word64(0xA831_C66D), Word64(0xB003_27C8), Word64(0xBF59_7FC7),
+            Word64(0xC6E0_0BF3), Word64(0xD5A7_9147), Word64(0x06CA_6351), Word64(0x1429_2967),
+            Word64(0x27B7_0A85), Word64(0x2E1B_2138), Word64(0x4D2C_6DFC), Word64(0x5338_0D13),
+            Word64(0x650A_7354), Word64(0x766A_0ABB), Word64(0x81C2_C92E), Word64(0x9272_2C85),
+            Word64(0xA2BF_E8A1), Word64(0xA81A_664B), Word64(0xC24B_8B70), Word64(0xC76C_51A3),
+            Word64(0xD192_E819), Word64(0xD699_0624), Word64(0xF40E_3585), Word64(0x106A_A070),
+            Word64(0x19A4_C116), Word64(0x1E37_6C08), Word64(0x2748_774C), Word64(0x34B0_BCB5),
+            Word64(0x391C_0CB3), Word64(0x4ED8_AA4A), Word64(0x5B9C_CA4F), Word64(0x682E_6FF3),
+            Word64(0x748F_82EE), Word64(0x78A5_636F), Word64(0x84C8_7814), Word64(0x8CC7_0208),
+            Word64(0x90BE_FFFA), Word64(0xA450_6CEB), Word64(0xBEF9_A3F7), Word64(0xC671_78F2))
+    end k_256
+
+    function sha_256_bytes(data: List(Byte)) return List(Byte) require none ensure none is
+        return sha_256_input(data, EMPTY_BYTES, EMPTY_BYTES, EMPTY_BYTES)
+    end sha_256_bytes
+
+    function sha_256_input(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte)) return List(Byte) require none ensure none is
+        ends: SegmentEnds = segment_ends(first_part, second_part, third_part, fourth_part)
+        k_words: List(Word64) = k_256()
+        # The smallest multiple of 64 bytes holding the data, 0x80 and
+        # the 8-byte length.
+        data_count: Offset = ends.length
+        bit_count: Word64 = Word64(data_count) * 8
+        block_count: Offset = Offset(shift_right(Word64(data_count) + 72, 6))
+        total: Position = block_count * 64
+        mutable h0: Word64 = 0x6A09_E667
+        mutable h1: Word64 = 0xBB67_AE85
+        mutable h2: Word64 = 0x3C6E_F372
+        mutable h3: Word64 = 0xA54F_F53A
+        mutable h4: Word64 = 0x510E_527F
+        mutable h5: Word64 = 0x9B05_688C
+        mutable h6: Word64 = 0x1F83_D9AB
+        mutable h7: Word64 = 0x5BE0_CD19
+        for blk in 1..block_count
+            mutable schedule: List(Word64) = List()
+            for t in 1..16
+                schedule = append(schedule, word_32_at(first_part, second_part, third_part, fourth_part, ends, data_count, total, bit_count, (blk - 1) * 64 + (t - 1) * 4 + 1))
+            end for
+            for t in 17..64
+                x15: Word64 = word_at(schedule, t - 15)
+                x2: Word64 = word_at(schedule, t - 2)
+                s0: Word64 = bit_xor(bit_xor(rotr_32(x15, 7), rotr_32(x15, 18)), shift_right(x15, 3))
+                s1: Word64 = bit_xor(bit_xor(rotr_32(x2, 17), rotr_32(x2, 19)), shift_right(x2, 10))
+                schedule = append(schedule,
+                    add_32(add_32(word_at(schedule, t - 16), s0), add_32(word_at(schedule, t - 7), s1)))
+            end for
+            mutable va: Word64 = h0
+            mutable vb: Word64 = h1
+            mutable vc: Word64 = h2
+            mutable vd: Word64 = h3
+            mutable ve: Word64 = h4
+            mutable vf: Word64 = h5
+            mutable vg: Word64 = h6
+            mutable vh: Word64 = h7
+            for t in 1..64
+                big_s1: Word64 = bit_xor(bit_xor(rotr_32(ve, 6), rotr_32(ve, 11)), rotr_32(ve, 25))
+                choice: Word64 = bit_xor(bit_and(ve, vf), bit_and(bit_xor(ve, Word64(0xFFFF_FFFF)), vg))
+                temp1: Word64 = add_32(add_32(add_32(vh, big_s1), add_32(choice, word_at(k_words, t))),
+                    word_at(schedule, t))
+                big_s0: Word64 = bit_xor(bit_xor(rotr_32(va, 2), rotr_32(va, 13)), rotr_32(va, 22))
+                majority: Word64 = bit_xor(bit_xor(bit_and(va, vb), bit_and(va, vc)), bit_and(vb, vc))
+                temp2: Word64 = add_32(big_s0, majority)
+                vh = vg
+                vg = vf
+                vf = ve
+                ve = add_32(vd, temp1)
+                vd = vc
+                vc = vb
+                vb = va
+                va = add_32(temp1, temp2)
+            end for
+            h0 = add_32(h0, va)
+            h1 = add_32(h1, vb)
+            h2 = add_32(h2, vc)
+            h3 = add_32(h3, vd)
+            h4 = add_32(h4, ve)
+            h5 = add_32(h5, vf)
+            h6 = add_32(h6, vg)
+            h7 = add_32(h7, vh)
+        end for
+        return words_32_bytes(List(h0, h1, h2, h3, h4, h5, h6, h7))
+    end sha_256_input
+
+    # ---- SHA-1 (FIPS 180-4 6.1) --------------------------------------
+
+    function sha_1_input(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte)) return List(Byte) require none ensure none is
+        ends: SegmentEnds = segment_ends(first_part, second_part, third_part, fourth_part)
+        # The padded message is that of SHA-256: 64-byte blocks, 0x80,
+        # zeros and the 8-byte big-endian bit count.
+        data_count: Offset = ends.length
+        bit_count: Word64 = Word64(data_count) * 8
+        block_count: Offset = Offset(shift_right(Word64(data_count) + 72, 6))
+        total: Position = block_count * 64
+        mutable h0: Word64 = 0x6745_2301
+        mutable h1: Word64 = 0xEFCD_AB89
+        mutable h2: Word64 = 0x98BA_DCFE
+        mutable h3: Word64 = 0x1032_5476
+        mutable h4: Word64 = 0xC3D2_E1F0
+        for blk in 1..block_count
+            mutable schedule: List(Word64) = List()
+            for t in 1..16
+                schedule = append(schedule, word_32_at(first_part, second_part, third_part, fourth_part, ends, data_count, total, bit_count, (blk - 1) * 64 + (t - 1) * 4 + 1))
+            end for
+            for t in 17..80
+                mixed: Word64 = bit_xor(bit_xor(word_at(schedule, t - 3), word_at(schedule, t - 8)),
+                                        bit_xor(word_at(schedule, t - 14), word_at(schedule, t - 16)))
+                # Rotate left by 1: right by 31.
+                schedule = append(schedule, rotr_32(mixed, 31))
+            end for
+            mutable va: Word64 = h0
+            mutable vb: Word64 = h1
+            mutable vc: Word64 = h2
+            mutable vd: Word64 = h3
+            mutable ve: Word64 = h4
+            for t in 1..80
+                mixing: Word64 = 0
+                constant: Word64 = 0
+                case t is
+                    when 1..20
+                        mixing = bit_or(bit_and(vb, vc), bit_and(bit_xor(vb, Word64(0xFFFF_FFFF)), vd))
+                        constant = 0x5A82_7999
+                    when 21..40
+                        mixing = bit_xor(bit_xor(vb, vc), vd)
+                        constant = 0x6ED9_EBA1
+                    when 41..60
+                        mixing = bit_or(bit_or(bit_and(vb, vc), bit_and(vb, vd)), bit_and(vc, vd))
+                        constant = 0x8F1B_BCDC
+                    when others
+                        mixing = bit_xor(bit_xor(vb, vc), vd)
+                        constant = 0xCA62_C1D6
+                end case
+                # Rotate left by 5: right by 27.
+                temp: Word64 = add_32(add_32(add_32(rotr_32(va, 27), mixing), add_32(ve, constant)),
+                    word_at(schedule, t))
+                ve = vd
+                vd = vc
+                # Rotate left by 30: right by 2.
+                vc = rotr_32(vb, 2)
+                vb = va
+                va = temp
+            end for
+            h0 = add_32(h0, va)
+            h1 = add_32(h1, vb)
+            h2 = add_32(h2, vc)
+            h3 = add_32(h3, vd)
+            h4 = add_32(h4, ve)
+        end for
+        return words_32_bytes(List(h0, h1, h2, h3, h4))
+    end sha_1_input
+
+    # ---- SHA-512 (FIPS 180-4 6.4) ------------------------------------
+
+    # a + b modulo 2 ** 64: the sum add_with_carry leaves beside its
+    # carry (R-17-BITS-3).
+    # Add the halves independently and propagate the single low-half
+    # carry in arithmetic. SHA-512 discards the carry out of bit 63.
+    function add_64(a: Word64, b: Word64) return Word64 require none ensure none is
+        HALF_MASK: Word64 = 0xFFFF_FFFF
+        low: Word64 = bit_and(a, HALF_MASK) + bit_and(b, HALF_MASK)
+        carry: Word64 = bit_and(shift_right(low, 32), Word64(1))
+        high: Word64 = bit_and(shift_right(a, 32), HALF_MASK) +
+                       bit_and(shift_right(b, 32), HALF_MASK) + carry
+        return bit_or(shift_left(bit_and(high, HALF_MASK), 32), bit_and(low, HALF_MASK))
+    end add_64
+
+    # Rotate the 64-bit word x right by n: its low n bits, masked, move
+    # to the top (R-17-BITS-5).
+    function rotr_64(x: Word64, n: Rotation64) return Word64 require none ensure none is
+        back: Rotation64 = 64 - n
+        ones: Word64 = 0xFFFF_FFFF_FFFF_FFFF
+        mask: Word64 = shift_right(ones, back)      # mask * 2 ** back <= ones
+        low: Word64 = bit_and(x, mask)              # low <= mask
+        return bit_or(shift_right(x, n), shift_left(low, back))
+    end rotr_64
+
+    function k_512() return List(Word64) require none ensure none is
+        return List(
+            Word64(0x428A_2F98_D728_AE22), Word64(0x7137_4491_23EF_65CD),
+            Word64(0xB5C0_FBCF_EC4D_3B2F), Word64(0xE9B5_DBA5_8189_DBBC),
+            Word64(0x3956_C25B_F348_B538), Word64(0x59F1_11F1_B605_D019),
+            Word64(0x923F_82A4_AF19_4F9B), Word64(0xAB1C_5ED5_DA6D_8118),
+            Word64(0xD807_AA98_A303_0242), Word64(0x1283_5B01_4570_6FBE),
+            Word64(0x2431_85BE_4EE4_B28C), Word64(0x550C_7DC3_D5FF_B4E2),
+            Word64(0x72BE_5D74_F27B_896F), Word64(0x80DE_B1FE_3B16_96B1),
+            Word64(0x9BDC_06A7_25C7_1235), Word64(0xC19B_F174_CF69_2694),
+            Word64(0xE49B_69C1_9EF1_4AD2), Word64(0xEFBE_4786_384F_25E3),
+            Word64(0x0FC1_9DC6_8B8C_D5B5), Word64(0x240C_A1CC_77AC_9C65),
+            Word64(0x2DE9_2C6F_592B_0275), Word64(0x4A74_84AA_6EA6_E483),
+            Word64(0x5CB0_A9DC_BD41_FBD4), Word64(0x76F9_88DA_8311_53B5),
+            Word64(0x983E_5152_EE66_DFAB), Word64(0xA831_C66D_2DB4_3210),
+            Word64(0xB003_27C8_98FB_213F), Word64(0xBF59_7FC7_BEEF_0EE4),
+            Word64(0xC6E0_0BF3_3DA8_8FC2), Word64(0xD5A7_9147_930A_A725),
+            Word64(0x06CA_6351_E003_826F), Word64(0x1429_2967_0A0E_6E70),
+            Word64(0x27B7_0A85_46D2_2FFC), Word64(0x2E1B_2138_5C26_C926),
+            Word64(0x4D2C_6DFC_5AC4_2AED), Word64(0x5338_0D13_9D95_B3DF),
+            Word64(0x650A_7354_8BAF_63DE), Word64(0x766A_0ABB_3C77_B2A8),
+            Word64(0x81C2_C92E_47ED_AEE6), Word64(0x9272_2C85_1482_353B),
+            Word64(0xA2BF_E8A1_4CF1_0364), Word64(0xA81A_664B_BC42_3001),
+            Word64(0xC24B_8B70_D0F8_9791), Word64(0xC76C_51A3_0654_BE30),
+            Word64(0xD192_E819_D6EF_5218), Word64(0xD699_0624_5565_A910),
+            Word64(0xF40E_3585_5771_202A), Word64(0x106A_A070_32BB_D1B8),
+            Word64(0x19A4_C116_B8D2_D0C8), Word64(0x1E37_6C08_5141_AB53),
+            Word64(0x2748_774C_DF8E_EB99), Word64(0x34B0_BCB5_E19B_48A8),
+            Word64(0x391C_0CB3_C5C9_5A63), Word64(0x4ED8_AA4A_E341_8ACB),
+            Word64(0x5B9C_CA4F_7763_E373), Word64(0x682E_6FF3_D6B2_B8A3),
+            Word64(0x748F_82EE_5DEF_B2FC), Word64(0x78A5_636F_4317_2F60),
+            Word64(0x84C8_7814_A1F0_AB72), Word64(0x8CC7_0208_1A64_39EC),
+            Word64(0x90BE_FFFA_2363_1E28), Word64(0xA450_6CEB_DE82_BDE9),
+            Word64(0xBEF9_A3F7_B2C6_7915), Word64(0xC671_78F2_E372_532B),
+            Word64(0xCA27_3ECE_EA26_619C), Word64(0xD186_B8C7_21C0_C207),
+            Word64(0xEADA_7DD6_CDE0_EB1E), Word64(0xF57D_4F7F_EE6E_D178),
+            Word64(0x06F0_67AA_7217_6FBA), Word64(0x0A63_7DC5_A2C8_98A6),
+            Word64(0x113F_9804_BEF9_0DAE), Word64(0x1B71_0B35_131C_471B),
+            Word64(0x28DB_77F5_2304_7D84), Word64(0x32CA_AB7B_40C7_2493),
+            Word64(0x3C9E_BE0A_15C9_BEBC), Word64(0x431D_67C4_9C10_0D4C),
+            Word64(0x4CC5_D4BE_CB3E_42B6), Word64(0x597F_299C_FC65_7E2A),
+            Word64(0x5FCB_6FAB_3AD6_FAEC), Word64(0x6C44_198C_4A47_5817))
+    end k_512
+
+    function sha_512_bytes(data: List(Byte)) return List(Byte) require none ensure none is
+        return sha_512_input(data, EMPTY_BYTES, EMPTY_BYTES, EMPTY_BYTES)
+    end sha_512_bytes
+
+    function sha_512_input(first_part: List(Byte), second_part: List(Byte), third_part: List(Byte),
+                         fourth_part: List(Byte)) return List(Byte) require none ensure none is
+        ends: SegmentEnds = segment_ends(first_part, second_part, third_part, fourth_part)
+        k_words: List(Word64) = k_512()
+        # The smallest multiple of 128 bytes holding the data, 0x80 and
+        # the 16-byte length.
+        data_count: Offset = ends.length
+        bit_count: Word64 = Word64(data_count) * 8
+        block_count: Offset = Offset(shift_right(Word64(data_count) + 144, 7))
+        total: Position = block_count * 128
+        mutable h0: Word64 = 0x6A09_E667_F3BC_C908
+        mutable h1: Word64 = 0xBB67_AE85_84CA_A73B
+        mutable h2: Word64 = 0x3C6E_F372_FE94_F82B
+        mutable h3: Word64 = 0xA54F_F53A_5F1D_36F1
+        mutable h4: Word64 = 0x510E_527F_ADE6_82D1
+        mutable h5: Word64 = 0x9B05_688C_2B3E_6C1F
+        mutable h6: Word64 = 0x1F83_D9AB_FB41_BD6B
+        mutable h7: Word64 = 0x5BE0_CD19_137E_2179
+        for blk in 1..block_count
+            mutable schedule: List(Word64) = List()
+            for t in 1..16
+                schedule = append(schedule, word_64_at(first_part, second_part, third_part, fourth_part, ends, data_count, total, bit_count, (blk - 1) * 128 + (t - 1) * 8 + 1))
+            end for
+            for t in 17..80
+                x15: Word64 = word_at(schedule, t - 15)
+                x2: Word64 = word_at(schedule, t - 2)
+                s0: Word64 = bit_xor(bit_xor(rotr_64(x15, 1), rotr_64(x15, 8)), shift_right(x15, 7))
+                s1: Word64 = bit_xor(bit_xor(rotr_64(x2, 19), rotr_64(x2, 61)), shift_right(x2, 6))
+                schedule = append(schedule,
+                    add_64(add_64(word_at(schedule, t - 16), s0), add_64(word_at(schedule, t - 7), s1)))
+            end for
+            mutable va: Word64 = h0
+            mutable vb: Word64 = h1
+            mutable vc: Word64 = h2
+            mutable vd: Word64 = h3
+            mutable ve: Word64 = h4
+            mutable vf: Word64 = h5
+            mutable vg: Word64 = h6
+            mutable vh: Word64 = h7
+            for t in 1..80
+                big_s1: Word64 = bit_xor(bit_xor(rotr_64(ve, 14), rotr_64(ve, 18)), rotr_64(ve, 41))
+                choice: Word64 = bit_xor(bit_and(ve, vf), bit_and(bit_xor(ve, Word64(0xFFFF_FFFF_FFFF_FFFF)), vg))
+                temp1: Word64 = add_64(add_64(add_64(vh, big_s1), add_64(choice, word_at(k_words, t))),
+                    word_at(schedule, t))
+                big_s0: Word64 = bit_xor(bit_xor(rotr_64(va, 28), rotr_64(va, 34)), rotr_64(va, 39))
+                majority: Word64 = bit_xor(bit_xor(bit_and(va, vb), bit_and(va, vc)), bit_and(vb, vc))
+                temp2: Word64 = add_64(big_s0, majority)
+                vh = vg
+                vg = vf
+                vf = ve
+                ve = add_64(vd, temp1)
+                vd = vc
+                vc = vb
+                vb = va
+                va = add_64(temp1, temp2)
+            end for
+            h0 = add_64(h0, va)
+            h1 = add_64(h1, vb)
+            h2 = add_64(h2, vc)
+            h3 = add_64(h3, vd)
+            h4 = add_64(h4, ve)
+            h5 = add_64(h5, vf)
+            h6 = add_64(h6, vg)
+            h7 = add_64(h7, vh)
+        end for
+        return words_64_bytes(List(h0, h1, h2, h3, h4, h5, h6, h7))
+    end sha_512_input
+
+end Hash

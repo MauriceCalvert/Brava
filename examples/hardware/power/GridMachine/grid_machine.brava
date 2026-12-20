@@ -1,0 +1,104 @@
+# GridMachine — the grid state machine: pure, exhaustive transitions
+# between Normal, Peak, Curtailment and Outage.
+
+package GridMachine is
+
+    use Format
+    use Math
+    use GridTypes
+    use DemandAggregation
+
+public
+
+    # Initial grid status.
+    function initial_status() return GridStatus is
+        return GridStatus(
+            state = GridState.Normal,
+            demand = DemandSummary(
+                total_power = PowerTotal(0.0),
+                avg_voltage = Voltage(230.0),
+                avg_frequency = Frequency(50.0),
+                meter_count = 0,
+                timestamp_ms = 0),
+            transition_count = 0)
+    end initial_status
+
+    # Advance the grid state machine.
+    function advance(status: GridStatus,
+                     readings: List(MeterReading),
+                     timestamp: TimestampMs) return GridStatus
+        require count(readings) >= 1
+        require count(readings) <= MeterCount'last
+    is
+        demand: DemandSummary = aggregate(readings, timestamp)
+        low_v: Boolean = has_low_voltage(readings)
+        low_f: Boolean = has_low_frequency(readings)
+        new_state: GridState = next_state(
+            status.state, demand, low_v, low_f)
+        transitions: TransitionCount = status.transition_count
+        if new_state <> status.state and transitions < TransitionCount'last
+            transitions = TransitionCount(transitions + 1)
+        end if
+        return GridStatus(
+            state = new_state,
+            demand = demand,
+            transition_count = transitions)
+    end advance
+
+    # Determine next state. Exhaustive case.
+    function next_state(current: GridState,
+                        demand: DemandSummary,
+                        low_voltage: Boolean,
+                        low_frequency: Boolean)
+        return GridState is
+        # Outage condition overrides everything.
+        if low_voltage and low_frequency
+            return GridState.Outage
+        end if
+
+        case current is
+            when Normal
+                if demand.total_power >= CURTAILMENT_THRESHOLD
+                    return GridState.Curtailment
+                end if
+                if demand.total_power >= PEAK_THRESHOLD
+                    return GridState.Peak
+                end if
+                return GridState.Normal
+
+            when Peak
+                if demand.total_power >= CURTAILMENT_THRESHOLD
+                    return GridState.Curtailment
+                end if
+                if demand.total_power < NORMAL_THRESHOLD
+                    return GridState.Normal
+                end if
+                return GridState.Peak
+
+            when Curtailment
+                if demand.total_power < PEAK_THRESHOLD
+                    return GridState.Peak
+                end if
+                return GridState.Curtailment
+
+            when Outage
+                # Recovery: voltage and frequency both restored.
+                if not (low_voltage or low_frequency)
+                    return GridState.Normal
+                end if
+                return GridState.Outage
+        end case
+    end next_state
+
+    # Describe a state transition.
+    function describe_transition(old_state: GridState,
+                                 new_state: GridState,
+                                 demand: DemandSummary)
+        return String is
+        return f"{old_state} -> {new_state}" &
+            f"  demand={fixed(demand.total_power, 0, HalfEven)}W" &
+            f"  voltage={fixed(demand.avg_voltage, 1, HalfEven)}V" &
+            f"  freq={fixed(demand.avg_frequency, 2, HalfEven)}Hz"
+    end describe_transition
+
+end GridMachine

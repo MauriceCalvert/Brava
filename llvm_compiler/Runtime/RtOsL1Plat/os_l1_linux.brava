@@ -1,0 +1,323 @@
+-- runtime/os_l1_linux.brava -- a layer of os_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsL1Plat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Memory
+
+public
+
+    -- The NUL-terminated bytes of the OsName (a fresh block).
+    function os_name_bytes(name: @Byte) return @Byte is
+        u: @Byte = os_name_units(name)
+        n: Count = seq_length(u)
+        block: @Byte = heap_new(raw_add(raw_mul(n, 3), 8))
+        out: Count = 0
+        i: Count = 0
+        while i < n
+            c: Count = seq_slot(u, i)
+            i = raw_add(i, 1)
+            if c >= 55296 and c <= 56319 and i < n and seq_slot(u, i) >= 56320 and seq_slot(u, i) <= 57343
+                c = raw_add(65536, raw_add(raw_shift_left(raw_sub(c, 55296), 10), raw_sub(seq_slot(u, i), 56320)))
+                i = raw_add(i, 1)
+            end if
+            if c < 128
+                store_byte(ptr_add(block, out), Byte(raw_bit_and(c, 255)))
+                out = raw_add(out, 1)
+            elsif c >= 56448 and c <= 56575
+                store_byte(ptr_add(block, out), Byte(raw_bit_and(raw_sub(c, 56320), 255)))
+                out = raw_add(out, 1)
+            elsif c >= 55296 and c <= 57343
+                store_byte(ptr_add(block, out), 239)
+                store_byte(ptr_add(block, raw_add(out, 1)), 191)
+                store_byte(ptr_add(block, raw_add(out, 2)), 189)
+                out = raw_add(out, 3)
+            elsif c < 2048
+                store_byte(ptr_add(block, out), Byte(raw_bit_and(raw_bit_or(192, raw_shift_right(c, 6)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 1)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(c, 63)), 255)))
+                out = raw_add(out, 2)
+            elsif c < 65536
+                store_byte(ptr_add(block, out), Byte(raw_bit_and(raw_bit_or(224, raw_shift_right(c, 12)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 1)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(raw_shift_right(c, 6), 63)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 2)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(c, 63)), 255)))
+                out = raw_add(out, 3)
+            else
+                store_byte(ptr_add(block, out), Byte(raw_bit_and(raw_bit_or(240, raw_shift_right(c, 18)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 1)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(raw_shift_right(c, 12), 63)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 2)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(raw_shift_right(c, 6), 63)), 255)))
+                store_byte(ptr_add(block, raw_add(out, 3)), Byte(raw_bit_and(raw_bit_or(128, raw_bit_and(c, 63)), 255)))
+                out = raw_add(out, 4)
+            end if
+        end while
+        store_byte(ptr_add(block, out), 0)
+        return block
+    end os_name_bytes
+
+    -- An OsName of the n bytes at p, every invalid byte kept (see above).
+    function os_name_of_bytes(p: @Byte, n: Count) return @Byte is
+        u: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        i: Count = 0
+        while i < n
+            b: Count = byte_at(p, i)
+            need: Count = 0
+            low: Count = 128
+            high: Count = 191
+            cp: Count = b
+            if b < 128
+                need = 0
+            elsif b >= 194 and b <= 223
+                need = 1
+                cp = raw_bit_and(b, 31)
+            elsif b >= 224 and b <= 239
+                need = 2
+                cp = raw_bit_and(b, 15)
+                if b == 224
+                    low = 160
+                elsif b == 237
+                    high = 159
+                end if
+            elsif b >= 240 and b <= 244
+                need = 3
+                cp = raw_bit_and(b, 7)
+                if b == 240
+                    low = 144
+                elsif b == 244
+                    high = 143
+                end if
+            else
+                need = -1
+            end if
+            ok: Boolean = (need >= 0 and raw_add(i, need) < n) or need == 0
+            k: Count = 1
+            while ok and k <= need
+                cb: Count = byte_at(p, raw_add(i, k))
+                lo: Count = 128
+                hi: Count = 191
+                if k == 1
+                    lo = low
+                    hi = high
+                end if
+                if cb < lo or cb > hi
+                    ok = FALSE
+                else
+                    cp = raw_bit_or(raw_shift_left(cp, 6), raw_bit_and(cb, 63))
+                end if
+                k = raw_add(k, 1)
+            end while
+            if need < 0 or not ok
+                seq_append(u, raw_add(56320, b))
+                i = raw_add(i, 1)
+            else
+                if cp >= 65536
+                    seq_append(u, raw_add(55296, raw_shift_right(raw_sub(cp, 65536), 10)))
+                    seq_append(u, raw_add(56320, raw_bit_and(raw_sub(cp, 65536), 1023)))
+                else
+                    seq_append(u, cp)
+                end if
+                i = raw_add(i, raw_add(need, 1))
+            end if
+        end while
+        return os_name_new(u)
+    end os_name_of_bytes
+
+    -- Open the path for writing: created when absent (0666 less the
+    -- umask), emptied or (append) extended.
+    function plat_open_write(path: @Byte, append: Boolean) return Count is
+        cpath: @Byte = os_name_bytes(path)
+        flags: Count = raw_bit_or(raw_bit_or(O_WRONLY, O_CREAT), O_CLOEXEC)
+        if append
+            flags = raw_bit_or(flags, O_APPEND)
+        else
+            flags = raw_bit_or(flags, O_TRUNC)
+        end if
+        fd: Count = syscall3(SYS_OPEN, ptr_to_int(cpath), flags, MODE_FILE)
+        free(cpath)
+        return fd
+    end plat_open_write
+
+    function plat_write(path: @Byte, block: @Byte, n: Count, append: Boolean) return Count is
+        fd: Count = plat_open_write(path, append)
+        if fd < 0
+            return plat_error(fd)
+        end if
+        code: Count = plat_write_fd(fd, block, n)
+        closed: Count = syscall1(SYS_CLOSE, fd)
+        if code == 0 and closed < 0
+            return plat_error(closed)
+        end if
+        return code
+    end plat_write
+
+    -- Kind and size of the entry at path, symbolic links followed.
+    function plat_stat(path: @Byte, cell: @Byte) return Count is
+        store_i64(cell, 0)
+        store_i64(ptr_add(cell, 8), 0)
+        cpath: @Byte = os_name_bytes(path)
+        buf: @Byte = heap_new(STAT_BYTES)
+        r: Count = syscall2(SYS_STAT, ptr_to_int(cpath), ptr_to_int(buf))
+        free(cpath)
+        if r < 0
+            free(buf)
+            return plat_error(r)
+        end if
+        mode: Count = raw_bit_and(load_i64(ptr_add(buf, STAT_MODE)), 4294967295)
+        size: Count = load_i64(ptr_add(buf, STAT_SIZE))
+        free(buf)
+        kind: Count = raw_bit_and(mode, S_IFMT)
+        if kind == S_IFDIR
+            store_i64(cell, KIND_DIRECTORY)
+        elsif kind == S_IFREG
+            store_i64(cell, KIND_FILE)
+            store_i64(ptr_add(cell, 8), size)
+        else
+            store_i64(cell, 3)
+        end if
+        return 0
+    end plat_stat
+
+    function plat_mkdir(path: @Byte) return Count is
+        cpath: @Byte = os_name_bytes(path)
+        r: Count = syscall2(SYS_MKDIR, ptr_to_int(cpath), MODE_DIR)
+        free(cpath)
+        if r < 0
+            return plat_error(r)
+        end if
+        return 0
+    end plat_mkdir
+
+    function os_file_rmdir(path: @Byte) return Count is
+        cpath: @Byte = os_name_bytes(path)
+        r: Count = syscall1(SYS_RMDIR, ptr_to_int(cpath))
+        free(cpath)
+        if r < 0
+            return plat_error(r)
+        end if
+        return 0
+    end os_file_rmdir
+
+    function plat_delete(path: @Byte) return Count is
+        cpath: @Byte = os_name_bytes(path)
+        r: Count = syscall1(SYS_UNLINK, ptr_to_int(cpath))
+        free(cpath)
+        if r < 0
+            return plat_error(r)
+        end if
+        return 0
+    end plat_delete
+
+    function plat_rename(from: @Byte, upto: @Byte) return Count is
+        cfrom: @Byte = os_name_bytes(from)
+        cupto: @Byte = os_name_bytes(upto)
+        r: Count = syscall2(SYS_RENAME, ptr_to_int(cfrom), ptr_to_int(cupto))
+        free(cfrom)
+        free(cupto)
+        if r < 0
+            return plat_error(r)
+        end if
+        return 0
+    end plat_rename
+
+    -- The kernel checks emptiness and replaces the destination in one
+    -- operation. Some Linux filesystems report EEXIST for a nonempty target.
+    function plat_replace_directory(from: @Byte, upto: @Byte) return Count is
+        code: Count = plat_rename(from, upto)
+        if code == ERR_EXISTS
+            return ERR_NOT_EMPTY
+        end if
+        return code
+    end plat_replace_directory
+
+    function plat_copy(from: @Byte, upto: @Byte) return Count is
+        cfrom: @Byte = os_name_bytes(from)
+        src: Count = syscall3(SYS_OPEN, ptr_to_int(cfrom), O_NONBLOCK_CLOEXEC, 0)
+        free(cfrom)
+        if src < 0
+            return plat_error(src)
+        end if
+        info: @Byte = heap_new(STAT_BYTES)
+        code: Count = copy_file_to_path(src, upto, info)
+        free(info)
+        _ = syscall1(SYS_CLOSE, src)
+        return code
+    end plat_copy
+
+    function copy_file_to_path(src: Count, upto: @Byte, info: @Byte) return Count is
+        status: Count = syscall2(SYS_FSTAT, src, ptr_to_int(info))
+        if status < 0
+            return plat_error(status)
+        end if
+        mode: Count = load_i64(ptr_add(info, STAT_MODE))
+        if raw_bit_and(mode, S_IFMT) <> S_IFREG
+            return copy_file_kind_error(mode)
+        end if
+        device: Count = load_i64(ptr_add(info, STAT_DEVICE))
+        inode: Count = load_i64(ptr_add(info, STAT_INODE))
+        cupto: @Byte = os_name_bytes(upto)
+        flags: Count = raw_bit_or(O_NONBLOCK_CLOEXEC, raw_bit_or(O_WRONLY, O_CREAT))
+        dst: Count = syscall3(SYS_OPEN, ptr_to_int(cupto), flags, COPY_NEW_MODE)
+        free(cupto)
+        if dst < 0
+            return plat_error(dst)
+        end if
+        status = syscall2(SYS_FSTAT, dst, ptr_to_int(info))
+        code: Count = 0
+        if status < 0
+            code = plat_error(status)
+        elsif raw_bit_and(load_i64(ptr_add(info, STAT_MODE)), S_IFMT) <> S_IFREG
+            code = copy_file_kind_error(load_i64(ptr_add(info, STAT_MODE)))
+        elsif load_i64(ptr_add(info, STAT_DEVICE)) == device and load_i64(ptr_add(info, STAT_INODE)) == inode
+            code = ERR_INVALID
+        else
+            code = copy_file_bytes(src, dst, raw_bit_and(mode, COPY_MODE_MASK))
+        end if
+        closed: Count = syscall1(SYS_CLOSE, dst)
+        if code == 0 and closed < 0
+            return plat_error(closed)
+        end if
+        return code
+    end copy_file_to_path
+
+    function copy_file_bytes(src: Count, dst: Count, mode: Count) return Count is
+        truncated: Count = syscall2(SYS_FTRUNCATE, dst, 0)
+        if truncated < 0
+            return plat_error(truncated)
+        end if
+        chunk: @Byte = heap_new(READ_CHUNK)
+        code: Count = 0
+        reading: Boolean = TRUE
+        while reading
+            got: Count = syscall3(SYS_READ, src, ptr_to_int(chunk), READ_CHUNK)
+            if got == 0
+                reading = FALSE
+            elsif got > 0
+                code = plat_write_fd(dst, chunk, got)
+                if code <> 0
+                    reading = FALSE
+                end if
+            elsif got <> -4
+                code = plat_error(got)
+                reading = FALSE
+            end if
+        end while
+        free(chunk)
+        if code <> 0
+            return code
+        end if
+        status: Count = syscall2(SYS_FCHMOD, dst, mode)
+        if status < 0
+            return plat_error(status)
+        end if
+        return 0
+    end copy_file_bytes
+
+end Runtime.RtOsL1Plat

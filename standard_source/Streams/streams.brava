@@ -1,0 +1,309 @@
+package Streams is
+    use Collections
+    use Information
+    use Memory
+
+public
+    MAX_CHUNK_BYTES = 65_536 * Octet
+    type ReadLimit is 1..MAX_CHUNK_BYTES unit Octet
+    type WriteCount is 0..MAX_CHUNK_BYTES unit Octet
+    type ByteOffset is 0..9_223_372_036_854_775_807 unit Octet
+    type MemoryCapacity is 0..MAX_LENGTH unit Octet
+    type NativeErrorCode is -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+
+    type StreamErrorKind is
+        (Closed, BrokenPipe, CapacityExceeded, InvalidOffset, InvalidProgress, UnexpectedEnd, IoFailure, StreamTimedOut)
+
+    group StreamError is Equatable, Formattable
+        kind: StreamErrorKind
+        message: String = ""
+        native_code: @NativeErrorCode = NONE
+    end StreamError
+
+    type ReadStep is (Data(bytes: List(Byte)), EndOfStream)
+    type CopyStop is (ReachedLimit, ObservedEnd)
+    type CopySide is (Source, Target)
+
+    group CopyOutcome is
+        accepted: ByteOffset
+        stopped: CopyStop
+    end CopyOutcome
+
+    group WriteFailure is
+        accepted: ByteOffset
+        error: StreamError
+    end WriteFailure
+
+    group ReadFailure is
+        received: List(Byte)
+        error: StreamError
+    end ReadFailure
+
+    group CopyFailure is
+        accepted: ByteOffset
+        side: CopySide
+        error: StreamError
+        pending: List(Byte)
+    end CopyFailure
+
+    contract ByteReader is
+        function read_bytes(mutable source: ByteReader, limit: ReadLimit)
+            return Result(ReadStep, StreamError)
+            require none
+            ensure none
+    end ByteReader
+
+    contract ByteWriter is
+        function write_bytes(mutable target: ByteWriter, bytes: List(Byte))
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+    end ByteWriter
+
+    contract ByteSeeker is
+        function position(stream: ByteSeeker) return Result(ByteOffset, StreamError)
+            require none
+            ensure none
+        function seek(mutable stream: ByteSeeker, offset: ByteOffset)
+            return Result(ByteOffset, StreamError)
+            require none
+            ensure none
+    end ByteSeeker
+
+    function write_all(mutable target: T: ByteWriter, bytes: List(Byte))
+        return Result(ByteOffset, WriteFailure)
+        require none
+        ensure none
+    is
+        size: MemoryCapacity = MemoryCapacity(count(bytes))
+        accepted: MemoryCapacity = 0
+        while accepted < size
+            limit: WriteCount = MAX_CHUNK_BYTES
+            if size - accepted < MAX_CHUNK_BYTES
+                limit = WriteCount(size - accepted)
+            end if
+            start: ByteOffset = ByteOffset(accepted + 1 * Octet)
+            stop: ByteOffset = ByteOffset(accepted + limit)
+            if (start > stop) or (stop > count(bytes))
+                return Err(error = WriteFailure(accepted = ByteOffset(accepted),
+                    error = StreamError(kind = InvalidProgress)))
+            end if
+            chunk: List(Byte) = slice(bytes, start / Octet..stop / Octet)
+            if count(chunk) > MAX_CHUNK_BYTES
+                return Err(error = WriteFailure(accepted = ByteOffset(accepted),
+                    error = StreamError(kind = InvalidProgress)))
+            end if
+            written: Result(WriteCount, StreamError) = write_bytes(mutable target, chunk)
+            case written is
+                when Err
+                    return Err(error = WriteFailure(accepted = ByteOffset(accepted), error = written.error))
+                when Ok
+                    amount: WriteCount = written.value
+                    if (amount == 0) or (amount > count(chunk)) or (amount > size - accepted)
+                        return Err(error = WriteFailure(accepted = ByteOffset(accepted),
+                            error = StreamError(kind = InvalidProgress)))
+                    end if
+                    accepted = MemoryCapacity(accepted + amount)
+            end case
+        end while
+        return Ok(value = ByteOffset(accepted))
+    end write_all
+
+    function copy_bytes(mutable source: R: ByteReader, mutable target: W: ByteWriter, maximum: ByteOffset)
+        return Result(CopyOutcome, CopyFailure)
+        require none
+        ensure none
+    is
+        accepted: ByteOffset = 0
+        while accepted < maximum
+            limit: ReadLimit = MAX_CHUNK_BYTES
+            if maximum - accepted < MAX_CHUNK_BYTES
+                limit = ReadLimit(maximum - accepted)
+            end if
+            read: Result(ReadStep, StreamError) = read_bytes(mutable source, limit)
+            case read is
+                when Err
+                    return Err(error = CopyFailure(accepted = accepted, side = Source,
+                        error = read.error, pending = empty_bytes()))
+                when Ok
+                    step: ReadStep = read.value
+                    case step is
+                        when EndOfStream
+                            return Ok(value = CopyOutcome(accepted = accepted, stopped = ObservedEnd))
+                        when Data
+                            bytes: List(Byte) = step.bytes
+                            if (count(bytes) == 0) or (count(bytes) > limit)
+                                return Err(error = CopyFailure(accepted = accepted, side = Source,
+                                    error = StreamError(kind = InvalidProgress), pending = bytes))
+                            end if
+                            written: Result(ByteOffset, WriteFailure) = write_all(mutable target, bytes)
+                            case written is
+                                when Err
+                                    partial: ByteOffset = written.error.accepted
+                                    if partial > maximum - accepted
+                                        return Err(error = CopyFailure(accepted = accepted, side = Target,
+                                            error = StreamError(kind = InvalidProgress), pending = bytes))
+                                    end if
+                                    pending: List(Byte) = List()
+                                    if partial < count(bytes)
+                                        pending = slice(bytes, partial / Octet + 1..count(bytes))
+                                    end if
+                                    return Err(error = CopyFailure(accepted = ByteOffset(accepted + partial),
+                                        side = Target, error = written.error.error, pending = pending))
+                                when Ok
+                                    amount: ByteOffset = written.value
+                                    if (amount == 0) or (amount > maximum - accepted)
+                                        return Err(error = CopyFailure(accepted = accepted, side = Target,
+                                            error = StreamError(kind = InvalidProgress), pending = bytes))
+                                    end if
+                                    accepted = ByteOffset(accepted + amount)
+                            end case
+                    end case
+            end case
+        end while
+        return Ok(value = CopyOutcome(accepted = accepted, stopped = ReachedLimit))
+    end copy_bytes
+
+    # Read a known, caller-validated frame size without consuming any
+    # bytes in the following frame.
+    function read_exact(mutable source: T: ByteReader, size: MemoryCapacity)
+        return Result(List(Byte), ReadFailure)
+        require none
+        ensure none
+    is
+        mutable buffer: MemoryWriter = memory_writer(size)
+        transfer: Result(CopyOutcome, CopyFailure) = copy_bytes(mutable source, mutable buffer, ByteOffset(size))
+        case transfer is
+            when Ok
+                if transfer.value.stopped == ReachedLimit
+                    return Ok(value = snapshot(buffer))
+                end if
+                return Err(error = ReadFailure(received = snapshot(buffer),
+                    error = StreamError(kind = UnexpectedEnd)))
+            when Err
+                return Err(error = ReadFailure(received = snapshot(buffer), error = transfer.error.error))
+        end case
+    end read_exact
+
+    class MemoryReader is ByteReader, ByteSeeker
+    public
+        constructor MemoryReader(bytes: List(Byte))
+            require none
+        is
+            content = bytes
+            cursor = 0
+        end MemoryReader
+
+        function read_bytes(mutable source: MemoryReader, limit: ReadLimit)
+            return Result(ReadStep, StreamError)
+            require none
+            ensure none
+        is
+            size: MemoryCapacity = MemoryCapacity(count(source.content))
+            at: MemoryCapacity = source.cursor
+            if at >= size
+                return Ok(value = EndOfStream)
+            end if
+            stop: MemoryCapacity = size
+            if at + limit < size
+                stop = MemoryCapacity(at + limit)
+            end if
+            content: List(Byte) = source.content
+            start: ByteOffset = ByteOffset(at + 1 * Octet)
+            if (start > stop) or (stop > count(content))
+                return Err(error = StreamError(kind = InvalidProgress))
+            end if
+            bytes: List(Byte) = slice(content, start / Octet..stop / Octet)
+            source = MemoryReader(source.content, stop)
+            return Ok(value = Data(bytes = bytes))
+        end read_bytes
+
+        function position(stream: MemoryReader) return Result(ByteOffset, StreamError)
+            require none
+            ensure none
+        is
+            return Ok(value = ByteOffset(stream.cursor))
+        end position
+
+        function seek(mutable stream: MemoryReader, offset: ByteOffset)
+            return Result(ByteOffset, StreamError)
+            require none
+            ensure none
+        is
+            if offset > count(stream.content)
+                return Err(error = StreamError(kind = InvalidOffset))
+            end if
+            stream = MemoryReader(stream.content, MemoryCapacity(offset))
+            return Ok(value = offset)
+        end seek
+    private
+        constructor MemoryReader(bytes: List(Byte), offset: MemoryCapacity)
+            require none
+        is
+            content = bytes
+            cursor = offset
+        end MemoryReader
+
+        content: List(Byte)
+        cursor: MemoryCapacity
+    end MemoryReader
+
+    class MemoryWriter is ByteWriter
+    public
+        function memory_writer(capacity: MemoryCapacity) return MemoryWriter
+            require none
+            ensure none
+        is
+            return MemoryWriter(empty_bytes(), capacity)
+        end memory_writer
+
+        function write_bytes(mutable target: MemoryWriter, bytes: List(Byte))
+            return Result(WriteCount, StreamError)
+            require count(bytes) <= MAX_CHUNK_BYTES
+            ensure none
+        is
+            size: WriteCount = WriteCount(count(bytes))
+            if size == 0
+                return Ok(value = 0)
+            end if
+            used: MemoryCapacity = MemoryCapacity(count(target.content))
+            maximum: MemoryCapacity = target.maximum
+            if used >= maximum
+                return Err(error = StreamError(kind = CapacityExceeded))
+            end if
+            accepted: WriteCount = size
+            if maximum - used < size
+                accepted = WriteCount(maximum - used)
+            end if
+            prefix: List(Byte) = slice(bytes, 1..accepted / Octet)
+            target = MemoryWriter(target.content & prefix, maximum)
+            return Ok(value = accepted)
+        end write_bytes
+
+        function snapshot(target: MemoryWriter) return List(Byte)
+            require none
+            ensure none
+        is
+            bytes: List(Byte) = List()
+            for item in target.content
+                bytes = append(bytes, item)
+            end for
+            return bytes
+        end snapshot
+    private
+        constructor MemoryWriter(bytes: List(Byte), capacity: MemoryCapacity)
+            require none
+        is
+            content = bytes
+            maximum = capacity
+        end MemoryWriter
+
+        content: List(Byte)
+        maximum: MemoryCapacity
+    end MemoryWriter
+
+private
+    function empty_bytes() return List(Byte) require none ensure none is
+        return List()
+    end empty_bytes
+end Streams

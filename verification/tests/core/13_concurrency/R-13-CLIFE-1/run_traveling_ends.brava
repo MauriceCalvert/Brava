@@ -1,0 +1,71 @@
+#@test_id:           T-13-CLIFE-1-run_traveling_ends
+#@spec:              R-13-CLIFE-1, R-13-CLIFE-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     relayed 1
+#@expect-stdout:     relayed: ChannelClosed
+#@expect-stdout:     made 2
+#@expect-stdout:     made: ChannelClosed
+#@expect-stdout:     done
+#@requires-backend:  llvm
+
+# Sec. 13.8 (finding #635): references follow an end that travels. An
+# end sent on a channel carries its reference to the binding that
+# receives it; an end a task returns carries its reference to the
+# joiner's binding. Once those bindings are gone, the channel closes:
+# a receive past the buffered values panics ChannelClosed.
+use Io
+use Panic
+use Task
+use Concurrent
+
+type Item is 0..9
+
+# Makes a channel, buffers one value, sends the send end over a second
+# channel and receives it back, then keeps only the receive end.
+function relay() return SharedReceiver(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    send(out, Item(1))
+    hand_out: SharedSender(SharedSender(Item)), hand_in: SharedReceiver(SharedSender(Item)) = channel()
+    send(hand_out, out)
+    back: SharedSender(Item) = receive(hand_in)
+    return inp
+end relay
+
+# A task that makes a channel, buffers one value and returns the receive
+# end; its send end goes when the task ends.
+function maker() return SharedReceiver(Item) require none ensure none is
+    out: SharedSender(Item), inp: SharedReceiver(Item) = channel()
+    send(out, Item(2))
+    return inp
+end maker
+
+function drain(inp: SharedReceiver(Item), label: String) require none ensure none is
+    try
+        while TRUE
+            value_v: Item = receive(inp)
+            Io.print_line(f"{label} {value_v}")
+        end while
+    when panic(e)
+        case e is
+            when ChannelClosed
+                Io.print_line(label & ": ChannelClosed")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end drain
+
+function main() require none ensure none is
+    value_r: SharedReceiver(Item) = relay()
+    drain(value_r, "relayed")
+    with root: TaskScope = Task.scope()
+        value_t: Task(SharedReceiver(Item)) = Task.start(root, maker)
+        value_m: SharedReceiver(Item) = Task.join(value_t)
+        drain(value_m, "made")
+    end with
+    Io.print_line("done")
+end main

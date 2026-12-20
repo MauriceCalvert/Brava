@@ -1,0 +1,74 @@
+#@test_id:           T-17-LIST-9-order_by_delta
+#@spec:              R-17-LIST-9
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     asc=txmh
+#@expect-stdout:     desc=hmxt
+#@expect-stdout:     thenby=thxm
+#@expect-stdout:     sort=1.25;2.00;3.50;
+
+# §17.1.1 R-17-LIST-9 / finding #248: order_by / then_by / sort by a delta
+# (i128) key. A delta key is a 128-bit scaled integer that does not fit the
+# i64 keys-buffer slot, so the lowerer boxes each key (16 bytes) and the keyed
+# kernel orders the boxed pointers under kind 6 (raw_delta_lt: signed i128
+# compare) instead of truncating the key to i64. BigMoney's scaled values
+# exceed i64 (5e10 → 5e19, > i64'last), so the old truncating path mis-ordered
+# them (the largest wrapped to a negative i64 and sorted first); the boxed path
+# orders ascending t,x,m,h and descending h,m,x,t. then_by composes two delta
+# levels (grp then amount). List.sort on a small-scale delta orders by the
+# stored i64 slot (kind 0), exact within the storable range, and the values
+# format with their natural scale (#261).
+use Query
+use Collections
+use Io
+
+type Money is delta 0.01 0.0..1000.0
+type BigMoney is delta 0.000000001 0.0..100_000_000_000.0
+
+group Rec is Comparable(amount)
+    name:   String
+    grp:    Money
+    amount: BigMoney
+end Rec
+
+function main() require none ensure none is
+    recs: List(Rec) = List(
+        Rec(name = "h", grp = Money(1.00), amount = BigMoney(50_000_000_000.0)),
+        Rec(name = "t", grp = Money(1.00), amount = BigMoney(0.000000001)),
+        Rec(name = "m", grp = Money(2.00), amount = BigMoney(2.0)),
+        Rec(name = "x", grp = Money(2.00), amount = BigMoney(0.5)))
+
+    # ascending by the large-scale delta key: t(1e-9), x(0.5), m(2.0), h(5e10).
+    asc: String = ""
+    for n in recs.order_by(amount).select(name)
+        asc = asc & n
+    end for
+    Io.print_line(f"asc={asc}")        # txmh
+
+    desc: String = ""
+    for n in recs.order_by_descending(amount).select(name)
+        desc = desc & n
+    end for
+    Io.print_line(f"desc={desc}")      # hmxt
+
+    # then_by: order_by(grp asc) then_by(amount asc).
+    # grp 1.00 → {h:5e10, t:1e-9} → t,h ; grp 2.00 → {m:2.0, x:0.5} → x,m
+    tb: String = ""
+    for n in recs.order_by(grp).then_by(amount).select(name)
+        tb = tb & n
+    end for
+    Io.print_line(f"thenby={tb}")      # thxm
+
+    # List.sort on a small-scale delta list (storable range): values format
+    # with the type's natural scale.
+    xs: List(Money) = List(Money(3.50), Money(1.25), Money(2.00))
+    ys: List(Money) = sort(xs)
+    out: String = ""
+    for v in ys
+        out = out & f"{v};"
+    end for
+    Io.print_line(f"sort={out}")       # 1.25;2.00;3.50;
+end main

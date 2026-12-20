@@ -1,0 +1,253 @@
+# clock.brava
+#
+# Clock (§17.14): the clocks, waiting and loading time zones. The values it
+# reads and waits on (Instant, Timestamp, Duration, Date, TimeOfDay, ...) and
+# all their pure arithmetic are the package Time's; Clock holds the
+# `is separate` slots a provider fills and the operations that reach them.
+#
+# The programmer writes "use Time" and "use Clock". The build manifest
+# binds the provider that reads the platform (§12.14): `ClockWindows` on
+# a Windows build, `ClockMocked` under test. There is no clock gateway
+# visible to application code.
+#
+# Every function here is impure (it reaches an `is separate` slot):
+# mark(), now(), today(), elapsed(), remaining(), next_deadline(),
+# to_timestamp(), sleep(), sleep_until(), sleep_until_timestamp(),
+# timer_granularity(), rate_bound(), local_zone(), zone(). A loaded Zone
+# is data: utc(), offset(), is_dst() and the conversions are Time's. The
+# compiler tracks purity automatically.
+#
+# Usage:
+#   use Time
+#   use Clock
+#
+#   start: Instant = mark()
+#   sleep(milliseconds(20))
+#   took: Duration = elapsed(start)
+#
+#   stamp: Timestamp = now()
+#   day: Date = date(stamp)
+#   tomorrow: Date = add_days(day, 1)
+
+package Clock is
+
+    use Time
+    use Math
+    use ClockScheduler
+
+public
+
+    # ===================================================================
+    # 1. Reading the monotonic clock (R-17-CLOCK-12)
+    # ===================================================================
+
+    # Read the monotonic clock (R-17-CLOCK-12): successive reads within
+    # one program never decrease. The provider supplies the count
+    # through the internal `monotonic_count` slot (R-17-CLOCK-20).
+    function mark() return Instant require none ensure is_reading(mark'result) is
+        reading: InstantCount = monotonic_count()
+        return instant_at(reading)
+    end mark
+
+    # The time from `since` to now; zero for an Instant still in the
+    # future. Impure (reads the clock), total.
+    function elapsed(since: Instant) return Duration require none ensure none is
+        reading: InstantCount = monotonic_count()
+        since_count: InstantCount = order_key(since)
+        if reading <= since_count
+            return microseconds(0)
+        end if
+        return duration_of(DurationCount(reading - since_count))
+    end elapsed
+
+    # The time from now to `until`; zero once it has passed. Impure,
+    # total (a deadline beyond the span reads as the whole span).
+    function remaining(until: Instant) return Duration require none ensure none is
+        reading: InstantCount = monotonic_count()
+        until_count: InstantCount = order_key(until)
+        if until_count <= reading
+            return microseconds(0)
+        end if
+        ahead: InstantCount = InstantCount(until_count - reading)
+        if ahead > MICROSECOND_SPAN
+            return duration_of(MICROSECOND_SPAN)
+        end if
+        return duration_of(DurationCount(ahead))
+    end remaining
+
+    # The earliest anchor + k * period, k >= 1, after now
+    # (R-17-CLOCK-13). Missed periods are skipped; the loop keeps phase.
+    # With p the period and passed = now - anchor > 0, the deadline
+    # anchor + (passed / p + 1) * p is now + (p - passed mod p): at most
+    # now + p, so it is in range (counted at the Instant span, never as
+    # a Duration product, which can pass the Duration span).
+    function next_deadline(anchor: Instant, period: Duration) return Instant
+        require is_reading(anchor) and period > ZERO_DURATION
+        ensure none is
+        reading: InstantCount = monotonic_count()
+        anchor_count: InstantCount = order_key(anchor)
+        step: DurationCount = total_microseconds(period)
+        if reading <= anchor_count
+            return anchor + period
+        end if
+        now_reading: Instant = instant_at(reading)
+        phase: DurationCount = DurationCount(Math.remainder(reading - anchor_count, step))
+        # A remainder lies below its divisor; the test states it for
+        # the proof (R-00-VERIFY-4), the second return is never reached.
+        if phase < step
+            return now_reading + duration_of(DurationCount(step - phase))
+        end if
+        return now_reading + period
+    end next_deadline
+
+    # The Timestamp of `i` (R-17-CLOCK-14): a fresh paired reading of
+    # both clocks plus or minus the Instant difference. Approximate,
+    # with an error that grows with the distance from now (the rate
+    # bound); a value past either end of the Timestamp range is that
+    # end.
+    function to_timestamp(i: Instant) return Timestamp require none ensure none is
+        reading: InstantCount = monotonic_count()
+        wall: Timestamp = now()
+        i_count: InstantCount = order_key(i)
+        if i_count >= reading
+            ahead: InstantCount = InstantCount(i_count - reading)
+            if ahead > MICROSECOND_SPAN
+                ahead = MICROSECOND_SPAN
+            end if
+            step: Duration = duration_of(DurationCount(ahead))
+            if tai_seconds(wall) + whole_seconds(step) < TAI_SECONDS_SPAN
+                return wall + step
+            end if
+            return from_tai_seconds(TAI_SECONDS_SPAN, 0)
+        end if
+        back: Duration = duration_of(DurationCount(reading - i_count))
+        if tai_seconds(wall) > whole_seconds(back)
+            return wall - back
+        end if
+        return from_tai_seconds(0, 0)
+    end to_timestamp
+
+    # ===================================================================
+    # 2. Today (R-17-CLOCK-15)
+    # ===================================================================
+
+    # Today's UTC date: date(now()), and 9999-12-31 for a wall-clock reading past
+    # the civil range (R-17-CLOCK-15). Impure.
+    function today() return Date require none ensure none is
+        stamp: Timestamp = now()
+        if not in_civil_range(stamp)
+            return Date(year: 9999, month: 12, day: 31)
+        end if
+        return date(stamp)
+    end today
+
+    # ===================================================================
+    # 3. Waiting (R-17-CLOCK-18, §13.6). Every wait runs on Instant time.
+    # ===================================================================
+
+    # Wait until mark() + d. Never wakes early; may wake late.
+    function sleep(d: Duration) require none ensure none is
+        sleep_until(mark() + d)
+    end sleep
+
+    # Wait until the clock reaches `i` (at once if it already has).
+    function sleep_until(i: Instant) require none ensure none is
+        while remaining(i) > ZERO_DURATION
+            wait_until(i)
+            exit when ClockScheduler.select_ready()
+        end while
+    end sleep_until
+
+    # Wait until the Timestamp clock reaches t. Waits on Instant time for
+    # half the remaining time (rounded down), re-reads now(), and repeats;
+    # within twice the granularity it waits the full remainder and
+    # re-checks. Never returns before t by the Timestamp clock.
+    function sleep_until_timestamp(t: Timestamp) require none ensure none is
+        while TRUE
+            wall: Timestamp = now()
+            exit when wall >= t
+            gap: ClockInt = ClockInt(tai_seconds(t)) - ClockInt(tai_seconds(wall))
+            step: Duration = seconds(MAX_SECONDS - 2)
+            if gap < MAX_SECONDS - 2
+                step = magnitude(t - wall)
+            end if
+            near: Duration = timer_granularity()
+            near_us: DurationCount = total_microseconds(near)
+            if near_us <= 157_768_949_300_000_000
+                near = duration_of(near_us * 2)
+            end if
+            if step <= near
+                sleep(step)
+            else
+                sleep(duration_of(DurationCount(Math.quotient(total_microseconds(step), 2))))
+            end if
+        end while
+    end sleep_until_timestamp
+
+    # ===================================================================
+    # 4. The provider surface (`is separate`, §12.14, R-17-CLOCK-20)
+    # ===================================================================
+
+    # These slots defer their bodies to a build-selected provider
+    # (§11.1.3, §12.14). They are impure (§0.2, R-00-PURITY-3) — an
+    # `is separate` slot is an impure leaf, exactly like a gateway call —
+    # and every Clock function that reaches one is impure too. A build
+    # binds exactly one provider in its manifest:
+    #
+    #   Production: `gateway ClockWindows provides Clock`
+    #     (standard_source/ClockWindows/clock_windows.brava).
+    #   Test: `package ClockMocked provides Clock` — virtual time that
+    #     advances only when a wait reaches it or a test advances it
+    #     (ClockControl), so timeout logic is deterministic.
+    #
+    # Clock.brava is byte-for-byte identical across builds; only the
+    # manifest's chosen provider differs. The five clock slots are
+    # `now`, `timer_granularity`, `rate_bound` (here) and the internal
+    # `monotonic_count` and `wait_until` (below).
+
+    # The wall clock, converted from the platform's form at the boundary.
+    function now() return Timestamp panics none require none ensure none is separate
+    # The provider's timer granularity: a wait wakes no earlier than its
+    # deadline and is promised nothing further about lateness
+    # (R-17-CLOCK-18).
+    function timer_granularity() return Duration
+        panics none require none
+        ensure timer_granularity'result > ZERO_DURATION is separate
+    # The bound on the monotonic clock's rate error, in parts per million.
+    function rate_bound() return RatePpm panics none require none ensure none is separate
+
+    # The system's local timezone (reads OS configuration).
+    function local_zone() return Zone panics none require none ensure none is separate
+    # The system's timezone database (reads tzdata).
+    function zone(name: String) return Result(Zone, String) panics none require none ensure none is separate
+
+internal
+
+    # The provider's count-level slots (§12.14, R-17-CLOCK-20). An
+    # Instant's count is private to Time, so the provider reads and
+    # waits on counts and Clock wraps them: `mark()` is
+    # `instant_at(monotonic_count())`.
+
+    # The monotonic clock's current count, in the provider's nominal
+    # microseconds: never decreasing, never stepped, advancing during
+    # suspend, and at most MICROSECOND_SPAN (a reading, R-17-CLOCK-12).
+    function monotonic_count() return InstantCount
+        panics none require none
+        ensure monotonic_count'result <= MICROSECOND_SPAN is separate
+
+    # The wait primitive: returns at `deadline`, or earlier when the
+    # scheduler wakes the task (a send, a kill). Used by sleep,
+    # sleep_until and select timeouts, which re-check the clock, so an
+    # early return never ends a wait early. Never called by application
+    # code.
+    function wait_until(deadline: Instant) panics none require none ensure none is separate
+
+private
+
+    # The Duration of n microseconds, for a count of any size in the span
+    # (the Integral parameter of `microseconds` passes it exactly, #563).
+    function duration_of(n: DurationCount) return Duration require none ensure none is
+        return microseconds(n)
+    end duration_of
+
+end Clock

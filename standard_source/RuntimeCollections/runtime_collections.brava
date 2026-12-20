@@ -1,0 +1,645 @@
+-- runtime_collections.brava â€” typed List / Set / Map operations
+-- (docs/notes/collections_monomorphisation.md, sections 11 and 12).
+--
+-- Compiler-private: user code never says `use RuntimeCollections`. The
+-- lowerer asks for an instance of one of these generic functions per
+-- element type (lowerGenericInstance, the #544 path); the instance is
+-- lowered into the consuming module against this package's CheckResult,
+-- so the raw-memory intrinsics and the bare `Count` / `@Byte` of the
+-- runtime carve-outs (inRuntimePackage) apply. The layout is the one of
+-- Runtime/sequences.brava: [length@0, capacity@8, data@16, rc@24], one
+-- 8-byte slot per element.
+--
+-- The generic parameter T appears in a `witness` argument only so that a
+-- function is generic; the argument is never read.
+--
+-- The lowerer routes here only element, key and value types whose slots
+-- hold the plain machine word (the Word and Real kinds, typedWordElem),
+-- which own nothing: a slot is copied and dropped as a word. The slots of
+-- every other kind are owned by the collection's descriptor in the untyped
+-- runtime (Runtime/sequences.brava; phase P3 retired the per-slot hooks
+-- brava.slot_copy / slot_drop / _k / _v).
+
+package RuntimeCollections is
+    use Memory
+
+public
+
+    function load_i64(p: @Byte) return Count
+        is intrinsic "brava.load_i64"
+
+    function store_i64(p: @Byte, v: Count)
+        is intrinsic "brava.store_i64"
+
+    function ptr_add(base: @Byte, n: Count) return @Byte
+        is intrinsic "brava.ptr_add"
+
+    function load_ptr(p: @Byte) return @Byte
+        is intrinsic "brava.load_ptr"
+
+    function store_ptr(p: @Byte, v: @Byte)
+        is intrinsic "brava.store_ptr"
+
+    function panic_index_out_of_range()
+        require none
+        ensure  none
+    is external "" "brava_rt_panic_index_out_of_range"
+
+    function rt_alloc(bytes: Count) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_alloc"
+
+    function rt_free(p: @Byte)
+        require none
+        ensure  none
+    is external "" "brava_rt_free"
+
+    -- An empty seq: described by the source's descriptor (a result built
+    -- from a source of its own type), or by the plain collection kind
+    -- (Runtime/sequences.brava, phase P3).
+    function rt_seq_new_like(s: @Byte) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_new_like"
+
+    function rt_seq_new() return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_new_raw"
+
+    -- The ordered Map kernels of the runtime (Runtime/collections.brava):
+    -- a Map's lookups, puts and removals are the same code for every slot
+    -- type that owns nothing, so the typed forms below call them.
+    function rt_coll_contains(coll: @Byte, key: @Byte) return Boolean
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_contains"
+
+    function rt_coll_get(coll: @Byte, key: @Byte) return Count
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_get"
+
+    function rt_coll_put(coll: @Byte, key: @Byte, v: Count)
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_put"
+
+    function rt_coll_remove_inplace(coll: @Byte, key: @Byte)
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_remove_inplace"
+
+    function rt_coll_merge(a: @Byte, b: @Byte) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_merge"
+
+    -- coll's pairs in key order without writing a value another holder
+    -- keeps (Runtime/collections.brava coll_ordered, finding #2091): coll
+    -- itself or a settled copy, which rt_coll_ordered_done gives back.
+    function rt_coll_ordered(coll: @Byte) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_ordered"
+
+    function rt_coll_ordered_done(coll: @Byte, view: @Byte)
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_ordered_done"
+
+    -- a Map's tree index given back, when it has one (Runtime/mapindex.brava)
+    function rt_coll_tree_drop(coll: @Byte)
+        require none
+        ensure  none
+    is external "" "brava_rt_coll_tree_drop"
+
+    -- A copy of s (Runtime/sequences.brava seq_clone): its slots in one
+    -- block copy, the buffer in the copy's own block, the tag test made
+    -- once, where a loop here would test it for every slot.
+    function rt_seq_clone(s: @Byte) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_clone"
+
+    -- Block copies of the untyped runtime (Runtime/sequences.brava): the
+    -- slots of the element types routed here own nothing, so the untyped
+    -- operations, which copy slots in one block and give references only
+    -- to slots that own something, are these types' copies too.
+    function rt_seq_concat(a: @Byte, b: @Byte) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_concat"
+
+    function rt_seq_slice(s: @Byte, lo: Count, hi: Count) return @Byte
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_slice"
+
+    function rt_seq_put_slots(dst: @Byte, src: @Byte, from: Count, n: Count)
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_put_slots"
+
+    -- Room for `extra` more slots (first capacity 4, then doubling), the
+    -- slots s has moved in one block.
+    function rt_seq_reserve(s: @Byte, extra: Count)
+        require none
+        ensure  none
+    is external "" "brava_rt_seq_reserve"
+
+    function ptr_to_int(p: @Byte) return Count
+        is intrinsic "brava.ptr_to_int"
+
+    -- The slot offset of an index the code just checked against the
+    -- length (0 <= index < len): computed raw, as Runtime/sequences.brava
+    -- computes it (finding #1165), since a length's slots fit in memory.
+    function raw_shift_left(value: Count, amount: Count) return Count
+        is intrinsic "brava.shl_i64"
+
+    function raw_shift_right(value: Count, amount: Count) return Count
+        is intrinsic "brava.lshr_i64"
+
+    function raw_bit_and(a: Count, b: Count) return Count
+        is intrinsic "brava.and_i64"
+
+    function raw_bit_or(a: Count, b: Count) return Count
+        is intrinsic "brava.or_i64"
+
+    -- A List's slot of the element type's width (finding #1540): the width
+    -- tag is the top byte of the capacity word (Runtime/sequences.brava);
+    -- slot_load / slot_store read and write slot i of the data block at
+    -- that width (a Set's or Map's slots are words, tag 0).
+    function slot_load(p: @Byte, i: Count, tag: Count) return Count
+        is intrinsic "brava.slot_load"
+
+    function slot_store(p: @Byte, i: Count, tag: Count, v: Count)
+        is intrinsic "brava.slot_store"
+
+    -- (a seq's tag is raw_shift_right(load_i64(ptr_add(s, 8)), 56), its
+    -- capacity that word masked by 1099511627775, the log2 of a slot
+    -- width 3 - raw_bit_and(tag, 3): written inline, since a typed
+    -- instance is lowered into the consuming module without this
+    -- package's plain functions)
+
+    -- seq_at over a 0-based index; returns the slot word.
+    function seq_at_typed(s: @Byte, index: Count, witness: T) return Count is
+        len:  Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        return slot_load(data, index, raw_shift_right(load_i64(ptr_add(s, 8)), 56))  -- (raw: 0 <= index < len)
+    end seq_at_typed
+
+    -- seq_append: grows the buffer by doubling (first capacity 4), then
+    -- stores a copy of v.
+    function seq_append_typed(s: @Byte, v: Count, witness: T) is
+        seq_push_typed(s, v, witness)
+    end seq_append_typed
+
+    -- seq_push: appends the slot word v as it is (no copy hook).
+    function seq_push_typed(s: @Byte, v: Count, witness: T) is
+        len: Count = load_i64(s)
+        tag: Count = raw_shift_right(load_i64(ptr_add(s, 8)), 56)
+        cap: Count = raw_bit_and(load_i64(ptr_add(s, 8)), 1099511627775)
+        if len == cap
+            rt_seq_reserve(s, 1)
+        end if
+        slot_store(load_ptr(ptr_add(s, 16)), len, tag, v)
+        store_i64(s, len + 1)
+    end seq_push_typed
+
+    -- seq_set over a 0-based index: drops the slot's old value, stores a
+    -- copy of v.
+    function seq_set_typed(s: @Byte, index: Count, v: Count, witness: T) is
+        len: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        slot_store(data, index, raw_shift_right(load_i64(ptr_add(s, 8)), 56), v)  -- (raw: 0 <= index < len)
+    end seq_set_typed
+
+    -- seq_clear: resets the length (a Word or Real slot owns nothing).
+    function seq_clear_typed(s: @Byte, witness: T) is
+        store_i64(s, 0)
+    end seq_clear_typed
+
+    -- seq_free: drops every slot, frees the buffer and the header.
+    function seq_free_typed(s: @Byte, witness: T) is
+        if s?
+            seq_clear_typed(s, witness)
+            data: @Byte = load_ptr(ptr_add(s, 16))
+            if data? and ptr_to_int(data) <> ptr_to_int(ptr_add(s, 24))
+                rt_free(data)  -- (not the room inside s's own block, seq_new_cap)
+            end if
+            rt_free(s)
+        end if
+    end seq_free_typed
+
+    -- seq_new: an empty seq with one holder (its builder).
+    function seq_new_typed(witness: T) return @Byte is
+        return rt_seq_new()
+    end seq_new_typed
+
+    -- seq_reserve: grows s's buffer, as n pushes onto it would (first
+    -- capacity 4, then doubling), until it holds n slots; the slots s has
+    -- are copied.
+    function seq_reserve_typed(s: @Byte, n: Count, witness: T) is
+        len: Count = load_i64(s)
+        if n > len
+            rt_seq_reserve(s, n - len)
+        end if
+    end seq_reserve_typed
+
+    -- seq_clone: a fresh seq holding a copy of every slot of s, its
+    -- buffer the one n pushes would have grown, filled in one pass (no
+    -- call per slot, finding #1165).
+    function seq_clone_typed(s: @Byte, witness: T) return @Byte is
+        return rt_seq_clone(s)
+    end seq_clone_typed
+
+    function seq_append_persistent_typed(s: @Byte, v: Count, witness: T) return @Byte is
+        result: @Byte = seq_clone_typed(s, witness)
+        seq_append_typed(result, v, witness)
+        return result
+    end seq_append_persistent_typed
+
+    -- seq_remove_persistent over a 0-based index.
+    function seq_remove_persistent_typed(s: @Byte, i: Count, witness: T) return @Byte is
+        n: Count = load_i64(s)
+        if i < 0 or i >= n
+            panic_index_out_of_range()
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        result: @Byte = rt_seq_new_like(s)
+        j: Count = 0
+        while j < n
+            if j <> i
+                seq_append_typed(result, slot_load(data, j, raw_shift_right(load_i64(ptr_add(s, 8)), 56)), witness)
+            end if
+            j = j + 1
+        end while
+        return result
+    end seq_remove_persistent_typed
+
+    -- seq_insert_persistent over a 0-based index, i in [0, n].
+    function seq_insert_persistent_typed(s: @Byte, i: Count, v: Count, witness: T) return @Byte is
+        n: Count = load_i64(s)
+        if i < 0 or i > n
+            panic_index_out_of_range()
+        end if
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        result: @Byte = rt_seq_new_like(s)
+        j: Count = 0
+        while j < i
+            seq_append_typed(result, slot_load(data, j, raw_shift_right(load_i64(ptr_add(s, 8)), 56)), witness)
+            j = j + 1
+        end while
+        seq_append_typed(result, v, witness)
+        while j < n
+            seq_append_typed(result, slot_load(data, j, raw_shift_right(load_i64(ptr_add(s, 8)), 56)), witness)
+            j = j + 1
+        end while
+        return result
+    end seq_insert_persistent_typed
+
+    -- seq_remove over a 0-based index: shifts the tail down one slot and
+    -- returns the removed slot (its holder passes to the caller).
+    function seq_remove_typed(s: @Byte, index: Count, witness: T) return Count is
+        len: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        if index < 0 or index >= len
+            panic_index_out_of_range()
+        end if
+        removed: Count = slot_load(data, index, raw_shift_right(load_i64(ptr_add(s, 8)), 56))
+        i: Count = index
+        while i < len - 1
+            slot_store(data, i, raw_shift_right(load_i64(ptr_add(s, 8)), 56), slot_load(data, (i + 1), raw_shift_right(load_i64(ptr_add(s, 8)), 56)))
+            i = i + 1
+        end while
+        store_i64(s, len - 1)
+        return removed
+    end seq_remove_typed
+
+    -- seq_insert_inplace over a 0-based index, i in [0, n]: grows by one
+    -- slot, shifts the tail up, stores a copy of v at i.
+    function seq_insert_inplace_typed(s: @Byte, i: Count, v: Count, witness: T) is
+        n: Count = load_i64(s)
+        if i < 0 or i > n
+            panic_index_out_of_range()
+        end if
+        seq_append_typed(s, 0, witness)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        j: Count = n
+        while j > i
+            slot_store(data, j, raw_shift_right(load_i64(ptr_add(s, 8)), 56), slot_load(data, (j - 1), raw_shift_right(load_i64(ptr_add(s, 8)), 56)))
+            j = j - 1
+        end while
+        slot_store(data, i, raw_shift_right(load_i64(ptr_add(s, 8)), 56), v)
+    end seq_insert_inplace_typed
+
+    function seq_prepend_inplace_typed(s: @Byte, v: Count, witness: T) is
+        seq_insert_inplace_typed(s, 0, v, witness)
+    end seq_prepend_inplace_typed
+
+    -- seq_fill: a fresh seq of n copies of v.
+    function seq_fill_typed(n: Count, v: Count, witness: T) return @Byte is
+        result: @Byte = seq_new_typed(witness)
+        if n <= 0
+            return result
+        end if
+        rt_seq_reserve(result, n)
+        tag: Count = raw_shift_right(load_i64(ptr_add(result, 8)), 56)
+        data: @Byte = load_ptr(ptr_add(result, 16))
+        i: Count = 0
+        while i < n
+            slot_store(data, i, tag, v)  -- (raw: i < n <= capacity)
+            i = i + 1
+        end while
+        store_i64(result, n)
+        return result
+    end seq_fill_typed
+
+    -- seq_concat: a fresh seq of a's slots then b's, each copied.
+    function seq_concat_typed(a: @Byte, b: @Byte, witness: T) return @Byte is
+        return rt_seq_concat(a, b)
+    end seq_concat_typed
+
+    -- seq_reverse: a fresh seq with the slots in reverse order.
+    function seq_reverse_typed(s: @Byte, witness: T) return @Byte is
+        result: @Byte = rt_seq_new_like(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = load_i64(s)
+        while i > 0
+            i = i - 1
+            seq_append_typed(result, slot_load(data, i, raw_shift_right(load_i64(ptr_add(s, 8)), 56)), witness)
+        end while
+        return result
+    end seq_reverse_typed
+
+    -- seq_slice over the 1-based inclusive range lo..hi.
+    function seq_slice_typed(s: @Byte, lo: Count, hi: Count, witness: T) return @Byte is
+        -- An empty range (lo > hi) is an empty run and never panics (R-09-IDX-12);
+        -- rt_seq_slice returns it.
+        len: Count = load_i64(s)
+        if lo <= hi and (lo < 1 or hi > len)
+            panic_index_out_of_range()
+        end if
+        return rt_seq_slice(s, lo, hi)
+    end seq_slice_typed
+
+    -- seq_take: the first n slots (n clamped to 0..length).
+    function seq_take_typed(s: @Byte, n: Count, witness: T) return @Byte is
+        len: Count = load_i64(s)
+        bound: Count = n
+        if bound < 0
+            bound = 0
+        end if
+        if bound > len
+            bound = len
+        end if
+        result: @Byte = rt_seq_new_like(s)
+        rt_seq_put_slots(result, s, 0, bound)
+        return result
+    end seq_take_typed
+
+    -- seq_gather: items at the 1-based positions listed in `positions`.
+    function seq_gather_typed(items: @Byte, positions: @Byte, witness: T) return @Byte is
+        len_items: Count = load_i64(items)
+        len_pos: Count = load_i64(positions)
+        idata: @Byte = load_ptr(ptr_add(items, 16))
+        pdata: @Byte = load_ptr(ptr_add(positions, 16))
+        result: @Byte = rt_seq_new_like(items)
+        j: Count = 0
+        while j < len_pos
+            pos: Count = slot_load(pdata, j, raw_shift_right(load_i64(ptr_add(positions, 8)), 56))
+            if pos < 1 or pos > len_items
+                panic_index_out_of_range()
+            end if
+            seq_append_typed(result, slot_load(idata, (pos - 1), raw_shift_right(load_i64(ptr_add(items, 8)), 56)), witness)
+            j = j + 1
+        end while
+        return result
+    end seq_gather_typed
+
+    -- Set operations over Word / Real elements (slot equality). A Set is
+    -- the same seq block as a List.
+    function set_has_typed(s: @Byte, v: Count, witness: T) return Boolean is
+        n: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = 0
+        while i < n
+            if load_i64(ptr_add(data, i * 8)) == v
+                return TRUE
+            end if
+            i = i + 1
+        end while
+        return FALSE
+    end set_has_typed
+
+    function set_contains_typed(s: @Byte, v: Count, witness: T) return Boolean is
+        return set_has_typed(s, v, witness)
+    end set_contains_typed
+
+    -- set_add_inplace: appends v iff absent.
+    function set_add_inplace_typed(s: @Byte, v: Count, witness: T) is
+        if not set_has_typed(s, v, witness)
+            seq_append_typed(s, v, witness)
+        end if
+    end set_add_inplace_typed
+
+    -- set_add: a new Set of the de-duplicated elements of s plus v.
+    function set_add_typed(s: @Byte, v: Count, witness: T) return @Byte is
+        result: @Byte = rt_seq_new_like(s)
+        n: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = 0
+        while i < n
+            x: Count = load_i64(ptr_add(data, i * 8))
+            if not set_has_typed(result, x, witness)
+                seq_append_typed(result, x, witness)
+            end if
+            i = i + 1
+        end while
+        if not set_has_typed(result, v, witness)
+            seq_append_typed(result, v, witness)
+        end if
+        return result
+    end set_add_typed
+
+    -- set_remove: a new Set without v (no-op when absent).
+    function set_remove_typed(s: @Byte, v: Count, witness: T) return @Byte is
+        result: @Byte = rt_seq_new_like(s)
+        n: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = 0
+        while i < n
+            x: Count = load_i64(ptr_add(data, i * 8))
+            if x <> v
+                seq_append_typed(result, x, witness)
+            end if
+            i = i + 1
+        end while
+        return result
+    end set_remove_typed
+
+    -- set_remove_inplace: removes the first slot equal to v, shifting the
+    -- tail down; no-op when absent.
+    function set_remove_inplace_typed(s: @Byte, v: Count, witness: T) is
+        n: Count = load_i64(s)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        i: Count = 0
+        while i < n
+            if load_i64(ptr_add(data, i * 8)) == v
+                j: Count = i
+                while j < n - 1
+                    store_i64(ptr_add(data, j * 8), load_i64(ptr_add(data, (j + 1) * 8)))
+                    j = j + 1
+                end while
+                store_i64(s, n - 1)
+                return
+            end if
+            i = i + 1
+        end while
+    end set_remove_inplace_typed
+
+    -- Map operations over Word / Real keys and values (slot equality).
+    -- A Map is a seq of alternating key and value slots. K and V are
+    -- the key and value types of the instance.
+
+    -- coll_find: the slot index of key_int's pair, or -1.
+    function coll_find_typed(coll: @Byte, key_int: Count, kw: K, vw: V) return Count is
+        n: Count = load_i64(coll)
+        data: @Byte = load_ptr(ptr_add(coll, 16))
+        i: Count = 0
+        while i < n
+            if load_i64(ptr_add(data, i * 8)) == key_int
+                return i
+            end if
+            i = i + 2
+        end while
+        return -1
+    end coll_find_typed
+
+    function coll_contains_typed(coll: @Byte, key: @Byte, kw: K, vw: V) return Boolean is
+        return rt_coll_contains(coll, key)
+    end coll_contains_typed
+
+    function coll_get_typed(coll: @Byte, key: @Byte, kw: K, vw: V) return Count is
+        return rt_coll_get(coll, key)
+    end coll_get_typed
+
+    -- coll_put: replaces the value of a present key (dropping the old
+    -- one), else appends the pair.
+    function coll_put_typed(coll: @Byte, key: @Byte, v: Count, kw: K, vw: V) is
+        rt_coll_put(coll, key, v)
+    end coll_put_typed
+
+    -- coll_clone: a fresh Map holding a copy of every pair.
+    function coll_clone_typed(coll: @Byte, kw: K, vw: V) return @Byte is
+        view: @Byte = rt_coll_ordered(coll)
+        if ptr_to_int(view) <> ptr_to_int(coll)
+            return view  -- already a fresh settled copy of its own
+        end if
+        result: @Byte = rt_seq_new_like(view)
+        n: Count = load_i64(view)
+        data: @Byte = load_ptr(ptr_add(view, 16))
+        i: Count = 0
+        while i < n
+            seq_push_typed(result, load_i64(ptr_add(data, i * 8)), kw)
+            seq_push_typed(result, load_i64(ptr_add(data, (i + 1) * 8)), kw)
+            i = i + 2
+        end while
+        rt_coll_ordered_done(coll, view)
+        return result
+    end coll_clone_typed
+
+    function coll_put_persistent_typed(coll: @Byte, key: @Byte, v: Count, kw: K, vw: V) return @Byte is
+        result: @Byte = coll_clone_typed(coll, kw, vw)
+        coll_put_typed(result, key, v, kw, vw)
+        return result
+    end coll_put_persistent_typed
+
+    -- coll_remove: a fresh Map without key's pair.
+    function coll_remove_typed(coll: @Byte, key: @Byte, kw: K, vw: V) return @Byte is
+        view: @Byte = rt_coll_ordered(coll)
+        key_int: Count = ptr_to_int(key)
+        result: @Byte = rt_seq_new_like(view)
+        n: Count = load_i64(view)
+        data: @Byte = load_ptr(ptr_add(view, 16))
+        i: Count = 0
+        while i < n
+            stored: Count = load_i64(ptr_add(data, i * 8))
+            if stored <> key_int
+                seq_push_typed(result, stored, kw)
+                seq_push_typed(result, load_i64(ptr_add(data, (i + 1) * 8)), kw)
+            end if
+            i = i + 2
+        end while
+        rt_coll_ordered_done(coll, view)
+        return result
+    end coll_remove_typed
+
+    -- coll_remove_inplace: removes key's pair, shifting the tail down two
+    -- slots; no-op when absent.
+    function coll_remove_inplace_typed(coll: @Byte, key: @Byte, kw: K, vw: V) is
+        rt_coll_remove_inplace(coll, key)
+    end coll_remove_inplace_typed
+
+    -- coll_keys / coll_values: a fresh seq of the key / value slots.
+    function coll_keys_typed(coll: @Byte, kw: K, vw: V) return @Byte is
+        view: @Byte = rt_coll_ordered(coll)
+        result: @Byte = seq_new_typed(kw)
+        n: Count = load_i64(view)
+        data: @Byte = load_ptr(ptr_add(view, 16))
+        i: Count = 0
+        while i < n
+            seq_push_typed(result, load_i64(ptr_add(data, i * 8)), kw)
+            i = i + 2
+        end while
+        rt_coll_ordered_done(coll, view)
+        return result
+    end coll_keys_typed
+
+    function coll_values_typed(coll: @Byte, kw: K, vw: V) return @Byte is
+        view: @Byte = rt_coll_ordered(coll)
+        result: @Byte = seq_new_typed(kw)
+        n: Count = load_i64(view)
+        data: @Byte = load_ptr(ptr_add(view, 16))
+        i: Count = 0
+        while i < n
+            seq_push_typed(result, load_i64(ptr_add(data, (i + 1) * 8)), kw)
+            i = i + 2
+        end while
+        rt_coll_ordered_done(coll, view)
+        return result
+    end coll_values_typed
+
+    -- coll_merge: every pair of a, then those of b (b wins on a key
+    -- match).
+    function coll_merge_typed(a: @Byte, b: @Byte, kw: K, vw: V) return @Byte is
+        return rt_coll_merge(a, b)
+    end coll_merge_typed
+
+    -- coll_clear: resets the length (Word and Real slots own nothing).
+    function coll_clear_typed(coll: @Byte, kw: K, vw: V) is
+        store_i64(coll, 0)
+    end coll_clear_typed
+
+    -- coll_free: drops every slot, frees the buffer and the header.
+    function coll_free_typed(coll: @Byte, kw: K, vw: V) is
+        if coll?
+            rt_coll_tree_drop(coll)
+            coll_clear_typed(coll, kw, vw)
+            data: @Byte = load_ptr(ptr_add(coll, 16))
+            if data? and ptr_to_int(data) <> ptr_to_int(ptr_add(coll, 24))
+                rt_free(data)  -- (not the room inside coll's own block, seq_new_cap)
+            end if
+            rt_free(coll)
+        end if
+    end coll_free_typed
+
+end RuntimeCollections

@@ -1,0 +1,63 @@
+#@test_id:           T-16-CB-7-run_foreign_reply_linux
+#@spec:              R-16-CB-7, R-16-CB-5, R-16-CB-13, R-16-CB-16
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@requires-os:      linux
+#@expect:            run-pass
+#@expect-stdout:     42
+#@requires-backend:  llvm
+#@prove:             off
+
+# Linux twin of run_foreign_reply.brava: the same program with the Windows system function
+# replaced by the runtime's probe library (Runtime/probe_linux.brava; a Linux
+# build is static, so no shared library can be bound).
+
+# Sec. 16.4.3.1 R-16-CB-7 (finding #600): a request-response callback
+# called from a foreign OS thread. The callback is a thread procedure:
+# CreateThread runs it on a new thread, which blocks in the bridge until
+# the Brava side receives the request (41) and responds (42); the thread
+# then exits with the reply as its exit code, which the gateway reads
+# back with GetExitCodeThread.
+use Io
+
+type Value is 0..1000
+
+gateway ThreadGw is
+    use Hardware
+    use Channel
+
+    callback on_thread(arg: Hardware.Pointer) return Hardware.Uint32
+
+    function create_thread(attrs: Hardware.Pointer, stack: Hardware.Uint64, cb: on_thread,
+                           arg: Hardware.Pointer, flags: Hardware.Uint32, tid: Hardware.Pointer) return Hardware.Pointer
+        is external "" "brava_rt_probe_thread_start"
+    function wait_for(h: Hardware.Pointer, ms: Hardware.Uint32) return Hardware.Uint32
+        is external "" "brava_rt_probe_thread_wait"
+    function exit_code(h: Hardware.Pointer, out: Hardware.Pointer) return Hardware.Int32
+        is external "" "brava_rt_probe_thread_code"
+    function fill(dst: Hardware.Pointer, v: Hardware.Uint8, n: Hardware.Size)
+        is intrinsic "brava.mem.fill"
+    function env_block() return Hardware.Pointer
+        is external "" "brava_rt_probe_scratch"
+    function load_int64(p: Hardware.Pointer) return Hardware.Int64
+        is external "" "brava_rt_read_word"
+
+    function round_trip(n: Value) return Value require none ensure none is
+        threads: on_thread = on_thread()
+        value_h: Hardware.Pointer = create_thread(Hardware.Pointer(0), Hardware.Uint64(0), threads,
+                                            Hardware.Pointer(n), Hardware.Uint32(0), Hardware.Pointer(0))
+        arg: Hardware.Pointer = receive(threads)
+        respond(threads, Hardware.Uint32(Value(arg) + 1))
+        value_w: Hardware.Uint32 = wait_for(value_h, Hardware.Uint32(10000))
+        cell: Hardware.Pointer = env_block()
+        fill(cell, 0, 8)
+        ok: Hardware.Int32 = exit_code(value_h, cell)
+        return Value(load_int64(cell))
+    end round_trip
+end ThreadGw
+
+function main() require none ensure none is
+    Io.print_line(to_string(ThreadGw.round_trip(41)))
+end main

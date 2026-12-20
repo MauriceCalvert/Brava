@@ -1,0 +1,142 @@
+-- runtime/stream_file_l0.brava -- a layer of stream_file.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtStreamFileL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Runtime.RtStreamFileL0Plat
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    FILE_STREAM_READ: Count = 0
+
+    FILE_STREAM_TRUNCATE: Count = 1
+
+    FILE_STREAM_APPEND: Count = 2
+
+    FILE_STREAM_NEW: Count = 3
+
+    FQ_CONDITION: Count = 8
+
+    FQ_HEAD: Count = 16
+
+    FQ_TAIL: Count = 24
+
+    FQ_ACTIVITY: Count = 32  -- zero before start, then one plus outstanding jobs
+
+    FQ_CAPACITY: Count = 32
+
+    FJ_NEXT: Count = 0
+
+    FJ_REFS: Count = 8
+
+    FJ_COMPLETE: Count = 16
+
+    FJ_FILE: Count = 24
+
+    FJ_DATA: Count = 32
+
+    FJ_KIND: Count = 40
+
+    FJ_ARGUMENT: Count = 48
+
+    FJ_RESULT: Count = 56
+
+    FJ_CANCELLED: Count = 64
+
+    FJ_BYTES: Count = 72
+
+    FJ_OPEN: Count = 0
+
+    FJ_READ: Count = 1
+
+    FJ_WRITE: Count = 2
+
+    FJ_SEEK: Count = 3
+
+    FJ_POSITION: Count = 4
+
+    FILE_NATIVE: Count = 8
+
+    FILE_EOF: Count = 16
+
+    FILE_BYTES: Count = 24
+
+    function stream_file_worker_address() return @Byte
+        is intrinsic "brava.code_address" "stream_file_worker"
+
+    function stream_file_release(file: @Byte) is
+        if atomic_add(file, -1) == 1
+            handle: Count = load_i64(ptr_add(file, FILE_NATIVE))
+            if handle <> -1
+                stream_file_close_native(handle)
+            end if
+            free(file)
+        end if
+    end stream_file_release
+
+    function stream_file_job(file: @Byte, kind: Count, request: Count, data: @Byte) return @Byte is
+        job: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, FJ_BYTES)
+        if job?
+            _ = atomic_add(file, 1)
+            store_i64(ptr_add(job, FJ_REFS), 1)
+            store_ptr(ptr_add(job, FJ_FILE), file)
+            store_ptr(ptr_add(job, FJ_DATA), data)
+            store_i64(ptr_add(job, FJ_KIND), kind)
+            store_i64(ptr_add(job, FJ_ARGUMENT), request)
+        end if
+        return job
+    end stream_file_job
+
+    function stream_file_job_release(job: @Byte) is
+        if atomic_add(ptr_add(job, FJ_REFS), -1) == 1
+            data: @Byte = load_ptr(ptr_add(job, FJ_DATA))
+            if load_i64(ptr_add(job, FJ_KIND)) == FJ_READ
+                seq_release(data)
+            else
+                free(data)
+            end if
+            stream_file_release(load_ptr(ptr_add(job, FJ_FILE)))
+            free(job)
+        end if
+    end stream_file_job_release
+
+    function stream_file_submit(job: @Byte) return Boolean is
+        queue: @Byte = ptr_add(static_block(), STATIC_FILE_QUEUE)
+        activity: @Byte = ptr_add(queue, FQ_ACTIVITY)
+        Kernel32.acquire_srw_lock_exclusive(queue)
+        active: Count = load_i64(activity)
+        if active == 0
+            if not stream_file_start_worker(stream_file_worker_address())
+                Kernel32.release_srw_lock_exclusive(queue)
+                return FALSE
+            end if
+            active = 1
+        end if
+        if active > FQ_CAPACITY
+            Kernel32.release_srw_lock_exclusive(queue)
+            return FALSE
+        end if
+        _ = atomic_add(ptr_add(job, FJ_REFS), 1)
+        tail: @Byte = load_ptr(ptr_add(queue, FQ_TAIL))
+        if tail?
+            store_ptr(ptr_add(tail, FJ_NEXT), job)
+        else
+            store_ptr(ptr_add(queue, FQ_HEAD), job)
+        end if
+        store_ptr(ptr_add(queue, FQ_TAIL), job)
+        store_i64(activity, raw_add(active, 1))
+        Kernel32.wake_condition_variable(ptr_add(queue, FQ_CONDITION))
+        Kernel32.release_srw_lock_exclusive(queue)
+        return TRUE
+    end stream_file_submit
+
+    function os_stream_file_close(handle: Count) is
+        stream_file_release(int_to_ptr(handle))
+    end os_stream_file_close
+
+end Runtime.RtStreamFileL0

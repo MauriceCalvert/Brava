@@ -1,0 +1,326 @@
+-- runtime/sched_l1.brava -- a layer of sched.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtSchedL1 is
+    use Runtime.RtChannelsL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL0
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    T_DEBUG_STACK_PCS: Count = T_DEBUG_STACK_COUNT + 8
+
+    T_DEBUG_STACK_REGISTERS: Count = T_DEBUG_STACK_PCS + DEBUG_STACK_FRAMES * 8
+
+    DEBUG_TASK_BYTES: Count = T_DEBUG_STACK_REGISTERS + DEBUG_STACK_REGISTERS * 8
+
+    -- the scheduler's words, the run queues' directory, the program
+    -- thread's worker block, the dead record
+    function sched_s() return @Sched is
+        return sched_record(ptr_add(static_block(), STATIC_SCHED))
+    end sched_s
+
+    function sched_lock() is
+        Kernel32.acquire_srw_lock_exclusive(sched_s().lock)
+    end sched_lock
+
+    -- The lock is held: take the sleeping worker wb off the stack and wake
+    -- it.
+    function sched_claim(wb: @Byte) is
+        sched_unsleep(wb)
+        atomic_store(ptr_add(wb, WB_CLAIMED), 1)
+        fence()
+        Kernel32.wake_condition_variable(ptr_add(wb, WB_CV))
+    end sched_claim
+
+    -- The lock is held: unlink wb from the sleepers and uncount it.
+    function sched_unsleep(wb: @Byte) is
+        s: @Sched = sched_s()
+        c: @Byte = s.sleepers
+        if not c?
+            return
+        end if
+        if same(c, wb)
+            s.sleepers = rdp(c, WB_NEXT)
+            s.idle_n = raw_sub(s.idle_n, 1)
+            return
+        end if
+        prev: @Byte = c
+        c = rdp(c, WB_NEXT)
+        while c?
+            if same(c, wb)
+                wrp(prev, WB_NEXT, rdp(c, WB_NEXT))
+                s.idle_n = raw_sub(s.idle_n, 1)
+                return
+            end if
+            prev = c
+            c = rdp(c, WB_NEXT)
+        end while
+    end sched_unsleep
+
+    -- Is every other worker asleep?
+    function sched_others_idle() return Boolean is
+        s: @Sched = sched_s()
+        return s.idle_n >= s.extra
+    end sched_others_idle
+
+    -- ── Task records ────────────────────────────────────────────────────
+
+    -- Append a task to the all-tasks list and number it.
+    function sched_link(t: @Byte) is
+        s: @Sched = sched_s()
+        id: Count = s.next_id
+        wr(t, T_ID, id)
+        s.next_id = raw_add(id, 1)
+        tail: @Byte = s.tail
+        if tail?
+            wrp(tail, T_NEXT, t)
+        else
+            s.head = t
+        end if
+        s.tail = t
+    end sched_link
+
+    -- Does any task of scope s still run?
+    function sched_scope_busy(s: @Byte) return Boolean is
+        t: @Byte = sched_s().head
+        while t?
+            if same(rdp(t, T_SCOPE), s) and rd(t, TASK_STATE) <> TASK_ENDED
+                return TRUE
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        return FALSE
+    end sched_scope_busy
+
+    -- ── Readiness ───────────────────────────────────────────────────────
+
+    function sched_deadline_reached(t: @Byte) return Boolean is
+        dk: Count = rd(t, T_DL_KIND)
+        if dk == 1
+            return not raw_ult(Kernel32.get_tick_count_64(), rd(t, T_REAL_DL))
+        end if
+        if dk == 2
+            return not raw_ult(mock_clock_read(), rd(t, T_MOCK_DL))
+        end if
+        return FALSE
+    end sched_deadline_reached
+
+    -- R-13-DET-7: when every blocked task waits in join, send or receive
+    -- (or, a scope's release, for children that do), mark each of those
+    -- tasks for the Deadlock panic: T_CLOSED = 10 + the wait kind. A select,
+    -- a timer or a callback wait is a Concurrent or external wait: the
+    -- program is then not a Core deadlock and TRUE is not returned. The
+    -- lock is held.
+    function sched_deadlock_all() return Boolean is
+        victims: Count = 0
+        t: @Byte = sched_s().head
+        while t?
+            if rd(t, TASK_STATE) == TASK_BLOCKED
+                wk: Count = rd(t, T_WAIT_KIND)
+                if wk == WAIT_RECEIVE or wk == WAIT_SEND or wk == WAIT_JOIN
+                    victims = raw_add(victims, 1)
+                elsif wk <> WAIT_SCOPE
+                    return FALSE
+                end if
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        if victims == 0
+            return FALSE
+        end if
+        t = sched_s().head
+        while t?
+            if rd(t, TASK_STATE) == TASK_BLOCKED
+                wk2: Count = rd(t, T_WAIT_KIND)
+                if wk2 == WAIT_RECEIVE or wk2 == WAIT_SEND or wk2 == WAIT_JOIN
+                    wr(t, T_CLOSED, raw_add(10, wk2))
+                end if
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        return TRUE
+    end sched_deadlock_all
+
+    -- TaskCancelled is being delivered to t: mark it delivered. Its grace
+    -- period started at the kill request (sched_kill).
+    function sched_mark_cancelled(t: @Byte) is
+        wr(t, T_KILL, 0)
+        wr(t, T_KILLED, 1)
+    end sched_mark_cancelled
+
+    -- Is t still running past the grace period that started at its kill
+    -- request? The program root is never escalated (no handle can kill
+    -- it).
+    function sched_escalation_due(t: @Byte) return Boolean is
+        kd: Count = rd(t, T_GRACE_DL)
+        if kd == 0 or rd(t, TASK_STATE) == TASK_ENDED or same(t, sched_s().head)
+            return FALSE
+        end if
+        return not raw_ult(Kernel32.get_tick_count_64(), kd)
+    end sched_escalation_due
+
+    function sched_task_bytes() return Count is
+        if sched_capture_task_stacks()
+            return DEBUG_TASK_BYTES
+        end if
+        return TASK_BYTES
+    end sched_task_bytes
+
+    -- Link the current task t into the waiter list of the channel it waits
+    -- on. The lock is held.
+    function sched_wl_add(t: @Byte, kind: Count, ch: @Byte) is
+        if (kind <> WAIT_RECEIVE and kind <> WAIT_SEND) or (not ch?)
+            return
+        end if
+        if not rdp(ch, CH_QUEUE)?
+            return  -- a callback record
+        end if
+        h: @Byte = rdp(ch, CH_WL_HEAD)
+        wrp(t, T_WPREV, NONE)
+        wrp(t, T_WNEXT, h)
+        wrp(t, T_WCH, ch)
+        if h?
+            wrp(h, T_WPREV, t)
+        end if
+        wrp(ch, CH_WL_HEAD, t)
+        wr(ch, CH_WL_COUNT, raw_add(rd(ch, CH_WL_COUNT), 1))
+    end sched_wl_add
+
+    -- Unlink t from the waiter list it is in, if any. The lock is held.
+    function sched_wl_del(t: @Byte) is
+        ch: @Byte = rdp(t, T_WCH)
+        if not ch?
+            return
+        end if
+        p: @Byte = rdp(t, T_WPREV)
+        n: @Byte = rdp(t, T_WNEXT)
+        if p?
+            wrp(p, T_WNEXT, n)
+        else
+            wrp(ch, CH_WL_HEAD, n)
+        end if
+        if n?
+            wrp(n, T_WPREV, p)
+        end if
+        wr(ch, CH_WL_COUNT, raw_sub(rd(ch, CH_WL_COUNT), 1))
+        wrp(t, T_WCH, NONE)
+        wrp(t, T_WPREV, NONE)
+        wrp(t, T_WNEXT, NONE)
+    end sched_wl_del
+
+    -- Take the oldest task off ring (NONE when empty). The lock is held.
+    function sched_q_take(ring: @Byte) return @Byte is
+        if not ring?
+            return NONE
+        end if
+        cnt: Count = rd(ring, RING_COUNT)
+        if cnt == 0
+            return NONE
+        end if
+        head: Count = rd(ring, RING_HEAD)
+        t: @Byte = rdp(ring, raw_add(RING_SLOTS, raw_shift_left(head, 3)))
+        wr(ring, RING_HEAD, raw_bit_and(raw_add(head, 1), 255))
+        wr(ring, RING_COUNT, raw_sub(cnt, 1))
+        return t
+    end sched_q_take
+
+    -- Is a task ready to run that no worker runs or must run (the lock
+    -- is held)? A task pinned to a worker's thread waits for that worker.
+    function sched_work_waits() return Boolean is
+        t: @Byte = sched_s().head
+        while t?
+            if rd(t, TASK_STATE) == TASK_READY and rd(t, T_ACTIVE) == 0 and rd(t, T_HOME) == 0
+                return TRUE
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        return FALSE
+    end sched_work_waits
+
+    -- Sleep ms milliseconds of real time; a callback signalling ends it
+    -- early.
+    function sched_sleep_ms(ms: Count) is
+        ev: @Byte = sched_s().cb_wake
+        if ev?
+            _ = Kernel32.wait_for_single_object(ev, ms)
+            return
+        end if
+        Kernel32.sleep(ms)
+    end sched_sleep_ms
+
+    -- Can an external completion wake the blocked task t?
+    function sched_foreign_wait(t: @Byte) return Boolean is
+        if rd(t, TASK_STATE) <> TASK_BLOCKED
+            return FALSE
+        end if
+        wk: Count = rd(t, T_WAIT_KIND)
+        if wk == WAIT_EXTERNAL
+            return TRUE
+        end if
+        if wk == WAIT_RECEIVE or wk == WAIT_SEND or wk == WAIT_DRAINED
+            return not rdp(rdp(t, T_WAIT_OBJ), CH_QUEUE)?
+        end if
+        if wk == WAIT_TIMER or wk == WAIT_SELECT
+            n: Count = rd(t, T_SEL_N)
+            arr: @Byte = rdp(t, T_SEL_ARR)
+            i: Count = 0
+            while i < n
+                target: Count = rd(arr, raw_shift_left(i, 3))
+                if raw_bit_and(target, 1) <> 0
+                    return TRUE
+                end if
+                if not rdp(int_to_ptr(target), CH_QUEUE)?
+                    return TRUE
+                end if
+                i = raw_add(i, 1)
+            end while
+        end if
+        return FALSE
+    end sched_foreign_wait
+
+    -- ── Select ──────────────────────────────────────────────────────────
+
+    -- Is the current task the only one still running? The lock is held.
+    function sched_alone(cur: @Byte) return Boolean is
+        t: @Byte = sched_s().head
+        while t?
+            if (not same(t, cur)) and rd(t, TASK_STATE) <> TASK_ENDED
+                return FALSE
+            end if
+            t = rdp(t, T_NEXT)
+        end while
+        return TRUE
+    end sched_alone
+
+public
+
+    function mock_clock_read() return Count is
+        return sched_s().mock_clock
+    end mock_clock_read
+
+public
+
+    function mock_clock_advance_to(t: Count) is
+        s: @Sched = sched_s()
+        if raw_ult(s.mock_clock, t)
+            s.mock_clock = t
+        end if
+    end mock_clock_advance_to
+
+public
+
+    function mock_timestamp_offset_read() return Count is
+        return sched_s().mock_offset
+    end mock_timestamp_offset_read
+
+public
+
+    function mock_timestamp_offset_set(v: Count) is
+        s: @Sched = sched_s()
+        s.mock_offset = v
+    end mock_timestamp_offset_set
+
+end Runtime.RtSchedL1

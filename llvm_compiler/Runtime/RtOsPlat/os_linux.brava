@@ -1,0 +1,169 @@
+-- runtime/os_linux.brava -- the OS-backed standard library surface on Linux
+-- (findings #707, #720): the environment and the file read over system
+-- calls. os_windows.brava implements the Windows counterparts;
+-- os.brava holds the OsName operations both share.
+--
+-- An OsName is a List of UTF-16 code units on every platform (§17.11.1); a
+-- Linux name is a byte sequence. Invalid UTF-8 bytes round-trip through
+-- reserved surrogate code units.
+
+package Runtime.RtOsPlat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1Plat
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- Environment.env over OsName: the value, or NONE when not set.
+    function os_env(name: @Byte) return @Byte is
+        key: @Byte = os_name_bytes(name)
+        key_bytes: Count = c_length(key)
+        result: @Byte = NONE
+        i: Count = 0
+        e: @Byte = env_entry(0)
+        while e? and not result?
+            if env_entry_is(e, key, key_bytes)
+                value: @Byte = ptr_add(e, raw_add(key_bytes, 1))
+                result = os_name_of_bytes(value, c_length(value))
+            end if
+            i = raw_add(i, 1)
+            e = env_entry(i)
+        end while
+        free(key)
+        return result
+    end os_env
+
+    -- Environment.env_all: every variable in platform order, as a
+    -- List(OsName) of name, value, name, value, ...
+    function os_env_all() return @Byte is
+        result: @Byte = seq_new_raw()
+        i: Count = 0
+        e: @Byte = env_entry(0)
+        while e?
+            n: Count = c_length(e)
+            eq: Count = 0
+            while eq < n and Count(load_byte(ptr_add(e, eq))) <> 61
+                eq = raw_add(eq, 1)
+            end while
+            if eq > 0 and eq < n
+                seq_append(result, ptr_to_int(os_name_of_bytes(e, eq)))
+                seq_append(result, ptr_to_int(
+                    os_name_of_bytes(ptr_add(e, raw_add(eq, 1)), raw_sub(raw_sub(n, eq), 1))))
+            end if
+            i = raw_add(i, 1)
+            e = env_entry(i)
+        end while
+        return result
+    end os_env_all
+
+    -- The bytes of the file at the File.OsName path (finding #720), or NONE
+    -- when it cannot be opened or read.
+    function os_read_all(path: @Byte) return @Byte is
+        cpath: @Byte = os_name_bytes(path)
+        fd: Count = syscall3(SYS_OPEN, ptr_to_int(cpath), 0, 0)
+        free(cpath)
+        if fd < 0
+            return NONE
+        end if
+        chunk: @Byte = heap_new(READ_CHUNK)
+        bytes: @Byte = seq_new_raw_tag(SEQ_TAG_BYTES)
+        failed: Boolean = FALSE
+        reading: Boolean = TRUE
+        while reading
+            got: Count = syscall3(SYS_READ, fd, ptr_to_int(chunk), READ_CHUNK)
+            if got == 0
+                reading = FALSE
+            elsif got > 0
+                k: Count = 0
+                while k < got
+                    seq_append(bytes, Count(load_byte(ptr_add(chunk, k))))
+                    k = raw_add(k, 1)
+                end while
+                if seq_length(bytes) > READ_ALL_LIMIT
+                    -- Over the limit: stop here (one chunk past it at most).
+                    reading = FALSE
+                end if
+            elsif got <> -4  -- (-4, EINTR: read again)
+                failed = TRUE
+                reading = FALSE
+            end if
+        end while
+        free(chunk)
+        _ = syscall1(SYS_CLOSE, fd)
+        if failed
+            seq_release(bytes)
+            return NONE
+        end if
+        return bytes
+    end os_read_all
+
+    -- Linux uses the atomic rename syscall and never requests a backup.
+    function os_file_staged_rename(from: @Byte, upto: @Byte, backup: @Byte) return Count is
+        return plat_replace_directory(from, upto)
+    end os_file_staged_rename
+
+    -- The entry names of the directory ("." and ".." left out), a List of
+    -- OsName cells as env_all's; NONE when it cannot be listed.
+    function plat_list(path: @Byte, template: @Byte) return @Byte is
+        cpath: @Byte = os_name_bytes(path)
+        fd: Count = syscall3(SYS_OPEN, ptr_to_int(cpath), raw_bit_or(O_DIRECTORY, O_CLOEXEC), 0)
+        free(cpath)
+        if fd < 0
+            return NONE
+        end if
+        buf: @Byte = heap_new(DIRENT_BYTES)
+        result: @Byte = seq_new_like(template)
+        failed: Boolean = FALSE
+        reading: Boolean = TRUE
+        while reading
+            got: Count = syscall3(SYS_GETDENTS64, fd, ptr_to_int(buf), DIRENT_BYTES)
+            if got == 0
+                reading = FALSE
+            elsif got < 0
+                if got <> -4
+                    failed = TRUE
+                    reading = FALSE
+                end if
+            else
+                at: Count = 0
+                while at < got
+                    entry: @Byte = ptr_add(buf, at)
+                    length: Count = raw_bit_and(load_i64(ptr_add(entry, 16)), 65535)
+                    name: @Byte = ptr_add(entry, 19)
+                    n: Count = c_length(name)
+                    dots: Boolean = Count(load_byte(name)) == 46 and (n == 1 or (n == 2 and Count(load_byte(ptr_add(name, 1))) == 46))
+                    if not dots
+                        seq_append(result, ptr_to_int(os_name_of_bytes(name, n)))
+                    end if
+                    if seq_length(result) > LIST_ENTRY_LIMIT
+                        -- Over the limit: stop (the caller sees the excess).
+                        reading = FALSE
+                        length = 0
+                    end if
+                    if length == 0
+                        at = got
+                    else
+                        at = raw_add(at, length)
+                    end if
+                end while
+            end if
+        end while
+        free(buf)
+        _ = syscall1(SYS_CLOSE, fd)
+        if failed
+            seq_release(result)
+            return NONE
+        end if
+        return result
+    end plat_list
+
+end Runtime.RtOsPlat

@@ -1,0 +1,299 @@
+-- runtime/probe_linux.brava -- the foreign library of the Linux runtime's
+-- tests (operator ruling 2026-12-12, archive/root_2026-12/linux_port_report.md "Decisions
+-- taken", item 3).
+--
+-- A Linux build is static: there is no dynamic loader, so a gateway cannot
+-- bind a function of a shared library. The fixtures of the foreign-call
+-- and callback rules (R-16-EXT-*, R-16-HWTYPE-*, R-16-CB-*, R-13-KILL-5,
+-- R-15-CAT-7) bind Windows system functions; their Linux twins bind the
+-- functions below with the full form's empty library, `is external ""
+-- "brava_rt_probe_<name>"`, which names the runtime. Each function is a
+-- C-ABI function (System V: arguments in registers, the result in rax) of
+-- the kind the Windows fixtures use, written over the runtime's own
+-- platform layer:
+--
+--   process, time, threads   pid, ticks, thread_id, sleep, widths
+--   memory the callee owns   scratch, image, fill, move
+--   callback registry        slot_alloc, slot_set, slot_free (FlsAlloc:
+--                            the callback runs on the thread that frees)
+--   synchronous callbacks    enum (EnumSystemCodePagesW: the callback runs
+--                            on the calling thread until it answers 0)
+--   callbacks on a thread    submit (TrySubmitThreadpoolCallback), and
+--                            thread_start / thread_wait / thread_code /
+--                            thread_close (CreateThread and its handle):
+--                            the callback's trampoline is the start
+--                            routine of a thread made with clone
+--
+-- The thread is the foreign thread of the callback rules: the runtime made
+-- it with `clone`, yet the code that runs on it is C-ABI code calling the
+-- callback's thunk, so the trampoline sees a thread it did not create. The
+-- thunk (callbacks.brava) loads the record into r10 and jumps: r10 and r11
+-- are scratch registers in both the System V and the Windows convention,
+-- and the trampoline is compiled with the target's default convention, so
+-- the callback needs no System V variant.
+--
+-- Every function raises nothing (it is called as foreign code). A thread
+-- the probe starts keeps its stack for the life of the process (as every
+-- thread of the runtime does) and is charged to the memory budget as a
+-- worker thread is.
+
+package Runtime.RtProbePlat is
+    use Runtime.RtBudget
+    use Runtime.RtBudgetL0
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    SYS_GETPID: Count = 39
+
+    -- The probe's area in the static block (STATIC_PROBE): four callback
+    -- slots of two words (the callback, its value), a 64-byte scratch
+    -- block, and the 16-byte image block.
+    PROBE_SLOTS:   Count = 4
+    PROBE_SCRATCH: Count = 64
+    PROBE_IMAGE:   Count = 128
+
+    PROBE_PAGES: Count = 8
+
+    function probe_area() return @Byte is
+        return ptr_add(static_block(), STATIC_PROBE)
+    end probe_area
+
+    function call_code_word(f: @Byte, a: @Byte, b: @Byte) return Count
+        is intrinsic "brava.call_code_word"
+
+    function probe_pool_address() return @Byte
+        is intrinsic "brava.code_address" "probe_pool_main"
+
+    function probe_thread_address() return @Byte
+        is intrinsic "brava.code_address" "probe_thread_main"
+
+    -- GetCurrentProcessId
+    function probe_pid() return Count is
+        return syscall0(SYS_GETPID)
+    end probe_pid
+
+    -- GetTickCount: milliseconds, the low 32 bits.
+    function probe_ticks() return Count is
+        return Kernel32.get_tick_count()
+    end probe_ticks
+
+    -- GetCurrentThreadId
+    function probe_thread_id() return Count is
+        return Kernel32.get_current_thread_id()
+    end probe_thread_id
+
+    -- Sleep
+    function probe_sleep(milliseconds: Count) is
+        Kernel32.sleep(raw_bit_and(milliseconds, 4294967295))
+    end probe_sleep
+
+    -- A 32-bit argument returned at 64 bits: the argument's exact value.
+    function probe_widths(which: Count) return Count is
+        return raw_bit_and(which, 4294967295)
+    end probe_widths
+
+    -- The callee's own writable memory (64 bytes), zero at the start.
+    function probe_scratch() return @Byte is
+        return ptr_add(probe_area(), PROBE_SCRATCH)
+    end probe_scratch
+
+    -- The first bytes of the program's image (GetModuleHandleW): the 16-byte
+    -- block whose first two bytes are 77 and 90.
+    function probe_image(name: @Byte) return @Byte is
+        image: @Byte = ptr_add(probe_area(), PROBE_IMAGE)
+        store_byte(image, Byte(77))
+        store_byte(ptr_add(image, 1), Byte(90))
+        return image
+    end probe_image
+
+    -- FreeEnvironmentStringsW(block): the scratch block is the runtime's,
+    -- so there is nothing to give back; 1.
+    function probe_release(block: @Byte) return Count is
+        return 1
+    end probe_release
+
+    -- RtlFillMemory(destination, length, fill)
+    function probe_fill(destination: Count, length: Count, value: Count) is
+        d: @Byte = int_to_ptr(destination)
+        b: Byte = Byte(raw_bit_and(value, 255))
+        i: Count = 0
+        while i < length
+            store_byte(ptr_add(d, i), b)
+            i = raw_add(i, 1)
+        end while
+    end probe_fill
+
+    -- RtlMoveMemory(destination, source, length), overlap allowed.
+    function probe_move(destination: @Byte, source: @Byte, length: Count) is
+        Kernel32.rtl_move_memory(destination, source, length)
+    end probe_move
+
+    -- FlsAlloc(callback): a slot number (never 0), or 0 when none is free.
+    function probe_slot_alloc(routine: @Byte) return Count is
+        area: @Byte = probe_area()
+        i: Count = 0
+        while i < PROBE_SLOTS
+            slot: @Byte = ptr_add(area, raw_shift_left(i, 4))
+            if compare_swap(slot, 0, ptr_to_int(routine)) == 0
+                store_i64(ptr_add(slot, 8), 0)
+                return raw_add(i, 1)
+            end if
+            i = raw_add(i, 1)
+        end while
+        return 0
+    end probe_slot_alloc
+
+    -- FlsSetValue(slot, value): 1, or 0 for a slot that is not allocated.
+    function probe_slot_set(index: Count, value: Count) return Count is
+        n: Count = raw_bit_and(index, 4294967295)
+        if n < 1 or n > PROBE_SLOTS
+            return 0
+        end if
+        slot: @Byte = ptr_add(probe_area(), raw_shift_left(raw_sub(n, 1), 4))
+        if load_i64(slot) == 0
+            return 0
+        end if
+        store_i64(ptr_add(slot, 8), value)
+        return 1
+    end probe_slot_set
+
+    -- FlsFree(slot): the slot's callback runs on this thread with the
+    -- slot's value when the value is not null; 1, or 0 for a slot that is
+    -- not allocated.
+    function probe_slot_free(index: Count) return Count is
+        n: Count = raw_bit_and(index, 4294967295)
+        if n < 1 or n > PROBE_SLOTS
+            return 0
+        end if
+        slot: @Byte = ptr_add(probe_area(), raw_shift_left(raw_sub(n, 1), 4))
+        cb: Count = load_i64(slot)
+        if cb == 0
+            return 0
+        end if
+        value: Count = load_i64(ptr_add(slot, 8))
+        store_i64(ptr_add(slot, 8), 0)
+        store_i64(slot, 0)
+        if value <> 0
+            call_code(int_to_ptr(cb), int_to_ptr(value), NONE)
+        end if
+        return 1
+    end probe_slot_free
+
+    -- EnumSystemCodePagesW(callback, flags): calls callback(name) on this
+    -- thread for each of eight names, until it returns 0; 1.
+    function probe_enum(routine: @Byte, flags: Count) return Count is
+        name: @Byte = ptr_add(probe_area(), PROBE_SCRATCH)
+        i: Count = 0
+        while i < PROBE_PAGES
+            r: Count = call_code_word(routine, name, NONE)
+            if raw_bit_and(r, 4294967295) == 0
+                return 1
+            end if
+            i = raw_add(i, 1)
+        end while
+        return 1
+    end probe_enum
+
+    -- A thread's start: the pool callback gets (instance, context).
+    function probe_pool_main(rec: @Byte) is
+        routine: @Byte = load_ptr(rec)
+        context: @Byte = load_ptr(ptr_add(rec, 8))
+        free(rec)
+        call_code(routine, int_to_ptr(1), context)
+    end probe_pool_main
+
+    -- TrySubmitThreadpoolCallback(callback, context, environment): the
+    -- callback runs on a thread of its own with (1, context); 1, or 0 when
+    -- no thread could be made.
+    function probe_submit(routine: @Byte, context: @Byte, environment: @Byte) return Count is
+        rec: @Byte = try_acquire_zeroed(STORE_CALLBACK_ARGS, 16)
+        if not rec?
+            return 0
+        end if
+        store_ptr(rec, routine)
+        store_ptr(ptr_add(rec, 8), context)
+        if not budget_reserve(BUDGET_WORKER_BYTES)
+            free(rec)
+            return 0
+        end if
+        if not linux_spawn(probe_pool_address(), rec)
+            budget_refund(BUDGET_WORKER_BYTES)
+            free(rec)
+            return 0
+        end if
+        return 1
+    end probe_submit
+
+    -- A thread's start: runs the routine with its parameter, keeps the
+    -- result as the exit code and signals the end.
+    function probe_thread_main(rec: @Byte) is
+        code: Count = call_code_word(load_ptr(rec), load_ptr(ptr_add(rec, 8)), NONE)
+        store_i64(ptr_add(rec, 24), raw_bit_and(code, 4294967295))
+        atomic_store(ptr_add(rec, 16), 1)
+        futex_wake(ptr_add(rec, 16), 1)
+    end probe_thread_main
+
+    -- CreateThread(attributes, stack, routine, parameter, flags, id): the
+    -- thread's handle (a record), or null; the attributes, the stack size,
+    -- the flags and the id are ignored.
+    function probe_thread_start(attributes: @Byte, stack: Count, routine: @Byte, parameter: @Byte, flags: Count, id: @Byte) return @Byte is
+        rec: @Byte = try_acquire_zeroed(STORE_CALLBACK_ARGS, 32)
+        if not rec?
+            return NONE
+        end if
+        store_ptr(rec, routine)
+        store_ptr(ptr_add(rec, 8), parameter)
+        if not budget_reserve(BUDGET_WORKER_BYTES)
+            free(rec)
+            return NONE
+        end if
+        if not linux_spawn(probe_thread_address(), rec)
+            budget_refund(BUDGET_WORKER_BYTES)
+            free(rec)
+            return NONE
+        end if
+        return rec
+    end probe_thread_start
+
+    -- WaitForSingleObject(thread, milliseconds): 0 when the thread has
+    -- ended, 258 when the time ran out.
+    function probe_thread_wait(handle: @Byte, milliseconds: Count) return Count is
+        ms: Count = raw_bit_and(milliseconds, 4294967295)
+        deadline: Count = raw_add(monotonic_ms(), ms)
+        while atomic_load(ptr_add(handle, 16)) == 0
+            left: Count = raw_sub(deadline, monotonic_ms())
+            if ms <> 4294967295 and left <= 0
+                return 258
+            end if
+            if ms == 4294967295
+                left = INFINITE_MS
+            end if
+            _ = futex_wait(ptr_add(handle, 16), 0, left)
+        end while
+        return 0
+    end probe_thread_wait
+
+    -- GetExitCodeThread(thread, out): stores the routine's result (a
+    -- 32-bit word) at out; 1.
+    function probe_thread_code(handle: @Byte, out: @Byte) return Count is
+        store_i64(out, load_i64(ptr_add(handle, 24)))
+        return 1
+    end probe_thread_code
+
+    -- CloseHandle(thread): the handle's record is given back once the
+    -- thread has ended (a thread still running keeps the record).
+    function probe_thread_close(handle: @Byte) return Count is
+        if atomic_load(ptr_add(handle, 16)) <> 0
+            free(handle)
+        end if
+        return 1
+    end probe_thread_close
+
+end Runtime.RtProbePlat

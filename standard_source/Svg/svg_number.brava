@@ -1,0 +1,476 @@
+# svg_number.brava
+#
+# §17.47 Svg: reading SVG numbers (R-17-SVG-9). A number in the
+# document is converted to the nearest binary64 value, ties to even,
+# whatever its length, so the shortest round-trip form the writer uses
+# (R-17-FORMAT-2) reads back as the same float (R-17-SVG-10).
+#
+# The conversion keeps at most MAX_DIGITS significant digits: a digit
+# after them only matters through being non-zero, which a final digit 1
+# records (no binary64 halfway point needs more than 767 significant
+# digits). The common case -- at most 15 digits and a power of ten up to
+# 10^22 -- is one correctly rounded multiplication or division of two
+# exact doubles; the rest is exact integer arithmetic on base-2^28
+# limbs: a 57-bit quotient by bitwise long division, then rounding to 53
+# bits (or fewer below 2^-1022), ties to even.
+
+package Svg is
+    use Collections
+    use Discrete
+    use Math
+    use Memory
+internal
+
+    MAX_DIGITS = 800
+    # Saturation of an absurd exponent: far outside every range, so any
+    # such number is out of range or clamps, and the arithmetic stays small.
+    MAX_EXPONENT = 100_000
+    # The magnitude given to a number too large for binary64: outside
+    # every range the reader checks, so it is reported, or clamped.
+    HUGE: Real64 = 1.0e300
+
+    type Digit       is 0..9
+    type DigitCount  is 0..MAX_DIGITS + 2
+    type Exponent10  is -2 * MAX_EXPONENT..2 * MAX_EXPONENT
+    type Cursor      is 1..MAX_LENGTH + 1
+    type CodeValue   is 0..0x10_FFFF
+
+    # A limb of a big natural number: base 2^28, little-endian, no zero
+    # limb at the top (the empty list is 0).
+    LIMB_BASE = 268_435_456
+    type Limb      is 0..LIMB_BASE - 1
+    type LimbWide  is -2 ** 62..2 ** 62
+    type BitCount  is 0..1_000_000
+    type PositiveBits is 0..2 ** 63 - 1
+
+    function positive_bits_to_real(x: PositiveBits) return Real64
+        require none ensure none is intrinsic "brava.bitcast_i64_to_f64"
+
+    # The result of scanning one number.
+    group Scanned is
+        found: Boolean          # a number was there
+        value: Real64           # its value (±HUGE beyond binary64)
+        next:  Cursor           # the position after it
+    end Scanned
+
+    function code_at(text: String, at: Cursor) return CodeValue
+        require none
+        ensure  none
+    is
+        if at > count(text)
+            return 0
+        end if
+        return Discrete.code(text[at])
+    end code_at
+
+    function is_digit_code(value: CodeValue) return Boolean
+        require none
+        ensure  none
+    is
+        return value >= 48 and value <= 57
+    end is_digit_code
+
+    # SVG's number grammar at text[at]:
+    #   sign? (digits ("." digits?)? | "." digits) (("e" | "E") sign? digits)?
+    # The exponent is taken only when digits follow it (so "1em" is the
+    # number 1 then "em").
+    function scan_number(text: String, at: Cursor) return Scanned
+        require none
+        ensure  none
+    is
+        length: Cursor = count(text) + 1
+        walk: Cursor = at
+        negative: Boolean = FALSE
+        here: CodeValue = code_at(text, walk)
+        if here == 43 or here == 45          # + -
+            negative = here == 45
+            if walk < length
+                walk = walk + 1
+            end if
+        end if
+        mutable digits: List(Digit) = List()
+        kept: DigitCount = 0
+        sticky: Boolean = FALSE
+        scale: Exponent10 = 0              # digits dropped before the point, minus digits kept after it
+        seen: Boolean = FALSE
+        # Integer part.
+        while walk < length and is_digit_code(code_at(text, walk))
+            seen = TRUE
+            value: CodeValue = code_at(text, walk)
+            if kept > 0 or value > 48
+                if kept < MAX_DIGITS
+                    digits = append(digits, Digit(value - 48))
+                    kept = kept + 1
+                else
+                    if value > 48
+                        sticky = TRUE
+                    end if
+                    if scale < MAX_EXPONENT
+                        scale = scale + 1
+                    end if
+                end if
+            end if
+            walk = walk + 1
+        end while
+        # Fraction.
+        if walk < length and code_at(text, walk) == 46
+            walk = walk + 1
+            fraction_seen: Boolean = FALSE
+            while walk < length and is_digit_code(code_at(text, walk))
+                fraction_seen = TRUE
+                value: CodeValue = code_at(text, walk)
+                if kept > 0 or value > 48
+                    if kept < MAX_DIGITS
+                        digits = append(digits, Digit(value - 48))
+                        kept = kept + 1
+                        if scale > 0 - MAX_EXPONENT
+                            scale = scale - 1
+                        end if
+                    elsif value > 48
+                        sticky = TRUE
+                    else
+                        sticky = sticky
+                    end if
+                else
+                    # A leading zero after the point.
+                    if scale > 0 - MAX_EXPONENT
+                        scale = scale - 1
+                    end if
+                end if
+                walk = walk + 1
+            end while
+            if (not seen) and (not fraction_seen)
+                return Scanned(found = FALSE, value = 0.0, next = at)
+            end if
+            seen = seen or fraction_seen
+        end if
+        if not seen
+            return Scanned(found = FALSE, value = 0.0, next = at)
+        end if
+        # Exponent, only when digits follow.
+        written: Exponent10 = 0
+        here = code_at(text, walk)
+        if walk < length and (here == 101 or here == 69)
+            probe: Cursor = walk + 1
+            exponent_negative: Boolean = FALSE
+            sign_code: CodeValue = code_at(text, probe)
+            if probe < length and (sign_code == 43 or sign_code == 45)
+                exponent_negative = sign_code == 45
+                probe = probe + 1
+            end if
+            if probe < length and is_digit_code(code_at(text, probe))
+                while probe < length and is_digit_code(code_at(text, probe))
+                    if written < MAX_EXPONENT
+                        written = written * 10 + (code_at(text, probe) - 48)
+                        if written > MAX_EXPONENT
+                            written = MAX_EXPONENT
+                        end if
+                    end if
+                    probe = probe + 1
+                end while
+                if exponent_negative
+                    written = 0 - written
+                end if
+                walk = probe
+            end if
+        end if
+        done: List(Digit) = digits
+        magnitude: Real64 = decimal_value(done, scale + written, sticky)
+        if negative
+            return Scanned(found = TRUE, value = 0.0 - magnitude, next = walk)
+        end if
+        return Scanned(found = TRUE, value = magnitude, next = walk)
+    end scan_number
+
+    # 10^k for k in 0..22, each exact in binary64.
+    function exact_power(k: Exponent10) return Real64
+        require none
+        ensure  none
+    is
+        mutable power: Real64 = 1.0
+        for factor_index in 1..k
+            if factor_index <= 22
+                power = power * 10.0
+            end if
+        end for
+        done: Real64 = power
+        return done
+    end exact_power
+
+    # The binary64 value nearest to D · 10^exponent, ties to even, where
+    # D is the integer the digits spell (no leading zero) and a set
+    # sticky flag stands for non-zero digits after them.
+    function decimal_value(digits: List(Digit), exponent: Exponent10, sticky: Boolean) return Real64
+        require none
+        ensure  none
+    is
+        # Trailing zeros move into the exponent.
+        used: DigitCount = count(digits)
+        scale: Exponent10 = exponent
+        if not sticky
+            while used > 0 and digits[used] == 0
+                used = used - 1
+                scale = scale + 1
+            end while
+        end if
+        if used == 0
+            return 0.0
+        end if
+        magnitude: Exponent10 = used + scale      # value < 10^magnitude
+        if magnitude > 310
+            return HUGE
+        end if
+        if magnitude < -324
+            return 0.0
+        end if
+        if used <= 15 and (not sticky) and scale >= -22 and scale <= 22
+            whole: LimbWide = 0
+            for k in 1..used
+                whole = whole * 10 + digits[k]
+            end for
+            mantissa: Real64 = Real64(whole)
+            if scale >= 0
+                return mantissa * exact_power(scale)
+            end if
+            return mantissa / exact_power(0 - scale)
+        end if
+        # Exact: value = top / bottom.
+        mutable top: List(Limb) = List()
+        for k in 1..used
+            big_mul_add(mutable top, 10, LimbWide(digits[k]))
+        end for
+        exponent_left: Exponent10 = scale
+        if sticky
+            big_mul_add(mutable top, 10, 1)
+            exponent_left = exponent_left - 1
+        end if
+        mutable bottom: List(Limb) = List(Limb(1))
+        if exponent_left >= 0
+            big_mul_pow10(mutable top, exponent_left)
+        else
+            big_mul_pow10(mutable bottom, 0 - exponent_left)
+        end if
+        # Scale so that the quotient has 56 or 57 bits.
+        shift: LimbWide = 56 - (big_bit_length(top) - big_bit_length(bottom))
+        if shift >= 0
+            big_shift_left(mutable top, shift)
+        else
+            big_shift_left(mutable bottom, 0 - shift)
+        end if
+        quotient: LimbWide, rest_nonzero: Boolean = big_divide(mutable top, bottom)
+        if quotient == 0
+            return 0.0
+        end if
+        length: LimbWide = 0
+        probe: LimbWide = quotient
+        while probe > 0
+            probe = Math.quotient(probe, 2)
+            length = length + 1
+        end while
+        drop: LimbWide = length - 53
+        binary: LimbWide = drop - shift            # value ≈ (quotient / 2^drop) · 2^binary
+        if binary < -1074
+            drop = drop + (-1074 - binary)
+            binary = -1074
+        end if
+        if drop > 58
+            return 0.0
+        end if
+        mantissa: LimbWide = quotient
+        if drop > 0
+            unit: LimbWide = 2 ** drop
+            mantissa = Math.quotient(quotient, unit)
+            rest: LimbWide = quotient - mantissa * unit
+            half: LimbWide = Math.quotient(unit, 2)
+            if rest > half or (rest == half and (rest_nonzero or Math.remainder(mantissa, 2) == 1))
+                mantissa = mantissa + 1
+            end if
+        end if
+        if mantissa >= 2 ** 53
+            mantissa = Math.quotient(mantissa, 2)
+            binary = binary + 1
+        end if
+        if mantissa == 0
+            return 0.0
+        end if
+        if mantissa >= 2 ** 52
+            biased: LimbWide = binary + 1075
+            if biased >= 2047
+                return HUGE
+            end if
+            if biased < 1
+                return 0.0
+            end if
+            return positive_bits_to_real(PositiveBits(biased * 2 ** 52 + (mantissa - 2 ** 52)))
+        end if
+        return positive_bits_to_real(PositiveBits(mantissa))
+    end decimal_value
+
+    # ---- Big naturals ------------------------------------------------------
+
+    # a := a · factor + addend (factor < 2^30, addend < 2^28).
+    function big_mul_add(mutable a: List(Limb), factor: LimbWide, addend: LimbWide)
+        require none
+        ensure  none
+    is
+        carry: LimbWide = addend
+        for k in 1..count(a)
+            product: LimbWide = a[k] * factor + carry
+            a[k] = Limb(Math.remainder(product, LIMB_BASE))
+            carry = Math.quotient(product, LIMB_BASE)
+        end for
+        while carry > 0
+            a = append(a, Limb(Math.remainder(carry, LIMB_BASE)))
+            carry = Math.quotient(carry, LIMB_BASE)
+        end while
+    end big_mul_add
+
+    # a := a · 10^power.
+    function big_mul_pow10(mutable a: List(Limb), power: Exponent10)
+        require none
+        ensure  none
+    is
+        left: Exponent10 = power
+        while left >= 8
+            big_mul_add(mutable a, 100_000_000, 0)
+            left = left - 8
+        end while
+        factor: LimbWide = 1
+        for k in 1..left
+            factor = factor * 10
+        end for
+        if factor > 1
+            big_mul_add(mutable a, factor, 0)
+        end if
+    end big_mul_pow10
+
+    function big_bit_length(a: List(Limb)) return LimbWide
+        require none
+        ensure  none
+    is
+        if count(a) == 0
+            return 0
+        end if
+        top: LimbWide = LimbWide(a[count(a)])
+        bits: LimbWide = (count(a) - 1) * 28
+        while top > 0
+            top = Math.quotient(top, 2)
+            bits = bits + 1
+        end while
+        return bits
+    end big_bit_length
+
+    # a := a · 2^bits.
+    function big_shift_left(mutable a: List(Limb), bits: LimbWide)
+        require none
+        ensure  none
+    is
+        if count(a) == 0 or bits <= 0
+            return
+        end if
+        whole: LimbWide = Math.quotient(bits, 28)
+        part: LimbWide = bits - whole * 28
+        if whole > 0
+            mutable moved: List(Limb) = repeat(List(Limb(0)), whole)
+            for k in 1..count(a)
+                moved = append(moved, a[k])
+            end for
+            a = moved
+        end if
+        if part > 0
+            big_mul_add(mutable a, 2 ** part, 0)
+        end if
+    end big_shift_left
+
+    # a := floor(a / 2).
+    function big_halve(mutable a: List(Limb))
+        require none
+        ensure  none
+    is
+        size: LimbWide = count(a)
+        carry: LimbWide = 0
+        position: LimbWide = size
+        while position >= 1
+            current: LimbWide = a[position] + carry * LIMB_BASE
+            a[position] = Limb(Math.quotient(current, 2))
+            carry = current - 2 * Math.quotient(current, 2)
+            position = position - 1
+        end while
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_halve
+
+    function big_compare(a: List(Limb), b: List(Limb)) return LimbWide
+        require none
+        ensure  none
+    is
+        if count(a) <> count(b)
+            if count(a) < count(b)
+                return -1
+            end if
+            return 1
+        end if
+        position: LimbWide = count(a)
+        while position >= 1
+            if a[position] < b[position]
+                return -1
+            end if
+            if a[position] > b[position]
+                return 1
+            end if
+            position = position - 1
+        end while
+        return 0
+    end big_compare
+
+    # a := a − b, for a >= b.
+    function big_subtract(mutable a: List(Limb), b: List(Limb))
+        require none
+        ensure  none
+    is
+        borrow: LimbWide = 0
+        for k in 1..count(a)
+            taken: LimbWide = borrow
+            if k <= count(b)
+                taken = taken + b[k]
+            end if
+            current: LimbWide = a[k] - taken
+            if current < 0
+                current = current + LIMB_BASE
+                borrow = 1
+            else
+                borrow = 0
+            end if
+            a[k] = Limb(current)
+        end for
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_subtract
+
+    # The quotient a / b (below 2^57, as arranged by the caller) and
+    # whether the remainder is non-zero; a is consumed.
+    function big_divide(mutable a: List(Limb), b: List(Limb)) return LimbWide, Boolean
+        require none
+        ensure  none
+    is
+        mutable divisor: List(Limb) = b
+        big_shift_left(mutable divisor, 56)
+        quotient: LimbWide = 0
+        for bit_index in 0..56
+            quotient = quotient * 2
+            if big_compare(a, divisor) >= 0
+                big_subtract(mutable a, divisor)
+                quotient = quotient + 1
+            end if
+            if bit_index < 56
+                big_halve(mutable divisor)
+            end if
+            if quotient >= 2 ** 57
+                quotient = 2 ** 57
+            end if
+        end for
+        return quotient, count(a) > 0
+    end big_divide
+end Svg

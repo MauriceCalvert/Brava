@@ -1,0 +1,540 @@
+# Recipes package — the 25 everyday parsing recipes of parsing.md, one
+# function (or constant) per recipe. See ../parsing.brava, which runs
+# each of them on sample input and prints the result.
+#
+# Each recipe names the regular expression it replaces in a comment. The
+# regex is shown only for comparison; Parse builds parsers from typed
+# calls (§17.22).
+
+package Recipes is
+
+    use Memory
+    use Parse
+    use Collections
+    use Glyphs
+
+public
+
+    # A capture's text, or "" when the parser has no capture of that
+    # name or the capture did not take part in the match (R-17-MATCH-4).
+    function group_or_empty(found: Match, name: String) return String
+        require none
+        ensure  none
+    is
+        # groups holds the captures that took part; get gives NONE for
+        # any other name, so this needs no proof that `name` exists.
+        captured: @String = get(groups(found), name)
+        if captured?
+            return captured
+        end if
+        return ""
+    end group_or_empty
+
+    # Each element's matched text.
+    function texts(found: List(Match)) return List(String)
+        require none
+        ensure  none
+    is
+        result: List(String) = List()
+        for each_match in found
+            result = append(result, matched(each_match))
+        end for
+        return result
+    end texts
+
+    # 1. Date parsing.  Regex: (\d{4})-(\d{2})-(\d{2})
+
+    DATE: Parser(Match) = member_of(Digit).repeat(4).capture("year") &
+          char("-") &
+          member_of(Digit).repeat(2).capture("month") &
+          char("-") &
+          member_of(Digit).repeat(2).capture("day")
+
+    function date_year(s: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(s, DATE)
+        if found?
+            return group_or_empty(found, "year")
+        end if
+        return "(none)"
+    end date_year
+
+    # 2. Email address.
+    #    Regex: ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,63}$
+
+    LOCAL_CHAR: Parser(Match) = either(member_of(WordGlyph), one_of("._%+-"))
+    DOMAIN_CHAR: Parser(Match) = either(member_of(WordGlyph), one_of("-"))
+    DOMAIN_LABEL: Parser(Match) = one_or_more(DOMAIN_CHAR)
+
+    EMAIL: Parser(Match) = one_or_more(LOCAL_CHAR).capture("local") &
+          char("@") &
+          (DOMAIN_LABEL & zero_or_more(char(".") & DOMAIN_LABEL)).capture("domain") &
+          char(".") &
+          member_of(Letter).between(2, 63).capture("tld")
+
+    function is_valid_email(s: String) return Boolean
+        require none
+        ensure  none
+    is
+        return matches(s, EMAIL)
+    end is_valid_email
+
+    # 3. URL extraction.  Regex: https?://[^\s]+
+
+    SCHEME: Parser(Match) = text("http") & optional(char("s")) & text("://")
+    URL_CHAR: Parser(Match) = none_of(" " & Tab & LineFeed & CarriageReturn)
+    URL: Parser(Match) = SCHEME & one_or_more(URL_CHAR)
+
+    function extract_urls(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        return texts(find_all(s, URL))
+    end extract_urls
+
+    # 4. IPv4 address.  Regex: (\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})
+    #    The parser checks the shape; the range 0..255 is ordinary code.
+
+    OCTET: Parser(Match) = member_of(Digit).between(1, 3)
+
+    IPV4: Parser(Match) = OCTET.capture("a") & char(".") &
+          OCTET.capture("b") & char(".") &
+          OCTET.capture("c") & char(".") &
+          OCTET.capture("d")
+
+    # TRUE when a run of one to three decimal digits exceeds 255. Digit
+    # strings of equal length compare like their values, so no
+    # conversion to a number is needed.
+    function above_255(digits: String) return Boolean
+        require none
+        ensure  none
+    is
+        return count(digits) == 3 and digits > "255"
+    end above_255
+
+    function is_valid_ipv4(s: String) return Boolean
+        require none
+        ensure  none
+    is
+        if not matches(s, IPV4)
+            return FALSE
+        end if
+        for found in find_all(s, OCTET)
+            if above_255(matched(found))
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end is_valid_ipv4
+
+    # 5. Phone number (international).
+    #    Regex: \+?\d{1,3}[-.\s]?\d{1,4}[-.\s]?\d{1,4}[-.\s]?\d{1,9}
+
+    COUNTRY: Parser(Match) = optional(char("+")) & member_of(Digit).between(1, 3)
+    PHONE_SEP: Parser(Match) = optional(one_of("-. "))
+    BLOCK: Parser(Match) = member_of(Digit).between(1, 4)
+
+    PHONE: Parser(Match) = COUNTRY.capture("country") &
+          PHONE_SEP & BLOCK.capture("area") &
+          PHONE_SEP & BLOCK.capture("exchange") &
+          PHONE_SEP & member_of(Digit).between(1, 9).capture("number")
+
+    function phone_area(s: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(s, PHONE)
+        if found?
+            return group_or_empty(found, "area")
+        end if
+        return "(none)"
+    end phone_area
+
+    # 6. CSV field splitting (simplified; see Formats.csv_record for
+    #    RFC 4180).  Regex: "[^"]*"|[^,]*
+
+    QUOTED: Parser(Match) = char("""") & zero_or_more(none_of("""")) & char("""")
+    PLAIN: Parser(Match) = one_or_more(none_of(","""))
+    CSV_FIELD: Parser(Match) = either(QUOTED, PLAIN)
+
+    function csv_split(line: String) return List(String)
+        require none
+        ensure  none
+    is
+        return split(line, char(","))
+    end csv_split
+
+    function csv_fields(line: String) return List(String)
+        require none
+        ensure  none
+    is
+        return texts(find_all(line, CSV_FIELD))
+    end csv_fields
+
+    # 7. Log line parsing.
+    #    Regex: (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (.+)
+
+    TWO_DIGITS: Parser(Match) = member_of(Digit).repeat(2)
+
+    TIMESTAMP: Parser(Match) = member_of(Digit).repeat(4) & char("-") &
+          TWO_DIGITS & char("-") & TWO_DIGITS & char(" ") &
+          TWO_DIGITS & char(":") & TWO_DIGITS & char(":") & TWO_DIGITS
+
+    LOG_ENTRY: Parser(Match) = TIMESTAMP.capture("time") &
+          text(" [") &
+          one_or_more(member_of(WordGlyph)).capture("level") &
+          text("] ") &
+          one_or_more(any_char()).capture("message")
+
+    function log_level(line: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(line, LOG_ENTRY)
+        if found?
+            return group_or_empty(found, "level")
+        end if
+        return "(none)"
+    end log_level
+
+    # 8. HTML tag stripping.  Regex: <[^>]+>
+
+    TAG: Parser(Match) = char("<") & one_or_more(none_of(">")) & char(">")
+
+    function strip_tags(html: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(html, TAG, "")
+    end strip_tags
+
+    # 9. Whitespace normalisation.  Regex: \s+ replaced by one space
+
+    function normalise_spaces(s: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(s, SPACES, " ")
+    end normalise_spaces
+
+    # 10. Word extraction.  Regex: \b\w+\b
+
+    WORD_TOKEN: Parser(Match) = boundary_of(WordGlyph) &
+          one_or_more(member_of(WordGlyph)) &
+          boundary_of(WordGlyph)
+
+    function words(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        return texts(find_all(s, WORD_TOKEN))
+    end words
+
+    # 11. Replacing with captures.  Regex: (\w+), (\w+) -> $2 $1
+    #     The replacement is a named function passed by value
+    #     (R-11-NOLAMBDA-1).
+
+    COMMA_NAME: Parser(Match) = one_or_more(member_of(Letter)).capture("last") &
+          text(", ") &
+          one_or_more(member_of(Letter)).capture("first")
+
+    function first_last(found: Match) return String
+        require none
+        ensure  none
+    is
+        return group_or_empty(found, "first") & " " & group_or_empty(found, "last")
+    end first_last
+
+    function reorder_names(s: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(s, COMMA_NAME, first_last)
+    end reorder_names
+
+    # 12. Password policy.
+    #     Regex: ^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%]).{8,}$
+    #     Each lookahead is its own contains check, with its own message.
+
+    MIN_PASSWORD_LENGTH = 8
+
+    function password_problems(pw: String) return List(String)
+        require none
+        ensure  none
+    is
+        problems: List(String) = List()
+        if count(pw) < MIN_PASSWORD_LENGTH
+            problems = append(problems, "too short")
+        end if
+        if not contains(pw, member_of(Lowercase))
+            problems = append(problems, "needs a lowercase letter")
+        end if
+        if not contains(pw, member_of(Uppercase))
+            problems = append(problems, "needs an uppercase letter")
+        end if
+        if not contains(pw, member_of(Digit))
+            problems = append(problems, "needs a digit")
+        end if
+        if not contains(pw, one_of("!@#$%"))
+            problems = append(problems, "needs one of !@#$%")
+        end if
+        return problems
+    end password_problems
+
+    # 13. Hex colour codes.  Regex: #([0-9a-fA-F]{6}|[0-9a-fA-F]{3})
+
+    HEX: Parser(Match) = one_of("0123456789abcdefABCDEF")
+    COLOUR: Parser(Match) = char("#") &
+          either(HEX.repeat(6), HEX.repeat(3)).capture("hex") &
+          boundary_of(WordGlyph)
+
+    function extract_colours(css: String) return List(String)
+        require none
+        ensure  none
+    is
+        return texts(find_all(css, COLOUR))
+    end extract_colours
+
+    # 14. Key-value pairs.  Regex: (\w+)\s*=\s*"([^"]*)"
+
+    KEY_VALUE: Parser(Match) = one_or_more(member_of(WordGlyph)).capture("key") &
+          zero_or_more(whitespace()) &
+          char("=") &
+          zero_or_more(whitespace()) &
+          char("""") &
+          zero_or_more(none_of("""")).capture("value") &
+          char("""")
+
+    function key_values(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        pairs: List(String) = List()
+        for found in find_all(s, KEY_VALUE)
+            pairs = append(pairs, group_or_empty(found, "key") & "=" &
+                group_or_empty(found, "value"))
+        end for
+        return pairs
+    end key_values
+
+    # 15. Version number.  Regex: v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?
+    #     Formats.semver_compare implements full Semantic Versioning.
+
+    VERSION: Parser(Match) = optional(char("v")) &
+          DIGITS.capture("major") & char(".") &
+          DIGITS.capture("minor") & char(".") &
+          DIGITS.capture("patch") &
+          optional(char("-") &
+              one_or_more(either(member_of(WordGlyph), char("."))).capture("pre"))
+
+    function version_parts(s: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(s, VERSION)
+        if found?
+            return group_or_empty(found, "major") & "/" &
+                group_or_empty(found, "minor") & "/" &
+                group_or_empty(found, "patch") & "/" &
+                group_or_empty(found, "pre")
+        end if
+        return "(none)"
+    end version_parts
+
+    # 16. Splitting on several delimiters.  Regex: [,;\t]+
+
+    DELIMITERS: Parser(Match) = one_or_more(one_of(",;" & Tab))
+
+    function split_fields(line: String) return List(String)
+        require none
+        ensure  none
+    is
+        return split(line, DELIMITERS)
+    end split_fields
+
+    # 17. Bracketed content, not nested.  Regex: \{[^}]*\}
+    #     Nested brackets need a grammar (§17.22.3).
+
+    BRACED: Parser(Match) = char("{") &
+          zero_or_more(none_of("}")).capture("content") &
+          char("}")
+
+    function braced_contents(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        contents: List(String) = List()
+        for found in find_all(s, BRACED)
+            contents = append(contents, group_or_empty(found, "content"))
+        end for
+        return contents
+    end braced_contents
+
+    # 18. Identifier validation, for Brava's three naming forms.
+    #     Regex: ^[a-z][a-z0-9_]*$ and two variants
+
+    NAME_TAIL: Parser(Match) = either(member_of(Lowercase),
+                                      either(member_of(Digit), char("_")))
+
+    VALUE_NAME: Parser(Match) = member_of(Lowercase) & zero_or_more(NAME_TAIL)
+    TYPE_NAME: Parser(Match) = member_of(Uppercase) &
+          zero_or_more(either(member_of(Letter), member_of(Digit)))
+    CONSTANT_NAME: Parser(Match) = member_of(Uppercase) &
+          zero_or_more(either(member_of(Uppercase),
+                              either(member_of(Digit), char("_"))))
+
+    function name_kind(s: String) return String
+        require none
+        ensure  none
+    is
+        if matches(s, CONSTANT_NAME)
+            return "constant"
+        elsif matches(s, TYPE_NAME)
+            return "type"
+        elsif matches(s, VALUE_NAME)
+            return "value"
+        else
+            return "invalid"
+        end if
+    end name_kind
+
+    # 19. Numbers in text.  Regex: -?\d+(\.\d+)?
+
+    NUMBER: Parser(Match) = optional(char("-")) &
+          one_or_more(member_of(Digit)) &
+          optional(char(".") & one_or_more(member_of(Digit)))
+
+    function extract_numbers(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        return texts(find_all(s, NUMBER))
+    end extract_numbers
+
+    # 20. File name from a path.  Regex: ([^/\\]+)$
+
+    FILENAME: Parser(Match) = one_or_more(none_of("/\")).capture("name") & finish()
+
+    function basename(path: String) return String
+        require none
+        ensure  none
+    is
+        found: @Match = find(path, FILENAME)
+        if found?
+            return group_or_empty(found, "name")
+        end if
+        return ""
+    end basename
+
+    # 21. Repeated words.  Regex: \b(\w+)\s+\1\b (a backreference)
+    #     Two passes: extract the words, then compare them.
+
+    function repeated_words(s: String) return List(String)
+        require none
+        ensure  none
+    is
+        found: List(String) = List()
+        previous: String = ""
+        for word in words(s)
+            if word == previous
+                found = append(found, word)
+            end if
+            previous = word
+        end for
+        return found
+    end repeated_words
+
+    # 22. Multi-line records.  Regex: (?m)^(\w+): (.*)$
+    #     Multi-line mode is a choice of atom: line_start and line_end.
+
+    RECORD_FIELD: Parser(Match) = line_start() &
+          one_or_more(member_of(Letter)).capture("key") &
+          text(": ") &
+          zero_or_more(any_char()).capture("value") &
+          line_end()
+
+    function record_fields(block: String) return List(String)
+        require none
+        ensure  none
+    is
+        fields: List(String) = List()
+        for found in find_all(block, RECORD_FIELD)
+            fields = append(fields, group_or_empty(found, "key") & "=" &
+                group_or_empty(found, "value"))
+        end for
+        return fields
+    end record_fields
+
+    # 23. A small lexer.  Regex: an alternation of named groups.
+    #     Exactly one capture takes part in each token.
+
+    NUMBER_TOKEN: Parser(Match) = one_or_more(member_of(Digit)).capture("number")
+    NAME_TOKEN: Parser(Match) =
+        one_or_more(either(member_of(Letter), char("_"))).capture("name")
+    OPERATOR_TOKEN: Parser(Match) = one_of("+-*/=<>").capture("operator")
+
+    TOKEN: Parser(Match) = choice(List(NUMBER_TOKEN, NAME_TOKEN, OPERATOR_TOKEN))
+
+    # The capture that took part in the match names the token's kind.
+    # (defines would say only that the parser has such a capture.)
+    function token_kind(found: Match) return String
+        require none
+        ensure  none
+    is
+        if group_or_empty(found, "number") <> ""
+            return "number"
+        elsif group_or_empty(found, "name") <> ""
+            return "name"
+        else
+            return "operator"
+        end if
+    end token_kind
+
+    function tokens(source: String) return List(String)
+        require none
+        ensure  none
+    is
+        result: List(String) = List()
+        for found in find_all(source, TOKEN)
+            result = append(result, token_kind(found) & ":" & matched(found))
+        end for
+        return result
+    end tokens
+
+    # 24. Redacting.  Regex: \d{3}-\d{2}-\d{4}
+
+    ID_NUMBER: Parser(Match) = member_of(Digit).repeat(3) & char("-") &
+          member_of(Digit).repeat(2) & char("-") &
+          member_of(Digit).repeat(4)
+
+    function redact(s: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(s, ID_NUMBER, "***-**-****")
+    end redact
+
+    # 25. Conditional replacement: censor words of five or more
+    #     characters.  Regex: \b\w{5,}\b with a callback
+
+    LONG_WORD: Parser(Match) = boundary_of(WordGlyph) &
+          member_of(WordGlyph).between(5, 999) &
+          boundary_of(WordGlyph)
+
+    function stars(found: Match) return String
+        require none
+        ensure  none
+    is
+        return repeat("*", length(found))
+    end stars
+
+    function censor_long_words(s: String) return String
+        require none
+        ensure  none
+    is
+        return replace_all(s, LONG_WORD, stars)
+    end censor_long_words
+
+end Recipes

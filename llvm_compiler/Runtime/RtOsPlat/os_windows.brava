@@ -1,0 +1,147 @@
+-- runtime/os_windows.brava -- the OS-backed standard library surface on
+-- Windows (findings #707, #720): the environment (GetEnvironmentVariableW,
+-- GetEnvironmentStringsW) and the file read (CreateFileW, GetFileSizeEx,
+-- ReadFile) over kernel32. os_linux.brava defines the same three entries
+-- over system calls; os.brava holds the OsName operations both share.
+
+package Runtime.RtOsPlat is
+    use Runtime.RtArgs
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsL1
+    use Runtime.RtOsL1Plat
+    use Runtime.RtOsL2
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSequences
+    use Runtime.RtSequencesL0
+    use Runtime.RtStringsL0
+    use Memory
+
+public
+
+    -- The bytes of the file at the File.OsName path (finding #720).
+    function os_read_all(path: @Byte) return @Byte is
+        wide: @Byte = os_name_wide(path)
+        bytes: @Byte = file_read_all_wide(wide)
+        free(wide)
+        return bytes
+    end os_read_all
+
+    -- Environment.env over OsName: the value, or NONE when not set.
+    function os_env(name: @Byte) return @Byte is
+        wname: @Byte = os_name_wide(name)
+        Kernel32.set_last_error(ERROR_SUCCESS)
+        size: Count = Kernel32.get_environment_variable_w(wname, NONE, 0)
+        if size == 0
+            status: Count = Kernel32.get_last_error()
+            free(wname)
+            if status == ERROR_ENVVAR_NOT_FOUND
+                return NONE
+            end if
+            return os_name_new(seq_new_raw_tag(SEQ_TAG_UNITS))
+        end if
+        while TRUE
+            buf: @Byte = heap_new(size * 2)
+            -- A successful read of an empty value returns zero.
+            Kernel32.set_last_error(ERROR_SUCCESS)
+            units: Count = Kernel32.get_environment_variable_w(wname, buf, size)
+            if units < size
+                status: Count = Kernel32.get_last_error()
+                free(wname)
+                value: @Byte = NONE
+                if units > 0 or status <> ERROR_ENVVAR_NOT_FOUND
+                    value = os_name_of_wide(buf, units)
+                end if
+                free(buf)
+                return value
+            end if
+            -- A concurrent environment update increased the size
+            -- after the query. Retry with the required capacity.
+            free(buf)
+            size = units
+        end while
+    end os_env
+
+    -- Environment.env_all: every variable in platform order, as a
+    -- List(OsName) of name, value, name, value, ...
+    function os_env_all() return @Byte is
+        result: @Byte = seq_new_raw()
+        block: @Byte = Kernel32.get_environment_strings_w()
+        if not block?
+            return result
+        end if
+        i: Count = 0
+        while u16_at(block, i) <> 0
+            start: Count = i
+            eq: Count = -1
+            while u16_at(block, i) <> 0
+                if eq < 0 and i > start and u16_at(block, i) == 61
+                    eq = i
+                end if
+                i = i + 1
+            end while
+            if eq > start
+                seq_append(result, ptr_to_int(
+                    os_name_of_wide(ptr_add(block, start * 2), eq - start)))
+                seq_append(result, ptr_to_int(
+                    os_name_of_wide(ptr_add(block, (eq + 1) * 2), i - eq - 1)))
+            end if
+            i = i + 1
+        end while
+        Kernel32.free_environment_strings_w(block)
+        return result
+    end os_env_all
+
+    -- The entry names of the directory (a List of OsName, each an
+    -- ptr_to_int cell, as env_all), "." and ".." left out; NONE when it
+    -- cannot be listed.
+    function plat_list(path: @Byte, template: @Byte) return @Byte is
+        units: @Byte = seq_new_raw_tag(SEQ_TAG_UNITS)
+        src: @Byte = os_name_units(path)
+        i: Count = 0
+        while i < seq_length(src)
+            seq_append(units, seq_at(src, i))
+            i = i + 1
+        end while
+        if i > 0 and seq_at(src, i - 1) <> SEPARATOR_UNIT
+            seq_append(units, SEPARATOR_UNIT)
+        end if
+        seq_append(units, 42)
+        pattern: @Byte = os_name_new(units)
+        wpattern: @Byte = os_name_wide(pattern)
+        seq_release(units)
+        free(pattern)
+        data: @Byte = heap_new(FIND_DATA_BYTES)
+        h: @Byte = Kernel32.find_first_file_w(wpattern, data)
+        free(wpattern)
+        if ptr_to_int(h) == -1
+            free(data)
+            return NONE
+        end if
+        result: @Byte = seq_new_like(template)
+        more: Boolean = TRUE
+        while more
+            name: @Byte = ptr_add(data, FIND_NAME_OFFSET)
+            n: Count = 0
+            while u16_at(name, n) <> 0
+                n = n + 1
+            end while
+            dots: Boolean = u16_at(name, 0) == 46 and (n == 1 or (n == 2 and u16_at(name, 1) == 46))
+            if not dots
+                seq_append(result, ptr_to_int(os_name_of_wide(name, n)))
+            end if
+            more = Kernel32.find_next_file_w(h, data)
+            if seq_length(result) > LIST_ENTRY_LIMIT
+                more = FALSE
+            end if
+        end while
+        Kernel32.find_close(h)
+        free(data)
+        return result
+    end plat_list
+
+end Runtime.RtOsPlat

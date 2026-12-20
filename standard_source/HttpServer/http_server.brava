@@ -1,0 +1,1283 @@
+# HttpServer (§17.50): HTTP/1.1 and HTTPS for services written as
+# ordinary Brava programs (R-17-HTTPD-1).
+#
+# This file is the public surface the spec declares: the values a worker
+# exchanges with the front end, and the three programs of a deployment.
+# The front end's logic lives in pure packages below this one, so that the
+# front end over sockets and the scripted front end (HttpServerScript,
+# R-17-HTTPD-18) run the same code:
+#
+#   HttpServerWire            request parser and response writer (R-17-HTTPD-7, -9)
+#   HttpServerConfiguration   the configuration file (R-17-HTTPD-3, -4)
+#   HttpServerFront           one connection: parse, route, refuse, answer
+#   HttpServerPool            one service's pool as a pure state machine (R-17-HTTPD-5)
+#
+# Status (net server plan, docs/implement/net_server_plan.md): S7 built
+# the parser, the response writer, the configuration reader and the
+# connection logic up to routing and content limits; S8 the configuration's
+# cross checks, reload and drain, the reply check, supervise, and
+# run_front_end up to its listeners, which need server sockets (W1, L1).
+# S9 built the worker side (serve_worker, serve_event_worker) and the pools
+# of linked worker processes (start_worker_pool, submit, next_answer,
+# cut). decode and reply carry a service's own types as JSON content by the
+# JSON mapping of a bounded type (Json.decode_as, Json.encode_as; §17.25,
+# finding #2320).
+package HttpServer is
+    use Clock         # mark, elapsed, sleep
+    use Collections
+    use Concurrent    # Link
+    use File
+    use HttpServerConfiguration
+    use HttpServerPool
+    use Io
+    use Json          # decode_as, encode_as (the JSON mapping, R-17-JSON-7)
+    use Memory
+    use Panic         # TaskCancelled
+    use Process
+    use Si
+    use Streams       # ByteOffset
+    use Task          # TaskScope
+    use Time          # Instant, Duration
+    use Utf8          # decode, encode (decode and reply)
+public
+
+    # Named numbers stand for the spec's `Count` constants (Count is not a
+    # Core type; the same choice as Net's EVENT_CAPACITY).
+    MAX_CONTENT = 16_777_216            # largest request or reply content on a link
+    MAX_FIELDS = 32                     # declared header fields per request
+    MAX_ROUTE_PARAMETERS = 16
+
+    type Method is (Get, Head, Post, Put, Delete, Options, Patch)
+    type StatusCode is 100..599
+    type Content is BoundedList(Byte, MAX_CONTENT)
+    type FieldName  is BoundedString(64)
+    type FieldValue is BoundedString(8_192)
+    type ClientKey  is BoundedString(64)
+    type RequestId  is BoundedString(64)
+    type TraceParent is BoundedString(55)
+    type IdempotencyKey is BoundedString(255)
+    type IdentityName is BoundedString(255)
+    type RouteText is BoundedString(8_192)
+    type QueryText is BoundedString(8_192)
+    type FieldList is BoundedList(Field, MAX_FIELDS)
+    type ParameterList is BoundedList(Field, MAX_ROUTE_PARAMETERS)
+
+    group Field is
+        name:  FieldName
+        value: FieldValue
+    end Field
+
+    type Identity is
+        (Anonymous,
+         Certificate(name: IdentityName),      # a verified client certificate
+         Token(subject: IdentityName))         # a verified session or bearer token
+
+    group ServiceRequest is
+        method:      Method
+        route:       RouteText                 # the matched route pattern
+        parameters:  ParameterList
+        query:       QueryText
+        fields:      FieldList                 # declared fields only
+        identity:    Identity
+        client:      ClientKey
+        request_id:  RequestId
+        trace:       @TraceParent
+        idempotency: @IdempotencyKey
+        deadline:    Instant
+        content:     Content                   # validated in the declared media type
+    end ServiceRequest
+
+    group ServiceReply is
+        status:  StatusCode
+        fields:  FieldList
+        content: Content
+    end ServiceReply
+
+    type Event is BoundedList(Byte, 65_536)    # one Server-Sent Events message
+
+    # Workers (S9)
+
+    MAX_EVENTS = 2_147_483_647
+    type EventNumber is 1..MAX_EVENTS
+
+    # A handler: business code, free to reach a database or a file, and
+    # free to panic; a panic is answered 500 and the worker is replaced
+    # (R-17-HTTPD-6).
+    type Handler is function(ServiceRequest) return ServiceReply impure panics any
+    type EventSource is function(ServiceRequest, EventNumber) return Event impure panics any
+
+    # A worker program's whole loop (R-17-HTTPD-6): it takes its parent
+    # link by deadline, then answers each request with handler until the
+    # link ends, which is Ok(TRUE). After a panic in handler the front end
+    # answers 500 and the worker ends with Ok(FALSE), so the pool replaces it
+    # with a fresh process. On an event route a 200 reply opens a stream,
+    # which this worker ends at once; a worker with streams calls
+    # serve_event_worker.
+    function serve_worker(handler: Handler, deadline: Instant)
+        return Result(Boolean, ProcessError)
+        require none
+        ensure  none
+    is
+        return serve(handler, no_events, deadline)
+    end serve_worker
+
+    # serve_worker for a service with event routes (R-17-HTTPD-9): after a
+    # 200 reply on an event route the worker sends events(request, 1),
+    # events(request, 2), and so on, until one is empty, which ends the
+    # stream. The front end ends a stream it no longer wants (the client
+    # left, the lifetime passed, an event failed its check) by ending the
+    # worker and starting another.
+    function serve_event_worker(handler: Handler, events: EventSource, deadline: Instant)
+        return Result(Boolean, ProcessError)
+        require none
+        ensure  none
+    is
+        return serve(handler, events, deadline)
+    end serve_event_worker
+
+    # The request content as a value of the service's own type T, by the
+    # JSON mapping of a bounded type (§17.25, R-17-JSON-7): content that is
+    # not UTF-8 JSON text is Err holding a 400 reply, JSON that does not fit
+    # T (a missing or unknown member, a value outside its type) a 422
+    # reply. Either reply's content names the misfit and its member path.
+    function decode(request: ServiceRequest) return Result(T, ServiceReply)
+        require none
+        ensure  none
+    is
+        text: Result(String, ServiceReply) = content_text(request)
+        case text is
+            when Err
+                return Result.Err(error = text.error)
+            when Ok
+                found: Result(T, JsonTypeError) = Json.decode_as(T, text.value)
+                case found is
+                    when Err
+                        return Result.Err(error = problem_reply(found.error))
+                    when Ok
+                        return Result.Ok(value = found.value)
+                end case
+        end case
+    end decode
+
+    # A reply of that status whose content is value as JSON (R-17-JSON-11),
+    # with the field Content-Type: application/json.
+    function reply(status: StatusCode, value: T) return ServiceReply
+        require none
+        ensure  none
+    is
+        return json_reply(status, Json.encode_as(value))
+    end reply
+
+    # Worker pools over processes (R-17-HTTPD-5). One task per pool keeps
+    # the pool's state (HttpServerPool) and one task per worker life owns
+    # that worker's process and link. Every decision is the pool's; the
+    # tasks carry out its events. The front end submits each request and
+    # reads its answers; a test does the same.
+
+    MAX_REPLY_MILLISECONDS = 600_000
+    type ReplyMilliseconds is 0..MAX_REPLY_MILLISECONDS
+
+    # A local pool: the worker program, located, and its arguments.
+    group PoolSetting is
+        program: String
+        arguments: List(String)
+        workers: WorkerNumber
+        queue: QueueLimit
+        queue_milliseconds: WaitMilliseconds
+        reply_milliseconds: WaitMilliseconds
+    end PoolSetting
+
+    # A request as it crosses a worker's link. An Instant is local to its
+    # process, so the link carries the time left until the reply deadline
+    # and the worker makes its own deadline from it. stream says the route
+    # is an event route (R-17-HTTPD-9).
+    group WorkerRequest is
+        method:      Method
+        route:       RouteText
+        parameters:  ParameterList
+        query:       QueryText
+        fields:      FieldList
+        identity:    Identity
+        client:      ClientKey
+        request_id:  RequestId
+        trace:       @TraceParent
+        idempotency: @IdempotencyKey
+        remaining_milliseconds: ReplyMilliseconds
+        stream:      Boolean
+        content:     Content
+    end WorkerRequest
+
+    # What a worker sends back: the reply, the events of a stream (an empty
+    # one ends it), or the news that its handler panicked, after which it
+    # ends.
+    type WorkerMessage is
+        (Replied(reply: ServiceReply),
+         Streamed(event: Event),
+         Panicked)
+
+    # What the caller of submit reads, in order: its reply or the front
+    # end's failure (500, 502, 503, 504); after a reply that opened a stream,
+    # its events and then StreamClosed.
+    type PoolAnswer is
+        (Ticketed(ticket: TicketNumber),
+         Answered(reply: ServiceReply),
+         Unanswered(cause: FailureCause, retry: RetrySeconds),
+         EventArrived(event: Event),
+         StreamClosed)
+
+    # The pool task's input. Callers use submit and cut; the worker tasks
+    # report the rest.
+    type PoolInput is
+        (Submitted(request: WorkerRequest, stream_seconds: @StreamSeconds, answers: SharedSender(PoolAnswer)),
+         CutStream(ticket: TicketNumber),
+         WorkerUp(worker: WorkerNumber, life: LifeNumber),
+         WorkerReplied(worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber, reply: ServiceReply),
+         WorkerEvent(worker: WorkerNumber, life: LifeNumber, ticket: TicketNumber, event: Event),
+         WorkerPanicked(worker: WorkerNumber, life: LifeNumber),
+         WorkerDown(worker: WorkerNumber, life: LifeNumber))
+
+    group PoolCall is
+        ticket: TicketNumber
+        answers: SharedReceiver(PoolAnswer)
+    end PoolCall
+
+    # The setting of a service's local pool, for its located program; NONE
+    # for a static service and a remote pool (remote pools need the front
+    # end's link identity, which comes with its listeners: plan W1, L1).
+    function pool_setting(service: Service, program: String) return @PoolSetting require none ensure none is
+        backend: Backend = service.backend
+        case backend is
+            when LocalPool
+                return PoolSetting(program = program, arguments = backend.arguments,
+                                   workers = WorkerNumber(backend.workers), queue = QueueLimit(backend.queue),
+                                   queue_milliseconds = WaitMilliseconds(backend.queue_deadline_milliseconds / Millisecond),
+                                   reply_milliseconds = WaitMilliseconds(service.reply_deadline_milliseconds / Millisecond))
+            when RemotePool | StaticDirectory
+                return NONE
+        end case
+    end pool_setting
+
+    # Starts the pool's task in scope; it starts every worker as a
+    # Contained linked child (R-17-PROC-8, R-17-PROC-13). The pool and its
+    # workers end when the scope is released.
+    function start_worker_pool(scope: TaskScope, setting: PoolSetting) return SharedSender(PoolInput)
+        require none ensure none is
+        inputs: SharedSender(PoolInput), received: SharedReceiver(PoolInput) = Concurrent.channel()
+        Task.detach(scope, run_pool, setting, received, inputs)
+        return inputs
+    end start_worker_pool
+
+    # Hands request to the pool. stream_seconds is the route's stream
+    # lifetime when the route is an event route.
+    function submit(pool: SharedSender(PoolInput), request: ServiceRequest, stream_seconds: @StreamSeconds)
+        return PoolCall require none ensure none is
+        answers: SharedSender(PoolAnswer), received: SharedReceiver(PoolAnswer) = Concurrent.channel()
+        Concurrent.send(pool, Submitted(request = wire_request(request, stream_seconds?),
+                                        stream_seconds = stream_seconds, answers = answers))
+        first: PoolAnswer = Concurrent.receive(received)
+        case first is
+            when Ticketed
+                return PoolCall(ticket = first.ticket, answers = received)
+            when Answered | Unanswered | EventArrived | StreamClosed
+                panic "HttpServer.submit: the pool answered before it gave the ticket"
+        end case
+    end submit
+
+    function next_answer(call: PoolCall) return PoolAnswer require none ensure none is
+        return Concurrent.receive(call.answers)
+    end next_answer
+
+    # Ends the call's event stream before the worker does (the client left,
+    # the response was to HEAD, an event failed its check): the worker is
+    # ended and replaced, and the call's last answer is StreamClosed.
+    function cut(pool: SharedSender(PoolInput), call: PoolCall) require none ensure none is
+        Concurrent.send(pool, CutStream(ticket = call.ticket))
+    end cut
+
+    # Front end and supervisor (S8)
+
+    # The front end's whole program (R-17-HTTPD-1): it takes its parent
+    # link by deadline and receives the configuration version the
+    # supervisor validated, runs the same validation on it, and refuses a
+    # version that fails, reporting the reason over the link. Net server
+    # plan status: the identities, the listeners and the serving loop come
+    # next; they need server sockets and accept_tls (W1 on Windows, L1 on
+    # Linux), so a version that passes stops there with a panic naming
+    # those steps, and is never reported applied.
+    function run_front_end(deadline: Instant) return Result(Boolean, ProcessError)
+        require none
+        ensure  none
+    is
+        with link: Link(FrontEndReport, VersionOrder) = parent_link(deadline)
+            with reports: RemoteSender(FrontEndReport) = take_sender(link)
+                with orders: RemoteReceiver(VersionOrder) = take_receiver(link)
+                    order: Result(VersionOrder, LinkError) = Concurrent.receive(orders, deadline)
+                    case order is
+                        when Err
+                            return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure,
+                                                                   message = "no configuration arrived",
+                                                                   link = order.error))
+                        when Ok
+                            return take_version(reports, order.value, deadline)
+                    end case
+                when Err(failure)
+                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+                end with
+            when Err(failure)
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end run_front_end
+
+
+    # The supervisor (R-17-HTTPD-1, R-17-HTTPD-3). It reads the
+    # configuration file and validates the whole of it: the file's form and
+    # every refusal of read_configuration, then the programs, located as
+    # Process.locate does (the front end FRONT_END_PROGRAM and each local
+    # pool's program). A refusal is Err with kind InvalidCommand and the
+    # message naming the first failure, and nothing starts. It then starts
+    # the front end as a linked Uncontained child (R-17-HTTPD-16) and sends
+    # it the version; a front end that refuses or ends before it applies
+    # the first version ends supervise with Err. Afterwards it watches:
+    #   - the front end ending, or its link being lost, restarts it with
+    #     the running version, after a backoff from 100 ms doubling to 30 s,
+    #     reset once a front end has run for 30 s;
+    #   - each second it reads the file again; a text that differs and
+    #     passes validation and check_reload is sent as the next version,
+    #     and becomes the running one when the front end applies it; any
+    #     refusal is written to standard error once per text, and the
+    #     running version stays.
+    # Shutdown is the end of the supervisor: its link to the front end ends,
+    # which is the front end's order to drain (the end of a child's input
+    # is the portable request to stop, R-17-PROC-12); the front end then
+    # finishes its requests in flight within drain_seconds and ends.
+    function supervise(configuration_path: String) return Result(Boolean, ProcessError)
+        require none
+        ensure  none
+    is
+        loaded: Result(Deployment, String) = load_deployment(configuration_path, NONE)
+        case loaded is
+            when Err
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.InvalidCommand, message = loaded.error))
+            when Ok
+                return watch(configuration_path, loaded.value)
+        end case
+    end supervise
+
+
+private
+    # decode and reply (§17.50.2): the parts that do not depend on T.
+
+    MAX_PROBLEM_TEXT = 1_024
+    type ProblemText is BoundedString(MAX_PROBLEM_TEXT)
+
+    # The content of a 400 or 422 reply from decode, itself JSON by the
+    # mapping: {"misfit":"OutsideType","path":"items[2].price","detail":...}.
+    group Problem is
+        misfit: JsonMisfit
+        path:   ProblemText
+        detail: ProblemText
+    end Problem
+
+    # The request's content as text: Err holding a 400 reply when it is not
+    # UTF-8.
+    function content_text(request: ServiceRequest) return Result(String, ServiceReply) require none ensure none is
+        text: Result(String, Utf8.DecodeError) = Utf8.decode(to_list(request.content))
+        case text is
+            when Ok
+                return Result.Ok(value = text.value)
+            when Err
+                failure: JsonTypeError = JsonTypeError(misfit = JsonMisfit.Malformed, path = "",
+                                                       detail = "the content is not UTF-8")
+                return Result.Err(error = problem_reply(failure))
+        end case
+    end content_text
+
+    # At most MAX_PROBLEM_TEXT code points of text.
+    function problem_text(text: String) return ProblemText require none ensure none is
+        mutable kept: ProblemText = ""
+        for ch in text
+            if count(kept) >= MAX_PROBLEM_TEXT
+                return kept
+            end if
+            kept = append(kept, ch)
+        end for
+        return kept
+    end problem_text
+
+    # 400 for content that is not one JSON text, 422 for one that does not
+    # fit the service's type.
+    function problem_reply(failure: JsonTypeError) return ServiceReply require none ensure none is
+        status: StatusCode = 422
+        if failure.misfit == JsonMisfit.Malformed
+            status = 400
+        end if
+        problem: Problem = Problem(misfit = failure.misfit, path = problem_text(failure.path),
+                                   detail = problem_text(failure.detail))
+        return json_reply(status, Json.encode_as(problem))
+    end problem_reply
+
+    # A reply with JSON text as its content; text longer than MAX_CONTENT
+    # bytes is a panic, which the front end answers 500 (R-17-HTTPD-6).
+    function json_reply(status: StatusCode, text: String) return ServiceReply require none ensure none is
+        bytes: List(Byte) = Utf8.encode(text)
+        if count(bytes) > MAX_CONTENT
+            panic f"HttpServer.reply: the JSON content has {count(bytes)} bytes, more than MAX_CONTENT"
+        end if
+        mutable content: Content = List()
+        for octet in bytes
+            if count(content) < MAX_CONTENT
+                content = append(content, octet)
+            end if
+        end for
+        fields: FieldList = List(Field(name = "Content-Type", value = "application/json"))
+        return ServiceReply(status = status, fields = fields, content = content)
+    end json_reply
+
+    # The worker side.
+
+    FAR_DAYS = 1
+    # Longest wait of a worker whose handler panicked for the front end to
+    # end it.
+    PANIC_WAIT_SECONDS = 10
+
+    function no_events(request: ServiceRequest, number: EventNumber) return Event require none ensure none is
+        return List()
+    end no_events
+
+    function serve(handler: Handler, events: EventSource, deadline: Instant)
+        return Result(Boolean, ProcessError) require none ensure none is
+        with link: Link(WorkerMessage, WorkerRequest) = parent_link(deadline)
+            with incoming: RemoteReceiver(WorkerRequest) = take_receiver(link)
+                with outgoing: RemoteSender(WorkerMessage) = take_sender(link)
+                    while TRUE
+                        message: Result(WorkerRequest, LinkError) = Concurrent.receive(incoming, mark() + days(FAR_DAYS))
+                        case message is
+                            when Err
+                                if message.error.kind <> LinkErrorKind.TimedOut
+                                    return Result.Ok(value = TRUE)
+                                end if
+                            when Ok
+                                if not answer(handler, events, message.value, outgoing)
+                                    # The front end ends this process once it has the
+                                    # news; ending first could lose it in transit.
+                                    _ = Concurrent.receive(incoming, mark() + seconds(PANIC_WAIT_SECONDS))
+                                    return Result.Ok(value = FALSE)
+                                end if
+                        end case
+                    end while
+                    return Result.Ok(value = TRUE)
+                when Err(failure)
+                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+                end with
+            when Err(failure)
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+            end with
+        when Err(failure)
+            return Result.Err(error = failure)
+        end with
+    end serve
+
+    # The handler's reply, NONE when it panicked. Cancellation passes on.
+    function handled(handler: Handler, request: ServiceRequest) return @ServiceReply require none ensure none is
+        try
+            return handler(request)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    panic failure
+                when others
+                    return NONE
+            end case
+        end try
+    end handled
+
+    function next_event(events: EventSource, request: ServiceRequest, number: EventNumber) return @Event
+        require none ensure none is
+        try
+            return events(request, number)
+        when panic(failure)
+            case failure is
+                when TaskCancelled
+                    panic failure
+                when others
+                    return NONE
+            end case
+        end try
+    end next_event
+
+    # One request: the handler's reply, then a stream's events. FALSE when
+    # the handler panicked or the link failed, so the worker ends.
+    function answer(handler: Handler, events: EventSource, wire: WorkerRequest, outgoing: RemoteSender(WorkerMessage))
+        return Boolean require none ensure none is
+        request: ServiceRequest = service_request(wire)
+        far: Instant = mark() + days(FAR_DAYS)
+        replied: @ServiceReply = handled(handler, request)
+        if not replied?
+            _ = Concurrent.send(outgoing, Panicked, far)
+            return FALSE
+        end if
+        given: ServiceReply = replied
+        sent: Result(Streams.ByteOffset, LinkError) = Concurrent.send(outgoing, Replied(reply = given), far)
+        case sent is
+            when Err
+                return FALSE
+            when Ok
+        end case
+        if not wire.stream or given.status <> 200
+            return TRUE
+        end if
+        for number in 1..MAX_EVENTS
+            event: @Event = next_event(events, request, EventNumber(number))
+            if not event?
+                _ = Concurrent.send(outgoing, Panicked, far)
+                return FALSE
+            end if
+            next: Event = event
+            streamed: Result(Streams.ByteOffset, LinkError) = Concurrent.send(outgoing, Streamed(event = next), far)
+            case streamed is
+                when Err
+                    return FALSE
+                when Ok
+            end case
+            if count(next) == 0
+                return TRUE
+            end if
+        end for
+        empty: Event = List()
+        _ = Concurrent.send(outgoing, Streamed(event = empty), far)
+        return TRUE
+    end answer
+
+    function service_request(wire: WorkerRequest) return ServiceRequest require none ensure none is
+        return ServiceRequest(method = wire.method, route = wire.route, parameters = wire.parameters,
+                              query = wire.query, fields = wire.fields, identity = wire.identity, client = wire.client,
+                              request_id = wire.request_id, trace = wire.trace, idempotency = wire.idempotency,
+                              deadline = mark() + milliseconds(wire.remaining_milliseconds), content = wire.content)
+    end service_request
+
+    function wire_request(request: ServiceRequest, stream: Boolean) return WorkerRequest require none ensure none is
+        return WorkerRequest(method = request.method, route = request.route, parameters = request.parameters,
+                             query = request.query, fields = request.fields, identity = request.identity,
+                             client = request.client, request_id = request.request_id, trace = request.trace,
+                             idempotency = request.idempotency, remaining_milliseconds = 0, stream = stream,
+                             content = request.content)
+    end wire_request
+
+    # The pool task and the worker tasks.
+
+    # Longest wait of the pool task between two looks at the clock.
+    POLL_MILLISECONDS = 1_000
+    WORKER_START_SECONDS = 10
+
+    type WorkerOrder is (Serve(ticket: TicketNumber, request: WorkerRequest), Finish)
+
+    group WorkerOrders is
+        worker: WorkerNumber
+        life: LifeNumber
+        orders: SharedSender(WorkerOrder)
+    end WorkerOrders
+
+    # A request the pool holds: queued, at a worker, or streaming.
+    group PendingCall is
+        ticket: TicketNumber
+        request: WorkerRequest
+        stream_seconds: @StreamSeconds
+        answers: SharedSender(PoolAnswer)
+    end PendingCall
+
+    group PoolTask is
+        pool: Pool
+        calls: List(PendingCall)
+        workers: List(WorkerOrders)
+    end PoolTask
+
+    function pool_now(started: Instant) return PoolMilliseconds require none ensure none is
+        return PoolMilliseconds(whole_milliseconds(elapsed(started)))
+    end pool_now
+
+    function run_pool(setting: PoolSetting, inputs: SharedReceiver(PoolInput), reports: SharedSender(PoolInput))
+        require none ensure none is
+        started: Instant = mark()
+        with scope: TaskScope = Task.scope()
+            first: PoolStep = start_pool(setting.workers, setting.queue, setting.queue_milliseconds,
+                                         setting.reply_milliseconds)
+            task: PoolTask = carry_out(PoolTask(pool = first.pool, calls = List(), workers = List()), first.events,
+                                       scope, setting, reports, pool_now(started))
+            while TRUE
+                now: PoolMilliseconds = pool_now(started)
+                wait: PoolMilliseconds = POLL_MILLISECONDS
+                next: @PoolMilliseconds = HttpServerPool.next_deadline(task.pool)
+                if next?
+                    if next <= now
+                        wait = 0
+                    elsif next - now < POLL_MILLISECONDS
+                        wait = PoolMilliseconds(next - now)
+                    else
+                    end if
+                end if
+                select
+                    when input: PoolInput = receive(inputs)
+                        task = pool_input(task, input, scope, setting, reports, pool_now(started))
+                    when timeout(milliseconds(wait))
+                end select
+                advanced: PoolStep = advance(task.pool, pool_now(started))
+                task = carry_out(PoolTask(from task, pool = advanced.pool), advanced.events, scope, setting, reports,
+                                 pool_now(started))
+            end while
+        end with
+    end run_pool
+
+    function pool_input(task: PoolTask, input: PoolInput, scope: TaskScope, setting: PoolSetting,
+                        reports: SharedSender(PoolInput), now: PoolMilliseconds) return PoolTask
+        require none ensure none is
+        case input is
+            when Submitted
+                arrival: Arrival = arrive(task.pool, now)
+                _ = Concurrent.try_send(input.answers, Ticketed(ticket = arrival.ticket))
+                call: PendingCall = PendingCall(ticket = arrival.ticket, request = input.request,
+                                                stream_seconds = input.stream_seconds, answers = input.answers)
+                held: PoolTask = PoolTask(from task, pool = arrival.pool, calls = append(task.calls, call))
+                return carry_out(held, arrival.events, scope, setting, reports, now)
+            when WorkerUp
+                ready: PoolStep = worker_ready(task.pool, input.worker, input.life, now)
+                return carry_out(PoolTask(from task, pool = ready.pool), ready.events, scope, setting, reports, now)
+            when WorkerReplied
+                call: @PendingCall = call_of(task, input.ticket)
+                if not call?
+                    return task
+                end if
+                until: @PoolMilliseconds = NONE
+                seconds_left: @StreamSeconds = call.stream_seconds
+                if input.reply.status == 200 and seconds_left?
+                    until = PoolMilliseconds(now + (seconds_left / Second) * 1_000)
+                end if
+                replied: PoolStep = worker_replied(task.pool, input.worker, input.life, input.ticket, now, until)
+                if not replied.accepted
+                    return task
+                end if
+                _ = Concurrent.try_send(call.answers, Answered(reply = input.reply))
+                if until?
+                    return carry_out(PoolTask(from task, pool = replied.pool), replied.events, scope, setting,
+                                     reports, now)
+                end if
+                return carry_out(without_call(PoolTask(from task, pool = replied.pool), input.ticket), replied.events,
+                                 scope, setting, reports, now)
+            when WorkerEvent
+                call: @PendingCall = call_of(task, input.ticket)
+                if not call?
+                    return task
+                end if
+                if count(input.event) == 0
+                    finished: PoolStep = stream_finished(task.pool, input.worker, input.life, input.ticket, now)
+                    if not finished.accepted
+                        return task
+                    end if
+                    _ = Concurrent.try_send(call.answers, StreamClosed)
+                    return carry_out(without_call(PoolTask(from task, pool = finished.pool), input.ticket),
+                                     finished.events, scope, setting, reports, now)
+                end if
+                if streaming(task.pool, input.worker, input.ticket)
+                    _ = Concurrent.try_send(call.answers, EventArrived(event = input.event))
+                    return task
+                end if
+                # An event outside a stream breaks the link's protocol: the
+                # worker is ended and replaced.
+                return ended_worker(task, input.worker, input.life, scope, setting, reports, now)
+            when WorkerPanicked
+                held: @TicketNumber = busy_ticket(task.pool, input.worker)
+                if held?
+                    panicked: PoolStep = worker_panicked(task.pool, input.worker, input.life, held, now)
+                    if panicked.accepted
+                        return carry_out(PoolTask(from task, pool = panicked.pool), panicked.events, scope, setting,
+                                         reports, now)
+                    end if
+                end if
+                return ended_worker(task, input.worker, input.life, scope, setting, reports, now)
+            when WorkerDown
+                ended: PoolStep = worker_ended(task.pool, input.worker, input.life, now)
+                return carry_out(PoolTask(from task, pool = ended.pool), ended.events, scope, setting, reports, now)
+            when CutStream
+                for held in task.workers
+                    if streaming(task.pool, held.worker, input.ticket)
+                        call: @PendingCall = call_of(task, input.ticket)
+                        if call?
+                            cut_step: PoolStep = cut_stream(task.pool, held.worker, held.life, input.ticket, now)
+                            if cut_step.accepted
+                                _ = Concurrent.try_send(call.answers, StreamClosed)
+                                return carry_out(without_call(PoolTask(from task, pool = cut_step.pool),
+                                                              input.ticket),
+                                                 cut_step.events, scope, setting, reports, now)
+                            end if
+                        end if
+                    end if
+                end for
+                return task
+        end case
+    end pool_input
+
+    # A worker that broke the protocol: the pool counts it as ended, and its
+    # process is ended too.
+    function ended_worker(task: PoolTask, worker: WorkerNumber, life: LifeNumber, scope: TaskScope,
+                          setting: PoolSetting, reports: SharedSender(PoolInput), now: PoolMilliseconds)
+        return PoolTask require none ensure none is
+        ended: PoolStep = worker_ended(task.pool, worker, life, now)
+        return carry_out(PoolTask(from task, pool = ended.pool),
+                         List(EndWorker(worker = worker, life = life)) & ended.events, scope, setting, reports, now)
+    end ended_worker
+
+    function streaming(pool: Pool, worker: WorkerNumber, ticket: TicketNumber) return Boolean
+        require none ensure none is
+        state: @WorkerState = worker_state(pool, worker)
+        if not state?
+            return FALSE
+        end if
+        case state is
+            when WorkerStreaming
+                return state.ticket == ticket
+            when WorkerStarting | WorkerIdle | WorkerBusy | WorkerWaiting
+                return FALSE
+        end case
+    end streaming
+
+    # Carries out the pool's events. The pool task sends to its workers'
+    # order channels and its callers' answer channels with try_send: a
+    # worker task that has just ended (its WorkerDown is still on the way)
+    # or a caller that stopped listening has dropped its receive end, and
+    # a send there would panic ChannelClosed (R-13-CLIFE-2) and end the
+    # whole pool. The value is dropped instead (R-13-CLIFE-7); the pool
+    # learns of the worker's end from its WorkerDown report.
+    function carry_out(task: PoolTask, events: List(PoolEvent), scope: TaskScope, setting: PoolSetting,
+                       reports: SharedSender(PoolInput), now: PoolMilliseconds) return PoolTask
+        require none ensure none is
+        current: PoolTask = task
+        for event in events
+            current = carry_one(current, event, scope, setting, reports, now)
+        end for
+        return current
+    end carry_out
+
+    function carry_one(task: PoolTask, event: PoolEvent, scope: TaskScope, setting: PoolSetting,
+                       reports: SharedSender(PoolInput), now: PoolMilliseconds) return PoolTask
+        require none ensure none is
+        case event is
+            when StartWorker
+                orders: SharedSender(WorkerOrder), received: SharedReceiver(WorkerOrder) = Concurrent.channel()
+                Task.detach(scope, worker_life, setting, event.worker, event.life, reports, received)
+                return with_orders(task, WorkerOrders(worker = event.worker, life = event.life, orders = orders))
+            when EndWorker
+                for held in task.workers
+                    if held.worker == event.worker and held.life == event.life
+                        _ = Concurrent.try_send(held.orders, Finish)
+                    end if
+                end for
+                return task
+            when SendRequest
+                call: @PendingCall = call_of(task, event.ticket)
+                if call?
+                    left: ReplyMilliseconds = 0
+                    if event.deadline > now
+                        if event.deadline - now <= MAX_REPLY_MILLISECONDS
+                            left = ReplyMilliseconds(event.deadline - now)
+                        else
+                            left = MAX_REPLY_MILLISECONDS
+                        end if
+                    end if
+                    request: WorkerRequest = WorkerRequest(from call.request, remaining_milliseconds = left)
+                    for held in task.workers
+                        if held.worker == event.worker and held.life == event.life
+                            _ = Concurrent.try_send(held.orders, Serve(ticket = event.ticket, request = request))
+                        end if
+                    end for
+                end if
+                return task
+            when Refuse
+                call: @PendingCall = call_of(task, event.ticket)
+                if call?
+                    retry: RetrySeconds = 1
+                    if event.cause == Degraded
+                        retry = backoff_seconds(task.pool)
+                    end if
+                    _ = Concurrent.try_send(call.answers, Unanswered(cause = event.cause, retry = retry))
+                    return without_call(task, event.ticket)
+                end if
+                return task
+            when EndStream
+                call: @PendingCall = call_of(task, event.ticket)
+                if call?
+                    _ = Concurrent.try_send(call.answers, StreamClosed)
+                    return without_call(task, event.ticket)
+                end if
+                return task
+        end case
+    end carry_one
+
+    function call_of(task: PoolTask, ticket: TicketNumber) return @PendingCall require none ensure none is
+        for call in task.calls
+            if call.ticket == ticket
+                return call
+            end if
+        end for
+        return NONE
+    end call_of
+
+    function without_call(task: PoolTask, ticket: TicketNumber) return PoolTask require none ensure none is
+        kept: List(PendingCall) = List()
+        for call in task.calls
+            if call.ticket <> ticket
+                kept = append(kept, call)
+            end if
+        end for
+        return PoolTask(from task, calls = kept)
+    end without_call
+
+    function with_orders(task: PoolTask, orders: WorkerOrders) return PoolTask require none ensure none is
+        kept: List(WorkerOrders) = List()
+        for held in task.workers
+            if held.worker <> orders.worker
+                kept = append(kept, held)
+            end if
+        end for
+        return PoolTask(from task, workers = append(kept, orders))
+    end with_orders
+
+    function busy_ticket(pool: Pool, worker: WorkerNumber) return @TicketNumber require none ensure none is
+        state: @WorkerState = worker_state(pool, worker)
+        if not state?
+            return NONE
+        end if
+        case state is
+            when WorkerBusy
+                return state.ticket
+            when WorkerStarting | WorkerIdle | WorkerStreaming | WorkerWaiting
+                return NONE
+        end case
+    end busy_ticket
+
+    # One life of a worker: its process, started Contained and linked, and
+    # its link, until the pool ends it or it fails. Each report names the
+    # life, so the pool can tell a late report from a current one.
+    function worker_life(setting: PoolSetting, worker: WorkerNumber, life: LifeNumber, reports: SharedSender(PoolInput),
+                         orders: SharedReceiver(WorkerOrder)) require none ensure none is
+        program: @OsName = from_string(setting.program)
+        if not program?
+            Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+            return
+        end if
+        arguments: List(OsName) = List()
+        for text in setting.arguments
+            argument: @OsName = from_string(text)
+            if not argument?
+                Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                return
+            end if
+            arguments = append(arguments, argument)
+        end for
+        deadline: Instant = mark() + seconds(WORKER_START_SECONDS)
+        with child: Child = Process.start(linked(program, arguments), deadline)
+            with link: Link(WorkerRequest, WorkerMessage) = take_link(child, deadline)
+                with outgoing: RemoteSender(WorkerRequest) = take_sender(link)
+                    with incoming: RemoteReceiver(WorkerMessage) = take_receiver(link)
+                        Concurrent.send(reports, WorkerUp(worker = worker, life = life))
+                        serve_link(child, outgoing, incoming, worker, life, reports, orders)
+                    when Err(failure)
+                        Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                    end with
+                when Err(failure)
+                    Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                end with
+            when Err(failure)
+                Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+            end with
+        when Err(failure)
+            Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+        end with
+    end worker_life
+
+    # A worker's link: each Serve order goes out on it, and each message
+    # that comes back is reported with the ticket the worker holds.
+    function serve_link(child: Child, outgoing: RemoteSender(WorkerRequest), incoming: RemoteReceiver(WorkerMessage),
+                        worker: WorkerNumber, life: LifeNumber, reports: SharedSender(PoolInput),
+                        orders: SharedReceiver(WorkerOrder)) require none ensure none is
+        held: @TicketNumber = NONE
+        while TRUE
+            select
+                when order: WorkerOrder = receive(orders)
+                    case order is
+                        when Serve
+                            held = order.ticket
+                            sent: Result(Streams.ByteOffset, LinkError) = Concurrent.send(outgoing, order.request,
+                                mark() + milliseconds(MAX_REPLY_MILLISECONDS))
+                            case sent is
+                                when Err
+                                    _ = terminate(child)
+                                    Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                                    return
+                                when Ok
+                            end case
+                        when Finish
+                            _ = terminate(child)
+                            return
+                    end case
+                when message: Result(WorkerMessage, LinkError) = receive(incoming)
+                    ticket: @TicketNumber = held
+                    case message is
+                        when Err
+                            Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                            return
+                        when Ok
+                            if not ticket?
+                                # A message before any request breaks the protocol.
+                                _ = terminate(child)
+                                Concurrent.send(reports, WorkerDown(worker = worker, life = life))
+                                return
+                            end if
+                            arrived: WorkerMessage = message.value
+                            case arrived is
+                                when Replied
+                                    Concurrent.send(reports, WorkerReplied(worker = worker, life = life,
+                                                                           ticket = ticket, reply = arrived.reply))
+                                when Streamed
+                                    Concurrent.send(reports, WorkerEvent(worker = worker, life = life,
+                                                                         ticket = ticket, event = arrived.event))
+                                when Panicked
+                                    _ = terminate(child)
+                                    Concurrent.send(reports, WorkerPanicked(worker = worker, life = life))
+                                    return
+                            end case
+                    end case
+            end select
+        end while
+    end serve_link
+
+
+    # The standard front-end program (one executable driven by
+    # configuration), located as Process.locate locates a bare name.
+    FRONT_END_PROGRAM: String = "brava_http_front_end"
+    START_SECONDS = 10
+    POLL_SECONDS = 1
+    # Restart backoff of the front end, as for workers (R-17-HTTPD-5): the
+    # bounds are HttpServerPool's.
+    BACKOFF_RESET_SECONDS = 30
+
+    MAX_CONFIGURATION_TEXT = 1_048_576
+    MAX_DIRECTORY_TEXT = 32_767
+    MAX_REASON_TEXT = 1_024
+    type ConfigurationText is BoundedString(MAX_CONFIGURATION_TEXT)
+    type DirectoryText is BoundedString(MAX_DIRECTORY_TEXT)
+    type ReasonText is BoundedString(MAX_REASON_TEXT)
+
+    # The supervisor's message to the front end: one validated version of
+    # the configuration, as its text (the front end runs the same reader,
+    # so both hold the same typed value), and the directory its relative
+    # paths name (§17.50.1).
+    group VersionOrder is
+        version: ConfigurationVersion
+        text: ConfigurationText
+        directory: DirectoryText
+    end VersionOrder
+
+    # The front end's answer to a VersionOrder. A group, not a variant with
+    # fields: the link layout encodes groups of scalars and bounded values.
+    group FrontEndReport is
+        version: ConfigurationVersion
+        applied: Boolean
+        reason: ReasonText              # why it was refused; empty when applied
+    end FrontEndReport
+
+    # The running version and what the supervisor last read from the file.
+    group Deployment is
+        configuration: Configuration
+        text: String
+        directory: String
+        front_end: OsName
+        seen: String                    # the last text read, refused or not
+    end Deployment
+
+    type FrontEndLife is
+        (LifeRefused(reason: String),   # the front end refused the first version
+         LifeFailed(error: ProcessError),
+         LifeEnded)                     # the front end ended or its link was lost
+
+    # The front end's part of a version: the same validation as the
+    # supervisor's, reported over the link when it refuses.
+    function take_version(reports: RemoteSender(FrontEndReport), version: VersionOrder, deadline: Instant)
+        return Result(Boolean, ProcessError) require none ensure none is
+        read: Result(Configuration, String) = read_configuration(to_string(version.text))
+        case read is
+            when Err
+                refusal: FrontEndReport = FrontEndReport(version = version.version, applied = FALSE,
+                                                         reason = reason_text(read.error))
+                _ = Concurrent.send(reports, refusal, deadline)
+                return Result.Err(error = ProcessError(kind = ProcessErrorKind.InvalidCommand,
+                                                       message = read.error))
+            when Ok
+                if read.value.version <> version.version
+                    message: String = f"the configuration names version {read.value.version}, " &
+                                      f"the order version {version.version}"
+                    refused: FrontEndReport = FrontEndReport(version = version.version, applied = FALSE,
+                                                            reason = reason_text(message))
+                    _ = Concurrent.send(reports, refused, deadline)
+                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.InvalidCommand,
+                                                           message = message))
+                end if
+        end case
+        panic "HttpServer.run_front_end: loading the identities and opening the listeners needs " &
+              "server sockets and accept_tls (net server plan W1 on Windows, L1 on Linux)"
+    end take_version
+
+    # The supervisor once the first version is valid: start, watch and
+    # restart the front end.
+    function watch(configuration_path: String, loaded: Deployment) return Result(Boolean, ProcessError)
+        require none ensure none is
+        mutable deployment: Deployment = loaded
+        mutable backoff: BackoffMilliseconds = FIRST_BACKOFF_MILLISECONDS
+        mutable first: Boolean = TRUE
+        while TRUE
+            started: Instant = mark()
+            life: FrontEndLife = front_end_life(configuration_path, mutable deployment, first)
+            case life is
+                when LifeRefused
+                    return Result.Err(error = ProcessError(kind = ProcessErrorKind.InvalidCommand,
+                                                           message = life.reason))
+                when LifeFailed
+                    if first
+                        return Result.Err(error = life.error)
+                    end if
+                    print_error_line("HttpServer.supervise: the front end ended: " & life.error.message)
+                when LifeEnded
+                    if first
+                        return Result.Err(error = ProcessError(kind = ProcessErrorKind.HostFailure,
+                            message = "the front end ended before it applied the first version"))
+                    end if
+            end case
+            first = FALSE
+            if elapsed(started) >= seconds(BACKOFF_RESET_SECONDS)
+                backoff = FIRST_BACKOFF_MILLISECONDS
+            end if
+            sleep(milliseconds(backoff))
+            backoff = next_backoff(backoff)
+        end while
+        return Result.Ok(value = TRUE)
+    end watch
+
+    function next_backoff(backoff: BackoffMilliseconds) return BackoffMilliseconds require none ensure none is
+        if backoff >= HALF_LAST_BACKOFF_MILLISECONDS
+            return LAST_BACKOFF_MILLISECONDS
+        end if
+        return BackoffMilliseconds(backoff * 2)
+    end next_backoff
+
+    # The configuration at path, validated, with the programs it names
+    # located; or the message naming the first failure. running, when
+    # given, is the running version, and the new one must be a reload of it.
+    function load_deployment(path: String, running: @Configuration) return Result(Deployment, String)
+        require none ensure none is
+        file: Result(String, FileError) = read_text(path)
+        text: String = ""
+        case file is
+            when Err
+                return Result.Err(error = path & ": cannot be read: " & file.error.reason)
+            when Ok
+                text = file.value
+        end case
+        return validate_deployment(path, text, running)
+    end load_deployment
+
+    function validate_deployment(path: String, text: String, running: @Configuration)
+        return Result(Deployment, String) require none ensure none is
+        read: Result(Configuration, String) = read_configuration(text)
+        configuration: @Configuration = NONE
+        case read is
+            when Err
+                return Result.Err(error = read.error)
+            when Ok
+                configuration = read.value
+        end case
+        if not configuration?
+            return Result.Err(error = "the configuration was not read")
+        end if
+        if running?
+            reload: String = check_reload(running, configuration)
+            if count(reload) > 0
+                return Result.Err(error = reload)
+            end if
+        end if
+        position: ServicePosition = 0
+        for service in configuration.services
+            position = ServicePosition(position + 1)
+            backend: Backend = service.backend
+            case backend is
+                when LocalPool
+                    if not located(backend.program)?
+                        return Result.Err(error = f"services[{position}].pool.program: " & backend.program &
+                                                  " cannot be located")
+                    end if
+                when RemotePool | StaticDirectory
+            end case
+        end for
+        front_end: @OsName = located(FRONT_END_PROGRAM)
+        if not front_end?
+            return Result.Err(error = "the front-end program " & FRONT_END_PROGRAM & " cannot be located")
+        end if
+        directory: @String = to_string(directory_name(path))
+        folder: String = "."
+        if directory?
+            if count(directory) > 0
+                folder = directory
+            end if
+        end if
+        if count(folder) > MAX_DIRECTORY_TEXT
+            return Result.Err(error = "the configuration's directory name is too long")
+        end if
+        program: OsName = front_end
+        return Result.Ok(value = Deployment(configuration = configuration, text = text, directory = folder,
+                                            front_end = program, seen = text))
+    end validate_deployment
+
+    type ServicePosition is 0..MAX_LENGTH
+
+    function located(program: String) return @OsName require none ensure none is
+        name: @OsName = from_string(program)
+        if not name?
+            return NONE
+        end if
+        found: Result(OsName, ProcessError) = locate(name, Inherit)
+        case found is
+            when Ok
+                return found.value
+            when Err
+                return NONE
+        end case
+    end located
+
+    function order_of(deployment: Deployment) return VersionOrder require none ensure none is
+        mutable text: ConfigurationText = ""
+        if count(deployment.text) <= MAX_CONFIGURATION_TEXT
+            text = text & deployment.text
+        end if
+        mutable directory: DirectoryText = ""
+        if count(deployment.directory) <= MAX_DIRECTORY_TEXT
+            directory = directory & deployment.directory
+        end if
+        return VersionOrder(version = deployment.configuration.version, text = text, directory = directory)
+    end order_of
+
+    function reason_text(message: String) return ReasonText require none ensure none is
+        mutable reason: ReasonText = ""
+        for glyph in message
+            if count(reason) < MAX_REASON_TEXT
+                reason = reason & glyph
+            end if
+        end for
+        result: ReasonText = reason
+        return result
+    end reason_text
+
+    # One life of the front end: start it, send it the running version,
+    # wait for it to apply it, then watch the file and the front end until
+    # the front end ends. deployment holds the running version afterwards.
+    function front_end_life(path: String, mutable deployment: Deployment, first: Boolean) return FrontEndLife
+        require none ensure none is
+        command: Command = Command(program = deployment.front_end, stdin = Input.LinkInput,
+                                   stdout = Output.LinkOutput, stderr = Output.InheritOutput,
+                                   containment = Uncontained,
+                                   grace = seconds(deployment.configuration.drain_seconds / Second))
+        deadline: Instant = mark() + seconds(START_SECONDS)
+        with child: Child = Process.start(command, deadline)
+            with link: Link(VersionOrder, FrontEndReport) = take_link(child, deadline)
+                with orders: RemoteSender(VersionOrder) = take_sender(link)
+                    with reports: RemoteReceiver(FrontEndReport) = take_receiver(link)
+                        answer: @String = send_version(orders, reports, order_of(deployment), deadline)
+                        if answer?
+                            if first
+                                return LifeRefused(reason = answer)
+                            end if
+                            return LifeFailed(error = ProcessError(kind = ProcessErrorKind.HostFailure,
+                                                                   message = answer))
+                        end if
+                        while TRUE
+                            select
+                                when report: Result(FrontEndReport, LinkError) = receive(reports)
+                                    case report is
+                                        when Err
+                                            return LifeEnded
+                                        when Ok
+                                            # Reports answer orders; one out of turn is ignored.
+                                    end case
+                                when timeout(seconds(POLL_SECONDS))
+                                    reload(path, mutable deployment, orders, reports)
+                            end select
+                        end while
+                        return LifeEnded
+                    when Err(failure)
+                        return LifeFailed(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+                    end with
+                when Err(failure)
+                    return LifeFailed(error = ProcessError(kind = ProcessErrorKind.HostFailure, link = failure))
+                end with
+            when Err(failure)
+                return LifeFailed(error = failure)
+            end with
+        when Err(failure)
+            return LifeFailed(error = failure)
+        end with
+    end front_end_life
+
+    # Sends one version and waits for the front end's answer: NONE when it
+    # applied it, otherwise the reason.
+    function send_version(orders: RemoteSender(VersionOrder), reports: RemoteReceiver(FrontEndReport),
+                          order: VersionOrder, deadline: Instant) return @String require none ensure none is
+        sent: Result(Streams.ByteOffset, LinkError) = Concurrent.send(orders, order, deadline)
+        case sent is
+            when Err
+                return f"version {order.version} could not be sent to the front end"
+            when Ok
+        end case
+        answer: Result(FrontEndReport, LinkError) = Concurrent.receive(reports, deadline)
+        case answer is
+            when Err
+                return f"the front end ended before it applied version {order.version}"
+            when Ok
+                report: FrontEndReport = answer.value
+                if report.applied
+                    return NONE
+                end if
+                return to_string(report.reason)
+        end case
+    end send_version
+
+    # The file read again: a new text that passes validation and
+    # check_reload is sent as the next version (R-17-HTTPD-3).
+    function reload(path: String, mutable deployment: Deployment, orders: RemoteSender(VersionOrder),
+                    reports: RemoteReceiver(FrontEndReport)) require none ensure none is
+        file: Result(String, FileError) = read_text(path)
+        text: String = ""
+        case file is
+            when Err
+                return
+            when Ok
+                text = file.value
+        end case
+        if text == deployment.seen
+            return
+        end if
+        deployment = Deployment(configuration = deployment.configuration, text = deployment.text,
+                                directory = deployment.directory, front_end = deployment.front_end, seen = text)
+        candidate: Result(Deployment, String) = validate_deployment(path, text, deployment.configuration)
+        case candidate is
+            when Err
+                print_error_line("HttpServer.supervise: the new configuration is refused: " & candidate.error)
+            when Ok
+                answer: @String = send_version(orders, reports, order_of(candidate.value),
+                                               mark() + seconds(START_SECONDS))
+                if answer?
+                    print_error_line("HttpServer.supervise: the front end refused the new configuration: " & answer)
+                else
+                    deployment = candidate.value
+                end if
+        end case
+    end reload
+end HttpServer

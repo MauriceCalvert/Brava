@@ -1,0 +1,41 @@
+"""NetPkcs8 mutants for tools/mutate_tls_crypto.py (checker: check_pkcs8.py, finding #2242)."""
+K8 = "standard_source/NetPkcs8/net_pkcs8.brava"
+D = "standard_source/NetDer/net_der.brava"
+FILES = [K8, D]
+K = "check_pkcs8.py"
+MUTANTS = [
+    ("PK1", K8, "    PRIVATE_KEY_OCTETS = 32\n", "    PRIVATE_KEY_OCTETS = 31\n", "31-octet private keys", K),
+    ("PK2", K8, "    P256_POINT_OCTETS = 65\n", "    P256_POINT_OCTETS = 33\n", "compressed-size public points", K),
+    ("PK3", K8, "List(0x2B, 0x65, 0x70)", "List(0x2B, 0x65, 0x71)", "id-Ed448 read as id-Ed25519", K),
+    ("PK4", K8, "List(0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07)", "List(0x2B, 0x81, 0x04, 0x00, 0x22)",
+     "secp384r1 read as P-256", K),
+    ("PK5", K8, "    KEY_FIELDS = 3\n", "    KEY_FIELDS = 4\n", "four PrivateKeyInfo fields", K),
+    ("PK6", K8, "    MAX_EC_KEY_FIELDS = 4\n", "    MAX_EC_KEY_FIELDS = 5\n", "five ECPrivateKey fields", K),
+    ("PK7", K8, "VERSION_ZERO: List(Byte) = List(0x00)", "VERSION_ZERO: List(Byte) = List(0x01)",
+     "PKCS#8 v2 version accepted", K),
+    ("PK8", K8, "EC_KEY_VERSION: List(Byte) = List(0x01)", "EC_KEY_VERSION: List(Byte) = List(0x00)",
+     "ECPrivateKey version 0", K),
+    ("PK9", K8, "    UNCOMPRESSED: Byte = 0x04\n", "    UNCOMPRESSED: Byte = 0x02\n", "compressed point marker", K),
+    ("PK10", K8, "    ATTRIBUTES_TAG: DerTagNumber = 0\n", "    ATTRIBUTES_TAG: DerTagNumber = 1\n",
+     "attributes tag [1]", K),
+    ("PK11", K8, "        if count(fields) > KEY_FIELDS\n", "        if count(fields) > KEY_FIELDS + 1\n",
+     "an extra field ignored (pinned)", K),
+    ("PK12", K8, "            if count(parts) <> 1\n", "            if count(parts) > 2\n",
+     "Ed25519 parameters accepted (pinned)", K),
+    ("PK13", K8, "            if curve? and curve == OID_SECP256R1\n", "            if curve?\n",
+     "any named curve read as P-256 (pinned)", K),
+    ("PK14", K8, "or part.tag < next_tag", "or part.tag + 1 < next_tag", "repeated [0]/[1] accepted (pinned)", K),
+    ("PK15", K8, "            if not head? or head <> UNCOMPRESSED\n", "            if not head?\n",
+     "any point form accepted (pinned)", K),
+    ("PK16", K8, "if not seed? or count(seed) <> PRIVATE_KEY_OCTETS", "if not seed?",
+     "Ed25519 seed of any length (pinned)", K),
+    ("PK17", K8, "        if universal(fields[KEY_FIELDS], TAG_OCTET_STRING, FALSE)\n",
+     "        if universal(fields[KEY_FIELDS], TAG_BIT_STRING, FALSE)\n", "private key in a BIT STRING (pinned)", K),
+    ("PK18", D, "    TAG_OID: DerTagNumber = 6\n", "    TAG_OID: DerTagNumber = 13\n", "OID tag read as RELATIVE-OID", K),
+    ("PK19", D, "    type UnusedBits is 0..7\n", "    type UnusedBits is 0..8\n", "eight unused bits", K),
+    ("PK20", D, "            first_digit = octet < CONTINUATION_BIT\n", "            first_digit = octet <= CONTINUATION_BIT\n",
+     "OID ending in a continuation octet (pinned)", K),
+    ("PK21", D, "        ALL_ONES: Byte = 0xFF\n", "        ALL_ONES: Byte = 0xFE\n", "negative minimality octet", K),
+    ("PK22", D, "        mask: Byte = Byte(shift_left(Word64(1), unused) - 1)\n",
+     "        mask: Byte = Byte(shift_left(Word64(1), unused))\n", "unused-bit mask (pinned)", K),
+]

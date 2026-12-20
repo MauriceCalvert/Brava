@@ -1,0 +1,257 @@
+# X.509 RDNSequence structure and DER SET OF ordering.
+package NetDistinguishedName is
+    use Collections
+    use DirectoryStringPrep
+    use Memory
+    use NetDer
+    use Utf8
+
+public
+    group NameAttribute is
+        oid: List(Byte)
+        value: List(Byte)
+    end NameAttribute
+
+    function read_name(source: List(Byte), name: DerItem) return @List(List(NameAttribute))
+        require none ensure none is
+        if not universal(name, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        sets: @List(DerItem) = children(source, name)
+        if not sets?
+            return NONE
+        end if
+        rdns: List(List(NameAttribute)) = List()
+        for set_item in sets
+            rdn: @List(NameAttribute) = read_relative_name(source, set_item)
+            if not rdn?
+                return NONE
+            end if
+            attributes: List(NameAttribute) = rdn
+            rdns = append(rdns, attributes)
+        end for
+        return rdns
+    end read_name
+
+    function prepared_name(bytes: List(Byte)) return @List(List(String)) require none ensure none is
+        top: @DerItem = read_der(bytes)
+        if not top?
+            return NONE
+        end if
+        return prepare_name_item(bytes, top)
+    end prepared_name
+
+    function prepare_name_item(bytes: List(Byte), top: DerItem) return @List(List(String))
+        require none ensure none is
+        decoded: @List(List(NameAttribute)) = read_name(bytes, top)
+        if not decoded?
+            return NONE
+        end if
+        result: List(List(String)) = List()
+        for rdn in decoded
+            keys: List(String) = List()
+            for attribute in rdn
+                key: @String = prepare_attribute(attribute)
+                if not key?
+                    return NONE
+                end if
+                value: String = key
+                keys = append(keys, value)
+            end for
+            sorted: List(String) = sort(keys)
+            result = append(result, sorted)
+        end for
+        return result
+    end prepare_name_item
+
+    function within_name_subtree(name: List(List(String)), base: List(List(String))) return Boolean
+        require none ensure none is
+        if count(name) < count(base)
+            return FALSE
+        end if
+        return left(name, count(base)) == base
+    end within_name_subtree
+
+private
+    TAG_UTF8_STRING: DerTagNumber = 12
+    TAG_PRINTABLE_STRING: DerTagNumber = 19
+    TAG_IA5_STRING: DerTagNumber = 22
+    OID_DOMAIN_COMPONENT: List(Byte) = List(0x09, 0x92, 0x26, 0x89, 0x93, 0xF2, 0x2C, 0x64, 0x01, 0x19)
+    ASCII_LAST: Byte = 0x7F
+    ASCII_CASE_GAP = LOWER_FIRST - UPPER_FIRST
+    # OID octets occupy U+0000..U+00FF. Distinct separators frame
+    # normalized strings and DER values for ordinal sorting of each RDN.
+    TEXT_SEPARATOR: String = "Ā"
+    DER_SEPARATOR: String = "ā"
+    ATTRIBUTE_FIELDS = 2
+    UPPER_FIRST: Byte = 0x41
+    UPPER_LAST: Byte = 0x5A
+    LOWER_FIRST: Byte = 0x61
+    LOWER_LAST: Byte = 0x7A
+    DIGIT_FIRST: Byte = 0x30
+    DIGIT_LAST: Byte = 0x39
+    # X.680 PrintableString also admits space and '()+,-./:=?.
+    PRINTABLE_PUNCTUATION: List(Byte) = List(0x20, 0x27, 0x28, 0x29, 0x2B, 0x2C, 0x2D, 0x2E,
+                                             0x2F, 0x3A, 0x3D, 0x3F)
+
+    function read_relative_name(source: List(Byte), set_item: DerItem) return @List(NameAttribute)
+        require none ensure none is
+        if not universal(set_item, TAG_SET, TRUE)
+            return NONE
+        end if
+        members: @List(DerItem) = children(source, set_item)
+        if not members? or count(members) == 0
+            return NONE
+        end if
+        attributes: List(NameAttribute) = List()
+        previous: List(Byte) = List()
+        for member in members
+            encoded: @List(Byte) = encoded_bytes(source, member)
+            attribute: @NameAttribute = read_attribute(source, member)
+            if not encoded? or not attribute?
+                return NONE
+            end if
+            current: List(Byte) = encoded
+            if encoding_precedes(current, previous)
+                return NONE
+            end if
+            previous = current
+            decoded: NameAttribute = attribute
+            attributes = append(attributes, decoded)
+        end for
+        return attributes
+    end read_relative_name
+
+    function read_attribute(source: List(Byte), attribute: DerItem) return @NameAttribute
+        require none ensure none is
+        if not universal(attribute, TAG_SEQUENCE, TRUE)
+            return NONE
+        end if
+        fields: @List(DerItem) = bounded_children(source, attribute, ATTRIBUTE_FIELDS)
+        if not fields?
+            return NONE
+        end if
+        parts: List(DerItem) = fields
+        if count(parts) <> ATTRIBUTE_FIELDS
+            return NONE
+        end if
+        identifier: DerItem = parts[1]
+        member: DerItem = parts[ATTRIBUTE_FIELDS]
+        oid: @List(Byte) = object_identifier(source, identifier)
+        value: @List(Byte) = encoded_bytes(source, member)
+        if not oid? or not value? or not valid_text_encoding(source, member)
+            return NONE
+        end if
+        return NameAttribute(oid = oid, value = value)
+    end read_attribute
+
+    function valid_text_encoding(source: List(Byte), member: DerItem) return Boolean require none ensure none is
+        if member.kind <> UniversalTag or (member.tag <> TAG_UTF8_STRING and member.tag <> TAG_PRINTABLE_STRING)
+            return TRUE
+        end if
+        if member.constructed
+            return FALSE
+        end if
+        octets: @List(Byte) = value_bytes(source, member)
+        if not octets? or count(octets) == 0
+            return FALSE
+        end if
+        if member.tag == TAG_UTF8_STRING
+            return Utf8.validate(octets)
+        end if
+        for octet in octets
+            if not printable_octet(octet)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end valid_text_encoding
+
+    function printable_octet(octet: Byte) return Boolean require none ensure none is
+        return (octet >= UPPER_FIRST and octet <= UPPER_LAST) or (octet >= LOWER_FIRST and octet <= LOWER_LAST) or
+               (octet >= DIGIT_FIRST and octet <= DIGIT_LAST) or contains(PRINTABLE_PUNCTUATION, octet)
+    end printable_octet
+
+    function prepare_attribute(attribute: NameAttribute) return @String require none ensure none is
+        key: String = octet_text(attribute.oid)
+        item: @DerItem = read_der(attribute.value)
+        if not item?
+            return NONE
+        end if
+        if attribute.oid == OID_DOMAIN_COMPONENT
+            domain: @String = prepare_domain_component(attribute.value, item)
+            if not domain?
+                return NONE
+            end if
+            label: String = domain
+            return key & TEXT_SEPARATOR & label
+        end if
+        if universal(item, TAG_UTF8_STRING, FALSE) or universal(item, TAG_PRINTABLE_STRING, FALSE)
+            bytes: @List(Byte) = value_bytes(attribute.value, item)
+            if not bytes?
+                return NONE
+            end if
+            decoded: Result(String, DecodeError) = Utf8.decode(bytes)
+            case decoded is
+                when Ok
+                    prepared: @String = prepare_case_ignore(decoded.value)
+                    if not prepared?
+                        return NONE
+                    end if
+                    value: String = prepared
+                    return key & TEXT_SEPARATOR & value
+                when Err
+                    return NONE
+            end case
+        end if
+        return key & DER_SEPARATOR & octet_text(attribute.value)
+    end prepare_attribute
+
+    function prepare_domain_component(source: List(Byte), item: DerItem) return @String require none ensure none is
+        if not universal(item, TAG_IA5_STRING, FALSE)
+            return NONE
+        end if
+        bytes: @List(Byte) = value_bytes(source, item)
+        if not bytes? or count(bytes) == 0
+            return NONE
+        end if
+        lowered: List(Byte) = List()
+        for octet in bytes
+            if octet > ASCII_LAST
+                return NONE
+            end if
+            normalized: Byte = octet
+            if octet >= UPPER_FIRST and octet <= UPPER_LAST
+                normalized = Byte(octet + ASCII_CASE_GAP)
+            end if
+            lowered = append(lowered, normalized)
+        end for
+        return octet_text(lowered)
+    end prepare_domain_component
+
+    function octet_text(bytes: List(Byte)) return String require none ensure none is
+        text: String = ""
+        for octet in bytes
+            glyph: @CodePoint = CodePoint'code(octet)
+            if glyph?
+                character: CodePoint = glyph
+                text = append(text, character)
+            end if
+        end for
+        return text
+    end octet_text
+
+    function encoding_precedes(left_bytes: List(Byte), right_bytes: List(Byte)) return Boolean require none ensure none is
+        for position in 1..count(left_bytes)
+            left_octet: @Byte = get(left_bytes, position)
+            right_octet: @Byte = get(right_bytes, position)
+            if not left_octet? or not right_octet?
+                return FALSE
+            end if
+            if left_octet <> right_octet
+                return left_octet < right_octet
+            end if
+        end for
+        return count(left_bytes) < count(right_bytes)
+    end encoding_precedes
+end NetDistinguishedName

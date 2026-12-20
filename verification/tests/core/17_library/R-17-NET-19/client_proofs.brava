@@ -1,0 +1,201 @@
+#@test_id:           T-17-NET-19-client-proofs
+#@spec:              R-17-NET-19, R-17-NET-11, R-17-NET-17, R-17-NET-4
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     ed25519 client: lab: authenticated, aes128-gcm, ecdsa_secp256r1_sha256, request schemes 1027 2055
+#@expect-stdout:     ed25519 client: server: authenticated, client chain 1
+#@expect-stdout:     p256 client: lab: authenticated, aes128-gcm, ecdsa_secp256r1_sha256, request schemes 1027 2055
+#@expect-stdout:     p256 client: server: authenticated, client chain 1
+#@expect-stdout:     empty Certificate: lab: alert 116
+#@expect-stdout:     empty Certificate: server: certificate rejected
+#@expect-stdout:     CertificateVerify that does not verify: lab: alert 51
+#@expect-stdout:     CertificateVerify that does not verify: server: TLS failure
+#@expect-stdout:     Finished in place of CertificateVerify: lab: alert 10
+#@expect-stdout:     Finished in place of CertificateVerify: server: TLS failure
+#@expect-stdout:     scheme the request did not list: lab: alert 47
+#@expect-stdout:     scheme the request did not list: server: TLS failure
+#@expect-stdout:     client from another CA: lab: alert 48
+#@expect-stdout:     client from another CA: server: certificate rejected
+#@expect-stdout:     expired client certificate: lab: alert 45
+#@expect-stdout:     expired client certificate: server: certificate rejected
+#@expect-stdout:     client leaf without a name: lab: alert 42
+#@expect-stdout:     client leaf without a name: server: certificate rejected
+#@expect-stdout:     brava client without a certificate: server: certificate rejected
+#@expect-stdout:     brava client with another key: server: TLS failure
+#@expect-stdout:     server without CertificateRequest: client: TLS failure
+#@expect-stdout:     server without CertificateRequest: server: TLS failure
+#@requires-backend:  llvm
+#@requires-os:       windows
+#@stdlib-path:       fixture
+#@stdlib-path:       ../R-17-NET-17/fixture
+#@prove:             off
+#@run-seconds:       120
+
+# R-17-NET-19: the TLS server role with a CertificateRequest
+# (accept_mutual_handshake, the handshake of accept_link) against the lab
+# client of R-17-NET-17 answering it, and the mutual Brava client
+# (negotiate_mutual_tls, the handshake of connect_link). The request lists
+# ecdsa_secp256r1_sha256 (1027) and ed25519 (2055) with an empty context;
+# a client's chain is checked against CA A for clientAuth. Alerts (RFC 8446
+# section 6.2): 10 unexpected_message, 42 bad_certificate, 45
+# certificate_expired, 47 illegal_parameter, 48 unknown_ca, 51
+# decrypt_error, 116 certificate_required. The lab client stops after its
+# Certificate and CertificateVerify when it misbehaves, and reads the alert
+# under the server's application key (the server has sent its Finished).
+# A server that sends no CertificateRequest is unexpected_message to the
+# mutual Brava client.
+use Collections
+use Io
+use LinkLab
+use LinkLabMaterial
+use Memory
+use NetPkcs8
+use NetServerIdentity
+use NetSystem
+use NetTlsClient
+use NetTlsServer
+use Task
+use Time
+use TlsLab
+
+function lab_auth(leaf_pem: String, key_pem: String, mode: LabAuthMode) return LabScript require none ensure none is
+    checked: IdentityParts = parts(leaf_pem, key_pem)
+    auth: LabClientAuth = LabClientAuth(chain = checked.chain, kind = checked.kind, key = checked.secret, mode = mode)
+    return LabScript(from lab_script(standard_hello("server.link.test")), client_auth = auth)
+end lab_auth
+
+# The started tasks (functions of this file).
+function run_lab(port: SocketPort, script: LabScript) return String require none ensure none is
+    return lab_client(port, script)
+end run_lab
+
+function run_mutual(port: SocketPort, credential: ClientCredential, name: String, anchors: List(List(Byte)))
+    return String require none ensure none is
+    deadline: Instant = link_deadline()
+    with lease: SocketLease = connect_socket(local_endpoint(port), deadline)
+        session: Result(MutualSession, TlsHandshakeFailure) =
+            negotiate_mutual_tls(lease, name, credential, anchors, network_utc(), deadline)
+        case session is
+            when Err
+                if session.error == TlsCertificateRejected
+                    return "client: certificate rejected"
+                end if
+                return "client: TLS failure"
+            when Ok
+                return "client: handshake sent"
+        end case
+    when Err(failure)
+        return "client: connect failed"
+    end with
+end run_mutual
+
+function serve_mutual(listener: SocketLease) return String require none ensure none is
+    deadline: Instant = link_deadline()
+    with lease: SocketLease = accept_connection(listener, deadline)
+        result: Result(ServerHandshake, ServerHandshakeFailure) =
+            accept_mutual_handshake(lease, server_credential(), authority(), deadline)
+        case result is
+            when Err
+                case result.error is
+                    when ServerCertificateRejected
+                        return "server: certificate rejected"
+                    when ServerTimedOut
+                        return "server: timed out"
+                    when ServerTlsFailed
+                        return "server: TLS failure"
+                end case
+            when Ok
+                return f"server: authenticated, client chain {count(result.value.client_chain)}"
+        end case
+    when Err(failure)
+        return "server: accept failed"
+    end with
+end serve_mutual
+
+function lab_case(title: String, script: LabScript) require none ensure none is
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_lab, port.value, script)
+                    served: String = serve_mutual(listener)
+                    Io.print_line(title & ": " & Task.join(client))
+                    Io.print_line(title & ": " & served)
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end lab_case
+
+# The mutual Brava client against accept_mutual_handshake; only the
+# server's verdict is printed (the client has sent its whole flight).
+function brava_case(title: String, credential: ClientCredential) require none ensure none is
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_mutual, port.value, credential, "server.link.test",
+                                                      ders(CA_A_PEM))
+                    served: String = serve_mutual(listener)
+                    _ = Task.join(client)
+                    Io.print_line(title & ": " & served)
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end brava_case
+
+# The mutual Brava client against the server of R-17-NET-17, which
+# requests no certificate.
+function plain_server_case(title: String, credential: ClientCredential) require none ensure none is
+    with listener: SocketLease = listen_local()
+        port: Result(SocketPort, SocketStatus) = bound_port(listener)
+        case port is
+            when Err
+                Io.print_line(title & ": no port")
+            when Ok
+                with root: TaskScope = Task.scope()
+                    client: Task(String) = Task.start(root, run_mutual, port.value, credential, "a.brava.test",
+                                                      List(anchor()))
+                    no_protocols: List(List(Byte)) = List()
+                    report: ServeReport = serve_once(listener, List(p256_credential()), no_protocols, lab_deadline())
+                    Io.print_line(title & ": " & Task.join(client))
+                    Io.print_line(title & ": " & serve_text(report))
+                end with
+        end case
+    when Err(failure)
+        Io.print_line(title & ": no listener")
+    end with
+end plain_server_case
+
+function main() require none ensure none is
+    lab_case("ed25519 client", lab_auth(CLIENT_LEAF_PEM, CLIENT_KEY_PEM, LabProperProof))
+    lab_case("p256 client", lab_auth(CN_ONLY_LEAF_PEM, CN_ONLY_KEY_PEM, LabProperProof))
+    lab_case("empty Certificate", lab_auth(CLIENT_LEAF_PEM, CLIENT_KEY_PEM, LabNoCertificate))
+    lab_case("CertificateVerify that does not verify", lab_auth(CLIENT_LEAF_PEM, CLIENT_KEY_PEM, LabBadVerify))
+    lab_case("Finished in place of CertificateVerify", lab_auth(CLIENT_LEAF_PEM, CLIENT_KEY_PEM, LabNoVerify))
+    lab_case("scheme the request did not list", lab_auth(CN_ONLY_LEAF_PEM, CN_ONLY_KEY_PEM, LabWrongScheme))
+    lab_case("client from another CA", lab_auth(STRANGER_LEAF_PEM, STRANGER_KEY_PEM, LabProperProof))
+    lab_case("expired client certificate", lab_auth(EXPIRED_LEAF_PEM, EXPIRED_KEY_PEM, LabProperProof))
+    lab_case("client leaf without a name", lab_auth(NAMELESS_LEAF_PEM, NAMELESS_KEY_PEM, LabProperProof))
+    client: IdentityParts = parts(CLIENT_LEAF_PEM, CLIENT_KEY_PEM)
+    stranger: IdentityParts = parts(STRANGER_LEAF_PEM, STRANGER_KEY_PEM)
+    no_chain: List(List(Byte)) = List()
+    brava_case("brava client without a certificate",
+               ClientCredential(kind = client.kind, key = client.secret, chain = no_chain))
+    brava_case("brava client with another key",
+               ClientCredential(kind = stranger.kind, key = stranger.secret, chain = client.chain))
+    plain_server_case("server without CertificateRequest",
+                      ClientCredential(kind = client.kind, key = client.secret, chain = client.chain))
+end main

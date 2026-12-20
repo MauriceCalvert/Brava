@@ -1,0 +1,254 @@
+-- runtime/fatal.brava — the fatal end (R-15-CAT-6, R-15-CAT-7, R-15-CAT-9,
+-- R-15-EXIT-3, R-15-EXIT-4, R-13-KILL-5; docs/spec/design/safe_scope_design.md D3).
+--
+-- A fatal panic (ForeignFault, KillTimeout) is uncatchable: no `try`, no
+-- user sink, no unwind. fatal(kind, message) runs the floor sink once and
+-- ends the process with the build's exit code for the kind (the
+-- manifest's foreign_fault_exit_code, default 139, and
+-- kill_timeout_exit_code, default 137). It allocates nothing: the
+-- platform-exception message is built in the static block.
+--
+-- Three sources reach it:
+--
+--   * A false `ensure` of an external (R-16-EXT-2): the lowerer branches
+--     to it after the call (lower/extern_ensure.go).
+--   * A platform exception nobody handles (R-15-CAT-7): program_start
+--     installs fault_filter as the process's unhandled-exception filter.
+--     Brava code raises no platform exception (the stack check is a
+--     compare, panics are longjmps), so an unhandled one comes from
+--     foreign code, from an exported function on a foreign stack, or from
+--     a defect of the implementation; all are fatal, never undefined. An
+--     exception foreign code handles itself never reaches the filter, and
+--     none unwinds through a Brava frame, since no Brava frame has a
+--     handler (R-16-TRAP-6). Each thread reserves stack for the filter
+--     (thread_start) and each task's fiber keeps FIBER_SLACK bytes of its
+--     block under the stack the checks allow (R-13-FIBER-1), so an
+--     overflow in foreign code lands in room the filter runs in.
+--   * A killed task still running when the grace period is over
+--     (R-13-KILL-5): the scheduler at its preemption points and waits
+--     (runtime_sched.ll sched_escalation_due), and the watchdog for a task
+--     the scheduler cannot reach, inside a foreign call: one timer armed at
+--     each kill request (watchdog_arm), whose callback runs on a system
+--     thread and touches only the task's state word and this entry.
+--
+-- Two threads may meet here (a fault while the watchdog fires): the first
+-- to claim the static owner word delivers and exits; any other waits for
+-- the process to end. A fault inside the fatal end itself ends the process
+-- at once, without a second delivery.
+--
+-- The exit codes are words the driver's link fragment defines and the
+-- code addresses the OS takes are runtime-only intrinsics
+-- (brava.link_word, brava.code_address; R-16-INTR-16).
+
+package Runtime.RtFatal is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtPanicL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtRegion
+    use Runtime.RtSchedL0
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    -- The bytes of stack each thread keeps for the filter (a fiber's are
+    -- the FIBER_SLACK bytes of its block).
+    FAULT_STACK_GUARANTEE: Count = 16_384
+
+    -- (the task record's watchdog timer handle, TASK_WATCHDOG_TIMER, and
+    -- its state word, TASK_STATE, TASK_ENDED once it has ended:
+    -- sched.brava's layout)
+
+    -- CreateTimerQueueTimer: run once, on a pool thread.
+    WT_EXECUTEONLYONCE: Count = 8
+
+    -- The exit codes of a ForeignFault and a KillTimeout: words the
+    -- driver's link fragment defines from the manifest (R-15-EXIT-3,
+    -- R-15-EXIT-4).
+    function foreign_fault_exit_code() return Count
+        is intrinsic "brava.link_word" "brava_foreign_fault_exit_code"
+
+    function kill_timeout_exit_code() return Count
+        is intrinsic "brava.link_word" "brava_kill_timeout_exit_code"
+
+    -- fatal_exit_code(kind): the exit code of a ForeignFault (kind 0) or a
+    -- KillTimeout (kind 1).
+    function fatal_exit_code(kind: Count) return Count is
+        if kind == 1
+            return kill_timeout_exit_code()
+        end if
+        return foreign_fault_exit_code()
+    end fatal_exit_code
+
+    -- The code addresses of fault_filter and watchdog_fire, which the OS
+    -- calls with its C convention.
+    function fault_filter_address() return @Byte
+        is intrinsic "brava.code_address" "fault_filter"
+
+    function watchdog_callback_address() return @Byte
+        is intrinsic "brava.code_address" "watchdog_fire"
+
+    -- program_start: the program's first act (the lowerer calls it at
+    -- the entry of main): take the program's first memory, the region of
+    -- the fixed mode or the first arena of the elastic one (R-16-REGION-1;
+    -- every allocation of the run is after it), then install the filter and
+    -- reserve its stack. A Linux image took its memory in linux_start,
+    -- before this call.
+    function program_start() is
+        if not region_ready()
+            if not region_init()
+                region_refused()
+            end if
+        end if
+        _ = Kernel32.set_unhandled_exception_filter(fault_filter_address())
+        thread_start()
+        Program.floor_init()
+    end program_start
+
+    -- region_refused: the operating system gave the program no first
+    -- memory (R-16-REGION-3): the message on standard error, then the exit
+    -- code of an unhandled AllocationFailure, 134 (R-15-EXIT-1). The
+    -- message is built in the static text buffer, which nothing else uses
+    -- before main.
+    function region_refused() is
+        buf: @Byte = ptr_add(static_block(), STATIC_TEXT)
+        written: @Byte = ptr_add(buf, 256)
+        _ = Kernel32.write_file(Kernel32.get_std_handle(STD_ERROR_HANDLE), buf, region_refusal(buf), written, NONE)
+        Kernel32.exit_process(134)
+    end region_refused
+
+    -- thread_start: every thread that runs Brava code keeps
+    -- FAULT_STACK_GUARANTEE bytes for the filter on a stack overflow (a
+    -- task's fiber needs no call: its slack is part of its block). The
+    -- call reads and writes one word, shared through the static block, so
+    -- it is serialised.
+    function thread_start() is
+        lock: @Byte = ptr_add(static_block(), STATIC_FATAL_LOCK)
+        word: @Byte = ptr_add(static_block(), STATIC_FATAL_STACK)
+        store_lock(lock)
+        store_i64(word, FAULT_STACK_GUARANTEE)
+        _ = Kernel32.set_thread_stack_guarantee(word)
+        store_unlock(lock)
+    end thread_start
+
+    -- fatal: the one entry of the fatal end. Does not return.
+    function fatal(kind: Count, message: @Byte) is
+        fatal_claim(kind)
+        fatal_end(kind, message)
+    end fatal
+
+    -- slot_unbound: the body the link gives an `is separate` slot of a
+    -- consumer the manifest binds no provider for, when the build reaches
+    -- none of its slots (R-12-IMPL-6; cmd/bravac conformance.go). The
+    -- reachability walk says no path calls it; if one does, the process
+    -- ends here, a defined outcome, never a body the optimiser may assume
+    -- unreached.
+    function slot_unbound() is
+        fatal(0, "a separate slot with no provider bound was called (R-12-IMPL-6)")
+    end slot_unbound
+
+    -- fatal_claim: this thread ends the process. Returns only to the first
+    -- claimant.
+    function fatal_claim(kind: Count) is
+        me: Count = raw_add(raw_bit_and(Kernel32.get_current_thread_id(), 0xFFFF_FFFF), 1)
+        owner: Count = compare_swap(ptr_add(static_block(), STATIC_FATAL_OWNER), 0, me)
+        if owner == 0
+            return
+        end if
+        if owner == me
+            Kernel32.exit_process(fatal_exit_code(kind))
+        end if
+        while TRUE
+            Kernel32.sleep(1000)
+        end while
+    end fatal_claim
+
+    function fatal_end(kind: Count, message: @Byte) is
+        Program.floor_deliver(message, 0, TRUE)
+        Kernel32.exit_process(fatal_exit_code(kind))
+    end fatal_end
+
+    -- fault_filter: the unhandled-exception filter (LONG WINAPI
+    -- filter(EXCEPTION_POINTERS *)). The record (pointers +0) holds the
+    -- exception code (+0, 32 bits) and the faulting address (+16). Ends
+    -- the process as a ForeignFault; never returns to the OS.
+    function fault_filter(pointers: @Byte) return Count is
+        code: Count = 0
+        address: Count = 0
+        if pointers?
+            record: @Byte = load_ptr(pointers)
+            if record?
+                code = raw_bit_and(load_i64(record), 0xFFFF_FFFF)
+                address = load_i64(ptr_add(record, 16))
+            end if
+        end if
+        fatal_claim(0)
+        fatal_end(0, fault_message(code, address))
+        return 0
+    end fault_filter
+
+    -- fault_message: "ForeignFault: platform exception 0xCCCCCCCC at
+    -- 0xAAAAAAAAAAAAAAAA" in the static block, as a String (an interior
+    -- List(CodePoint) of at most FATAL_MESSAGE_CAP code points).
+    function fault_message(code: Count, address: Count) return @Byte is
+        at: @Byte = ptr_add(static_block(), STATIC_FATAL_MESSAGE)
+        msg: @Byte = interior_seq_tag(at, 0, FATAL_MESSAGE_CAP, ptr_add(at, 40), SEQ_TAG_TEXT)
+        image_put_text(msg, "ForeignFault: platform exception 0x")
+        put_hex(msg, code, 8)
+        image_put_text(msg, " at 0x")
+        put_hex(msg, address, 16)
+        return msg
+    end fault_message
+
+    -- put_hex: the low `digits` hex digits of value, most significant
+    -- first, appended to the bounded String msg (raw arithmetic: the fatal
+    -- end raises nothing, it is a platform entry's path).
+    function put_hex(msg: @Byte, value: Count, digits: Count) is
+        hex: @Byte = "0123456789ABCDEF"
+        i: Count = 0
+        while i < digits
+            shift: Count = raw_shift_left(raw_sub(raw_sub(digits, 1), i), 2)
+            nibble: Count = raw_bit_and(raw_shift_right(value, shift), 0xF)
+            len: Count = load_i64(msg)
+            slot_store(load_ptr(ptr_add(msg, 16)), len, seq_tag(msg), seq_slot(hex, nibble))
+            store_i64(msg, raw_add(len, 1))
+            i = raw_add(i, 1)
+        end while
+    end put_hex
+
+    -- watchdog_arm: the kill of task t was requested; in `grace`
+    -- milliseconds a pool thread runs watchdog_fire(t). The scheduler's lock
+    -- is held. Without a timer (the OS refused one) the scheduler's own
+    -- checks still end the task's grace period wherever it can reach it.
+    function watchdog_arm(t: @Byte, grace: Count) is
+        _ = Kernel32.create_timer_queue_timer(ptr_add(t, TASK_WATCHDOG_TIMER), NONE,
+                                              watchdog_callback_address(), t, grace, 0,
+                                              WT_EXECUTEONLYONCE)
+    end watchdog_arm
+
+    -- watchdog_disarm: t has ended, or its record goes. Deletes the timer,
+    -- waiting for a callback already running (INVALID_HANDLE_VALUE), so no
+    -- callback reads t after this returns. The scheduler's lock is held;
+    -- the callback never takes it.
+    function watchdog_disarm(t: @Byte) is
+        slot: @Byte = ptr_add(t, TASK_WATCHDOG_TIMER)
+        timer: @Byte = load_ptr(slot)
+        if timer?
+            store_ptr(slot, NONE)
+            _ = Kernel32.delete_timer_queue_timer(NONE, timer, int_to_ptr(-1))
+        end if
+    end watchdog_disarm
+
+    -- watchdog_fire: the timer callback (VOID CALLBACK f(PVOID, BOOLEAN)),
+    -- on a pool thread, when the grace period after t's kill is over.
+    function watchdog_fire(t: @Byte, fired: Count) is
+        if atomic_load(ptr_add(t, TASK_STATE)) <> TASK_ENDED
+            fatal(1, "KillTimeout: a killed task is still running after the kill grace period")
+        end if
+    end watchdog_fire
+
+end Runtime.RtFatal

@@ -1,0 +1,1596 @@
+# image_codec.brava
+#
+# §17.45 ImageCodec: converts between bytes and `Raster` values
+# (docs/graphics/03_codecs.md). Pure: it takes and returns
+# `List(Byte)` and never touches a file. Every decoder treats its input
+# as hostile (R-00-INPUT-1..7): any byte sequence gives a Raster or an
+# Err, never a panic, and the memory and work of a call are bounded by
+# its limits, not by numbers in the file.
+#
+# This file holds the shared surface, detection, Netpbm, QOI and BMP;
+# png.brava holds PNG and jpeg.brava baseline JPEG.
+#
+# Error positions are 0-based byte offsets into the input.
+
+package ImageCodec is
+    use Collections
+    use Image
+    use Math
+    use Memory
+    use Bits
+    use Discrete
+public
+
+    # (Not `Format`: that name is the §17.5 package.)
+    type ImageFormat is (Png, Qoi, Netpbm, Bmp, Jpeg)
+
+    # ---- Limits ------------------------------------------------------
+
+    type MetadataLimit is 0..MAX_LENGTH
+
+    group DecodeLimits is Equatable, Formattable
+        pixels:   Image.PixelTotal = Image.MAX_PIXELS
+        metadata: MetadataLimit    = 1_048_576   # bytes of skipped chunks/segments, total
+    end DecodeLimits
+
+    # ---- Depth narrowing (D-GFX-2) ------------------------------------
+
+    # How a sample wider or narrower than 8 bits becomes a Byte.
+    type DepthPolicy is (RejectOtherDepths, Scale(mode: Math.Rounding))
+
+    group DecodeOptions is Equatable, Formattable
+        limits: DecodeLimits = DecodeLimits()
+        depth:  DepthPolicy  = RejectOtherDepths
+    end DecodeOptions
+
+    # ---- Errors -------------------------------------------------------
+
+    type ByteOffset is 0..MAX_LENGTH
+
+    type CodecErrorKind is
+        (Unrecognised,          # no known signature
+         Truncated,             # input ended early
+         Malformed,             # violates the format's grammar
+         Unsupported,           # valid file using a feature listed as unsupported
+         TooLarge,              # over a limit (G-CODEC-3)
+         DepthNotAllowed,       # other depth under RejectOtherDepths
+         ChecksumMismatch,      # chunk CRC, zlib Adler-32
+         TrailingData,          # bytes after the end of the image
+         Compression)           # Inflate error inside the file
+
+    group CodecError is Equatable, Formattable
+        kind:     CodecErrorKind
+        position: ByteOffset     # where the error was found
+        detail:   String         # fixed English text naming the rule
+    end CodecError
+
+    # ---- Decoding -----------------------------------------------------
+
+    function sniff(bytes: List(Byte)) return @ImageFormat
+        require none
+        ensure  none
+    is
+        if count(bytes) >= 8 and byte_at(bytes, 0) == 0x89 and byte_at(bytes, 1) == 0x50 and
+           byte_at(bytes, 2) == 0x4E and byte_at(bytes, 3) == 0x47 and byte_at(bytes, 4) == 0x0D and
+           byte_at(bytes, 5) == 0x0A and byte_at(bytes, 6) == 0x1A and byte_at(bytes, 7) == 0x0A
+            return ImageFormat.Png
+        end if
+        if count(bytes) >= 4 and byte_at(bytes, 0) == 0x71 and byte_at(bytes, 1) == 0x6F and
+           byte_at(bytes, 2) == 0x69 and byte_at(bytes, 3) == 0x66
+            return ImageFormat.Qoi
+        end if
+        if count(bytes) >= 3 and byte_at(bytes, 0) == 0x50 and byte_at(bytes, 1) >= 0x31 and
+           byte_at(bytes, 1) <= 0x37 and is_space(byte_at(bytes, 2))
+            return ImageFormat.Netpbm
+        end if
+        if count(bytes) >= 2 and byte_at(bytes, 0) == 0x42 and byte_at(bytes, 1) == 0x4D
+            return ImageFormat.Bmp
+        end if
+        if count(bytes) >= 3 and byte_at(bytes, 0) == 0xFF and byte_at(bytes, 1) == 0xD8 and
+           byte_at(bytes, 2) == 0xFF
+            return ImageFormat.Jpeg
+        end if
+        return NONE
+    end sniff
+
+    # (Not `decode`: Base64 and Utf8 export that name.)
+    function decode_image(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        found: @ImageFormat = sniff(bytes)
+        if not found?
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "no known image signature"))
+        end if
+        case found is
+            when Png
+                return decode_png(bytes, options)
+            when Qoi
+                return decode_qoi(bytes, options)
+            when Netpbm
+                return decode_netpbm(bytes, options)
+            when Bmp
+                return decode_bmp(bytes, options)
+            when Jpeg
+                return decode_jpeg(bytes, options)
+        end case
+    end decode_image
+
+    # ---- QOI (G-CODEC-QOI-1, G-CODEC-QOI-2) ------------------------------
+
+    function decode_qoi(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        if total < 14
+            return Result.Err(error = fail(CodecErrorKind.Truncated, total, "QOI: the header has 14 bytes"))
+        end if
+        if byte_at(bytes, 0) <> 0x71 or byte_at(bytes, 1) <> 0x6F or byte_at(bytes, 2) <> 0x69 or
+           byte_at(bytes, 3) <> 0x66
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "QOI: the magic is qoif"))
+        end if
+        columns: Word32 = be32(bytes, 4)
+        rows: Word32 = be32(bytes, 8)
+        channels: Byte = byte_at(bytes, 12)
+        colour_space: Byte = byte_at(bytes, 13)
+        if channels <> 3 and channels <> 4
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 12, "QOI: channels is 3 or 4"))
+        end if
+        if colour_space > 1
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 13, "QOI: colorspace is 0 or 1"))
+        end if
+        sized: Result(Extent, CodecError) = checked_size(columns, rows, options, 4)
+        case sized is
+            when Err
+                return Result.Err(error = sized.error)
+            when Ok
+                size: Extent = sized.value
+                pixel_total: PixelTally = size.width * size.height
+                mutable out: List(Byte) = List()
+                mutable index: List(Byte) = repeat(List(Byte(0)), 256)
+                red: Byte = 0
+                green: Byte = 0
+                blue: Byte = 0
+                alpha: Byte = 255
+                at: ByteOffset = 14
+                produced: PixelTally = 0
+                while produced < pixel_total
+                    if at >= total
+                        return Result.Err(error = fail(CodecErrorKind.Truncated, at, "QOI: the pixel data ended early"))
+                    end if
+                    tag: Byte = byte_at(bytes, at)
+                    run: RunLength = 1
+                    case tag is
+                    when 0xFE
+                        if at + 4 > total
+                            return Result.Err(error = fail(CodecErrorKind.Truncated, at, "QOI: an RGB op has 4 bytes"))
+                        end if
+                        red = byte_at(bytes, at + 1)
+                        green = byte_at(bytes, at + 2)
+                        blue = byte_at(bytes, at + 3)
+                        at = at + 4
+                    when 0xFF
+                        if at + 5 > total
+                            return Result.Err(error = fail(CodecErrorKind.Truncated, at, "QOI: an RGBA op has 5 bytes"))
+                        end if
+                        red = byte_at(bytes, at + 1)
+                        green = byte_at(bytes, at + 2)
+                        blue = byte_at(bytes, at + 3)
+                        alpha = byte_at(bytes, at + 4)
+                        at = at + 5
+                    when others
+                        op: OpTag = OpTag(Math.quotient(tag, 64))
+                        low: SixBits = SixBits(Math.remainder(tag, 64))
+                        case op is
+                            when 0
+                                slot: IndexSlot = low * 4 + 1
+                                red = index_byte(index, slot)
+                                green = index_byte(index, slot + 1)
+                                blue = index_byte(index, slot + 2)
+                                alpha = index_byte(index, slot + 3)
+                                at = at + 1
+                            when 1
+                                red = wrap_byte(red + Math.quotient(low, 16) - 2)
+                                green = wrap_byte(green + Math.remainder(Math.quotient(low, 4), 4) - 2)
+                                blue = wrap_byte(blue + Math.remainder(low, 4) - 2)
+                                at = at + 1
+                            when 2
+                                if at + 2 > total
+                                    return Result.Err(error = fail(CodecErrorKind.Truncated, at, "QOI: a LUMA op has 2 bytes"))
+                                end if
+                                second: Byte = byte_at(bytes, at + 1)
+                                green_step: LumaStep = low - 32
+                                red_step: LumaStep = green_step + Math.quotient(second, 16) - 8
+                                blue_step: LumaStep = green_step + Math.remainder(second, 16) - 8
+                                red = wrap_byte(red + red_step)
+                                green = wrap_byte(green + green_step)
+                                blue = wrap_byte(blue + blue_step)
+                                at = at + 2
+                            when 3
+                                run = low + 1
+                                if produced + run > pixel_total
+                                    return Result.Err(error = fail(CodecErrorKind.Malformed, at, "QOI: a run passes the last pixel"))
+                                end if
+                                at = at + 1
+                        end case
+                    end case
+                    slot_of: IndexSlot = qoi_hash(red, green, blue, alpha) * 4 + 1
+                    if slot_of + 3 <= count(index)
+                        index[slot_of] = red
+                        index[slot_of + 1] = green
+                        index[slot_of + 2] = blue
+                        index[slot_of + 3] = alpha
+                    end if
+                    for repeat_count in 1..run
+                        out = append(out, red)
+                        out = append(out, green)
+                        out = append(out, blue)
+                        out = append(out, alpha)
+                    end for
+                    produced = produced + run
+                end while
+                if at + 8 > total
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, total, "QOI: the end marker has 8 bytes"))
+                end if
+                for k in 0..6
+                    if byte_at(bytes, at + k) <> 0
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at + k, "QOI: the end marker is seven 0 bytes and a 1"))
+                    end if
+                end for
+                if byte_at(bytes, at + 7) <> 1
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, at + 7, "QOI: the end marker is seven 0 bytes and a 1"))
+                end if
+                if at + 8 < total
+                    return Result.Err(error = fail(CodecErrorKind.TrailingData, at + 8, "QOI: bytes follow the end marker"))
+                end if
+                return built(size, out, at)
+        end case
+    end decode_qoi
+
+    function encode_qoi(image: Raster) return List(Byte)
+        require none
+        ensure  none
+    is
+        size: Extent = extent(image)
+        pixels_in: List(Byte) = to_rgba(image)
+        mutable out: List(Byte) = List(Byte(0x71), Byte(0x6F), Byte(0x69), Byte(0x66))
+        out = append_be32(out, size.width)
+        out = append_be32(out, size.height)
+        channels: Byte = 3
+        if not all_opaque(pixels_in)
+            channels = 4
+        end if
+        out = append(out, channels)
+        out = append(out, Byte(0))
+        mutable index: List(Byte) = repeat(List(Byte(0)), 256)
+        previous_red: Byte = 0
+        previous_green: Byte = 0
+        previous_blue: Byte = 0
+        previous_alpha: Byte = 255
+        run: RunLength = 0
+        last_pixel: PixelTally = size.width * size.height
+        for k in 1..last_pixel
+            first: FlatOffset = 4 * k - 3
+            red: Byte = flat_byte(pixels_in, first)
+            green: Byte = flat_byte(pixels_in, first + 1)
+            blue: Byte = flat_byte(pixels_in, first + 2)
+            alpha: Byte = flat_byte(pixels_in, first + 3)
+            if red == previous_red and green == previous_green and blue == previous_blue and
+               alpha == previous_alpha
+                run = run + 1
+                if run == 62 or k == last_pixel
+                    out = append(out, Byte(0xC0 + run - 1))
+                    run = 0
+                end if
+            else
+                if run > 0
+                    out = append(out, Byte(0xC0 + run - 1))
+                    run = 0
+                end if
+                hash: SixBits = qoi_hash(red, green, blue, alpha)
+                slot: IndexSlot = hash * 4 + 1
+                if index_byte(index, slot) == red and index_byte(index, slot + 1) == green and
+                   index_byte(index, slot + 2) == blue and index_byte(index, slot + 3) == alpha
+                    out = append(out, Byte(hash))
+                else
+                    if slot + 3 <= count(index)
+                        index[slot] = red
+                        index[slot + 1] = green
+                        index[slot + 2] = blue
+                        index[slot + 3] = alpha
+                    end if
+                    if alpha == previous_alpha
+                        red_step: SignedByte = signed_wrap(red - previous_red)
+                        green_step: SignedByte = signed_wrap(green - previous_green)
+                        blue_step: SignedByte = signed_wrap(blue - previous_blue)
+                        red_luma: Wide = red_step - green_step
+                        blue_luma: Wide = blue_step - green_step
+                        if red_step >= -2 and red_step <= 1 and green_step >= -2 and green_step <= 1 and
+                           blue_step >= -2 and blue_step <= 1
+                            out = append(out, Byte(0x40 + (red_step + 2) * 16 + (green_step + 2) * 4 + blue_step + 2))
+                        elsif red_luma >= -8 and red_luma <= 7 and green_step >= -32 and green_step <= 31 and
+                              blue_luma >= -8 and blue_luma <= 7
+                            out = append(out, Byte(0x80 + green_step + 32))
+                            out = append(out, Byte((red_luma + 8) * 16 + blue_luma + 8))
+                        else
+                            out = append(out, Byte(0xFE))
+                            out = append(out, red)
+                            out = append(out, green)
+                            out = append(out, blue)
+                        end if
+                    else
+                        out = append(out, Byte(0xFF))
+                        out = append(out, red)
+                        out = append(out, green)
+                        out = append(out, blue)
+                        out = append(out, alpha)
+                    end if
+                end if
+            end if
+            previous_red = red
+            previous_green = green
+            previous_blue = blue
+            previous_alpha = alpha
+        end for
+        for k in 1..7
+            out = append(out, Byte(0))
+        end for
+        out = append(out, Byte(1))
+        result: List(Byte) = out
+        return result
+    end encode_qoi
+
+    # ---- Netpbm (G-CODEC-NETPBM-1, G-CODEC-NETPBM-2) -----------------------
+
+    function decode_netpbm(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        if total < 3 or byte_at(bytes, 0) <> 0x50 or byte_at(bytes, 1) < 0x31 or byte_at(bytes, 1) > 0x37 or
+           not is_space(byte_at(bytes, 2))
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "Netpbm: the magic is P1 to P7 and whitespace"))
+        end if
+        variant: NetpbmVariant = byte_at(bytes, 1) - 0x30
+        if variant == 7
+            return decode_pam(bytes, options)
+        end if
+        at: ByteOffset = 2
+        width_read: Number = read_number(bytes, at)
+        if not width_read.found
+            return Result.Err(error = number_error(width_read, "Netpbm: the width is a decimal number"))
+        end if
+        height_read: Number = read_number(bytes, width_read.next)
+        if not height_read.found
+            return Result.Err(error = number_error(height_read, "Netpbm: the height is a decimal number"))
+        end if
+        maximum: SampleMax = 1
+        after_header: ByteOffset = height_read.next
+        if variant <> 1 and variant <> 4
+            maximum_read: Number = read_number(bytes, height_read.next)
+            if not maximum_read.found
+                return Result.Err(error = number_error(maximum_read, "Netpbm: the maxval is a decimal number"))
+            end if
+            if maximum_read.value < 1 or maximum_read.value > 65_535
+                return Result.Err(error = fail(CodecErrorKind.Malformed, height_read.next, "Netpbm: the maxval is in 1..65535"))
+            end if
+            maximum = SampleMax(maximum_read.value)
+            after_header = maximum_read.next
+        end if
+        sized: Result(Extent, CodecError) = checked_size(width_read.value, height_read.value, options, 3)
+        case sized is
+            when Err
+                return Result.Err(error = sized.error)
+            when Ok
+                size: Extent = sized.value
+                bilevel: Boolean = variant == 1 or variant == 4
+                if (not bilevel) and maximum <> 255
+                    case options.depth is
+                        when RejectOtherDepths
+                            return Result.Err(error = fail(CodecErrorKind.DepthNotAllowed, height_read.next,
+                                "Netpbm: a maxval other than 255 is another depth (G-CODEC-6)"))
+                        when Scale
+                            maximum = maximum
+                    end case
+                end if
+                depth: SampleDepth = 1
+                if variant == 3 or variant == 6
+                    depth = 3
+                end if
+                if variant <= 3
+                    return decode_plain(bytes, after_header, size, variant, depth, maximum, options)
+                end if
+                # Raw forms: exactly one whitespace byte ends the header.
+                if after_header >= total or not is_space(byte_at(bytes, after_header))
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, after_header,
+                        "Netpbm: one whitespace byte ends the header"))
+                end if
+                if variant == 4
+                    return decode_raw_bits(bytes, after_header + 1, size, FALSE, FALSE)
+                end if
+                return decode_raw(bytes, after_header + 1, size, depth, maximum, Tuple.Plain, options)
+        end case
+    end decode_netpbm
+
+    # PAM (P7) with TUPLTYPE RGB_ALPHA, or RGB when every pixel is opaque.
+    function encode_pam(image: Raster) return List(Byte)
+        require none
+        ensure  none
+    is
+        size: Extent = extent(image)
+        pixels_in: List(Byte) = to_rgba(image)
+        opaque: Boolean = all_opaque(pixels_in)
+        tuple: String = "RGB_ALPHA"
+        depth: SampleDepth = 4
+        if opaque
+            tuple = "RGB"
+            depth = 3
+        end if
+        header: String = "P7" & LineFeed & f"WIDTH {size.width}" & LineFeed & f"HEIGHT {size.height}" & LineFeed &
+                         f"DEPTH {depth}" & LineFeed & "MAXVAL 255" & LineFeed & f"TUPLTYPE {tuple}" & LineFeed &
+                         "ENDHDR" & LineFeed
+        mutable out: List(Byte) = ascii(header)
+        if opaque
+            last_pixel: PixelTally = size.width * size.height
+            for k in 1..last_pixel
+                first: FlatOffset = 4 * k - 3
+                out = append(out, flat_byte(pixels_in, first))
+                out = append(out, flat_byte(pixels_in, first + 1))
+                out = append(out, flat_byte(pixels_in, first + 2))
+            end for
+        else
+            out = out & pixels_in
+        end if
+        result: List(Byte) = out
+        return result
+    end encode_pam
+
+    # ---- BMP (G-CODEC-BMP-1, G-CODEC-BMP-2) --------------------------------
+
+    function decode_bmp(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        total: ByteOffset = count(bytes)
+        if total < 2 or byte_at(bytes, 0) <> 0x42 or byte_at(bytes, 1) <> 0x4D
+            return Result.Err(error = fail(CodecErrorKind.Unrecognised, 0, "BMP: the magic is BM"))
+        end if
+        if total < 18
+            return Result.Err(error = fail(CodecErrorKind.Truncated, total, "BMP: the file header has 14 bytes"))
+        end if
+        pixel_offset: Word32 = le32(bytes, 10)
+        header_size: Word32 = le32(bytes, 14)
+        if header_size <> 12 and header_size <> 40 and header_size <> 108 and header_size <> 124
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 14,
+                "BMP: the info header is CORE (12), INFO (40), V4 (108) or V5 (124)"))
+        end if
+        if 14 + header_size > total
+            return Result.Err(error = fail(CodecErrorKind.Truncated, total, "BMP: the info header is incomplete"))
+        end if
+        columns: Wide = 0
+        rows: Wide = 0
+        planes: Word32 = 0
+        bit_count: Word32 = 0
+        compression: Word32 = 0
+        colours_used: Word32 = 0
+        if header_size == 12
+            columns = Wide(le16(bytes, 18))
+            rows = Wide(le16(bytes, 20))
+            planes = le16(bytes, 22)
+            bit_count = le16(bytes, 24)
+        else
+            columns = signed32(le32(bytes, 18))
+            rows = signed32(le32(bytes, 22))
+            planes = le16(bytes, 26)
+            bit_count = le16(bytes, 28)
+            compression = le32(bytes, 30)
+            colours_used = le32(bytes, 46)
+        end if
+        if planes <> 1
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 26, "BMP: planes is 1"))
+        end if
+        top_down: Boolean = rows < 0
+        if top_down
+            rows = 0 - rows
+        end if
+        if columns < 1 or rows < 1
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 18, "BMP: the width and the height are not zero, the width positive"))
+        end if
+        if bit_count <> 1 and bit_count <> 4 and bit_count <> 8 and bit_count <> 16 and bit_count <> 24 and
+           bit_count <> 32
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 28, "BMP: the bit count is 1, 4, 8, 16, 24 or 32"))
+        end if
+        if header_size == 12 and bit_count <> 1 and bit_count <> 4 and bit_count <> 8 and bit_count <> 24
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 24, "BMP: a CORE header has 1, 4, 8 or 24 bits"))
+        end if
+        # 0 BI_RGB, 3 BI_BITFIELDS; 1, 2 RLE, 4 JPEG, 5 PNG, 6 ALPHABITFIELDS.
+        if compression <> 0 and compression <> 3
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 30,
+                "BMP: the compression is BI_RGB or BI_BITFIELDS"))
+        end if
+        if compression == 3 and bit_count <> 16 and bit_count <> 32
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 30, "BMP: BI_BITFIELDS needs 16 or 32 bits"))
+        end if
+        sized: Result(Extent, CodecError) = checked_size(columns, rows, options, 18)
+        case sized is
+            when Err
+                return Result.Err(error = sized.error)
+            when Ok
+                size: Extent = sized.value
+                # Masks: in the header for V4 and V5, after it for INFO.
+                masks_at: ByteOffset = 54
+                masks_end: ByteOffset = 14 + header_size
+                red_mask: Word32 = 0
+                green_mask: Word32 = 0
+                blue_mask: Word32 = 0
+                alpha_mask: Word32 = 0
+                if header_size >= 108
+                    red_mask = le32(bytes, 54)
+                    green_mask = le32(bytes, 58)
+                    blue_mask = le32(bytes, 62)
+                    alpha_mask = le32(bytes, 66)
+                elsif header_size == 40 and compression == 3
+                    if 66 > total
+                        return Result.Err(error = fail(CodecErrorKind.Truncated, total, "BMP: the three masks follow the INFO header"))
+                    end if
+                    red_mask = le32(bytes, masks_at)
+                    green_mask = le32(bytes, masks_at + 4)
+                    blue_mask = le32(bytes, masks_at + 8)
+                    masks_end = 66
+                else
+                    alpha_mask = 0
+                end if
+                if compression == 0
+                    # BI_RGB: 16 bits are 5-5-5, 32 bits are BGRX; the
+                    # alpha mask of a V4 or V5 header still applies to 32.
+                    case bit_count is
+                        when 16
+                            red_mask = 0x7C00
+                            green_mask = 0x03E0
+                            blue_mask = 0x001F
+                            alpha_mask = 0
+                        when 32
+                            red_mask = 0x00FF_0000
+                            green_mask = 0x0000_FF00
+                            blue_mask = 0x0000_00FF
+                            if header_size < 108
+                                alpha_mask = 0
+                            end if
+                        when others
+                            alpha_mask = 0
+                    end case
+                end if
+                # Palette.
+                palette_entry: PaletteEntrySize = 4
+                if header_size == 12
+                    palette_entry = 3
+                end if
+                palette_count: Word32 = 0
+                if bit_count <= 8
+                    most: Word32 = 256
+                    if bit_count == 1
+                        most = 2
+                    end if
+                    if bit_count == 4
+                        most = 16
+                    end if
+                    if header_size == 12 or colours_used == 0
+                        palette_count = most
+                    elsif colours_used > most
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, 46, "BMP: more colours than the bit count allows"))
+                    else
+                        palette_count = colours_used
+                    end if
+                end if
+                palette_end: Wide = masks_end + palette_count * palette_entry
+                if palette_end > total
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, total, "BMP: the palette is incomplete"))
+                end if
+                if pixel_offset < palette_end or pixel_offset >= total
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, 10,
+                        "BMP: the pixel array lies after the headers and palette, inside the file"))
+                end if
+                mutable palette: List(Byte) = List()
+                for entry in 1..palette_count
+                    entry_at: Wide = masks_end + (entry - 1) * palette_entry
+                    palette = append(palette, byte_at(bytes, entry_at + 2))
+                    palette = append(palette, byte_at(bytes, entry_at + 1))
+                    palette = append(palette, byte_at(bytes, entry_at))
+                    palette = append(palette, Byte(255))
+                end for
+                # Profile (V5): counted against metadata, not trailing data.
+                profile_start: Wide = 0
+                profile_end: Wide = 0
+                if header_size == 124
+                    profile_data: Word32 = le32(bytes, 14 + 112)
+                    profile_size: Word32 = le32(bytes, 14 + 116)
+                    if profile_size > 0
+                        profile_start = 14 + profile_data
+                        profile_end = profile_start + profile_size
+                        if profile_end > total
+                            return Result.Err(error = fail(CodecErrorKind.Malformed, 126, "BMP: the profile lies inside the file"))
+                        end if
+                        if profile_size > options.limits.metadata
+                            return Result.Err(error = fail(CodecErrorKind.TooLarge, 130, "BMP: the profile passes the metadata limit"))
+                        end if
+                    end if
+                end if
+                stride: Wide = Math.quotient(size.width * bit_count + 31, 32) * 4
+                pixel_end: Wide = pixel_offset + stride * size.height
+                if pixel_end > total
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, total, "BMP: the pixel array is incomplete"))
+                end if
+                if profile_end > profile_start and profile_start < pixel_end and profile_end > pixel_offset
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, 126, "BMP: the profile overlaps the pixel array"))
+                end if
+                if pixel_end < total
+                    if not (profile_end > profile_start and profile_start == pixel_end and profile_end == total)
+                        return Result.Err(error = fail(CodecErrorKind.TrailingData, pixel_end, "BMP: bytes follow the last row"))
+                    end if
+                end if
+                fields: Result(BitFields, CodecError) = bit_fields(red_mask, green_mask, blue_mask, alpha_mask,
+                                                                    bit_count, options)
+                case fields is
+                    when Err
+                        return Result.Err(error = fields.error)
+                    when Ok
+                        return decode_bmp_rows(bytes, size, pixel_offset, stride, top_down, PixelBits(bit_count), palette,
+                                               fields.value, options)
+                end case
+        end case
+    end decode_bmp
+
+    # 32-bit BMP with a BITMAPV4HEADER and an alpha mask, rows bottom-up.
+    function encode_bmp(image: Raster) return List(Byte)
+        require none
+        ensure  none
+    is
+        size: Extent = extent(image)
+        pixels_in: List(Byte) = to_rgba(image)
+        image_bytes: Wide = 4 * size.width * size.height
+        mutable out: List(Byte) = List(Byte(0x42), Byte(0x4D))
+        out = append_le32(out, 122 + image_bytes)
+        out = append_le32(out, 0)
+        out = append_le32(out, 122)
+        out = append_le32(out, 108)
+        out = append_le32(out, size.width)
+        out = append_le32(out, size.height)
+        out = append_le16(out, 1)
+        out = append_le16(out, 32)
+        out = append_le32(out, 3)                 # BI_BITFIELDS
+        out = append_le32(out, image_bytes)
+        out = append_le32(out, 2_835)             # 72 dpi
+        out = append_le32(out, 2_835)
+        out = append_le32(out, 0)
+        out = append_le32(out, 0)
+        out = append_le32(out, 0x00FF_0000)       # red
+        out = append_le32(out, 0x0000_FF00)       # green
+        out = append_le32(out, 0x0000_00FF)       # blue
+        out = append_le32(out, 0xFF00_0000)       # alpha
+        out = append_le32(out, 0x7352_4742)       # LCS_sRGB
+        for k in 1..48                            # endpoints and gamma: unused for sRGB
+            out = append(out, Byte(0))
+        end for
+        last_row: Side = size.height
+        last_column: Side = size.width
+        for step in 1..last_row
+            row: Wide = last_row - step + 1
+            for column in 1..last_column
+                first: Wide = ((row - 1) * last_column + column - 1) * 4 + 1
+                out = append(out, flat_byte(pixels_in, first + 2))
+                out = append(out, flat_byte(pixels_in, first + 1))
+                out = append(out, flat_byte(pixels_in, first))
+                out = append(out, flat_byte(pixels_in, first + 3))
+            end for
+        end for
+        result: List(Byte) = out
+        return result
+    end encode_bmp
+
+internal
+
+    # ---- Shared helpers (every file of the package) ------------------------
+
+    type Wide       is -2 ** 62..2 ** 62
+    type Word32     is 0..2 ** 32 - 1
+    type PixelTally is 0..Image.MAX_PIXELS
+    type FlatOffset is -3..2 ** 30
+
+    function fail(kind: CodecErrorKind, at: Integral, detail: String) return CodecError
+        require none
+        ensure  none
+    is
+        position: ByteOffset = 0
+        if at > 0 and at <= MAX_LENGTH
+            position = ByteOffset(at)
+        end if
+        return CodecError(kind = kind, position = position, detail = detail)
+    end fail
+
+    # The byte at 0-based offset `at`, 0 outside the input.
+    function byte_at(bytes: List(Byte), at: Integral) return Byte
+        require none
+        ensure  none
+    is
+        if at < 0 or at >= count(bytes)
+            return 0
+        end if
+        return bytes[at + 1]
+    end byte_at
+
+    # The byte at 1-based position `at` of row-major RGBA, 0 outside.
+    function flat_byte(bytes: List(Byte), at: Integral) return Byte
+        require none
+        ensure  none
+    is
+        if at < 1 or at > count(bytes)
+            return 0
+        end if
+        return bytes[at]
+    end flat_byte
+
+    function be16(bytes: List(Byte), at: Integral) return Word32
+        require none
+        ensure  none
+    is
+        return byte_at(bytes, at) * 256 + byte_at(bytes, at + 1)
+    end be16
+
+    function be32(bytes: List(Byte), at: Integral) return Word32
+        require none
+        ensure  none
+    is
+        return ((byte_at(bytes, at) * 256 + byte_at(bytes, at + 1)) * 256 + byte_at(bytes, at + 2)) * 256 +
+               byte_at(bytes, at + 3)
+    end be32
+
+    function le16(bytes: List(Byte), at: Integral) return Word32
+        require none
+        ensure  none
+    is
+        return byte_at(bytes, at + 1) * 256 + byte_at(bytes, at)
+    end le16
+
+    function le32(bytes: List(Byte), at: Integral) return Word32
+        require none
+        ensure  none
+    is
+        return ((byte_at(bytes, at + 3) * 256 + byte_at(bytes, at + 2)) * 256 + byte_at(bytes, at + 1)) * 256 +
+               byte_at(bytes, at)
+    end le32
+
+    function signed32(value: Word32) return Wide
+        require none
+        ensure  none
+    is
+        if value >= 2 ** 31
+            return value - 2 ** 32
+        end if
+        return Wide(value)
+    end signed32
+
+    function append_be32(bytes: List(Byte), value: Integral) return List(Byte)
+        require none
+        ensure  none
+    is
+        word: Word32 = 0
+        if value >= 0 and value < 2 ** 32
+            word = Word32(value)
+        end if
+        mutable out: List(Byte) = bytes
+        out = append(out, Byte(Math.quotient(word, 2 ** 24)))
+        out = append(out, Byte(Math.remainder(Math.quotient(word, 2 ** 16), 256)))
+        out = append(out, Byte(Math.remainder(Math.quotient(word, 256), 256)))
+        out = append(out, Byte(Math.remainder(word, 256)))
+        result: List(Byte) = out
+        return result
+    end append_be32
+
+    function append_le32(bytes: List(Byte), value: Integral) return List(Byte)
+        require none
+        ensure  none
+    is
+        word: Word32 = 0
+        if value >= 0 and value < 2 ** 32
+            word = Word32(value)
+        end if
+        mutable out: List(Byte) = bytes
+        out = append(out, Byte(Math.remainder(word, 256)))
+        out = append(out, Byte(Math.remainder(Math.quotient(word, 256), 256)))
+        out = append(out, Byte(Math.remainder(Math.quotient(word, 2 ** 16), 256)))
+        out = append(out, Byte(Math.quotient(word, 2 ** 24)))
+        result: List(Byte) = out
+        return result
+    end append_le32
+
+    function append_le16(bytes: List(Byte), value: Integral) return List(Byte)
+        require none
+        ensure  none
+    is
+        half: Word32 = 0
+        if value >= 0 and value < 65_536
+            half = Word32(value)
+        end if
+        mutable out: List(Byte) = bytes
+        out = append(out, Byte(Math.remainder(half, 256)))
+        out = append(out, Byte(Math.quotient(half, 256)))
+        result: List(Byte) = out
+        return result
+    end append_le16
+
+    # G-CODEC-3: the declared extent, checked before any pixel storage.
+    function checked_size(columns: Integral, rows: Integral, options: DecodeOptions, at: Integral)
+        return Result(Extent, CodecError)
+        require none
+        ensure  none
+    is
+        checked: Result(Extent, ImageError) = checked_extent(columns, rows)
+        case checked is
+            when Err
+                case checked.error.kind is
+                    when ImageErrorKind.BadDimensions
+                        # A zero or negative side breaks the grammar; a
+                        # side past MAX_SIDE passes a limit (G-CODEC-3).
+                        if columns >= 1 and rows >= 1
+                            return Result.Err(error = fail(CodecErrorKind.TooLarge, at, "a side passes 65535 pixels"))
+                        end if
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "the width and the height are at least 1"))
+                    when ImageErrorKind.TooLarge
+                        return Result.Err(error = fail(CodecErrorKind.TooLarge, at, "the image has more pixels than a raster holds"))
+                end case
+            when Ok
+                size: Extent = checked.value
+                if size.width * size.height > options.limits.pixels
+                    return Result.Err(error = fail(CodecErrorKind.TooLarge, at, "the image passes the pixel limit"))
+                end if
+                return Result.Ok(value = size)
+        end case
+    end checked_size
+
+    # G-CODEC-6: round(value * 255 / maximum, mode).
+    function scale_sample(value: Integral, maximum: Integral, mode: Math.Rounding) return Byte
+        require none
+        ensure  none
+    is
+        if maximum <= 0 or value <= 0
+            return 0
+        end if
+        if value >= maximum
+            return 255
+        end if
+        numerator: Wide = value * 255
+        whole: Wide = Math.quotient(numerator, maximum)
+        rest: Wide = numerator - whole * maximum
+        if rest == 0
+            return byte_clamped(whole)
+        end if
+        up: Boolean = FALSE
+        case mode is
+            when HalfEven
+                up = 2 * rest > maximum or (2 * rest == maximum and Math.remainder(whole, 2) == 1)
+            when HalfUp
+                up = 2 * rest >= maximum
+            when HalfDown
+                up = 2 * rest > maximum
+            when Floor
+                up = FALSE
+            when TowardZero
+                up = FALSE
+            when Ceiling
+                up = TRUE
+            when AwayFromZero
+                up = TRUE
+        end case
+        if up
+            return byte_clamped(whole + 1)
+        end if
+        return byte_clamped(whole)
+    end scale_sample
+
+    function byte_clamped(value: Integral) return Byte
+        require none
+        ensure  none
+    is
+        if value < 0
+            return 0
+        end if
+        if value > 255
+            return 255
+        end if
+        return value
+    end byte_clamped
+
+    # The raster of decoded RGBA bytes; Malformed at `at` if they do not
+    # fill the extent (a decoder bug, never the input's).
+    function built(size: Extent, rgba: List(Byte), at: Integral) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        if size.width * size.height <= Image.MAX_PIXELS and count(rgba) == 4 * size.width * size.height
+            return Result.Ok(value = from_rgba(size, rgba))
+        end if
+        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "the pixel data does not fill the image"))
+    end built
+
+    # The bytes of ASCII text (code points above 127 become 0x3F).
+    function ascii(text: String) return List(Byte)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        for glyph in text
+            value: Wide = Discrete.code(glyph)
+            if value > 127
+                value = 0x3F
+            end if
+            out = append(out, Byte(value))
+        end for
+        result: List(Byte) = out
+        return result
+    end ascii
+
+    function all_opaque(rgba: List(Byte)) return Boolean
+        require none
+        ensure  none
+    is
+        position: Wide = 4
+        while position <= count(rgba)
+            if rgba[position] <> 255
+                return FALSE
+            end if
+            position = position + 4
+        end while
+        return TRUE
+    end all_opaque
+
+private
+
+    type OpTag           is 0..3
+    type SixBits         is 0..63
+    type IndexSlot       is 1..253
+    type RunLength       is 0..62
+    type LumaStep        is -40..38
+    type SignedByte      is -128..127
+    type NetpbmVariant   is 1..7
+    type SampleMax       is 1..65_535
+    type SampleDepth     is 1..4
+    type PaletteEntrySize is 3..4
+    type DigitValue      is 0..9_999_999_999
+
+    group Number is
+        found: Boolean
+        value: DigitValue
+        next:  ByteOffset            # offset after the number, or of the error
+        ended: Boolean               # TRUE: the input ended (Truncated)
+    end Number
+
+    type Tuple is (Plain, BlackWhite, BlackWhiteAlpha, Grey, GreyAlpha, Colour, ColourAlpha)
+
+    group BitFields is
+        red_shift:   ShiftCount
+        red_bits:    FieldWidth
+        green_shift: ShiftCount
+        green_bits:  FieldWidth
+        blue_shift:  ShiftCount
+        blue_bits:   FieldWidth
+        alpha_shift: ShiftCount
+        alpha_bits:  FieldWidth
+    end BitFields
+
+    type ShiftCount is 0..31
+    type PixelBits  is 1..32
+    type BitShift   is 0..7
+    type FieldWidth is 0..8
+
+    function qoi_hash(red: Byte, green: Byte, blue: Byte, alpha: Byte) return SixBits
+        require none
+        ensure  none
+    is
+        return Math.remainder(red * 3 + green * 5 + blue * 7 + alpha * 11, 64)
+    end qoi_hash
+
+    function wrap_byte(value: Integral) return Byte
+        require none
+        ensure  none
+    is
+        return Math.remainder(value, 256)
+    end wrap_byte
+
+    function signed_wrap(value: Integral) return SignedByte
+        require none
+        ensure  none
+    is
+        folded: Wide = Math.remainder(value, 256)
+        if folded >= 128
+            return folded - 256
+        end if
+        return SignedByte(folded)
+    end signed_wrap
+
+    function index_byte(index: List(Byte), at: Integral) return Byte
+        require none
+        ensure  none
+    is
+        if at < 1 or at > count(index)
+            return 0
+        end if
+        return index[at]
+    end index_byte
+
+    # Netpbm whitespace: space, tab, CR, LF, VT, FF.
+    function is_space(value: Byte) return Boolean
+        require none
+        ensure  none
+    is
+        return value == 0x20 or value == 0x09 or value == 0x0D or value == 0x0A or value == 0x0B or value == 0x0C
+    end is_space
+
+    # Skips header whitespace and `#` comments (a comment runs to the end
+    # of its line and counts as whitespace).
+    function skip_space(bytes: List(Byte), origin: Integral) return ByteOffset
+        require none
+        ensure  none
+    is
+        at: Wide = origin
+        if at < 0
+            at = 0
+        end if
+        while at < count(bytes)
+            value: Byte = bytes[at + 1]
+            if value == 0x23
+                while at < count(bytes) and bytes[at + 1] <> 0x0A and bytes[at + 1] <> 0x0D
+                    at = at + 1
+                end while
+            elsif is_space(value)
+                at = at + 1
+            else
+                return ByteOffset(at)
+            end if
+        end while
+        return count(bytes)
+    end skip_space
+
+    # A decimal number after optional whitespace and comments; at most
+    # ten digits, so the value stays bounded whatever the input.
+    function read_number(bytes: List(Byte), origin: Integral) return Number
+        require none
+        ensure  none
+    is
+        start: ByteOffset = skip_space(bytes, origin)
+        if start >= count(bytes)
+            return Number(found = FALSE, value = 0, next = start, ended = TRUE)
+        end if
+        at: Wide = Wide(start)
+        value: DigitValue = 0
+        digits: Wide = 0
+        while at < count(bytes) and bytes[at + 1] >= 0x30 and bytes[at + 1] <= 0x39
+            if digits >= 10
+                return Number(found = FALSE, value = 0, next = start, ended = FALSE)
+            end if
+            value = value * 10 + bytes[at + 1] - 0x30
+            digits = digits + 1
+            at = at + 1
+        end while
+        if digits == 0
+            return Number(found = FALSE, value = 0, next = start, ended = FALSE)
+        end if
+        return Number(found = TRUE, value = value, next = ByteOffset(at), ended = FALSE)
+    end read_number
+
+    function number_error(read: Number, detail: String) return CodecError
+        require none
+        ensure  none
+    is
+        if read.ended
+            return fail(CodecErrorKind.Truncated, read.next, detail)
+        end if
+        return fail(CodecErrorKind.Malformed, read.next, detail)
+    end number_error
+
+    # One sample narrowed to a Byte (G-CODEC-6); the depth policy was
+    # already checked against the maxval.
+    function narrowed(value: Integral, maximum: SampleMax, options: DecodeOptions) return Byte
+        require none
+        ensure  none
+    is
+        if maximum == 255
+            return byte_clamped(value)
+        end if
+        case options.depth is
+            when RejectOtherDepths
+                return byte_clamped(value)
+            when Scale
+                return scale_sample(value, maximum, options.depth.mode)
+        end case
+    end narrowed
+
+    # P1, P2, P3: decimal samples separated by whitespace (P1's bits
+    # need none). Trailing whitespace is allowed; any other byte after
+    # the last sample is trailing data.
+    function decode_plain(bytes: List(Byte), origin: Integral, size: Extent, variant: NetpbmVariant,
+                          depth: SampleDepth, maximum: SampleMax, options: DecodeOptions)
+        return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        at: Wide = origin
+        last_pixel: PixelTally = size.width * size.height
+        for k in 1..last_pixel
+            if variant == 1
+                start: ByteOffset = skip_space(bytes, at)
+                if start >= count(bytes)
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, start, "PBM: the raster ended early"))
+                end if
+                bit: Byte = byte_at(bytes, start)
+                if bit <> 0x30 and bit <> 0x31
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, start, "PBM: a plain bit is 0 or 1"))
+                end if
+                level: Byte = 255
+                if bit == 0x31
+                    level = 0
+                end if
+                out = append(out, level)
+                out = append(out, level)
+                out = append(out, level)
+                out = append(out, Byte(255))
+                at = start + 1
+            else
+                mutable sample: List(Byte) = List()
+                for channel in 1..depth
+                    read: Number = read_number(bytes, at)
+                    if not read.found
+                        return Result.Err(error = number_error(read, "Netpbm: a plain sample is a decimal number"))
+                    end if
+                    if read.value > maximum
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, at, "Netpbm: a sample is above the maxval"))
+                    end if
+                    sample = append(sample, narrowed(read.value, maximum, options))
+                    at = Wide(read.next)
+                end for
+                if depth == 1
+                    grey: Byte = flat_byte(sample, 1)
+                    out = append(out, grey)
+                    out = append(out, grey)
+                    out = append(out, grey)
+                else
+                    out = append(out, flat_byte(sample, 1))
+                    out = append(out, flat_byte(sample, 2))
+                    out = append(out, flat_byte(sample, 3))
+                end if
+                out = append(out, Byte(255))
+            end if
+        end for
+        rest: Wide = at
+        while rest < count(bytes)
+            if not is_space(bytes[rest + 1])
+                return Result.Err(error = fail(CodecErrorKind.TrailingData, rest, "Netpbm: bytes follow the raster"))
+            end if
+            rest = rest + 1
+        end while
+        return built(size, out, at)
+    end decode_plain
+
+    # P4 rows (and the PAM black-and-white types read as bits are not
+    # packed; see decode_raw). Each row is packed MSB first, padded to a
+    # byte; 1 is black.
+    function decode_raw_bits(bytes: List(Byte), origin: Integral, size: Extent, unused_a: Boolean,
+                             unused_b: Boolean) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        row_bytes: Wide = Math.quotient(size.width + 7, 8)
+        needed: Wide = origin + row_bytes * size.height
+        if needed > count(bytes)
+            return Result.Err(error = fail(CodecErrorKind.Truncated, count(bytes), "PBM: the raster ended early"))
+        end if
+        if needed < count(bytes)
+            return Result.Err(error = fail(CodecErrorKind.TrailingData, needed, "Netpbm: bytes follow the raster"))
+        end if
+        mutable out: List(Byte) = List()
+        last_row: Side = size.height
+        last_column: Side = size.width
+        for row in 1..last_row
+            row_start: Wide = origin + (row - 1) * row_bytes
+            for column in 1..last_column
+                packed: Byte = byte_at(bytes, row_start + Math.quotient(column - 1, 8))
+                bit_value: Wide = Wide(Bits.bit_and(Bits.shift_right(packed, BitShift(7 - Math.remainder(column - 1, 8))), Byte(1)))
+                level: Byte = 255
+                if bit_value == 1
+                    level = 0
+                end if
+                out = append(out, level)
+                out = append(out, level)
+                out = append(out, level)
+                out = append(out, Byte(255))
+            end for
+        end for
+        return built(size, out, needed)
+    end decode_raw_bits
+
+    # P5, P6 and PAM samples: one byte each when maxval < 256, else two
+    # big-endian bytes.
+    function decode_raw(bytes: List(Byte), origin: Integral, size: Extent, depth: SampleDepth,
+                        maximum: SampleMax, tuple: Tuple, options: DecodeOptions)
+        return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        width_of_sample: Wide = 1
+        if maximum > 255
+            width_of_sample = 2
+        end if
+        needed: Wide = origin + size.width * size.height * depth * width_of_sample
+        if needed > count(bytes)
+            return Result.Err(error = fail(CodecErrorKind.Truncated, count(bytes), "Netpbm: the raster ended early"))
+        end if
+        if needed < count(bytes)
+            return Result.Err(error = fail(CodecErrorKind.TrailingData, needed, "Netpbm: bytes follow the raster"))
+        end if
+        mutable out: List(Byte) = List()
+        at: Wide = origin
+        last_pixel: PixelTally = size.width * size.height
+        for k in 1..last_pixel
+            mutable sample: List(Byte) = List()
+            for channel in 1..depth
+                value: Word32 = Word32(byte_at(bytes, at))
+                if width_of_sample == 2
+                    value = be16(bytes, at)
+                end if
+                if value > maximum
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, at, "Netpbm: a sample is above the maxval"))
+                end if
+                case tuple is
+                    when BlackWhite | BlackWhiteAlpha
+                        level: Byte = 0
+                        if value >= 1
+                            level = 255
+                        end if
+                        sample = append(sample, level)
+                    when Plain | Grey | GreyAlpha | Colour | ColourAlpha
+                        sample = append(sample, narrowed(value, maximum, options))
+                end case
+                at = at + width_of_sample
+            end for
+            if depth <= 2
+                grey: Byte = flat_byte(sample, 1)
+                out = append(out, grey)
+                out = append(out, grey)
+                out = append(out, grey)
+                alpha: Byte = 255
+                if depth == 2
+                    alpha = flat_byte(sample, 2)
+                end if
+                out = append(out, alpha)
+            else
+                out = append(out, flat_byte(sample, 1))
+                out = append(out, flat_byte(sample, 2))
+                out = append(out, flat_byte(sample, 3))
+                alpha: Byte = 255
+                if depth == 4
+                    alpha = flat_byte(sample, 4)
+                end if
+                out = append(out, alpha)
+            end if
+        end for
+        return built(size, out, needed)
+    end decode_raw
+
+    # The bytes from..finish (0-based, finish excluded) equal `word`.
+    function word_is(bytes: List(Byte), origin: Integral, finish: Integral, word: String) return Boolean
+        require none
+        ensure  none
+    is
+        encoded: List(Byte) = ascii(word)
+        if finish - origin <> count(encoded)
+            return FALSE
+        end if
+        for k in encoded'range
+            if byte_at(bytes, origin + k - 1) <> encoded[k]
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end word_is
+
+    # The end (exclusive) of the token starting at `from`.
+    function token_end(bytes: List(Byte), origin: Integral) return ByteOffset
+        require none
+        ensure  none
+    is
+        at: Wide = origin
+        if at < 0
+            at = 0
+        end if
+        while at < count(bytes) and not is_space(bytes[at + 1]) and bytes[at + 1] <> 0x23
+            at = at + 1
+        end while
+        if at > MAX_LENGTH
+            return MAX_LENGTH
+        end if
+        return ByteOffset(at)
+    end token_end
+
+    # PAM: header lines `TOKEN value`, ending with ENDHDR and a newline.
+    function decode_pam(bytes: List(Byte), options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        columns: DigitValue = 0
+        rows: DigitValue = 0
+        depth_read: DigitValue = 0
+        maximum_read: DigitValue = 0
+        tuple: Tuple = Tuple.Plain
+        have_tuple: Boolean = FALSE
+        seen: Wide = 0
+        at: Wide = 2
+        while TRUE
+            start: ByteOffset = skip_space(bytes, at)
+            if start >= count(bytes)
+                return Result.Err(error = fail(CodecErrorKind.Truncated, start, "PAM: the header ends with ENDHDR"))
+            end if
+            seen = seen + 1
+            if seen > 64
+                return Result.Err(error = fail(CodecErrorKind.Malformed, start, "PAM: the header has at most 64 lines"))
+            end if
+            finish: ByteOffset = token_end(bytes, start)
+            if word_is(bytes, start, finish, "ENDHDR")
+                if finish >= count(bytes) or byte_at(bytes, finish) <> 0x0A
+                    return Result.Err(error = fail(CodecErrorKind.Truncated, finish, "PAM: a newline follows ENDHDR"))
+                end if
+                if columns == 0 or rows == 0 or depth_read == 0 or maximum_read == 0
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, start,
+                        "PAM: WIDTH, HEIGHT, DEPTH and MAXVAL are each given"))
+                end if
+                if not have_tuple
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, start, "PAM: a TUPLTYPE is given"))
+                end if
+                return decode_pam_body(bytes, finish + 1, columns, rows, depth_read, maximum_read, tuple, options)
+            end if
+            if word_is(bytes, start, finish, "TUPLTYPE")
+                value_start: ByteOffset = skip_space(bytes, finish)
+                value_end: ByteOffset = token_end(bytes, value_start)
+                if word_is(bytes, value_start, value_end, "BLACKANDWHITE")
+                    tuple = Tuple.BlackWhite
+                elsif word_is(bytes, value_start, value_end, "BLACKANDWHITE_ALPHA")
+                    tuple = Tuple.BlackWhiteAlpha
+                elsif word_is(bytes, value_start, value_end, "GRAYSCALE")
+                    tuple = Tuple.Grey
+                elsif word_is(bytes, value_start, value_end, "GRAYSCALE_ALPHA")
+                    tuple = Tuple.GreyAlpha
+                elsif word_is(bytes, value_start, value_end, "RGB")
+                    tuple = Tuple.Colour
+                elsif word_is(bytes, value_start, value_end, "RGB_ALPHA")
+                    tuple = Tuple.ColourAlpha
+                else
+                    return Result.Err(error = fail(CodecErrorKind.Unsupported, value_start, "PAM: an unsupported TUPLTYPE"))
+                end if
+                have_tuple = TRUE
+                at = Wide(value_end)
+            else
+                read: Number = read_number(bytes, finish)
+                if not read.found
+                    return Result.Err(error = number_error(read, "PAM: a header value is a decimal number"))
+                end if
+                if word_is(bytes, start, finish, "WIDTH")
+                    columns = read.value
+                elsif word_is(bytes, start, finish, "HEIGHT")
+                    rows = read.value
+                elsif word_is(bytes, start, finish, "DEPTH")
+                    depth_read = read.value
+                elsif word_is(bytes, start, finish, "MAXVAL")
+                    maximum_read = read.value
+                else
+                    return Result.Err(error = fail(CodecErrorKind.Malformed, start, "PAM: an unknown header line"))
+                end if
+                at = Wide(read.next)
+            end if
+        end while
+        return Result.Err(error = fail(CodecErrorKind.Malformed, 0, "PAM: unreachable"))
+    end decode_pam
+
+    function decode_pam_body(bytes: List(Byte), origin: Integral, columns: DigitValue, rows: DigitValue,
+                             depth_read: DigitValue, maximum_read: DigitValue, tuple: Tuple,
+                             options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        if maximum_read < 1 or maximum_read > 65_535
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 0, "PAM: the maxval is in 1..65535"))
+        end if
+        maximum: SampleMax = SampleMax(maximum_read)
+        wanted: SampleDepth = 1
+        bilevel: Boolean = FALSE
+        case tuple is
+            when BlackWhite
+                bilevel = TRUE
+            when BlackWhiteAlpha
+                wanted = 2
+                bilevel = TRUE
+            when Grey | Plain
+                wanted = 1
+            when GreyAlpha
+                wanted = 2
+            when Colour
+                wanted = 3
+            when ColourAlpha
+                wanted = 4
+        end case
+        if depth_read <> wanted
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 0, "PAM: the DEPTH matches the TUPLTYPE"))
+        end if
+        if bilevel and maximum <> 1
+            return Result.Err(error = fail(CodecErrorKind.Malformed, 0, "PAM: a BLACKANDWHITE type has maxval 1"))
+        end if
+        if (not bilevel) and maximum <> 255
+            case options.depth is
+                when RejectOtherDepths
+                    return Result.Err(error = fail(CodecErrorKind.DepthNotAllowed, 0,
+                        "PAM: a maxval other than 255 is another depth (G-CODEC-6)"))
+                when Scale
+                    maximum = maximum
+            end case
+        end if
+        sized: Result(Extent, CodecError) = checked_size(columns, rows, options, 0)
+        case sized is
+            when Err
+                return Result.Err(error = sized.error)
+            when Ok
+                return decode_raw(bytes, origin, sized.value, wanted, maximum, tuple, options)
+        end case
+    end decode_pam_body
+
+    # A mask's shift and width; Unsupported unless contiguous and at most
+    # 8 bits wide (G-CODEC-BMP-1).
+    function mask_field(mask: Word32) return @FieldPlace
+        require none
+        ensure  none
+    is
+        if mask == 0
+            return FieldPlace(shift = 0, bits = 0)
+        end if
+        shift: Wide = 0
+        rest: Wide = Wide(mask)
+        while Math.remainder(rest, 2) == 0 and shift < 31
+            rest = Math.quotient(rest, 2)
+            shift = shift + 1
+        end while
+        bits: Wide = 0
+        while Math.remainder(rest, 2) == 1 and bits < 32
+            rest = Math.quotient(rest, 2)
+            bits = bits + 1
+        end while
+        if rest <> 0 or bits > 8 or shift > 31
+            return NONE
+        end if
+        return FieldPlace(shift = ShiftCount(shift), bits = FieldWidth(bits))
+    end mask_field
+
+    group FieldPlace is
+        shift: ShiftCount
+        bits:  FieldWidth
+    end FieldPlace
+
+    function bit_fields(red_mask: Word32, green_mask: Word32, blue_mask: Word32, alpha_mask: Word32,
+                        bit_count: Word32, options: DecodeOptions) return Result(BitFields, CodecError)
+        require none
+        ensure  none
+    is
+        red: @FieldPlace = mask_field(red_mask)
+        green: @FieldPlace = mask_field(green_mask)
+        blue: @FieldPlace = mask_field(blue_mask)
+        alpha: @FieldPlace = mask_field(alpha_mask)
+        if not red? or not green? or not blue? or not alpha?
+            return Result.Err(error = fail(CodecErrorKind.Unsupported, 54,
+                "BMP: each mask is contiguous and at most 8 bits wide"))
+        end if
+        combined: Wide = 0
+        if bit_count >= 16
+            if Bits.bit_and(Word64(red_mask), Word64(green_mask)) <> 0 or
+               Bits.bit_and(Word64(red_mask), Word64(blue_mask)) <> 0 or
+               Bits.bit_and(Word64(red_mask), Word64(alpha_mask)) <> 0 or
+               Bits.bit_and(Word64(green_mask), Word64(blue_mask)) <> 0 or
+               Bits.bit_and(Word64(green_mask), Word64(alpha_mask)) <> 0 or
+               Bits.bit_and(Word64(blue_mask), Word64(alpha_mask)) <> 0
+                return Result.Err(error = fail(CodecErrorKind.Unsupported, 54, "BMP: the masks do not overlap"))
+            end if
+            if red.shift + red.bits > bit_count or green.shift + green.bits > bit_count or
+               blue.shift + blue.bits > bit_count or alpha.shift + alpha.bits > bit_count
+                return Result.Err(error = fail(CodecErrorKind.Unsupported, 54, "BMP: the masks lie inside the pixel"))
+            end if
+            narrow: Boolean = (red.bits > 0 and red.bits < 8) or (green.bits > 0 and green.bits < 8) or
+                              (blue.bits > 0 and blue.bits < 8) or (alpha.bits > 0 and alpha.bits < 8)
+            if narrow
+                case options.depth is
+                    when RejectOtherDepths
+                        return Result.Err(error = fail(CodecErrorKind.DepthNotAllowed, 54,
+                            "BMP: a channel narrower than 8 bits is another depth (G-CODEC-6)"))
+                    when Scale
+                        combined = 0
+                end case
+            end if
+        end if
+        return Result.Ok(value = BitFields(red_shift = red.shift, red_bits = red.bits,
+                                           green_shift = green.shift, green_bits = green.bits,
+                                           blue_shift = blue.shift, blue_bits = blue.bits,
+                                           alpha_shift = alpha.shift, alpha_bits = alpha.bits))
+    end bit_fields
+
+    function field_value(word: Word32, shift: ShiftCount, bits: FieldWidth, absent: Byte,
+                         options: DecodeOptions) return Byte
+        require none
+        ensure  none
+    is
+        if bits == 0
+            return absent
+        end if
+        field_mask: Word64 = Bits.shift_left(Word64(1), bits) - 1
+        raw: Wide = Wide(Bits.bit_and(Bits.shift_right(Word64(word), shift), field_mask))
+        if bits == 8
+            return byte_clamped(raw)
+        end if
+        mode: Math.Rounding = Math.Rounding.HalfEven
+        case options.depth is
+            when RejectOtherDepths
+                mode = Math.Rounding.HalfEven
+            when Scale
+                mode = options.depth.mode
+        end case
+        return scale_sample(raw, field_mask, mode)
+    end field_value
+
+    function decode_bmp_rows(bytes: List(Byte), size: Extent, pixel_offset: Integral, stride: Integral,
+                             top_down: Boolean, bit_count: PixelBits, palette: List(Byte), fields: BitFields,
+                             options: DecodeOptions) return Result(Raster, CodecError)
+        require none
+        ensure  none
+    is
+        mutable out: List(Byte) = List()
+        last_row: Side = size.height
+        last_column: Side = size.width
+        palette_count: Wide = Math.quotient(count(palette), 4)
+        for row in 1..last_row
+            stored_row: Wide = last_row - row
+            if top_down
+                stored_row = row - 1
+            end if
+            row_start: Wide = pixel_offset + stored_row * stride
+            for column in 1..last_column
+                if bit_count <= 8
+                    bit_position: Wide = (column - 1) * bit_count
+                    packed: Byte = byte_at(bytes, row_start + Math.quotient(bit_position, 8))
+                    shift_down: BitShift = BitShift(8 - bit_count - Math.remainder(bit_position, 8))
+                    index_mask: Byte = Byte(Bits.shift_left(Word64(1), bit_count) - 1)
+                    entry: Wide = Wide(Bits.bit_and(Bits.shift_right(packed, shift_down), index_mask))
+                    if entry >= palette_count
+                        return Result.Err(error = fail(CodecErrorKind.Malformed, row_start,
+                            "BMP: a palette index lies past the palette"))
+                    end if
+                    out = append(out, flat_byte(palette, entry * 4 + 1))
+                    out = append(out, flat_byte(palette, entry * 4 + 2))
+                    out = append(out, flat_byte(palette, entry * 4 + 3))
+                    out = append(out, Byte(255))
+                else
+                if bit_count == 24
+                    at: Wide = row_start + (column - 1) * 3
+                    out = append(out, byte_at(bytes, at + 2))
+                    out = append(out, byte_at(bytes, at + 1))
+                    out = append(out, byte_at(bytes, at))
+                    out = append(out, Byte(255))
+                else
+                    word: Word32 = le16(bytes, row_start + (column - 1) * 2)
+                    if bit_count == 32
+                        word = le32(bytes, row_start + (column - 1) * 4)
+                    end if
+                    out = append(out, field_value(word, fields.red_shift, fields.red_bits, 0, options))
+                    out = append(out, field_value(word, fields.green_shift, fields.green_bits, 0, options))
+                    out = append(out, field_value(word, fields.blue_shift, fields.blue_bits, 0, options))
+                    out = append(out, field_value(word, fields.alpha_shift, fields.alpha_bits, 255, options))
+                end if
+                end if
+            end for
+        end for
+        return built(size, out, pixel_offset)
+    end decode_bmp_rows
+end ImageCodec

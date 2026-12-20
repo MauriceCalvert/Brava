@@ -1,0 +1,101 @@
+-- Allocation-free formatting for the manifest floor sinks. The driver reserves
+-- separate buffers for ordinary and fatal delivery, so a fatal interruption
+-- cannot overwrite a record being delivered by another thread.
+package Runtime.RtPanicFloor is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicFloorL0
+    use Runtime.RtPanicFloorPlat
+    use Runtime.RtPanicInfoL0
+    use Runtime.RtPanicInfoL1
+    use Runtime.RtPanicStateL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtSchedL3
+    use Runtime.RtSequencesL0
+    use Runtime.RtSequencesL1
+    use Memory
+
+public
+
+    function floor_json(out: @Byte, scratch: @Byte, value: @Byte, kind: Count, fatal_path: Boolean) return @Byte is
+        info: @Byte = NONE
+        payload_type: @Byte = value
+        payload_image: @Byte = floor_image(value, kind)
+        annotations: @Byte = NONE
+        if not fatal_path
+            info = load_ptr(wp(PS_INFO))
+            if info?
+                rec: @Byte = ptr_add(info, PB_RECORD)
+                payload_type = load_ptr(rec)
+                payload_image = load_ptr(ptr_add(rec, 8))
+                annotations = load_ptr(ptr_add(rec, 24))
+            end if
+        end if
+        at: @Byte = floor_copy_text(out, "{""payload_type"":")
+        at = floor_json_text(at, payload_type)
+        at = floor_copy_text(at, ",""payload_image"":")
+        at = floor_json_text(at, payload_image)
+        at = floor_copy_text(at, ",""info"":")
+        if info?
+            area: @Byte = ptr_add(info, PB_REC_AREA)
+            panic_record_info(info, area)
+            at = floor_json_info(at, area)
+        else
+            at = floor_copy_text(at, "{""source"":"""",""line"":0,""utc_microseconds"":0,""stack"":[],""suppressed"":[")
+            failure: Count = 0
+            while failure < load_i64(scratch)
+                name: @Byte = load_ptr(ptr_add(scratch, raw_mul(raw_add(failure, 1), 8)))
+                at = floor_copy_text(floor_comma(at, failure), "{""source"":")
+                at = floor_json_text(at, name)
+                at = floor_copy_text(at, ",""line"":0,""payload_image"":""""}")
+                failure = raw_add(failure, 1)
+            end while
+            at = floor_copy_text(at, "]}")
+        end if
+        at = floor_copy_text(at, ",""annotations"":{")
+        i: Count = 0
+        while annotations? and i < seq_length(annotations)
+            at = floor_json_text(floor_comma(at, i), int_to_ptr(seq_slot(annotations, i)))
+            at = floor_copy_text(at, ":")
+            at = floor_json_text(at, int_to_ptr(seq_slot(annotations, raw_add(i, 1))))
+            i = raw_add(i, 2)
+        end while
+        at = floor_copy_text(at, "}}")
+        store_byte(at, 10)
+        return ptr_add(at, 1)
+    end floor_json
+
+public
+
+    function event_log_floor_deliver(value: @Byte, kind: Count, scratch: @Byte, fatal_path: Boolean) is
+        if not floor_event_log(ptr_add(scratch, FLOOR_IO_OFFSET), floor_image(value, kind))
+            floor_failure(scratch, "EventLogFailed", fatal_path)
+        end if
+    end event_log_floor_deliver
+
+    function crash_dump_floor_deliver(value: @Byte, kind: Count, scratch: @Byte,
+                                     prefix: @Byte, prefix_bytes: Count, fatal_path: Boolean) is
+        -- At most 68 texts of 256 code points, each at most 6 bytes escaped.
+        -- The first 16 KiB of the reserve hold the OS paths and I/O scratch.
+        path: @Byte = ptr_add(scratch, FLOOR_IO_OFFSET)
+        out: @Byte = ptr_add(scratch, FLOOR_RECORD_OFFSET)
+        tail: @Byte = floor_json(out, scratch, value, kind, fatal_path)
+        Kernel32.get_system_time_precise(path)
+        stamp: Count = load_i64(path)
+        Kernel32.rtl_move_memory(path, prefix, prefix_bytes)
+        name: @Byte = floor_number(ptr_add(path, prefix_bytes), stamp)
+        store_byte(name, 45)
+        name = floor_number(ptr_add(name, 1), Kernel32.get_current_thread_id())
+        serial_cell: @Byte = ptr_add(scratch, FLOOR_DUMP_SERIAL)
+        serial: Count = raw_add(load_i64(serial_cell), 1)
+        store_i64(serial_cell, serial)
+        store_byte(name, 45)
+        suffix: @Byte = floor_number(ptr_add(name, 1), serial)
+        tail_name: @Byte = floor_copy_text(suffix, ".json")
+        store_byte(tail_name, 0)
+        if not floor_write_dump(path, raw_sub(ptr_to_int(tail_name), ptr_to_int(path)),
+                                out, raw_sub(ptr_to_int(tail), ptr_to_int(out)))
+            floor_failure(scratch, "CrashDumpFailed", fatal_path)
+        end if
+    end crash_dump_floor_deliver
+
+end Runtime.RtPanicFloor

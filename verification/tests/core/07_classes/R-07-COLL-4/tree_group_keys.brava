@@ -1,0 +1,118 @@
+#@test_id:           T-07-COLL-4-tree-group-keys
+#@spec:              R-07-COLL-4
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     lookups=TRUE
+#@expect-stdout:     removed=TRUE
+#@expect-stdout:     ascending=TRUE count=TRUE
+#@requires-backend:  llvm
+#@prove:             off
+
+# A Map keyed by a group, past the size at which the B+ tree index is built
+# (8192 pairs): the tree orders its keys by the group's derived `<`
+# (Runtime/mapindex.brava). Scrambled puts, probes in tree mode, removal,
+# then ascending iteration. A List indexed by row * 200 + col is the oracle.
+use Collections
+use Io
+use Math
+use Memory
+
+type Coord is 0..199
+type Idx is 0..1_000_000
+type Big is 0..1_000_000_000_000_000
+
+group Cell is Equatable, Comparable(row, col)
+    row: Coord
+    col: Coord
+end Cell
+
+function bool_text(b: Boolean) return String require none ensure none is
+    if b
+        return "TRUE"
+    end if
+    return "FALSE"
+end bool_text
+
+function main() require none ensure none is
+    mutable oracle: List(Idx) = List(0)
+    fill: Idx = 1
+    while fill < 40000
+        oracle = append(oracle, 0)
+        fill = fill + 1
+    end while
+    mutable tbl: Map(Cell, Idx) = Map()
+    seed: Big = 11
+    round: Idx = 1
+    distinct: Idx = 0
+    while round <= 30000
+        seed = Math.remainder(seed * 1103515245 + 12345, 2147483648)
+        slot: Idx = Idx(Math.remainder(Math.quotient(seed, 16), 40000))
+        cell: Cell = Cell(row = Coord(Math.quotient(slot, 200)), col = Coord(Math.remainder(slot, 200)))
+        if oracle[slot + 1] == 0
+            distinct = distinct + 1
+        end if
+        oracle[slot + 1] = round
+        tbl = put(tbl, cell, round)
+        round = round + 1
+    end while
+    ok: Boolean = count(tbl) == distinct
+    probe: Idx = 0
+    while probe < 39999
+        cell: Cell = Cell(row = Coord(Math.quotient(probe, 200)), col = Coord(Math.remainder(probe, 200)))
+        have: Boolean = oracle[probe + 1] <> 0
+        if contains_key(tbl, cell) <> have
+            ok = FALSE
+        end if
+        if have
+            got: @Idx = get(tbl, cell)
+            if got?
+                if got <> oracle[probe + 1]
+                    ok = FALSE
+                end if
+            else
+                ok = FALSE
+            end if
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"lookups={bool_text(ok)}")
+    probe = 0
+    while probe < 39999
+        if Math.remainder(probe, 3) == 0 and oracle[probe + 1] <> 0
+            tbl = remove(tbl, Cell(row = Coord(Math.quotient(probe, 200)), col = Coord(Math.remainder(probe, 200))))
+            oracle[probe + 1] = 0
+            distinct = distinct - 1
+        end if
+        probe = probe + 1
+    end while
+    removed: Boolean = count(tbl) == distinct
+    probe = 0
+    while probe < 39999
+        cell: Cell = Cell(row = Coord(Math.quotient(probe, 200)), col = Coord(Math.remainder(probe, 200)))
+        if contains_key(tbl, cell) <> (oracle[probe + 1] <> 0)
+            removed = FALSE
+        end if
+        probe = probe + 1
+    end while
+    Io.print_line(f"removed={bool_text(removed)}")
+    prev: Idx = 0
+    at_start: Boolean = TRUE
+    asc: Boolean = TRUE
+    seen: Idx = 0
+    for k, v in tbl
+        at: Idx = k.row * 200 + k.col
+        if (not at_start) and at <= prev
+            asc = FALSE
+        end if
+        if oracle[at + 1] <> v
+            asc = FALSE
+        end if
+        prev = at
+        at_start = FALSE
+        seen = seen + 1
+    end for
+    Io.print_line(f"ascending={bool_text(asc)} count={bool_text(seen == distinct and count(tbl) == distinct)}")
+end main

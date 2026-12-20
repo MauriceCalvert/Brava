@@ -1,0 +1,188 @@
+package Runtime.RtProcessLinkPlat is
+    use Runtime.RtDos
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemory
+    use Runtime.RtMemoryL0
+    use Runtime.RtNetL0Plat
+    use Runtime.RtOsL0Plat
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtProcessCgroupPlat
+    use Runtime.RtProcessStreamL0Plat
+    use Runtime.RtStaticBlock
+    use Runtime.RtStrings
+    use Memory
+
+public
+    LINK_AF_UNIX: Count = 1
+    LINK_SOCK_STREAM: Count = 1
+    LINK_SOCKETPAIR: Count = 53
+    LINK_SOCKADDR_BYTES: Count = 110
+    LINK_SOCKET_NAME: String = "brava-link-"
+    LINK_DUP_CLOEXEC: Count = 1030  -- F_DUPFD_CLOEXEC
+
+    -- The procfs view is inherited across exec. Its process IDs remain
+    -- comparable when the launcher enters a nested PID namespace.
+    function process_link_proc_id(parent: Boolean) return Count is
+        text: @Byte = heap_new(1024)
+        size: Count = process_cgroup_read("/proc/self/stat", text, 1024)
+        id: Count = process_link_stat_id(text, size, parent)
+        free(text)
+        return id
+    end process_link_proc_id
+
+    function process_link_stat_id(text: @Byte, bytes: Count, parent: Boolean) return Count is
+        size: Count = bytes
+        first: Count = 0
+        if parent and size > 0
+            -- The command name can contain spaces and parentheses.
+            -- None of the fields after its closing delimiter use ')'.
+            end_name: Count = raw_sub(size, 1)
+            while end_name >= 0 and load_byte(ptr_add(text, end_name)) <> 41
+                end_name = raw_sub(end_name, 1)
+            end while
+            if end_name < 0
+                size = 0
+            else
+                first = raw_add(end_name, 4)  -- ") " state " "
+            end if
+        end if
+        return process_link_read_id(text, first, size)
+    end process_link_stat_id
+
+    function process_link_read_id(text: @Byte, first: Count, size: Count) return Count is
+        id: Count = 0
+        pos: Count = first
+        while pos < size
+            digit: Count = raw_sub(load_byte(ptr_add(text, pos)), 48)
+            if digit < 0 or digit > 9
+                return id
+            end if
+            id = raw_add(raw_mul(id, 10), digit)
+            if id > 4_294_967_295
+                return 0
+            end if
+            pos = raw_add(pos, 1)
+        end while
+        return id
+    end process_link_read_id
+
+    function process_link_pair(cells: @Byte, input: Boolean) return Boolean is
+        pid: Count = process_link_proc_id(FALSE)
+        if pid == 0 or syscall4(LINK_SOCKETPAIR, LINK_AF_UNIX, LINK_SOCK_STREAM + O_CLOEXEC, 0, ptr_to_int(cells)) < 0
+            return FALSE
+        end if
+        left: Count = process_normalize(dos_read_end(cells))
+        right: Count = process_normalize(dos_write_end(cells))
+        if left < 0 or right < 0
+            if left >= 0
+                dos_close(left)
+            end if
+            if right >= 0
+                dos_close(right)
+            end if
+            return FALSE
+        end if
+        child: Count = right
+        if input
+            child = left
+        end if
+        address: @Byte = dos_zeroed(LINK_SOCKADDR_BYTES)
+        store_byte(address, LINK_AF_UNIX)
+        label: @Byte = text_utf8_block(LINK_SOCKET_NAME)
+        width: Count = c_length(label)
+        Kernel32.rtl_move_memory(ptr_add(address, 3), label, width)
+        free(label)
+        first: @Byte = process_cgroup_decimal(ptr_add(address, raw_add(3, width)), pid)
+        store_byte(first, 45)
+        serial: Count = atomic_add(ptr_add(static_block(), STATIC_PROCESS_PIPE), 1)
+        last: @Byte = process_cgroup_decimal(ptr_add(first, 1), serial)
+        length: Count = raw_sub(ptr_to_int(last), ptr_to_int(address))
+        status: Count = syscall3(SYS_BIND, child, ptr_to_int(address), length)
+        free(address)
+        if status < 0
+            dos_close(left)
+            dos_close(right)
+            return FALSE
+        end if
+        store_i64(cells, raw_bit_or(left, raw_shift_left(right, 32)))
+        return TRUE
+    end process_link_pair
+
+    function process_link_endpoint(fd: Count, address: @Byte, length: @Byte, label: @Byte, pid: Count) return Boolean is
+        store_i64(length, LINK_SOCKADDR_BYTES)
+        if syscall3(SYS_GETSOCKNAME, fd, ptr_to_int(address), ptr_to_int(length)) < 0
+            return FALSE
+        end if
+        size: Count = load_i64(length)
+        width: Count = c_length(label)
+        first: Count = raw_add(3, width)
+        if size <= first or load_byte(address) <> LINK_AF_UNIX or load_byte(ptr_add(address, 2)) <> 0
+            return FALSE
+        end if
+        return process_cgroup_find(address, 3, first, label, width) == 3 and process_link_read_id(address, first, size) == pid
+    end process_link_endpoint
+
+    function process_link_owns_stdio(scratch: @Byte) return Boolean is
+        address: @Byte = scratch
+        length: @Byte = ptr_add(scratch, 120)
+        store_i64(length, LINK_SOCKADDR_BYTES)
+        if syscall3(SYS_GETSOCKNAME, 1, ptr_to_int(address), ptr_to_int(length)) < 0
+            return FALSE
+        end if
+        path: @Byte = ptr_add(scratch, 128)
+        store_i64(path, 0x65732f636f72702f)  -- "/proc/se"
+        store_i64(ptr_add(path, 8), 0x00746174732f666c)  -- "lf/stat" and NUL
+        fd: Count = syscall3(CG_OPENAT, CG_AT_FDCWD, ptr_to_int(path), O_CLOEXEC)
+        if fd < 0
+            return FALSE
+        end if
+        text: @Byte = ptr_add(scratch, 256)
+        size: Count = process_cgroup_read_all(fd, text, 1024)
+        dos_close(fd)
+        pid: Count = process_link_stat_id(text, size, TRUE)
+        label: @Byte = ptr_add(scratch, 144)
+        store_i64(label, 0x696c2d6176617262)  -- "brava-li"
+        store_i64(ptr_add(label, 8), 0x2d6b6e)  -- "nk-" and NUL
+        return pid > 0 and process_link_endpoint(0, address, length, label, pid) and
+            process_link_endpoint(1, address, length, label, pid)
+    end process_link_owns_stdio
+
+    function process_duplicate_link_stdio(index: Count) return Count is
+        fd: Count = syscall3(SYS_FCNTL, index, LINK_DUP_CLOEXEC, 3)
+        if fd >= 0 and syscall3(SYS_FCNTL, fd, F_SETFL, O_NONBLOCK) < 0
+            dos_close(fd)
+            return -1
+        end if
+        if fd >= 0
+            if not process_redirect_link_stdio(index)
+                dos_close(fd)
+                return -1
+            end if
+            action: @Byte = dos_zeroed(32)
+            store_i64(action, 1)  -- SIG_IGN
+            _ = syscall4(SYS_RT_SIGACTION, SIGPIPE, ptr_to_int(action), 0, 8)
+            free(action)
+        end if
+        return fd
+    end process_duplicate_link_stdio
+
+    function process_redirect_link_stdio(index: Count) return Boolean is
+        if index == 1 and process_replace_descriptor(2, 1) == 0
+            return TRUE
+        end if
+        path: @Byte = text_utf8_block("/dev/null")
+        flags: Count = O_CLOEXEC
+        if index == 1
+            flags = raw_bit_or(flags, O_WRONLY)
+        end if
+        null_fd: Count = syscall3(SYS_OPEN, ptr_to_int(path), flags, 0)
+        free(path)
+        if null_fd < 0
+            return FALSE
+        end if
+        redirected: Count = process_replace_descriptor(null_fd, index)
+        dos_close(null_fd)
+        return redirected == 0
+    end process_redirect_link_stdio
+end Runtime.RtProcessLinkPlat

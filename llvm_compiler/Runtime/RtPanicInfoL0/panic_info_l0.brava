@@ -1,0 +1,269 @@
+-- runtime/panic_info_l0.brava -- a layer of panic_info.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtPanicInfoL0 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtSchedL0
+    use Runtime.RtSequencesL0
+    use Runtime.RtStaticBlock
+    use Memory
+
+public
+
+    PANIC_BLOCK_BYTES: Count = 5976
+
+    -- the record area (finding #1295): the bounded info and strings of the
+    -- PanicRecord the sinks get (PB_REC_AREA .. +REC_AREA_BYTES), laid out
+    -- as RA_* below. The PanicRecordInfo at its start and each
+    -- PanicSuppressed are counted types (finding #1371), so each has the
+    -- Store header's 16 bytes in front of it, immortal like an interior
+    -- seq's (PB_REC_AREA is 16 past the end of the image's slots).
+    PB_REC_AREA:    Count = 2928
+
+    REC_AREA_BYTES: Count = 2848
+
+    -- a PanicText holds at most 256 code points (§17.26)
+    PANIC_TEXT_CAP: Count = 256
+
+    RA_INFO:        Count = 0      -- the PanicRecordInfo: source, line, stack, utc, suppressed
+
+    RA_STACK_HDR:   Count = 40     -- its stack List (40 bytes), cells at RA_STACK_CELLS
+
+    RA_STACK_CELLS: Count = 80     -- 16 PanicText pointers
+
+    RA_SUP_HDR:     Count = 208    -- its suppressed List (40 bytes)
+
+    RA_SUP_CELLS:   Count = 248    -- 8 pointers to PanicSuppressed
+
+    RA_SUP_GROUPS:  Count = 312    -- 8 PanicSuppressed, each behind its 16-byte header:
+
+    RA_SUP_STRIDE:  Count = 40     --   (source, line, payload_image) at +16
+
+    RA_SRC_VIEW:    Count = 632    -- the views of a text over 256 code points: 40 bytes each
+
+    RA_TYPE_VIEW:   Count = 672
+
+    RA_NAME_VIEWS:  Count = 712    -- 16 frame names
+
+    RA_SUP_VIEWS:   Count = 1352   -- 8 suppressed sources
+
+    RA_IMG_VIEW:    Count = 1672
+
+    RA_ANN_SCRATCH: Count = 1712   -- the view an annotation key under comparison is cut in
+
+    ANN_MAX:        Count = 16
+
+    PB_SOURCE:      Count = 0
+
+    PB_LINE:        Count = 8
+
+    PB_STACK:       Count = 16
+
+    PB_UTC:         Count = 24
+
+    PB_SUPPRESSED:  Count = 32
+
+    PB_FMT:         Count = 40
+
+    PB_BUILT:       Count = 48
+
+    PB_IMAGE_HDR:   Count = 56
+
+    PB_IMAGE:       Count = 72
+
+    PB_SITE_FN:     Count = 96
+
+    PB_HEAD:        Count = 104
+
+    PB_IMAGE_DATA:  Count = 864
+
+    IMAGE_CAP:      Count = 256
+
+    PB_RECORD:      Count = 320
+
+    PB_ANNOTATIONS: Count = 352
+
+    PB_STACK_HDR:   Count = 392
+
+    PB_STACK_LIST:  Count = 408
+
+    PB_SITE_SOURCE: Count = 432
+
+    PB_SITE_LINE:   Count = 440
+
+    PB_SYMBOLIZED:  Count = 448
+
+    PB_RAW_COUNT:   Count = 456
+
+    PB_RAW:         Count = 464
+
+    PB_NAMES:       Count = 592
+
+    PB_NESTED:      Count = 736
+
+    PB_SUP_HDR:     Count = 776
+
+    PB_SUP_INTERIOR: Count = 792
+
+    PB_SUP_CELL:    Count = 816
+
+    PB_NESTED_STACK_HDR: Count = 824
+
+    PB_ANNOTATIONS_BYTES: Count = 40
+
+    -- the walk's own suppressed entries (finding #1320): a step of the
+    -- delivery that ended without a panic of its own to record (a payload
+    -- formatter or a sink that used up its budget, R-15-SINK-15) is a
+    -- SinkTimeout in the record's `suppressed`. The count is zeroed when a
+    -- delivery starts (panic_deliver_prepare); each entry is 24 bytes,
+    -- the PanicSuppressed's (source, line, payload_image)
+    PB_WALK_COUNT:   Count = 5776
+
+    PB_WALK_ENTRIES: Count = 5784
+
+    WALK_SUP_MAX:    Count = 8
+
+    -- the delivery save area (panic_save_area): a copy of the block, then
+    -- the outcome word of a sink's deliver
+    PANIC_SAVE_BYTES: Count = 5984
+
+    PANIC_INFO_BYTES: Count = 40
+
+    INFO_COPY_BYTES:  Count = 336
+
+    -- the Store header of a block's interior seq: STORE_RAW_SEQ (its
+    -- slots own nothing), the immortal count
+    INTERIOR_SEQ_KIND: Count = 15
+
+    -- the platform's clock counts 100 ns units since 1601-01-01 UTC, which
+    -- lies 50_491_123_200 s after year 1 (proleptic Gregorian)
+    UTC_1601_MICROSECONDS: Count = 50491123200000000
+
+    -- The call chain's names (R-15-INFO-1). Every unit emits a function
+    -- table, one { start, name } pair per function in the section
+    -- ".bravaft$m" (lower/frame_table.go); the linker merges them between
+    -- the runtime module's two markers, whose addresses the runtime-only
+    -- intrinsic brava.function_table gives (R-16-INTR-16). A frame in a
+    -- function the table does not list (a runtime function, a helper the
+    -- compiler generated) is left out of PanicInfo.stack.
+    function function_table_begin() return @Byte
+        is intrinsic "brava.function_table" "begin"
+
+    function function_table_end() return @Byte
+        is intrinsic "brava.function_table" "end"
+
+    -- panic_save_area(b): the delivery save area of the reserved block b,
+    -- where the walk keeps the walked panic's block while a payload's
+    -- formatter or a sink's deliver runs (either may raise into the same
+    -- block; panic.brava). A task's block is allocated with its area right
+    -- after it (tasks.brava task_start); the program task's root block's is
+    -- in the static block (STATIC_PANIC_SAVE).
+    function panic_save_area(b: @Byte) return @Byte is
+        if ptr_to_int(b) == ptr_to_int(ptr_add(static_block(), STATIC_PANIC_ROOT))
+            return ptr_add(static_block(), STATIC_PANIC_SAVE)
+        end if
+        return ptr_add(b, PANIC_BLOCK_BYTES)
+    end panic_save_area
+
+    -- panic_walk_suppress(info, source): the walk records a step of its own
+    -- that ended without a panic to record (source names it: "SinkTimeout")
+    -- in the block `info`; the record's `suppressed` lists it after the
+    -- panics the walked panic suppressed (panic_record_info). Allocates
+    -- nothing; entries beyond WALK_SUP_MAX are dropped.
+    function panic_walk_suppress(info: @Byte, source: @Byte) is
+        n: Count = load_i64(ptr_add(info, PB_WALK_COUNT))
+        if n < WALK_SUP_MAX
+            e: @Byte = ptr_add(ptr_add(info, PB_WALK_ENTRIES), raw_mul(n, 24))
+            store_ptr(e, source)
+            store_i64(ptr_add(e, 8), 0)
+            store_ptr(ptr_add(e, 16), "")
+            store_i64(ptr_add(info, PB_WALK_COUNT), raw_add(n, 1))
+        end if
+    end panic_walk_suppress
+
+public
+
+    -- interior_header(at): the Store header of a value in interior storage
+    -- at `at` (16 bytes before the value): the immortal count, so no
+    -- holder's drop frees it.
+    function interior_header(at: @Byte) is
+        store_i64(at, INTERIOR_SEQ_KIND)
+        store_i64(ptr_add(at, 8), 0)
+    end interior_header
+
+public
+
+    -- interior_seq(at, len, cap, data): a List or Map in interior storage at
+    -- `at`: the Store's uniform header with the immortal count, then the seq
+    -- { len, cap, data }; returns the seq, 16 bytes in.
+    function interior_seq(at: @Byte, len: Count, cap: Count, data: @Byte) return @Byte is
+        return interior_seq_tag(at, len, cap, data, 0)
+    end interior_seq
+
+public
+
+    -- interior_seq_tag(at, len, cap, data, tag): interior_seq whose slots
+    -- have the width of the tag (a String's, SEQ_TAG_TEXT).
+    function interior_seq_tag(at: @Byte, len: Count, cap: Count, data: @Byte, tag: Count) return @Byte is
+        store_i64(at, INTERIOR_SEQ_KIND)
+        store_i64(ptr_add(at, 8), 0)
+        s: @Byte = ptr_add(at, 16)
+        store_i64(s, len)
+        store_i64(ptr_add(s, 8), raw_bit_or(raw_shift_left(tag, SEQ_TAG_SHIFT), cap))
+        store_ptr(ptr_add(s, 16), data)
+        return s
+    end interior_seq_tag
+
+public
+
+    -- image_reset(b): the empty image String of the reserved block b (its
+    -- interior List, room for IMAGE_CAP code points): the List the payload's
+    -- formatter writes into.
+    function image_reset(b: @Byte) return @Byte is
+        return interior_seq_tag(ptr_add(b, PB_IMAGE_HDR), 0, IMAGE_CAP, ptr_add(b, PB_IMAGE_DATA), SEQ_TAG_TEXT)
+    end image_reset
+
+public
+
+    -- panic_info_of(t): the reserved panic block of task t, or the root
+    -- block (the program's own task before any task starts).
+    function panic_info_of(t: @Byte) return @Byte is
+        if t?
+            r: @Byte = load_ptr(ptr_add(t, TASK_PANIC_BLOCK))
+            if r?
+                return r
+            end if
+        end if
+        return ptr_add(static_block(), STATIC_PANIC_ROOT)
+    end panic_info_of
+
+public
+
+    -- panic_image(info, fallback): the image String built for the walked
+    -- panic, or `fallback` (its type name) when none was built.
+    function panic_image(info: @Byte, fallback: @Byte) return @Byte is
+        if not info?
+            return fallback
+        end if
+        if load_i64(ptr_add(info, PB_BUILT)) == 0
+            return fallback
+        end if
+        return ptr_add(info, PB_IMAGE)
+    end panic_image
+
+public
+
+    -- text_bounded(view, s): s as a PanicText (§17.26): s itself when it
+    -- holds at most PANIC_TEXT_CAP code points, else a view of its first
+    -- PANIC_TEXT_CAP in the 40 bytes at `view` (its header: immortal, the
+    -- data of s). NONE gives the empty text. Allocates nothing.
+    function text_bounded(view: @Byte, s: @Byte) return @Byte is
+        if not s?
+            return ""
+        end if
+        if raw_ult(PANIC_TEXT_CAP, seq_length(s))
+            return interior_seq_tag(view, PANIC_TEXT_CAP, PANIC_TEXT_CAP, load_ptr(ptr_add(s, 16)), seq_tag(s))
+        end if
+        return s
+    end text_bounded
+
+end Runtime.RtPanicInfoL0

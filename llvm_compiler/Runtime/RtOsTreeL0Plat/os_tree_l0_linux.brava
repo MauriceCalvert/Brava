@@ -1,0 +1,333 @@
+-- runtime/os_tree_l0_linux.brava -- a layer of os_tree_linux.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtOsTreeL0Plat is
+    use Runtime.RtDosPlat
+    use Runtime.RtIntrinsics
+    use Runtime.RtOsL0
+    use Runtime.RtOsL0Plat
+    use Runtime.RtOsTreeL0
+    use Runtime.RtPanicL2
+    use Runtime.RtPlatformL0Plat
+    use Memory
+
+public
+
+    TREE_OPENAT: Count = 257
+
+    TREE_MKDIRAT: Count = 258
+
+    TREE_UNLINKAT: Count = 263
+
+    TREE_RENAMEAT: Count = 316
+
+    TREE_GETRANDOM: Count = 318
+
+    TREE_OPENAT_SAFE: Count = 437
+
+    TREE_ACCESSAT: Count = 439
+
+    TREE_GETCWD: Count = 79
+
+    TREE_GETEUID: Count = 107
+
+    TREE_AT_CWD: Count = -100
+
+    TREE_PATH_ONLY: Count = 0x0020_0000
+
+    TREE_NOFOLLOW: Count = 0x0002_0000
+
+    TREE_NO_LINKS: Count = 4
+
+    TREE_NO_MOUNTS: Count = 1
+
+    TREE_REMOVE_DIR: Count = 512
+
+    TREE_AT_EFFECTIVE: Count = 512
+
+    TREE_RENAME_EXCLUSIVE: Count = 1
+
+    TREE_STAT_UID: Count = 28
+
+    TREE_STICKY: Count = 512
+
+    TREE_STAGE_MODE: Count = 448
+
+    TREE_STAGE_LENGTH: Count = 23
+
+    TREE_SCRATCH: Count = TREE_WORK + TREE_PATH_BYTES
+
+    TREE_DOT: Count = TREE_SCRATCH + 512
+
+    TREE_ITEM_TOKEN: Count = TREE_SCRATCH + 520
+
+    function tree_name_unit(name: @Byte, i: Count) return Count is
+        return byte_at(name, i)
+    end tree_name_unit
+
+    function tree_name_bytes(units: Count) return Count is
+        return units
+    end tree_name_bytes
+
+    function tree_close_handle(handle: Count) is
+        _ = syscall1(SYS_CLOSE, handle - 1)
+    end tree_close_handle
+
+    function tree_linux_error(value: Count) return Count is
+        if value == -18 or value == -40
+            return TREE_PROTECTED
+        end if
+        return plat_error(value)
+    end tree_linux_error
+
+    function tree_linux_open(state: @Byte, base: Count, name: @Byte, flags: Count, resolve: Count) return Count is
+        how: @Byte = ptr_add(state, TREE_SCRATCH)
+        store_i64(how, flags)
+        store_i64(ptr_add(how, 8), 0)
+        store_i64(ptr_add(how, 16), resolve)
+        return syscall4(TREE_OPENAT_SAFE, base, ptr_to_int(name), ptr_to_int(how), 24)
+    end tree_linux_open
+
+    function tree_linux_same(state: @Byte, left: Count, right: Count) return Boolean is
+        a: @Byte = ptr_add(state, TREE_SCRATCH)
+        b: @Byte = ptr_add(a, STAT_BYTES)
+        if syscall2(SYS_FSTAT, left, ptr_to_int(a)) < 0 or syscall2(SYS_FSTAT, right, ptr_to_int(b)) < 0
+            return FALSE
+        end if
+        return load_i64(ptr_add(a, STAT_DEVICE)) == load_i64(ptr_add(b, STAT_DEVICE)) and
+            load_i64(ptr_add(a, STAT_INODE)) == load_i64(ptr_add(b, STAT_INODE))
+    end tree_linux_same
+
+    -- Check by identity, including when the working directory or home was
+    -- reached through an alias. This function consumes the starting fd.
+    function tree_linux_forbidden_ancestor(state: @Byte, target: Count, start: Count) return Boolean is
+        if start < 0
+            return TRUE
+        end if
+        dot: @Byte = ptr_add(state, TREE_DOT)
+        store_i64(dot, 11_822)
+        current: Count = start
+        depth: Count = 0
+        while depth < 128
+            if tree_linux_same(state, target, current)
+                _ = syscall1(SYS_CLOSE, current)
+                return TRUE
+            end if
+            next_fd: Count = syscall3(TREE_OPENAT, current, ptr_to_int(dot), O_DIRECTORY + O_CLOEXEC)
+            if next_fd < 0
+                _ = syscall1(SYS_CLOSE, current)
+                return TRUE
+            end if
+            done: Boolean = tree_linux_same(state, current, next_fd)
+            _ = syscall1(SYS_CLOSE, current)
+            if done
+                _ = syscall1(SYS_CLOSE, next_fd)
+                return FALSE
+            end if
+            current = next_fd
+            depth = depth + 1
+        end while
+        _ = syscall1(SYS_CLOSE, current)
+        return TRUE
+    end tree_linux_forbidden_ancestor
+
+    function tree_linux_deletable(state: @Byte, parent: Count, uid: Count) return Count is
+        dot: @Byte = ptr_add(state, TREE_DOT)
+        store_i64(dot, 46)
+        result: Count = syscall4(TREE_ACCESSAT, parent, ptr_to_int(dot), 3, TREE_AT_EFFECTIVE)
+        if result < 0
+            return tree_linux_error(result)
+        end if
+        info: @Byte = ptr_add(state, TREE_SCRATCH)
+        result = syscall2(SYS_FSTAT, parent, ptr_to_int(info))
+        if result < 0
+            return tree_linux_error(result)
+        end if
+        if raw_bit_and(load_i64(ptr_add(info, STAT_MODE)), TREE_STICKY) <> 0
+            user_id: Count = syscall0(TREE_GETEUID)
+            owner: Count = raw_bit_and(load_i64(ptr_add(info, TREE_STAT_UID)), 4_294_967_295)
+            if user_id <> 0 and user_id <> uid and user_id <> owner
+                return ERR_ACCESS
+            end if
+        end if
+        return 0
+    end tree_linux_deletable
+
+    function tree_open_entry(state: @Byte, parent: Count, row: @Byte) return Count is
+        name: @Byte = ptr_add(row, TREE_NAME)
+        if load_byte(name) == 46
+            return TREE_PROTECTED
+        end if
+        fd: Count = tree_linux_open(state, parent - 1, name, TREE_PATH_ONLY + TREE_NOFOLLOW + O_CLOEXEC,
+            TREE_NO_LINKS + TREE_NO_MOUNTS)
+        if fd < 0
+            return tree_linux_error(fd)
+        end if
+        store_i64(ptr_add(row, TREE_HANDLE), fd + 1)
+        info: @Byte = ptr_add(state, TREE_SCRATCH)
+        result: Count = syscall2(SYS_FSTAT, fd, ptr_to_int(info))
+        if result < 0
+            return tree_linux_error(result)
+        end if
+        kind: Count = raw_bit_and(load_i64(ptr_add(info, STAT_MODE)), S_IFMT)
+        if kind <> S_IFDIR and kind <> S_IFREG
+            return TREE_PROTECTED
+        end if
+        if kind == S_IFREG and not load_ptr(ptr_add(row, TREE_PARENT))?
+            return ERR_NOT_DIR
+        end if
+        uid: Count = raw_bit_and(load_i64(ptr_add(info, TREE_STAT_UID)), 4_294_967_295)
+        result = tree_linux_deletable(state, parent - 1, uid)
+        if result <> 0
+            return result
+        end if
+        if kind == S_IFDIR
+            dot: @Byte = ptr_add(state, TREE_DOT)
+            readable: Count = syscall3(TREE_OPENAT, fd, ptr_to_int(dot), O_DIRECTORY + O_CLOEXEC)
+            if readable < 0
+                return tree_linux_error(readable)
+            end if
+            store_i64(ptr_add(row, TREE_HANDLE), readable + 1)
+            _ = syscall1(SYS_CLOSE, fd)
+            store_i64(ptr_add(row, TREE_KIND), KIND_DIRECTORY)
+        else
+            store_i64(ptr_add(row, TREE_KIND), KIND_FILE)
+        end if
+        return 0
+    end tree_open_entry
+
+    function tree_hex(value: Count) return Byte is
+        if value < 10
+            return Byte(raw_bit_and(raw_add(48, value), 255))
+        end if
+        return Byte(raw_bit_and(raw_add(87, value), 255))
+    end tree_hex
+
+    function tree_begin_apply(state: @Byte, root: @Byte) return Count is
+        store_ptr(ptr_add(state, TREE_FAILURE), root)
+        name: @Byte = ptr_add(state, TREE_STAGE_NAME)
+        random: @Byte = ptr_add(state, TREE_SCRATCH)
+        parent: Count = load_i64(ptr_add(state, TREE_ROOT_PARENT)) - 1
+        attempt: Count = 0
+        while attempt < 8
+            if syscall3(TREE_GETRANDOM, ptr_to_int(random), 8, 0) <> 8
+                return ERR_IO
+            end if
+            store_i64(name, 0x002d_6176_6172_622e)
+            i: Count = 0
+            while i < 8
+                value: Count = byte_at(random, i)
+                store_byte(ptr_add(name, 7 + i * 2), tree_hex(raw_shift_right(value, 4)))
+                store_byte(ptr_add(name, 8 + i * 2), tree_hex(raw_bit_and(value, 15)))
+                i = i + 1
+            end while
+            result: Count = syscall3(TREE_MKDIRAT, parent, ptr_to_int(name), TREE_STAGE_MODE)
+            if result == 0
+                fd: Count = tree_linux_open(state, parent, name, O_DIRECTORY + O_CLOEXEC, TREE_NO_LINKS + TREE_NO_MOUNTS)
+                if fd < 0
+                    store_i64(ptr_add(state, TREE_RECOVERY), 1)
+                    return TREE_RESTORE_FAILED
+                end if
+                info: @Byte = ptr_add(state, TREE_SCRATCH)
+                status: Count = syscall2(SYS_FSTAT, fd, ptr_to_int(info))
+                if status < 0 or raw_bit_and(load_i64(ptr_add(info, STAT_MODE)), 511) <> TREE_STAGE_MODE or
+                    raw_bit_and(load_i64(ptr_add(info, TREE_STAT_UID)), 4_294_967_295) <> syscall0(TREE_GETEUID)
+                    _ = syscall1(SYS_CLOSE, fd)
+                    store_i64(ptr_add(state, TREE_RECOVERY), 1)
+                    return TREE_RESTORE_FAILED
+                end if
+                store_i64(ptr_add(state, TREE_STAGE), fd + 1)
+                return 0
+            end if
+            if result <> -17
+                return tree_linux_error(result)
+            end if
+            attempt = attempt + 1
+        end while
+        return ERR_EXISTS
+    end tree_begin_apply
+
+    function tree_linux_parent(state: @Byte, row: @Byte) return Count is
+        parent: @Byte = load_ptr(ptr_add(row, TREE_PARENT))
+        if parent?
+            return load_i64(ptr_add(parent, TREE_HANDLE)) - 1
+        end if
+        return load_i64(ptr_add(state, TREE_ROOT_PARENT)) - 1
+    end tree_linux_parent
+
+    function tree_linux_token(state: @Byte, row: @Byte) return @Byte is
+        token: @Byte = ptr_add(state, TREE_ITEM_TOKEN)
+        id: Count = load_i64(ptr_add(row, TREE_ORDINAL))
+        store_i64(token, 0)
+        store_byte(token, tree_hex(raw_shift_right(id, 4)))
+        store_byte(ptr_add(token, 1), tree_hex(raw_bit_and(id, 15)))
+        return token
+    end tree_linux_token
+
+    function tree_claim(state: @Byte, row: @Byte) return Count is
+        holding: Count = load_i64(ptr_add(state, TREE_STAGE)) - 1
+        token: @Byte = tree_linux_token(state, row)
+        result: Count = syscall6(TREE_RENAMEAT, tree_linux_parent(state, row), ptr_to_int(ptr_add(row, TREE_NAME)),
+            holding, ptr_to_int(token), TREE_RENAME_EXCLUSIVE, 0)
+        if result < 0
+            return tree_linux_error(result)
+        end if
+        actual: Count = tree_linux_open(state, holding, token, TREE_PATH_ONLY + TREE_NOFOLLOW + O_CLOEXEC, TREE_NO_LINKS + TREE_NO_MOUNTS)
+        same: Boolean = FALSE
+        if actual >= 0
+            same = tree_linux_same(state, actual, load_i64(ptr_add(row, TREE_HANDLE)) - 1)
+            _ = syscall1(SYS_CLOSE, actual)
+        end if
+        if not same
+            return tree_restore_claim(state, row, TREE_CHANGED)
+        end if
+        return 0
+    end tree_claim
+
+    function tree_restore_claim(state: @Byte, row: @Byte, original: Count) return Count is
+        token: @Byte = tree_linux_token(state, row)
+        result: Count = syscall6(TREE_RENAMEAT, load_i64(ptr_add(state, TREE_STAGE)) - 1, ptr_to_int(token),
+            tree_linux_parent(state, row), ptr_to_int(ptr_add(row, TREE_NAME)), TREE_RENAME_EXCLUSIVE, 0)
+        if result < 0
+            store_i64(ptr_add(state, TREE_RECOVERY), 1)
+            return TREE_RESTORE_FAILED
+        end if
+        return original
+    end tree_restore_claim
+
+    function tree_remove_claim(state: @Byte, row: @Byte) return Count is
+        token: @Byte = tree_linux_token(state, row)
+        flags: Count = 0
+        if load_i64(ptr_add(row, TREE_KIND)) == KIND_DIRECTORY
+            flags = TREE_REMOVE_DIR
+        end if
+        result: Count = syscall3(TREE_UNLINKAT, load_i64(ptr_add(state, TREE_STAGE)) - 1, ptr_to_int(token), flags)
+        if result < 0
+            return tree_linux_error(result)
+        end if
+        return 0
+    end tree_remove_claim
+
+    function tree_end_apply(state: @Byte, original: Count) return Count is
+        stage: Count = load_i64(ptr_add(state, TREE_STAGE)) - 1
+        if stage < 0
+            return original
+        end if
+        parent: Count = load_i64(ptr_add(state, TREE_ROOT_PARENT)) - 1
+        name: @Byte = ptr_add(state, TREE_STAGE_NAME)
+        actual: Count = tree_linux_open(state, parent, name, TREE_PATH_ONLY + TREE_NOFOLLOW + O_CLOEXEC, TREE_NO_LINKS + TREE_NO_MOUNTS)
+        status: Count = -1
+        if actual >= 0
+            if tree_linux_same(state, stage, actual)
+                status = syscall3(TREE_UNLINKAT, parent, ptr_to_int(name), TREE_REMOVE_DIR)
+            end if
+            _ = syscall1(SYS_CLOSE, actual)
+        end if
+        _ = syscall1(SYS_CLOSE, stage)
+        if status < 0
+            store_i64(ptr_add(state, TREE_RECOVERY), 1)
+            return TREE_RESTORE_FAILED
+        end if
+        return original
+    end tree_end_apply
+
+end Runtime.RtOsTreeL0Plat

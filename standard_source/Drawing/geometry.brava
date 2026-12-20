@@ -1,0 +1,1186 @@
+# geometry.brava
+#
+# §17.46 Drawing: from items to closed polygons on the 1/256-pixel grid
+# (docs/graphics/06_rasterizer.md §1, §2, §4).
+#
+# Points are transformed in floating point and quantised once
+# (R-17-RASTER-2, -3). Curves of fills are flattened on the grid with
+# exact integer arithmetic (R-17-RASTER-5, -6); strokes are built in
+# user space in floating point and their polygons quantised
+# (R-17-RASTER-10). Arcs become cubics first (R-17-RASTER-4).
+#
+# Every integer intermediate fits 63 bits (R-17-RASTER-2): a grid
+# coordinate is within ±1.024·10^9, a curve's step count at most 1024,
+# so a cubic's Bernstein sum is below 8.8·10^18.
+
+package Drawing is
+    use Collections
+    use Image
+    use Math
+    use Memory
+    use Si
+internal
+
+    # ---- Device polygons ---------------------------------------------------
+
+    group Polygons is
+        coords: List(GridCoordinate)    # X, Y of each point
+        ends:   List(CoordTotal)        # count(coords) at the end of each polygon
+    end Polygons
+
+
+    type Steps         is 1..1_024
+    type StepRest      is 0..1_024
+    type CurveWeight   is 0..3 * 1_024 * 1_024 * 1_024
+    type CurveDivisor  is 1..1_024 * 1_024 * 1_024
+    type CurveRest     is 0..1_024 * 1_024 * 1_024
+    type CurveSum      is -9_000_000_000_000_000_000..9_000_000_000_000_000_000
+    type GridDelta     is -2_048_000_000..2_048_000_000
+    type ArcParts      is 1..8
+    type DashIndex     is 1..2 * MAX_DASHES
+    type DashTally     is 0..MAX_DASH_PIECES + 1
+
+    # A polygon under construction is three loans: the coordinates, the
+    # polygon ends, and whether a point left ±DEVICE_LIMIT.
+
+    function pen_point(mutable coords: List(GridCoordinate), gx: GridCoordinate, gy: GridCoordinate)
+        require none
+        ensure  none
+    is
+        coords = append(coords, gx)
+        coords = append(coords, gy)
+    end pen_point
+
+    # Ends the polygon being built; an empty one is dropped.
+    function pen_end(mutable ends: List(CoordTotal), coords: List(GridCoordinate))
+        require none
+        ensure  none
+    is
+        last_end: CoordTotal = 0
+        if count(ends) > 0
+            last_end = ends[count(ends)]
+        end if
+        if count(coords) > last_end
+            ends = append(ends, count(coords))
+        end if
+    end pen_end
+
+    # round(value · 256, HalfEven) (R-17-RASTER-2); a value outside
+    # ±DEVICE_LIMIT sets `failed` (R-17-DRAW-8).
+    function quantise(mutable failed: Boolean, value: Real) return GridCoordinate
+        require none
+        ensure  none
+    is
+        if value < -DEVICE_LIMIT or value > DEVICE_LIMIT
+            failed = TRUE
+            return 0
+        end if
+        return round(value * 256.0, HalfEven)
+    end quantise
+
+    function polygons_result(coords: List(GridCoordinate), ends: List(CoordTotal), failed: Boolean)
+        return Result(Polygons, DrawingError)
+        require none
+        ensure  none
+    is
+        if failed
+            return Result.Err(error = drawing_error(DrawingErrorKind.OutOfRange, "a point the item produces leaves ±DEVICE_LIMIT"))
+        end if
+        return Result.Ok(value = Polygons(coords = coords, ends = ends))
+    end polygons_result
+
+    # ---- Boxes -------------------------------------------------------------
+
+    group GridBox is
+        left:   GridCoordinate
+        top:    GridCoordinate
+        right:  GridCoordinate
+        bottom: GridCoordinate
+        filled: Boolean
+    end GridBox
+
+    # A rectangle of whole pixels; empty when columns or rows is 0.
+    group PixelBox is
+        first_column: PixelIndex
+        first_row:    PixelIndex
+        columns:      PixelSpan
+        rows:         PixelSpan
+    end PixelBox
+
+    function empty_box() return GridBox
+        require none
+        ensure  none
+    is
+        return GridBox(left = 0, top = 0, right = 0, bottom = 0, filled = FALSE)
+    end empty_box
+
+    function box_merge(mutable box: GridBox, other: GridBox)
+        require none
+        ensure  none
+    is
+        if other.filled
+            if not box.filled
+                box = other
+            else
+                if other.left < box.left
+                    box = GridBox(from box, left = other.left)
+                end if
+                if other.top < box.top
+                    box = GridBox(from box, top = other.top)
+                end if
+                if other.right > box.right
+                    box = GridBox(from box, right = other.right)
+                end if
+                if other.bottom > box.bottom
+                    box = GridBox(from box, bottom = other.bottom)
+                end if
+            end if
+        end if
+    end box_merge
+
+    function polygons_box(shape: Polygons) return GridBox
+        require none
+        ensure  none
+    is
+        mutable box: GridBox = empty_box()
+        pairs: CoordTotal = Math.quotient(count(shape.coords), 2)
+        for k in 1..pairs
+            gx: GridCoordinate = shape.coords[2 * k - 1]
+            gy: GridCoordinate = shape.coords[2 * k]
+            box_merge(mutable box, GridBox(left = gx, top = gy, right = gx, bottom = gy, filled = TRUE))
+        end for
+        done: GridBox = box
+        return done
+    end polygons_box
+
+    # The pixels a grid box can cover (columns floor(left / 256) + 1 to
+    # ceil(right / 256), rows likewise), cut to `area`.
+    function pixel_box(box: GridBox, area: PixelBox) return PixelBox
+        require none
+        ensure  none
+    is
+        nothing: PixelBox = PixelBox(first_column = area.first_column, first_row = area.first_row,
+                                     columns = 0, rows = 0)
+        if (not box.filled) or area.columns == 0 or area.rows == 0
+            return nothing
+        end if
+        low_column: GridWide = Math.quotient(box.left, 256) + 1
+        high_column: GridWide = 0 - Math.quotient(0 - box.right, 256)
+        low_row: GridWide = Math.quotient(box.top, 256) + 1
+        high_row: GridWide = 0 - Math.quotient(0 - box.bottom, 256)
+        if low_column < area.first_column
+            low_column = GridWide(area.first_column)
+        end if
+        if high_column > area.first_column + area.columns - 1
+            high_column = area.first_column + area.columns - 1
+        end if
+        if low_row < area.first_row
+            low_row = GridWide(area.first_row)
+        end if
+        if high_row > area.first_row + area.rows - 1
+            high_row = area.first_row + area.rows - 1
+        end if
+        if low_column > high_column or low_row > high_row
+            return nothing
+        end if
+        return PixelBox(first_column = PixelIndex(low_column), first_row = PixelIndex(low_row),
+                        columns = PixelSpan(high_column - low_column + 1),
+                        rows = PixelSpan(high_row - low_row + 1))
+    end pixel_box
+
+    # ---- Exact integer flattening (R-17-RASTER-5, -6) ------------------------
+
+    # round(numerator / denominator, HalfEven) for a positive
+    # denominator; the quotient is Euclidean, so negative numerators
+    # round correctly.
+    function rounded_ratio(numerator: CurveSum, denominator: CurveDivisor) return GridCoordinate
+        require none
+        ensure  none
+    is
+        divisor: CurveSum = CurveSum(denominator)
+        whole: GridWide = GridWide(Math.quotient(numerator, divisor))
+        rest: CurveRest = CurveRest(Math.remainder(numerator, divisor))
+        if 2 * rest > denominator
+            return GridCoordinate(whole + 1)
+        end if
+        if 2 * rest == denominator and Math.remainder(whole, 2) == 1
+            return GridCoordinate(whole + 1)
+        end if
+        return GridCoordinate(whole)
+    end rounded_ratio
+
+    function magnitude(value: GridWide) return GridWide
+        require none
+        ensure  none
+    is
+        if value < 0
+            return 0 - value
+        end if
+        return value
+    end magnitude
+
+    # min(1024, max(1, ⌈√m⌉)) with the exact integer ceiling square root.
+    function steps_for(m: GridWide) return Steps
+        require none
+        ensure  none
+    is
+        if m <= 1
+            return 1
+        end if
+        if m >= 1_024 * 1_024
+            return 1_024
+        end if
+        low: Steps = 1
+        high: Steps = 1_024
+        while low < high
+            middle: Steps = Math.quotient(low + high, 2)
+            if middle * middle >= m
+                high = middle
+            else
+                low = middle + 1
+            end if
+        end while
+        return low
+    end steps_for
+
+    function quadratic_steps(x0: GridCoordinate, y0: GridCoordinate, x1: GridCoordinate, y1: GridCoordinate,
+                             x2: GridCoordinate, y2: GridCoordinate) return Steps
+        require none
+        ensure  none
+    is
+        bend_x: GridWide = magnitude(x0 - 2 * x1 + x2)
+        bend_y: GridWide = magnitude(y0 - 2 * y1 + y2)
+        bend: GridWide = bend_x
+        if bend_y > bend
+            bend = bend_y
+        end if
+        return steps_for(Math.quotient(bend + 63, 64))
+    end quadratic_steps
+
+    function cubic_steps(x0: GridCoordinate, y0: GridCoordinate, x1: GridCoordinate, y1: GridCoordinate,
+                         x2: GridCoordinate, y2: GridCoordinate, x3: GridCoordinate, y3: GridCoordinate) return Steps
+        require none
+        ensure  none
+    is
+        bend: GridWide = magnitude(x0 - 2 * x1 + x2)
+        other: GridWide = magnitude(y0 - 2 * y1 + y2)
+        if other > bend
+            bend = other
+        end if
+        other = magnitude(x1 - 2 * x2 + x3)
+        if other > bend
+            bend = other
+        end if
+        other = magnitude(y1 - 2 * y2 + y3)
+        if other > bend
+            bend = other
+        end if
+        return steps_for(Math.quotient(3 * bend + 63, 64))
+    end cubic_steps
+
+    # The points P(1)..P(n) of a quadratic on the grid (P(0) is the
+    # current point, already in the pen).
+    function flatten_quadratic(mutable coords: List(GridCoordinate), x0: GridCoordinate, y0: GridCoordinate,
+                               x1: GridCoordinate, y1: GridCoordinate,
+                               x2: GridCoordinate, y2: GridCoordinate)
+        require none
+        ensure  none
+    is
+        steps: Steps = quadratic_steps(x0, y0, x1, y1, x2, y2)
+        square: CurveDivisor = steps * steps
+        for k in 1..steps
+            step: Steps = k
+            rest: StepRest = steps - step
+            w0: CurveWeight = rest * rest
+            w1: CurveWeight = 2 * step * rest
+            w2: CurveWeight = step * step
+            sum_x: CurveSum = w0 * x0 + w1 * x1 + w2 * x2
+            sum_y: CurveSum = w0 * y0 + w1 * y1 + w2 * y2
+            px: GridCoordinate = rounded_ratio(sum_x, square)
+            py: GridCoordinate = rounded_ratio(sum_y, square)
+            pen_point(mutable coords, px, py)
+        end for
+    end flatten_quadratic
+
+    function flatten_cubic(mutable coords: List(GridCoordinate), x0: GridCoordinate, y0: GridCoordinate,
+                           x1: GridCoordinate, y1: GridCoordinate, x2: GridCoordinate, y2: GridCoordinate,
+                           x3: GridCoordinate, y3: GridCoordinate)
+        require none
+        ensure  none
+    is
+        steps: Steps = cubic_steps(x0, y0, x1, y1, x2, y2, x3, y3)
+        cube: CurveDivisor = steps * steps * steps
+        for k in 1..steps
+            step: Steps = k
+            rest: StepRest = steps - step
+            w0: CurveWeight = rest * rest * rest
+            w1: CurveWeight = 3 * step * rest * rest
+            w2: CurveWeight = 3 * step * step * rest
+            w3: CurveWeight = step * step * step
+            sum_x: CurveSum = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+            sum_y: CurveSum = w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3
+            px: GridCoordinate = rounded_ratio(sum_x, cube)
+            py: GridCoordinate = rounded_ratio(sum_y, cube)
+            pen_point(mutable coords, px, py)
+        end for
+    end flatten_cubic
+
+    # ---- Fills ---------------------------------------------------------------
+
+    # Each subpath becomes one polygon, implicitly closed (R-17-RASTER-7).
+    function fill_polygons(shape: Path, t: Affine) return Result(Polygons, DrawingError)
+        require none
+        ensure  none
+    is
+        mutable coords: List(GridCoordinate) = List()
+        mutable ends: List(CoordTotal) = List()
+        mutable failed: Boolean = FALSE
+        user_x: Real = 0.0
+        user_y: Real = 0.0
+        start_x: Real = 0.0
+        start_y: Real = 0.0
+        grid_x: GridCoordinate = 0
+        grid_y: GridCoordinate = 0
+        for piece in segments(shape)
+            case piece is
+                when MoveTo
+                    pen_end(mutable ends, coords)
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    start_x = user_x
+                    start_y = user_y
+                    grid_x = quantise(mutable failed, map_x(t, user_x, user_y))
+                    grid_y = quantise(mutable failed, map_y(t, user_x, user_y))
+                    pen_point(mutable coords, grid_x, grid_y)
+                when LineTo
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    grid_x = quantise(mutable failed, map_x(t, user_x, user_y))
+                    grid_y = quantise(mutable failed, map_y(t, user_x, user_y))
+                    pen_point(mutable coords, grid_x, grid_y)
+                when QuadraticTo
+                    control_x: Real = Real(piece.control.across / Pel)
+                    control_y: Real = Real(piece.control.down / Pel)
+                    gx1: GridCoordinate = quantise(mutable failed, map_x(t, control_x, control_y))
+                    gy1: GridCoordinate = quantise(mutable failed, map_y(t, control_x, control_y))
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    gx2: GridCoordinate = quantise(mutable failed, map_x(t, user_x, user_y))
+                    gy2: GridCoordinate = quantise(mutable failed, map_y(t, user_x, user_y))
+                    flatten_quadratic(mutable coords, grid_x, grid_y, gx1, gy1, gx2, gy2)
+                    grid_x = gx2
+                    grid_y = gy2
+                when CubicTo
+                    first_x: Real = Real(piece.first.across / Pel)
+                    first_y: Real = Real(piece.first.down / Pel)
+                    second_x: Real = Real(piece.second.across / Pel)
+                    second_y: Real = Real(piece.second.down / Pel)
+                    gx1: GridCoordinate = quantise(mutable failed, map_x(t, first_x, first_y))
+                    gy1: GridCoordinate = quantise(mutable failed, map_y(t, first_x, first_y))
+                    gx2: GridCoordinate = quantise(mutable failed, map_x(t, second_x, second_y))
+                    gy2: GridCoordinate = quantise(mutable failed, map_y(t, second_x, second_y))
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    gx3: GridCoordinate = quantise(mutable failed, map_x(t, user_x, user_y))
+                    gy3: GridCoordinate = quantise(mutable failed, map_y(t, user_x, user_y))
+                    flatten_cubic(mutable coords, grid_x, grid_y, gx1, gy1, gx2, gy2, gx3, gy3)
+                    grid_x = gx3
+                    grid_y = gy3
+                when ArcTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    plan: ArcPlan = arc_plan(user_x, user_y, piece.radius_x, piece.radius_y,
+                                             piece.rotation, piece.large, piece.sweep, end_x, end_y)
+                    case plan.shape is
+                        when Omitted
+                        when Straight
+                            grid_x = quantise(mutable failed, map_x(t, end_x, end_y))
+                            grid_y = quantise(mutable failed, map_y(t, end_x, end_y))
+                            pen_point(mutable coords, grid_x, grid_y)
+                        when Curved
+                            cubic_count: CoordTotal = Math.quotient(count(plan.cubics), 6)
+                            for k in 1..cubic_count
+                                base: CoordTotal = (k - 1) * 6
+                                if base + 6 <= count(plan.cubics)
+                                    ax: Real = plan.cubics[base + 1]
+                                    ay: Real = plan.cubics[base + 2]
+                                    bx: Real = plan.cubics[base + 3]
+                                    by: Real = plan.cubics[base + 4]
+                                    ex: Real = plan.cubics[base + 5]
+                                    ey: Real = plan.cubics[base + 6]
+                                    gx1: GridCoordinate = quantise(mutable failed, map_x(t, ax, ay))
+                                    gy1: GridCoordinate = quantise(mutable failed, map_y(t, ax, ay))
+                                    gx2: GridCoordinate = quantise(mutable failed, map_x(t, bx, by))
+                                    gy2: GridCoordinate = quantise(mutable failed, map_y(t, bx, by))
+                                    gx3: GridCoordinate = quantise(mutable failed, map_x(t, ex, ey))
+                                    gy3: GridCoordinate = quantise(mutable failed, map_y(t, ex, ey))
+                                    flatten_cubic(mutable coords, grid_x, grid_y, gx1, gy1, gx2, gy2, gx3, gy3)
+                                    grid_x = gx3
+                                    grid_y = gy3
+                                end if
+                            end for
+                    end case
+                    user_x = end_x
+                    user_y = end_y
+                when Close
+                    user_x = start_x
+                    user_y = start_y
+                    pen_end(mutable ends, coords)
+            end case
+        end for
+        pen_end(mutable ends, coords)
+        done_coords: List(GridCoordinate) = coords
+        done_ends: List(CoordTotal) = ends
+        return polygons_result(done_coords, done_ends, failed)
+    end fill_polygons
+
+    # The raster's rectangle [0, W] × [0, H] under t (R-17-RASTER-14).
+    function picture_polygons(picture: Raster, t: Affine) return Result(Polygons, DrawingError)
+        require none
+        ensure  none
+    is
+        mutable coords: List(GridCoordinate) = List()
+        mutable ends: List(CoordTotal) = List()
+        mutable failed: Boolean = FALSE
+        across: Real = Real(width(picture))
+        down: Real = Real(height(picture))
+        mutable corners: List(Real) = List(0.0, 0.0, across, 0.0, across, down, 0.0, down)
+        for k in 1..4
+            px: Real = corners[2 * k - 1]
+            py: Real = corners[2 * k]
+            gx: GridCoordinate = quantise(mutable failed, map_x(t, px, py))
+            gy: GridCoordinate = quantise(mutable failed, map_y(t, px, py))
+            pen_point(mutable coords, gx, gy)
+        end for
+        pen_end(mutable ends, coords)
+        done_coords: List(GridCoordinate) = coords
+        done_ends: List(CoordTotal) = ends
+        return polygons_result(done_coords, done_ends, failed)
+    end picture_polygons
+
+    # ---- Winding (R-17-RASTER-8) ----------------------------------------------
+
+    # The winding number of the grid point (sample_x, sample_y).
+    function winding_at(shape: Polygons, sample_x: GridCoordinate, sample_y: GridCoordinate) return GridWide
+        require none
+        ensure  none
+    is
+        total: GridWide = 0
+        opening: CoordTotal = 0
+        for finish in shape.ends
+            point_count: CoordTotal = Math.quotient(finish - opening, 2)
+            for k in 1..point_count
+                following: CoordTotal = k + 1
+                if k == point_count
+                    following = 1
+                end if
+                if opening + 2 * following <= count(shape.coords) and opening + 2 * k <= count(shape.coords)
+                    x0: GridCoordinate = shape.coords[opening + 2 * k - 1]
+                    y0: GridCoordinate = shape.coords[opening + 2 * k]
+                    x1: GridCoordinate = shape.coords[opening + 2 * following - 1]
+                    y1: GridCoordinate = shape.coords[opening + 2 * following]
+                    across: CurveSum = (x1 - x0) * (sample_y - y0) - (sample_x - x0) * (y1 - y0)
+                    if y0 < y1 and y0 <= sample_y and sample_y < y1 and across > 0
+                        total = total + 1
+                    end if
+                    if y1 < y0 and y1 <= sample_y and sample_y < y0 and across < 0
+                        total = total - 1
+                    end if
+                end if
+            end for
+            opening = finish
+        end for
+        return total
+    end winding_at
+
+    function inside_rule(winding: GridWide, rule: FillRule) return Boolean
+        require none
+        ensure  none
+    is
+        case rule is
+            when NonZero
+                return winding <> 0
+            when EvenOdd
+                return Math.remainder(winding, 2) == 1
+        end case
+    end inside_rule
+
+    # ---- Arcs (R-17-DRAW-4, R-17-RASTER-4) ------------------------------------
+
+    type ArcShape is (Omitted, Straight, Curved)
+
+    group ArcPlan is
+        shape:  ArcShape
+        cubics: List(Real)     # 6 per cubic: first control, second control, end
+    end ArcPlan
+
+    function same_point(ax: Real, ay: Real, bx: Real, by: Real) return Boolean
+        require none
+        ensure  none
+    is
+        return (not (ax < bx or ax > bx)) and (not (ay < by or ay > by))
+    end same_point
+
+    # SVG 1.1 §F.6: endpoints equal omit the arc, a zero radius makes it
+    # a line, radii too small are scaled up uniformly; the centre
+    # parameterisation of §F.6.5, then k = max(1, ⌈|Δθ| / 90°⌉) cubics.
+    function arc_plan(start_x: Real, start_y: Real, radius_x: Length, radius_y: Length, turn: Angle,
+                      large: Boolean, sweep: Boolean, end_x: Real, end_y: Real) return ArcPlan
+        require none
+        ensure  none
+    is
+        if same_point(start_x, start_y, end_x, end_y)
+            return ArcPlan(shape = ArcShape.Omitted, cubics = List())
+        end if
+        reach_x: Real = Real(radius_x / Pel)
+        reach_y: Real = Real(radius_y / Pel)
+        if reach_x <= 0.0 or reach_y <= 0.0
+            return ArcPlan(shape = ArcShape.Straight, cubics = List())
+        end if
+        cosine: Real, sine: Real = cos_sin_degrees(Real(turn / Degree))
+        half_x: Real = (start_x - end_x) / 2.0
+        half_y: Real = (start_y - end_y) / 2.0
+        x1p: Real = cosine * half_x + sine * half_y
+        y1p: Real = cosine * half_y - sine * half_x
+        lambda: Real = x1p * x1p / (reach_x * reach_x) + y1p * y1p / (reach_y * reach_y)
+        if lambda > 1.0
+            scale: Real = Math.sqrt(lambda)
+            reach_x = reach_x * scale
+            reach_y = reach_y * scale
+        end if
+        rx2: Real = reach_x * reach_x
+        ry2: Real = reach_y * reach_y
+        numerator: Real = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p
+        denominator: Real = rx2 * y1p * y1p + ry2 * x1p * x1p
+        ratio: Real = 0.0
+        if denominator > 0.0 and numerator > 0.0
+            ratio = numerator / denominator
+        end if
+        coefficient: Real = Math.sqrt(ratio)
+        if large == sweep
+            coefficient = 0.0 - coefficient
+        end if
+        cxp: Real = coefficient * reach_x * y1p / reach_y
+        cyp: Real = 0.0 - coefficient * reach_y * x1p / reach_x
+        centre_x: Real = cosine * cxp - sine * cyp + (start_x + end_x) / 2.0
+        centre_y: Real = sine * cxp + cosine * cyp + (start_y + end_y) / 2.0
+        ux: Real = (x1p - cxp) / reach_x
+        uy: Real = (y1p - cyp) / reach_y
+        vx: Real = (0.0 - x1p - cxp) / reach_x
+        vy: Real = (0.0 - y1p - cyp) / reach_y
+        theta: Real = Math.atan2(uy, ux)
+        turning: Real = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        if (not sweep) and turning > 0.0
+            turning = turning - TWO_PI
+        end if
+        if sweep and turning < 0.0
+            turning = turning + TWO_PI
+        end if
+        cubics: List(Real) = ellipse_cubics(centre_x, centre_y, reach_x, reach_y, cosine, sine,
+                                            theta, turning, end_x, end_y)
+        return ArcPlan(shape = ArcShape.Curved, cubics = cubics)
+    end arc_plan
+
+    # The cubics of the elliptical arc E(θ) = centre + R(φ)·(rx cos θ,
+    # ry sin θ) from θ over Δ, in k = max(1, ⌈|Δ| / 90°⌉) equal parts,
+    # each with control factor 4/3 · tan(Δ / (4k)); the last cubic ends
+    # exactly at (end_x, end_y).
+    function ellipse_cubics(centre_x: Real, centre_y: Real, reach_x: Real, reach_y: Real,
+                            cosine: Real, sine: Real, theta: Real, turning: Real,
+                            end_x: Real, end_y: Real) return List(Real)
+        require none
+        ensure  none
+    is
+        sweep_size: Real = Math.abs(turning)
+        parts: ArcParts = 1
+        quarters: Real = Math.ceil(sweep_size / HALF_PI)
+        if quarters > 1.0
+            parts = round(Math.min(quarters, 8.0), TowardZero)
+        end if
+        part: Real = turning / Real(parts)
+        factor: Real = 4.0 / 3.0 * Math.tan(part / 4.0)
+        mutable out: List(Real) = List()
+        for j in 1..parts
+            parts_before: StepRest = j - 1
+            parts_after: StepRest = j
+            angle_a: Real = theta + Real(parts_before) * part
+            angle_b: Real = theta + Real(parts_after) * part
+            cos_a: Real = Math.cos(angle_a)
+            sin_a: Real = Math.sin(angle_a)
+            cos_b: Real = Math.cos(angle_b)
+            sin_b: Real = Math.sin(angle_b)
+            point_ax: Real = centre_x + reach_x * cosine * cos_a - reach_y * sine * sin_a
+            point_ay: Real = centre_y + reach_x * sine * cos_a + reach_y * cosine * sin_a
+            point_bx: Real = centre_x + reach_x * cosine * cos_b - reach_y * sine * sin_b
+            point_by: Real = centre_y + reach_x * sine * cos_b + reach_y * cosine * sin_b
+            slope_ax: Real = 0.0 - reach_x * cosine * sin_a - reach_y * sine * cos_a
+            slope_ay: Real = reach_y * cosine * cos_a - reach_x * sine * sin_a
+            slope_bx: Real = 0.0 - reach_x * cosine * sin_b - reach_y * sine * cos_b
+            slope_by: Real = reach_y * cosine * cos_b - reach_x * sine * sin_b
+            out = append(out, point_ax + factor * slope_ax)
+            out = append(out, point_ay + factor * slope_ay)
+            out = append(out, point_bx - factor * slope_bx)
+            out = append(out, point_by - factor * slope_by)
+            if j == parts
+                out = append(out, end_x)
+                out = append(out, end_y)
+            else
+                out = append(out, point_bx)
+                out = append(out, point_by)
+            end if
+        end for
+        done: List(Real) = out
+        return done
+    end ellipse_cubics
+
+    # ---- Strokes (R-17-RASTER-10) --------------------------------------------
+
+    # A flattened subpath in user space: X, Y of each point, consecutive
+    # points distinct; a closed one also joins its last point to its
+    # first.
+    group Polyline is
+        coords: List(Real)
+        closed: Boolean
+    end Polyline
+
+    function stroke_polygons(shape: Path, style: StrokeStyle, t: Affine) return Result(Polygons, DrawingError)
+        require none
+        ensure  none
+    is
+        mutable coords: List(GridCoordinate) = List()
+        mutable ends: List(CoordTotal) = List()
+        mutable failed: Boolean = FALSE
+        half: Real = Real(style.width / Pel) / 2.0
+        if half <= 0.0
+            return polygons_result(List(), List(), FALSE)
+        end if
+        lines: List(Polyline) = user_polylines(shape, t, mutable failed)
+        if count(style.dashes) > 0
+            cut: Result(List(Polyline), DrawingError) = dashed(lines, style)
+            case cut is
+                when Err
+                    return Result.Err(error = cut.error)
+                when Ok
+                    lines = cut.value
+            end case
+        end if
+        for each_line in lines
+            stroke_polyline(mutable coords, mutable ends, mutable failed, each_line, style, half, t)
+        end for
+        pen_end(mutable ends, coords)
+        done_coords: List(GridCoordinate) = coords
+        done_ends: List(CoordTotal) = ends
+        return polygons_result(done_coords, done_ends, failed)
+    end stroke_polygons
+
+    # Flattens the path in user space: curves take n from the grid images
+    # of their control points (R-17-RASTER-5, -6), then the points P(k)
+    # for k < n by the Bernstein formulas in floating point, and P(n) is
+    # the curve's end point.
+    function user_polylines(shape: Path, t: Affine, mutable failed: Boolean) return List(Polyline)
+        require none
+        ensure  none
+    is
+        mutable lines: List(Polyline) = List()
+        mutable points: List(Real) = List()
+        drawn: Boolean = FALSE
+        user_x: Real = 0.0
+        user_y: Real = 0.0
+        start_x: Real = 0.0
+        start_y: Real = 0.0
+        for piece in segments(shape)
+            case piece is
+                when MoveTo
+                    finish_subpath(mutable lines, points, FALSE, drawn)
+                    points = List()
+                    drawn = FALSE
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    start_x = user_x
+                    start_y = user_y
+                    points = append(points, user_x)
+                    points = append(points, user_y)
+                when LineTo
+                    user_x = Real(piece.to.across / Pel)
+                    user_y = Real(piece.to.down / Pel)
+                    points = append(points, user_x)
+                    points = append(points, user_y)
+                    drawn = TRUE
+                when QuadraticTo
+                    control_x: Real = Real(piece.control.across / Pel)
+                    control_y: Real = Real(piece.control.down / Pel)
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    user_quadratic(mutable points, mutable failed, t, user_x, user_y, control_x, control_y, end_x, end_y)
+                    user_x = end_x
+                    user_y = end_y
+                    drawn = TRUE
+                when CubicTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    user_cubic(mutable points, mutable failed, t, user_x, user_y,
+                               Real(piece.first.across / Pel), Real(piece.first.down / Pel),
+                               Real(piece.second.across / Pel), Real(piece.second.down / Pel), end_x, end_y)
+                    user_x = end_x
+                    user_y = end_y
+                    drawn = TRUE
+                when ArcTo
+                    end_x: Real = Real(piece.to.across / Pel)
+                    end_y: Real = Real(piece.to.down / Pel)
+                    plan: ArcPlan = arc_plan(user_x, user_y, piece.radius_x, piece.radius_y,
+                                             piece.rotation, piece.large, piece.sweep, end_x, end_y)
+                    case plan.shape is
+                        when Omitted
+                        when Straight
+                            points = append(points, end_x)
+                            points = append(points, end_y)
+                        when Curved
+                            user_arc(mutable points, mutable failed, t, user_x, user_y, plan.cubics)
+                    end case
+                    user_x = end_x
+                    user_y = end_y
+                    drawn = TRUE
+                when Close
+                    finish_subpath(mutable lines, points, TRUE, drawn)
+                    points = List()
+                    drawn = FALSE
+                    user_x = start_x
+                    user_y = start_y
+            end case
+        end for
+        finish_subpath(mutable lines, points, FALSE, drawn)
+        done: List(Polyline) = lines
+        return done
+    end user_polylines
+
+    # Adds a subpath that has at least one drawing segment, without its
+    # zero-length segments (R-17-RASTER-10: a segment is zero-length when
+    # the sum of the squares of its coordinate differences is 0).
+    function finish_subpath(mutable lines: List(Polyline), points: List(Real), closed: Boolean, drawn: Boolean)
+        require none
+        ensure  none
+    is
+        if drawn and count(points) >= 2
+            mutable kept: List(Real) = List()
+            pairs: CoordTotal = Math.quotient(count(points), 2)
+            for k in 1..pairs
+                px: Real = points[2 * k - 1]
+                py: Real = points[2 * k]
+                if count(kept) < 2 or (not zero_length(kept[count(kept) - 1], kept[count(kept)], px, py))
+                    kept = append(kept, px)
+                    kept = append(kept, py)
+                end if
+            end for
+            if closed and count(kept) >= 4
+                if zero_length(kept[count(kept) - 1], kept[count(kept)], kept[1], kept[2])
+                    kept = slice(kept, 1..count(kept) - 2)
+                end if
+            end if
+            done: List(Real) = kept
+            lines = append(lines, Polyline(coords = done, closed = closed))
+        end if
+    end finish_subpath
+
+    function zero_length(ax: Real, ay: Real, bx: Real, by: Real) return Boolean
+        require none
+        ensure  none
+    is
+        dx: Real = bx - ax
+        dy: Real = by - ay
+        return dx * dx + dy * dy <= 0.0
+    end zero_length
+
+    function user_quadratic(mutable points: List(Real), mutable failed: Boolean, t: Affine,
+                            x0: Real, y0: Real, x1: Real, y1: Real, x2: Real, y2: Real)
+        require none
+        ensure  none
+    is
+        steps: Steps = quadratic_steps(
+            quantise(mutable failed, map_x(t, x0, y0)), quantise(mutable failed, map_y(t, x0, y0)),
+            quantise(mutable failed, map_x(t, x1, y1)), quantise(mutable failed, map_y(t, x1, y1)),
+            quantise(mutable failed, map_x(t, x2, y2)), quantise(mutable failed, map_y(t, x2, y2)))
+        steps_squared: CurveDivisor = steps * steps
+        square: Real = Real(steps_squared)
+        for k in 1..steps - 1
+            step: Steps = k
+            rest: StepRest = steps - step
+            weight0: CurveWeight = rest * rest
+            weight1: CurveWeight = 2 * step * rest
+            weight2: CurveWeight = step * step
+            w0: Real = Real(weight0)
+            w1: Real = Real(weight1)
+            w2: Real = Real(weight2)
+            points = append(points, (w0 * x0 + w1 * x1 + w2 * x2) / square)
+            points = append(points, (w0 * y0 + w1 * y1 + w2 * y2) / square)
+        end for
+        points = append(points, x2)
+        points = append(points, y2)
+    end user_quadratic
+
+    function user_cubic(mutable points: List(Real), mutable failed: Boolean, t: Affine,
+                        x0: Real, y0: Real, x1: Real, y1: Real, x2: Real, y2: Real, x3: Real, y3: Real)
+        require none
+        ensure  none
+    is
+        steps: Steps = cubic_steps(
+            quantise(mutable failed, map_x(t, x0, y0)), quantise(mutable failed, map_y(t, x0, y0)),
+            quantise(mutable failed, map_x(t, x1, y1)), quantise(mutable failed, map_y(t, x1, y1)),
+            quantise(mutable failed, map_x(t, x2, y2)), quantise(mutable failed, map_y(t, x2, y2)),
+            quantise(mutable failed, map_x(t, x3, y3)), quantise(mutable failed, map_y(t, x3, y3)))
+        steps_cubed: CurveDivisor = steps * steps * steps
+        cube: Real = Real(steps_cubed)
+        for k in 1..steps - 1
+            step: Steps = k
+            rest: StepRest = steps - step
+            weight0: CurveWeight = rest * rest * rest
+            weight1: CurveWeight = 3 * step * rest * rest
+            weight2: CurveWeight = 3 * step * step * rest
+            weight3: CurveWeight = step * step * step
+            w0: Real = Real(weight0)
+            w1: Real = Real(weight1)
+            w2: Real = Real(weight2)
+            w3: Real = Real(weight3)
+            points = append(points, (w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3) / cube)
+            points = append(points, (w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3) / cube)
+        end for
+        points = append(points, x3)
+        points = append(points, y3)
+    end user_cubic
+
+    # The cubics of an arc plan from (x0, y0), flattened in user space.
+    function user_arc(mutable points: List(Real), mutable failed: Boolean, t: Affine,
+                      x0: Real, y0: Real, cubics: List(Real))
+        require none
+        ensure  none
+    is
+        from_x: Real = x0
+        from_y: Real = y0
+        cubic_count: CoordTotal = Math.quotient(count(cubics), 6)
+        for k in 1..cubic_count
+            base: CoordTotal = (k - 1) * 6
+            if base + 6 <= count(cubics)
+                user_cubic(mutable points, mutable failed, t, from_x, from_y,
+                           cubics[base + 1], cubics[base + 2], cubics[base + 3], cubics[base + 4],
+                           cubics[base + 5], cubics[base + 6])
+                from_x = cubics[base + 5]
+                from_y = cubics[base + 6]
+            end if
+        end for
+    end user_arc
+
+    # ---- Dashes ----------------------------------------------------------------
+
+    # Walks each polyline by arc length, starting dash_offset into the
+    # pattern (an odd-length list repeated once), and keeps the "on"
+    # pieces as open polylines. A stroke whose dashing gives more than
+    # MAX_DASH_PIECES pieces is TooLarge (R-17-DRAW-7).
+    function dashed(lines: List(Polyline), style: StrokeStyle) return Result(List(Polyline), DrawingError)
+        require none
+        ensure  none
+    is
+        mutable pattern: List(Real) = List()
+        for dash in style.dashes
+            pattern = append(pattern, Real(dash / Pel))
+        end for
+        if Math.remainder(count(pattern), 2) == 1
+            for dash in style.dashes
+                pattern = append(pattern, Real(dash / Pel))
+            end for
+        end if
+        period: Real = 0.0
+        for dash in pattern
+            period = period + dash
+        end for
+        entries: DashIndex = count(pattern)
+        mutable out: List(Polyline) = List()
+        made: DashTally = 0
+        for each_line in lines
+            # The start of the pattern.
+            offset: Real = Real(style.dash_offset / Pel)
+            offset = offset - period * Math.floor(offset / period)
+            index: DashIndex = 1
+            for skip in 1..entries
+                if offset >= pattern[index]
+                    offset = offset - pattern[index]
+                    if index == entries
+                        index = 1
+                    else
+                        index = index + 1
+                    end if
+                end if
+            end for
+            if offset >= pattern[index]
+                offset = 0.0
+            end if
+            remaining: Real = pattern[index] - offset
+            position: DashTally = DashTally(index)
+            on: Boolean = Math.remainder(position, 2) == 1
+            points: List(Real) = each_line.coords
+            point_count: CoordTotal = Math.quotient(count(points), 2)
+            mutable piece: List(Real) = List()
+            if on and point_count >= 1
+                piece = append(piece, points[1])
+                piece = append(piece, points[2])
+            end if
+            segment_count: CoordTotal = point_count - 1
+            if each_line.closed
+                segment_count = point_count
+            end if
+            if point_count < 2
+                segment_count = 0
+            end if
+            for k in 1..segment_count
+                following: CoordTotal = k + 1
+                if k == point_count
+                    following = 1
+                end if
+                ax: Real = points[2 * k - 1]
+                ay: Real = points[2 * k]
+                bx: Real = points[2 * following - 1]
+                by: Real = points[2 * following]
+                length: Real = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+                travelled: Real = 0.0
+                while length - travelled > remaining
+                    travelled = travelled + remaining
+                    cut_x: Real = ax + (bx - ax) * (travelled / length)
+                    cut_y: Real = ay + (by - ay) * (travelled / length)
+                    if on
+                        piece = append(piece, cut_x)
+                        piece = append(piece, cut_y)
+                        made = made + 1
+                        if made > MAX_DASH_PIECES
+                            return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "a dashed stroke gives more than MAX_DASH_PIECES pieces"))
+                        end if
+                        finish_subpath(mutable out, piece, FALSE, TRUE)
+                        piece = List()
+                    else
+                        piece = List(cut_x, cut_y)
+                    end if
+                    on = not on
+                    if index == entries
+                        index = 1
+                    else
+                        index = index + 1
+                    end if
+                    remaining = pattern[index]
+                end while
+                remaining = remaining - (length - travelled)
+                if on
+                    piece = append(piece, bx)
+                    piece = append(piece, by)
+                end if
+            end for
+            if on and count(piece) >= 2
+                made = made + 1
+                if made > MAX_DASH_PIECES
+                    return Result.Err(error = drawing_error(DrawingErrorKind.TooLarge, "a dashed stroke gives more than MAX_DASH_PIECES pieces"))
+                end if
+                finish_subpath(mutable out, piece, FALSE, TRUE)
+            end if
+        end for
+        done: List(Polyline) = out
+        return Result.Ok(value = done)
+    end dashed
+
+    # ---- Outline of one polyline ---------------------------------------------
+
+    function stroke_polyline(mutable coords: List(GridCoordinate), mutable ends: List(CoordTotal), mutable failed: Boolean, each_line: Polyline, style: StrokeStyle, half: Real, t: Affine)
+        require none
+        ensure  none
+    is
+        points: List(Real) = each_line.coords
+        point_count: CoordTotal = Math.quotient(count(points), 2)
+        case point_count is
+            when 0
+            when 1
+                px: Real = points[1]
+                py: Real = points[2]
+                case style.cap is
+                    when ButtCap
+                    when RoundCap
+                        disc: List(Real) = ellipse_cubics(px, py, half, half, 1.0, 0.0, 0.0 - HALF_PI, TWO_PI,
+                                                          px, py - half)
+                        mutable outline: List(Real) = List(px, py - half)
+                        user_arc(mutable outline, mutable failed, t, px, py - half, disc)
+                        emit_polygon(mutable coords, mutable ends, mutable failed, outline, t)
+                    when SquareCap
+                        emit_polygon(mutable coords, mutable ends, mutable failed, List(px - half, py - half, px + half, py - half,
+                                                      px + half, py + half, px - half, py + half), t)
+                end case
+            when others
+                segment_count: CoordTotal = point_count - 1
+                if each_line.closed
+                    segment_count = point_count
+                end if
+                for k in 1..segment_count
+                    following: CoordTotal = k + 1
+                    if k == point_count
+                        following = 1
+                    end if
+                    segment_outline(mutable coords, mutable ends, mutable failed, points[2 * k - 1], points[2 * k],
+                                    points[2 * following - 1], points[2 * following], half, t)
+                end for
+                for k in 1..point_count
+                    joined: Boolean = each_line.closed or (k > 1 and k < point_count)
+                    if joined
+                        before: CoordTotal = k - 1
+                        if k == 1
+                            before = point_count
+                        end if
+                        after: CoordTotal = k + 1
+                        if k == point_count
+                            after = 1
+                        end if
+                        join_outline(mutable coords, mutable ends, mutable failed, points[2 * before - 1], points[2 * before],
+                                     points[2 * k - 1], points[2 * k],
+                                     points[2 * after - 1], points[2 * after], style.join, half, t)
+                    end if
+                end for
+                if not each_line.closed
+                    cap_outline(mutable coords, mutable ends, mutable failed, points[3], points[4], points[1], points[2], style.cap, half, t)
+                    last: CoordTotal = point_count
+                    cap_outline(mutable coords, mutable ends, mutable failed, points[2 * last - 3], points[2 * last - 2],
+                                points[2 * last - 1], points[2 * last], style.cap, half, t)
+                end if
+        end case
+    end stroke_polyline
+
+    # The rectangle of a segment: its two ends offset by half the width
+    # on either side.
+    function segment_outline(mutable coords: List(GridCoordinate), mutable ends: List(CoordTotal), mutable failed: Boolean, ax: Real, ay: Real, bx: Real, by: Real, half: Real, t: Affine)
+        require none
+        ensure  none
+    is
+        length: Real = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+        if length > 0.0
+            normal_x: Real = 0.0 - (by - ay) / length * half
+            normal_y: Real = (bx - ax) / length * half
+            emit_polygon(mutable coords, mutable ends, mutable failed, List(ax + normal_x, ay + normal_y, bx + normal_x, by + normal_y,
+                                          bx - normal_x, by - normal_y, ax - normal_x, ay - normal_y), t)
+        end if
+    end segment_outline
+
+    # The join at vertex (vx, vy) between the segments from (ax, ay) and
+    # to (bx, by), on the outer side of the turn.
+    function join_outline(mutable coords: List(GridCoordinate), mutable ends: List(CoordTotal), mutable failed: Boolean, ax: Real, ay: Real, vx: Real, vy: Real, bx: Real, by: Real,
+                          join: LineJoin, half: Real, t: Affine)
+        require none
+        ensure  none
+    is
+        length_in: Real = Math.sqrt((vx - ax) * (vx - ax) + (vy - ay) * (vy - ay))
+        length_out: Real = Math.sqrt((bx - vx) * (bx - vx) + (by - vy) * (by - vy))
+        if length_in > 0.0 and length_out > 0.0
+            u1x: Real = (vx - ax) / length_in
+            u1y: Real = (vy - ay) / length_in
+            u2x: Real = (bx - vx) / length_out
+            u2y: Real = (by - vy) / length_out
+            dot: Real = u1x * u2x + u1y * u2y
+            turn: Real = u1x * u2y - u1y * u2x
+            straight: Boolean = not (turn < 0.0 or turn > 0.0) and dot > 0.0
+            if not straight
+                side: Real = 1.0
+                if turn > 0.0
+                    side = -1.0
+                end if
+                # Right normals r = (-u.y, u.x), on the outer side.
+                o1x: Real = vx - side * half * u1y
+                o1y: Real = vy + side * half * u1x
+                o2x: Real = vx - side * half * u2y
+                o2y: Real = vy + side * half * u2x
+                case join is
+                    when BevelJoin
+                        emit_polygon(mutable coords, mutable ends, mutable failed, List(vx, vy, o1x, o1y, o2x, o2y), t)
+                    when MiterJoin
+                        half_cosine: Real = (1.0 + dot) / 2.0
+                        if half_cosine < 0.0
+                            half_cosine = 0.0
+                        end if
+                        if Real(join.limit) * Math.sqrt(half_cosine) >= 1.0
+                            reach: Real = side * half / (1.0 + dot)
+                            miter_x: Real = vx + reach * (0.0 - u1y - u2y)
+                            miter_y: Real = vy + reach * (u1x + u2x)
+                            emit_polygon(mutable coords, mutable ends, mutable failed, List(vx, vy, o1x, o1y, miter_x, miter_y, o2x, o2y), t)
+                        else
+                            emit_polygon(mutable coords, mutable ends, mutable failed, List(vx, vy, o1x, o1y, o2x, o2y), t)
+                        end if
+                    when RoundJoin
+                        start_angle: Real = Math.atan2(side * u1x, 0.0 - side * u1y)
+                        size: Real = Math.atan2(Math.abs(turn), dot)
+                        sweep_angle: Real = (0.0 - side) * size
+                        arc: List(Real) = ellipse_cubics(vx, vy, half, half, 1.0, 0.0, start_angle,
+                                                         sweep_angle, o2x, o2y)
+                        mutable outline: List(Real) = List(vx, vy, o1x, o1y)
+                        user_arc(mutable outline, mutable failed, t, o1x, o1y, arc)
+                        emit_polygon(mutable coords, mutable ends, mutable failed, outline, t)
+                end case
+            end if
+        end if
+    end join_outline
+
+    # The cap at the end (ex, ey) of an open polyline whose last segment
+    # comes from (ax, ay).
+    function cap_outline(mutable coords: List(GridCoordinate), mutable ends: List(CoordTotal), mutable failed: Boolean, ax: Real, ay: Real, ex: Real, ey: Real,
+                         cap: LineCap, half: Real, t: Affine)
+        require none
+        ensure  none
+    is
+        length: Real = Math.sqrt((ex - ax) * (ex - ax) + (ey - ay) * (ey - ay))
+        if length > 0.0
+            ux: Real = (ex - ax) / length
+            uy: Real = (ey - ay) / length
+            # r = (-u.y, u.x) · half; along = u · half
+            rx: Real = 0.0 - uy * half
+            ry: Real = ux * half
+            along_x: Real = ux * half
+            along_y: Real = uy * half
+            case cap is
+                when ButtCap
+                when SquareCap
+                    emit_polygon(mutable coords, mutable ends, mutable failed, List(ex + rx, ey + ry, ex + rx + along_x, ey + ry + along_y,
+                                                  ex - rx + along_x, ey - ry + along_y, ex - rx, ey - ry), t)
+                when RoundCap
+                    start_angle: Real = Math.atan2(ux, 0.0 - uy)
+                    arc: List(Real) = ellipse_cubics(ex, ey, half, half, 1.0, 0.0, start_angle,
+                                                     0.0 - 2.0 * HALF_PI, ex - rx, ey - ry)
+                    mutable outline: List(Real) = List(ex + rx, ey + ry)
+                    user_arc(mutable outline, mutable failed, t, ex + rx, ey + ry, arc)
+                    emit_polygon(mutable coords, mutable ends, mutable failed, outline, t)
+            end case
+        end if
+    end cap_outline
+
+    # One polygon of the outline, emitted with positive orientation in
+    # user space (winding +1 inside, R-17-RASTER-10); a polygon of zero
+    # area is dropped.
+    function emit_polygon(mutable coords: List(GridCoordinate), mutable ends: List(CoordTotal), mutable failed: Boolean, points: List(Real), t: Affine)
+        require none
+        ensure  none
+    is
+        point_count: CoordTotal = Math.quotient(count(points), 2)
+        if point_count >= 3
+            area: Real = 0.0
+            for k in 1..point_count
+                following: CoordTotal = k + 1
+                if k == point_count
+                    following = 1
+                end if
+                area = area + points[2 * k - 1] * points[2 * following] - points[2 * following - 1] * points[2 * k]
+            end for
+            if area < 0.0 or area > 0.0
+                pen_end(mutable ends, coords)
+                for k in 1..point_count
+                    at: CoordTotal = k
+                    if area < 0.0
+                        at = point_count + 1 - k
+                    end if
+                    px: Real = points[2 * at - 1]
+                    py: Real = points[2 * at]
+                    gx: GridCoordinate = quantise(mutable failed, map_x(t, px, py))
+                    gy: GridCoordinate = quantise(mutable failed, map_y(t, px, py))
+                    pen_point(mutable coords, gx, gy)
+                end for
+                pen_end(mutable ends, coords)
+            end if
+        end if
+    end emit_polygon
+end Drawing

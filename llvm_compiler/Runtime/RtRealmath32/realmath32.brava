@@ -1,0 +1,374 @@
+-- runtime/realmath32.brava — correctly rounded binary32 maths (finding #617).
+--
+-- A §17.4 function called at a `digits 1..7` type rounds once, directly
+-- to binary32 (R-02-FLOAT-REPRO-2 item 1, R-17-MATH-14). The lowerer
+-- routes `Math.exp`, `Math.ln`, `Math.log2`, `Math.log10`, `Math.cbrt`,
+-- `Math.power` and `**` on such a type here (lower/single.go).
+--
+-- Each kernel evaluates the function in double-double (realpow.brava:
+-- real_exp_round, real_ln_round; relative error below 2^-90) and rounds
+-- the double-double once to binary32 with real_round_dd, subnormal
+-- results included. A binary32 argument's exact value lies farther than
+-- 2^-60 (relative) from every binary32 rounding boundary for exp, ln,
+-- log2, log10 and cbrt, by exhaustive search over all 2^32 arguments
+-- (finding #617), so the 2^-90 evaluation always rounds correctly; exact
+-- results (exp(0), ln(1), log2(2^k), cbrt(8)) are exact. `power` rounds
+-- under a Ziv test and takes realpowslow.brava's exact-case test and
+-- triple-double path when the test cannot decide (finding #640).
+--
+-- Worst-case cost (binary64 operations, fixed sequences, no
+-- data-dependent loop): exp about 26 x 30 + 40; ln, log2, log10 about
+-- 22 x 25 + 80; cbrt about 8 x 5 + 50; power about 22 x 25 + 26 x 30 +
+-- 60, or 2 x 62 x 25 by square-and-multiply for an integral exponent,
+-- plus 60 for the Ziv test; the slow path adds about 6000.
+
+package Runtime.RtRealmath32 is
+    use Runtime.RtIntrinsics
+    use Runtime.RtPanicL2
+    use Runtime.RtRealpow
+    use Runtime.RtRealpowL0
+    use Runtime.RtRealpowslow
+
+public
+
+    -- exp(x) for a binary32 x, correctly rounded to binary32.
+    function real_exp32(x: Real64) return Real64
+        require x >= -3.4028234663852886e38 and x <= 3.4028234663852886e38
+    is
+        if x > 89.0
+            -- past binary32: outside exp's domain (R-17-MATH-11), so this
+            -- saturation is never returned
+            return 1.7976931348623157e308
+        end if
+        if x < -104.0
+            return 0.0
+        end if
+        y: Real64 = real_exp32_fast(x)
+        if real_round32_safe(y)
+            return real_round_dd(y, 0.0, 0.0, 24.0, -126.0)
+        end if
+        return real_exp_round(x, 0.0, 24.0, -126.0, 0.0)
+    end real_exp32
+
+    -- ln(x) for a binary32 x > 0, correctly rounded to binary32.
+    function real_ln32(x: Real64) return Real64
+        require x >= -3.4028234663852886e38 and x <= 3.4028234663852886e38
+    is
+        if x <= 0.0
+            return 0.0 -- (outside the domain, R-17-MATH-3: never returned)
+        end if
+        y: Real64 = real_ln32_fast(x, 0)
+        if y == 0.0
+            return 0.0
+        end if
+        if real_round32_safe(y)
+            return real_round_dd(y, 0.0, 0.0, 24.0, -126.0)
+        end if
+        return real_ln_round(x, 0, 0.0, 24.0, -126.0)
+    end real_ln32
+
+    -- log2(x) = k + ln(m) / ln 2, exact (k) for a power of two.
+    function real_log2_32(x: Real64) return Real64
+        require x >= -3.4028234663852886e38 and x <= 3.4028234663852886e38
+    is
+        if x <= 0.0
+            return 0.0 -- (outside the domain, R-17-MATH-3: never returned)
+        end if
+        y: Real64 = real_ln32_fast(x, 1)
+        if y == 0.0
+            return 0.0
+        end if
+        if real_round32_safe(y)
+            return real_round_dd(y, 0.0, 0.0, 24.0, -126.0)
+        end if
+        return real_ln_round(x, 1, 0.0, 24.0, -126.0)
+    end real_log2_32
+
+    -- log10(x) = ln(x) / ln 10.
+    function real_log10_32(x: Real64) return Real64
+        require x >= -3.4028234663852886e38 and x <= 3.4028234663852886e38
+    is
+        if x <= 0.0
+            return 0.0 -- (outside the domain, R-17-MATH-3: never returned)
+        end if
+        y: Real64 = real_ln32_fast(x, 2)
+        if y == 0.0
+            return 0.0
+        end if
+        if real_round32_safe(y)
+            return real_round_dd(y, 0.0, 0.0, 24.0, -126.0)
+        end if
+        return real_ln_round(x, 2, 0.0, 24.0, -126.0)
+    end real_log10_32
+
+    -- cbrt(x) for a binary32 x: eight Newton steps in binary64 on the
+    -- reduced argument m = |x| / 2^(3k) in [1, 8), then one exact
+    -- residual correction giving a double-double within 2^-100.
+    function real_cbrt32(x: Real64) return Real64
+        require x >= -3.4028234663852886e38 and x <= 3.4028234663852886e38
+    is
+        if x == 0.0
+            return 0.0
+        end if
+        neg: Boolean = x < 0.0
+        a: Real64 = x
+        if a < 0.0
+            a = 0.0 - a
+        end if
+        eb: Real64 = rm_biased_exp(real_bits(a))
+        -- k = nearest((e - 1) / 3) for the unbiased exponent e.
+        k: Real64 = (((eb - 1024.0) / 3.0) + 6_755_399_441_055_744.0) - 6_755_399_441_055_744.0
+        -- a binary32's exponent lies within -149..127, so |k| <= 50 and
+        -- m = a / 2^(3k) in [1, 8): the guards (R-02-FLOAT-CEILING)
+        -- never act
+        if k > 60.0
+            k = 60.0
+        end if
+        if k < -60.0
+            k = -60.0
+        end if
+        sc: Real64 = rm_pow2(0.0 - 3.0 * k)
+        if sc > 2.0e54
+            sc = 2.0e54
+        end if
+        m: Real64 = a * sc
+        if m < 1.0
+            m = 1.0
+        end if
+        if m > 8.0
+            m = 8.0
+        end if
+        y: Real64 = 0.75 + 0.3 * m
+        n: Count = 0
+        while TRUE
+            invariant y >= 0.5 and y <= 4.0
+            exit when n == 8
+            y = (2.0 * y + m / (y * y)) / 3.0
+            -- every Newton iterate lies within 1..3.2 (at least cbrt(m)
+            -- in 1..2, and below the start 0.75 + 0.3 m): never acts
+            if y < 0.5
+                y = 0.5
+            end if
+            if y > 4.0
+                y = 4.0
+            end if
+            n = n + 1
+        end while
+        y2_h: Real64 = y * y
+        y2_l: Real64 = dd_prod_err(y, y)
+        p: Real64 = y2_h * y
+        pe: Real64 = dd_prod_err(y2_h, y) + y2_l * y
+        r: Real64 = (m - p) - pe
+        d: Real64 = r / (3.0 * y2_h)
+        h: Real64 = y + d
+        res: Real64 = real_round_dd(h, dd_sum_err(y, d), k, 24.0, -126.0)
+        if neg
+            return 0.0 - res
+        end if
+        return res
+    end real_cbrt32
+
+    -- base ** exponent for binary32 operands, correctly rounded to
+    -- binary32. Exponents 0, 1 and 2 are exact (a binary32 square is
+    -- exact in binary64); an integral exponent is square-and-multiply in
+    -- double-double, any other exponent exp(y ln base) in double-double
+    -- (relative error below 2^-80), each rounded under a Ziv test; an
+    -- undecided case (a midpoint such as 104329 ** 1.5 = 33698267
+    -- included) goes to real_pow_slow.
+    function real_pow32(base: Real64, exponent: Real64) return Real64
+        require base >= -3.4028234663852886e38 and base <= 3.4028234663852886e38
+        require exponent >= -3.4028234663852886e38 and exponent <= 3.4028234663852886e38
+    is
+        if exponent == 0.0 or base == 1.0
+            return 1.0
+        end if
+        if exponent == 1.0
+            return base
+        end if
+        if exponent == 2.0
+            return real_round_dd(base * base, 0.0, 0.0, 24.0, -126.0)
+        end if
+        magnitude: Real64 = exponent
+        if magnitude < 0.0
+            magnitude = 0.0 - magnitude
+        end if
+        a: Real64 = base
+        if a < 0.0
+            a = 0.0 - a
+        end if
+        n: Count = real_pow_integral(magnitude)
+        negate: Boolean = FALSE
+        if n > 0
+            negate = base < 0.0 and raw_bit_and(n, 1) == 1
+            if a <= 0.0
+                if exponent < 0.0
+                    -- 0 ** -n: outside power's domain (R-17-MATH-4), never returned
+                    return 1.7976931348623157e308
+                end if
+                return 0.0
+            end if
+            -- magnitude < 2^62 here (n > 0): the guard never acts
+            mag_n: Real64 = magnitude
+            if mag_n > 4.611686018427388e18
+                mag_n = 4.611686018427388e18
+            end if
+            -- |base ** n| lies in binary32's range only when the
+            -- exponent is small or base near 1; elsewhere the exp path
+            -- below gives the same over- or underflow.
+            lg: Real64 = mag_n * real_pow32_log2_abs(a)
+            if lg < 800.0
+                r: Real64 = real_pow_dd_int(a, n, exponent < 0.0, 24.0, -126.0, real_pow_int_eps(mag_n))
+                if r < 0.0
+                    r = real_pow_slow(a, exponent, 24.0, -126.0)
+                end if
+                if negate
+                    return 0.0 - r
+                end if
+                return r
+            end if
+        else
+            if base < 0.0
+                -- a negative base with a fractional exponent: outside
+                -- power's domain (R-17-MATH-4), never returned
+                return 0.0
+            end if
+            if base == 0.0
+                if exponent < 0.0
+                    return 1.7976931348623157e308 -- (outside the domain, as above)
+                end if
+                return 0.0
+            end if
+        end if
+        if a <= 0.0
+            return 0.0 -- (never: a zero base returned above)
+        end if
+        g: Real64 = real_ln_round(a, 3, exponent, 24.0, -126.0)
+        if g < 0.0
+            g = real_pow_slow(a, exponent, 24.0, -126.0)
+        end if
+        if negate
+            return 0.0 - g
+        end if
+        return g
+    end real_pow32
+
+    -- |log2(a)| roughly (the binary exponent of a, plus one).
+    function real_pow32_log2_abs(a: Real64) return Real64
+        ensure real_pow32_log2_abs'result >= 0.0 and real_pow32_log2_abs'result <= 1100.0
+    is
+        e: Real64 = rm_biased_exp(real_bits(a)) - 1023.0
+        if e < 0.0
+            return 1.0 - e
+        end if
+        return e + 1.0
+    end real_pow32_log2_abs
+
+
+    -- Fast paths (R-02-FLOAT-REPRO-2 item 4: they never change a result
+    -- bit). A binary64 evaluation y with relative error below 2^-48 is
+    -- rounded to binary32 only when real_round32_safe proves no binary32
+    -- rounding boundary lies within 2^-46 |y| of it; otherwise the
+    -- double-double kernel decides. The slow path stays the worst case.
+
+    -- TRUE when every value within 2^-46 |y| of y rounds to the same
+    -- binary32 as y (y a normal binary64 within binary32's range): the
+    -- distance from y to the nearest binary32 midpoint, in units of y's
+    -- binary64 ulp, exceeds 2^-46 * 2^53 = 128. A midpoint across a
+    -- binade edge is at least 2^26 units away.
+    function real_round32_safe(y: Real64) return Boolean is
+        a: Real64 = y
+        if y < 0.0
+            a = 0.0 - y
+        end if
+        bits: Count = real_bits(a)
+        eb: Count = raw_shift_right(bits, 52)
+        sc: Count = 29
+        if eb < 897
+            sc = 29 + (897 - eb)
+        end if
+        if sc > 54
+            return FALSE
+        end if
+        low_bits: Count = raw_bit_and(bits, raw_sub(raw_shift_left(1, sc), 1))
+        half: Count = raw_shift_left(1, sc - 1)
+        if low_bits > half
+            return low_bits - half > 128
+        end if
+        return half - low_bits > 128
+    end real_round32_safe
+
+    -- exp(x) in binary64 for |x| <= 104: x = j ln2 + r, |r| <= ln2/2,
+    -- r by one fused multiply-add, exp(r) by its degree-13 Taylor
+    -- polynomial (truncation below 2^-57); Horner error analysis bounds the
+    -- relative error by 27 u * 1.42 < 2^-48 (u = 2^-53).
+    function real_exp32_fast(x: Real64) return Real64
+        require x >= -104.0 and x <= 89.0
+        ensure real_exp32_fast'result >= 0.0 and real_exp32_fast'result <= 1.0e40
+    is
+        j: Real64 = (x * 1.442_695_040_888_963_387 + 6_755_399_441_055_744.0) - 6_755_399_441_055_744.0
+        r: Real64 = real_fma(0.0 - j, 6.9314718055994529e-01, x) - j * 2.3190468138462996e-17
+        -- |r| <= ln2 / 2 (j is the nearest integer to x / ln2), and
+        -- j within -151..129: the guards (R-02-FLOAT-CEILING) never act
+        if r > 0.36
+            r = 0.36
+        end if
+        if r < -0.36
+            r = -0.36
+        end if
+        if j > 130.0
+            j = 130.0
+        end if
+        if j < -160.0
+            j = -160.0
+        end if
+        p: Real64 = ((((((((((((1.6059043836821613e-10 * r + 2.08767569878681e-09) * r + 2.505210838544172e-08) * r + 2.755731922398589e-07) * r + 2.7557319223985893e-06) * r + 2.48015873015873e-05) * r + 0.0001984126984126984) * r + 0.001388888888888889) * r + 0.008333333333333333) * r + 0.041666666666666664) * r + 0.16666666666666666) * r + 0.5) * r + 1.0) * r + 1.0
+        sc: Real64 = rm_pow2(j)
+        if sc > 1.4e39
+            sc = 1.4e39
+        end if
+        y: Real64 = p * sc
+        if y < 0.0
+            y = 0.0
+        end if
+        if y > 1.0e40
+            y = 1.0e40
+        end if
+        return y
+    end real_exp32_fast
+
+    -- ln(x) in binary64 for a finite x > 0 (mode 0), log2 (mode 1) or
+    -- log10 (mode 2): x = m 2^k, ln(m) = 2s(1 + z/3 + ... + z^11/23)
+    -- with s = (m - 1)/(m + 1), z = s^2 <= 0.0295 (truncation below
+    -- 2^-58), relative error below 8 u < 2^-49.
+    function real_ln32_fast(x: Real64, mode: Count) return Real64
+        ensure real_ln32_fast'result >= -2000.0 and real_ln32_fast'result <= 2000.0
+    is
+        bits: Count = real_bits(x)
+        m: Real64 = real_from_bits(raw_bit_or(raw_bit_and(bits, 4_503_599_627_370_495), 4_607_182_418_800_017_408))
+        -- v's fraction under the exponent of 1.0: m in 1..2, so the
+        -- guards (R-02-FLOAT-CEILING) never act
+        if m < 1.0
+            m = 1.0
+        end if
+        if m > 2.0
+            m = 2.0
+        end if
+        k: Real64 = rm_biased_exp(bits) - 1023.0
+        if m > 1.414_213_562_373_095
+            m = m * 0.5
+            k = k + 1.0
+        end if
+        s: Real64 = (m - 1.0) / (m + 1.0)
+        z: Real64 = s * s
+        lm: Real64 = 2.0 * s * (((((((((((0.043478260869565216 * z + 0.047619047619047616) * z + 0.05263157894736842) * z + 0.058823529411764705) * z + 0.06666666666666667) * z + 0.07692307692307693) * z + 0.09090909090909091) * z + 0.1111111111111111) * z + 0.14285714285714285) * z + 0.2) * z + 0.3333333333333333) * z + 1.0)
+        if mode == 1
+            return k + lm * 1.4426950408889634
+        end if
+        ln: Real64 = (k * 6.9314718055994529e-01 + lm) + k * 2.3190468138462996e-17
+        if mode == 2
+            return ln * 0.4342944819032518
+        end if
+        return ln
+    end real_ln32_fast
+
+end Runtime.RtRealmath32

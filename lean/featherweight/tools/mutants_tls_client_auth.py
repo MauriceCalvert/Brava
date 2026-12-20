@@ -1,0 +1,45 @@
+"""TLS client authentication mutants for tools/mutate_tls_crypto.py (checker: check_tls_client_auth.py, #2244)."""
+A = "standard_source/NetTlsClientAuth/net_tls_client_auth.brava"
+W = "standard_source/NetTlsHandshakeWire/net_tls_handshake_wire.brava"
+H = "standard_source/NetTlsServerHello/net_tls_server_hello.brava"
+FILES = [A, W, H]
+T = "check_tls_client_auth.py"
+MUTANTS = [
+    ("CA1", A, "    SCHEME_LIST_BYTES: WireWord = 4\n", "    SCHEME_LIST_BYTES: WireWord = 6\n",
+     "signature_algorithms list length (constant)", T),
+    ("CA2", A, "    REQUEST_EXTENSIONS_BYTES: WireWord = 10\n", "    REQUEST_EXTENSIONS_BYTES: WireWord = 12\n",
+     "CertificateRequest extensions length (constant)", T),
+    ("CA3", A, "    EMPTY_CERTIFICATE_BODY: List(Byte) = List(0, 0, 0, 0)\n",
+     "    EMPTY_CERTIFICATE_BODY: List(Byte) = List(0, 0, 0)\n", "empty Certificate body one octet short (constant)", T),
+    ("CA4", A, '    CLIENT_VERIFY_CONTEXT: String = "TLS 1.3, client CertificateVerify"\n',
+     '    CLIENT_VERIFY_CONTEXT: String = "TLS 1.3, server CertificateVerify"\n',
+     "client signs under the server context string (constant)", T),
+    ("CA5", A, "    VERIFY_PADDING_LENGTH = 64\n", "    VERIFY_PADDING_LENGTH = 32\n",
+     "CertificateVerify padding 64 -> 32 octets (constant)", T),
+    ("CA6", A, "        return scheme == ECDSA_P256_SHA256 or scheme == ED25519_SCHEME\n",
+     "        return scheme == ECDSA_P256_SHA256 or scheme >= ED25519_SCHEME\n",
+     "server accepts schemes its request did not list (pinned)", T),
+    ("CA7", A, "if not size? or size == 0 or Math.remainder", "if not size? or Math.remainder",
+     "empty signature_algorithms list read (pinned)", T),
+    ("CA8", A, "            if item.kind == SIGNATURE_ALGORITHMS_EXTENSION\n",
+     "            if item.kind <> SIGNATURE_ALGORITHMS_EXTENSION\n", "schemes read from another extension (pinned)", T),
+    ("CA9", A, "        if contains(schemes, wanted)\n", "        if count(schemes) > 0\n",
+     "client signs with a scheme the request did not list (pinned)", T),
+    ("CA10", A, "        if body == EMPTY_CERTIFICATE_BODY\n", "        if count(body) <= count(EMPTY_CERTIFICATE_BODY)\n",
+     "short Certificate read as no certificate (pinned)", T),
+    ("CA11", A, "encode_wire_word(ECDSA_P256_SHA256) & encode_wire_word(ED25519_SCHEME)",
+     "encode_wire_word(ED25519_SCHEME) & encode_wire_word(ECDSA_P256_SHA256)",
+     "request lists the schemes in the other order (pinned)", T),
+    ("CA12", A, "& List(VERIFY_SEPARATOR) & transcript_hash", "& transcript_hash",
+     "client content without the separator octet (pinned)", T),
+    ("CA13", W, "    CERTIFICATE_LIST_PREFIX = 4\n", "    CERTIFICATE_LIST_PREFIX = 3\n",
+     "client's empty Certificate one octet short (constant)", T),
+    ("CA14", H, '    SERVER_VERIFY_CONTEXT: String = "TLS 1.3, server CertificateVerify"\n',
+     '    SERVER_VERIFY_CONTEXT: String = "TLS 1.3, client CertificateVerify"\n',
+     "server signs under the client context string (constant)", T),
+    ("CA15", W, "        lower: WireWord = WireWord(Math.remainder(size, DOUBLE_OCTET_RADIX))\n",
+     "        lower: WireWord = WireWord(Math.remainder(size, OCTET_RADIX))\n",
+     "handshake length loses its middle octet (pinned)", T),
+    ("CA16", W, "        return WireWord(high * OCTET_RADIX + low)\n", "        return WireWord(low * OCTET_RADIX + high)\n",
+     "wire words read little-endian (pinned)", T),
+]

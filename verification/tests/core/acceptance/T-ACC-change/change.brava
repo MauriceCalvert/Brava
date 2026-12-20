@@ -1,0 +1,217 @@
+#@test_id:           T-ACC-change
+#@spec:              C-17-2
+#@kind:              claim
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@input_source:      example
+#@purpose:           acceptance
+#@scope:             programme
+#@prove:             off
+
+# change — Exercism acceptance port.
+#
+# Given an infinite supply of coins of given values, find the fewest
+# coins whose sum is the target, returned as an ascending list. This
+# exercises C-17-2: `solve` is a pure function (no gateway in its call
+# graph), so equal inputs yield equal outputs — the program asserts it
+# reproduces the Exercism canonical oracle deterministically.
+#
+# Every `expected` value below is copied VERBATIM from
+#   problem-specifications/exercises/change/canonical-data.json
+# (case uuid in the comment); inputs are copied likewise. Only the
+# implementation is authored here.
+#
+# Algorithm: bottom-up dynamic programming over amounts 0..target.
+# best_count[a] = fewest coins summing to a; best_coin[a] = one coin
+# on an optimal path to a. The optimal multiset for each canonical
+# case is unique, so reconstructing then sorting ascending reproduces
+# the oracle list exactly.
+#
+# Map access: reachability is read with `get(m, k)`, which returns NONE for
+# an unreached amount and the stored count — including a legitimate 0, since
+# amount 0 needs 0 coins — for a reached one, narrowed with `?`. (Findings
+# #235 and #236 fixed the miss-panic and the scalar-`@T` 0/NONE ambiguity
+# that once forced a `contains_key` + `[]` split here.)
+
+use Memory
+use Collections
+
+type Amount is 0..1_000_000              # coin values, sums, indices
+type TargetIn is -1_000_000..1_000_000  # input target (may be negative)
+type CoinCount is 0..1_000_001          # coins in a solution (max 1_000_000),
+                                         # plus one slot for the "unreachable"
+                                         # sentinel big_target+1 (finding #237)
+
+# Outcome of a change computation. A user-defined union carries the error
+# cases (docs/style.md §1: errors travel through a user union, narrowed with
+# `case`); the payload is read only after a `when` narrows the variant.
+type ChangeOutcome is (Coins(values: List(Amount)), CannotMake, NegativeTarget)
+
+# Fewest-coins change. Pure: no gateway in the call graph (C-17-2).
+function solve(coins: List(Amount), target: TargetIn) return ChangeOutcome
+    require none ensure none
+is
+    if target < 0
+        return NegativeTarget
+    end if
+    big_target: Amount = Amount(target)
+
+    best_count: Map(Amount, CoinCount) = Map()
+    best_coin: Map(Amount, Amount) = Map()
+    # Base case: amount 0 needs zero coins.
+    best_count = put(best_count, Amount(0), CoinCount(0))
+
+    for a in 1..big_target
+        # Sentinel: strictly greater than any achievable count. Every change of
+        # amount a uses at most a <= big_target coins (each coin >= 1), so
+        # big_target+1 dominates every real candidate. Was 1_000_000, which
+        # equalled max CoinCount and wrongly rejected a true minimum of
+        # 1_000_000 (finding #237; proof: change_optimality.dfy, BIG=target+1).
+        best_c: CoinCount = CoinCount(big_target) + 1
+        best_k: Amount = 0
+        found: Boolean = FALSE
+        for c in coins
+            if c <= a
+                prev_count: @CoinCount = get(best_count, a - c)
+                if prev_count?
+                    cand: CoinCount = prev_count + 1
+                    if cand < best_c
+                        best_c = cand
+                        best_k = c
+                        found = TRUE
+                    end if
+                end if
+            end if
+        end for
+        if found
+            best_count = put(best_count, a, best_c)
+            best_coin = put(best_coin, a, best_k)
+        end if
+    end for
+
+    reached: @CoinCount = get(best_count, big_target)
+    if not reached?
+        return CannotMake
+    end if
+
+    # Reconstruct one optimal multiset by walking best_coin back to 0, then
+    # sort ascending to match the oracle's canonical order.
+    picked: List(Amount) = List()
+    cur: Amount = big_target
+    while cur > 0
+        value_k: Amount = best_coin[cur]
+        picked = append(picked, value_k)
+        cur = cur - value_k
+    end while
+    ascending: List(Amount) = sort(picked)
+    return Coins(values = ascending)
+end solve
+
+function is_coins(r: ChangeOutcome, expected: List(Amount)) return Boolean
+    require none ensure none
+is
+    case r is
+        when Coins
+            return r.values == expected
+        when CannotMake
+            return FALSE
+        when NegativeTarget
+            return FALSE
+    end case
+end is_coins
+
+function is_cannot_make(r: ChangeOutcome) return Boolean
+    require none ensure none
+is
+    case r is
+        when Coins
+            return FALSE
+        when CannotMake
+            return TRUE
+        when NegativeTarget
+            return FALSE
+    end case
+end is_cannot_make
+
+function is_negative(r: ChangeOutcome) return Boolean
+    require none ensure none
+is
+    case r is
+        when Coins
+            return FALSE
+        when CannotMake
+            return FALSE
+        when NegativeTarget
+            return TRUE
+    end case
+end is_negative
+
+function main() require none ensure none is
+    # d0ebd0e1 — change for 1 cent
+    if not (is_coins( solve(List(Amount(1), Amount(5), Amount(10), Amount(25)), TargetIn(1)), List(Amount(1))))
+        panic "change for 1 cent"
+    end if
+
+    # 36887bea — single coin change
+    if not (is_coins( solve(List(Amount(1), Amount(5), Amount(10), Amount(25), Amount(100)), TargetIn(25)), List(Amount(25))))
+        panic "single coin change"
+    end if
+
+    # cef21ccc — multiple coin change
+    if not (is_coins( solve(List(Amount(1), Amount(5), Amount(10), Amount(25), Amount(100)), TargetIn(15)), List(Amount(5), Amount(10))))
+        panic "multiple coin change"
+    end if
+
+    # d60952bc — change with Lilliputian Coins
+    if not (is_coins( solve(List(Amount(1), Amount(4), Amount(15), Amount(20), Amount(50)), TargetIn(23)), List(Amount(4), Amount(4), Amount(15))))
+        panic "change with Lilliputian Coins"
+    end if
+
+    # 408390b9 — change with Lower Elbonia Coins
+    if not (is_coins( solve(List(Amount(1), Amount(5), Amount(10), Amount(21), Amount(25)), TargetIn(63)), List(Amount(21), Amount(21), Amount(21))))
+        panic "change with Lower Elbonia Coins"
+    end if
+
+    # 7421a4cb — large target values
+    if not (is_coins( solve(List(Amount(1), Amount(2), Amount(5), Amount(10), Amount(20), Amount(50), Amount(100)), TargetIn(999)), List(Amount(2), Amount(2), Amount(5), Amount(20), Amount(20), Amount(50), Amount(100), Amount(100), Amount(100), Amount(100), Amount(100), Amount(100), Amount(100), Amount(100), Amount(100))))
+        panic "large target values"
+    end if
+
+    # f79d2e9b — possible change without unit coins available
+    if not (is_coins( solve(List(Amount(2), Amount(5), Amount(10), Amount(20), Amount(50)), TargetIn(21)), List(Amount(2), Amount(2), Amount(2), Amount(5), Amount(10))))
+        panic "possible change without unit coins available"
+    end if
+
+    # 9a166411 — another possible change without unit coins available
+    if not (is_coins( solve(List(Amount(4), Amount(5)), TargetIn(27)), List(Amount(4), Amount(4), Amount(4), Amount(5), Amount(5), Amount(5))))
+        panic "another possible change without unit coins available"
+    end if
+
+    # ce0f80d5 — a greedy approach is not optimal
+    if not (is_coins( solve(List(Amount(1), Amount(10), Amount(11)), TargetIn(20)), List(Amount(10), Amount(10))))
+        panic "a greedy approach is not optimal"
+    end if
+
+    # bbbcc154 — no coins make 0 change
+    if not (is_coins( solve(List(Amount(1), Amount(5), Amount(10), Amount(21), Amount(25)), TargetIn(0)), List()))
+        panic "no coins make 0 change"
+    end if
+
+    # c8b81d5a — error testing for change smaller than the smallest of coins
+    if not (is_cannot_make( solve(List(Amount(5), Amount(10)), TargetIn(3))))
+        panic "error testing for change smaller than the smallest of coins"
+    end if
+
+    # 3c43e3e4 — error if no combination can add up to target
+    if not (is_cannot_make( solve(List(Amount(5), Amount(10)), TargetIn(94))))
+        panic "error if no combination can add up to target"
+    end if
+
+    # 8fe1f076 — cannot find negative change values
+    if not (is_negative( solve(List(Amount(1), Amount(2), Amount(5)), TargetIn(-5))))
+        panic "cannot find negative change values"
+    end if
+
+end main

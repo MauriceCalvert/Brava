@@ -1,0 +1,177 @@
+-- runtime/process_stream_l0_windows.brava -- a layer of process_stream_windows.brava (rtsplit: no file of the runtime calls up into a file that uses it).
+
+package Runtime.RtProcessStreamL0Plat is
+    use Runtime.RtFatal
+    use Runtime.RtIntrinsics
+    use Runtime.RtMemoryL0
+    use Runtime.RtPlatformL0Plat
+    use Runtime.RtStaticBlock
+    use Runtime.RtStoreKinds
+    use Memory
+
+public
+
+    PW_HANDLE: Count = 0
+
+    PW_PIPES: Count = 8
+
+    PW_JOB: Count = 32
+
+    PW_JOB_ACCOUNTING: Count = 40
+
+    PW_JOB_ACCOUNTING_BYTES: Count = 48
+
+    PW_JOB_LIMITS_BYTES: Count = 144
+
+    PW_JOB_KILL_ON_CLOSE: Count = 8192
+
+    PW_BYTES: Count = 88
+
+    PW_EXIT_WAIT_MS: Count = 5000
+
+    PW_INHERIT: Count = 0
+
+    PW_PIPE: Count = 1
+
+    PW_MERGE_STDOUT: Count = 3
+
+    PW_PENDING: Count = -2
+
+    PW_CANCELLED: Count = -3
+
+    PW_POLL_MS: Count = 2
+
+    PW_CREATE_SUSPENDED: Count = 4
+
+    PW_CREATE_NO_WINDOW: Count = 134_217_728
+
+    function process_handle_valid(handle: @Byte) return Boolean is
+        return handle? and ptr_to_int(handle) <> -1
+    end process_handle_valid
+
+    function process_close_win(handle: @Byte) is
+        if process_handle_valid(handle)
+            Kernel32.close_handle(handle)
+        end if
+    end process_close_win
+
+    function process_win_restrict_job(job: @Byte) return Boolean is
+        limits: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, PW_JOB_LIMITS_BYTES)
+        if not limits?
+            return FALSE
+        end if
+        -- JobObjectExtendedLimitInformation, with LimitFlags at byte 16.
+        store_i64(ptr_add(limits, 16), PW_JOB_KILL_ON_CLOSE)
+        configured: Boolean = Kernel32.set_job_information(job, 9, limits, PW_JOB_LIMITS_BYTES)
+        free(limits)
+        return configured
+    end process_win_restrict_job
+
+    function dos_stream_take(token: Count, index: Count) return Count is
+        slot: @Byte = ptr_add(int_to_ptr(token), raw_add(PW_PIPES, raw_mul(index, 8)))
+        handle: @Byte = load_ptr(slot)
+        store_ptr(slot, NONE)
+        if not handle?
+            return -1
+        end if
+        return ptr_to_int(handle)
+    end dos_stream_take
+
+    function dos_stream_poll(token: Count) return Count is
+        handle: @Byte = load_ptr(int_to_ptr(token))
+        status: Count = Kernel32.wait_for_single_object_ex(handle, 0, FALSE)
+        if status == 258
+            return PW_PENDING
+        end if
+        if status <> 0
+            return -1
+        end if
+        code: @Byte = try_acquire_zeroed(STORE_UNDESCRIBED, 8)
+        if not code?
+            return -1
+        end if
+        result: Count = -1
+        if Kernel32.get_exit_code_process(handle, code)
+            result = load_i64(code)
+        end if
+        free(code)
+        return result
+    end dos_stream_poll
+
+    function dos_stream_terminate(token: Count) return Boolean is
+        process: @Byte = int_to_ptr(token)
+        job: @Byte = load_ptr(ptr_add(process, PW_JOB))
+        handle: @Byte = load_ptr(process)
+        if job?
+            if Kernel32.terminate_job_object(job, 1)
+                return TRUE
+            end if
+            return process_exit_awaited(handle)
+        end if
+        if Kernel32.wait_for_single_object_ex(handle, 0, FALSE) == 0
+            return TRUE
+        end if
+        if Kernel32.terminate_process(handle, 1)
+            return TRUE
+        end if
+        return process_exit_awaited(handle)
+    end dos_stream_terminate
+
+    -- How long a terminate that failed waits for the process to finish by
+    -- itself. Windows refuses to terminate a process that is already
+    -- exiting (ERROR_ACCESS_DENIED), which happens whenever the child
+    -- sees its closed pipes and ends at the moment the release asks it to;
+    -- that child is gone within moments, so the wait is a bound on those
+    -- moments, not a delay of the normal path.
+    function process_exit_awaited(handle: @Byte) return Boolean is
+        return Kernel32.wait_for_single_object_ex(handle, PW_EXIT_WAIT_MS, FALSE) == 0
+    end process_exit_awaited
+
+    function process_win_reap_job(job: @Byte, accounting: @Byte) is
+        -- JobObjectBasicAccountingInformation; ActiveProcesses is the
+        -- DWORD at byte 40. The leader's own handle is already closed.
+        while Kernel32.query_job_information(job, 1, accounting, PW_JOB_ACCOUNTING_BYTES, NONE)
+            if raw_bit_and(load_i64(ptr_add(accounting, 40)), 0xFFFF_FFFF) == 0
+                return
+            end if
+            Kernel32.sleep(1)
+        end while
+        _ = fault_filter(NONE)
+    end process_win_reap_job
+
+    function dos_stream_close_pipe(handle: Count) is
+        process_close_win(int_to_ptr(handle))
+    end dos_stream_close_pipe
+
+    -- Ends a thread-pool wait process_win_transfer registered: no callback
+    -- runs after it (its completion cell is freed with the record).
+    function process_win_unwait(registration: @Byte) is
+        if registration?
+            Kernel32.set_threadpool_wait(registration, NONE, NONE)
+            Kernel32.wait_for_threadpool_wait_callbacks(registration, TRUE)
+            Kernel32.close_threadpool_wait(registration)
+        end if
+    end process_win_unwait
+
+    function dos_stream_now() return Count is
+        lock: @Byte = ptr_add(static_block(), STATIC_PROCESS_CLOCK)
+        reading: @Byte = ptr_add(lock, 8)
+        rate: @Byte = ptr_add(lock, 16)
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        if load_i64(rate) == 0
+            _ = Kernel32.query_performance_frequency(rate)
+        end if
+        frequency: Count = load_i64(rate)
+        measured: Boolean = Kernel32.query_performance_counter(reading)
+        ticks: Count = load_i64(reading)
+        Kernel32.release_srw_lock_exclusive(lock)
+        if (not measured) or frequency < 1000 or frequency > 1_000_000_000_000 or ticks < 0
+            _ = fault_filter(NONE)
+            return 0
+        end if
+        whole: Count = raw_quotient(ticks, frequency)
+        part: Count = raw_sub(ticks, raw_mul(whole, frequency))
+        return raw_add(raw_mul(whole, 1000), raw_quotient(raw_mul(part, 1000), frequency))
+    end dos_stream_now
+
+end Runtime.RtProcessStreamL0Plat

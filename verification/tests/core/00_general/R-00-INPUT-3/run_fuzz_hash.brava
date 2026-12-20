@@ -1,0 +1,199 @@
+#@test_id:           T-00-INPUT-3-run-fuzz-hash
+#@spec:              R-00-INPUT-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     hash: 2000 mutated messages hashed and authenticated
+#@expect-stdout:     hash: key lengths 0 to 200 and digest lengths 0 to 70 compared
+
+# R-00-INPUT-3 / R-00-INPUT-7 (#2068), the deterministic fuzz driver over
+# Hash. For 2000 mutants of a byte string: sha_256 and sha_512 answer 32
+# and 64 bytes and a hex text of twice that, the String and byte forms
+# agree on the same UTF-8, hmac_256 (keyed by the mutant itself, a key
+# over and under the 64-byte block)
+# is 32 bytes, deterministic, and differs from the tag under a key with one
+# byte changed (a key and the same key with trailing zero bytes are one HMAC key by RFC 2104, so a flip, not a
+# mutation, is the difference); constant_time_equal agrees with == on a
+# digest and on a mutated digest (shorter, rotated, spliced or flipped). Key lengths 0 to 200
+# and digest lengths 0 to 70 (a hostile Digest built by hand) never panic.
+
+use Bits
+use Collections
+use Hash
+use Io
+use Memory
+
+type Wide is 0..4_611_686_018_427_387_904
+type Seed is 0..2_147_483_647
+type Place is 1..4_294_967_297
+type Kind is 1..4
+type Tally is 0..4_294_967_297
+
+MASK: Wide = 2_147_483_647
+ROUNDS: Tally = 2000
+
+function next_seed(state: Seed) return Seed require none ensure none is
+    grown: Wide = state * 1_103_515_245 + 12_345
+    return Seed(bit_and(grown, MASK))
+end next_seed
+
+# A place in 1..bound drawn from the state's high bits.
+function place_in(state: Seed, bound: Integral) return Place require none ensure none is
+    if bound < 1 or bound > 1_000_000
+        return 1
+    end if
+    scaled: Wide = shift_right(Wide(state) * bound, 31)
+    return Place(scaled + 1)
+end place_in
+
+function piece(source: List(Byte), from: Integral, stop: Integral) return List(Byte)
+    require none
+    ensure none
+is
+    out: List(Byte) = List()
+    if from < 1 or from > 1_000_000
+        return out
+    end if
+    walk: Place = from
+    while walk < stop and walk <= count(source)
+        out = append(out, source[walk])
+        walk = walk + 1
+    end while
+    return out
+end piece
+
+function join(first: List(Byte), second: List(Byte)) return List(Byte) require none ensure none is
+    out: List(Byte) = first
+    for walk in 1..count(second)
+        out = append(out, second[walk])
+    end for
+    return out
+end join
+
+# A hostile byte: a boundary value or one drawn from the state.
+function hostile_byte(state: Seed) return Byte require none ensure none is
+    pick: Place = place_in(state, 6)
+    case pick is
+        when 1
+            return Byte(0)
+        when 2
+            return Byte(255)
+        when 3
+            return Byte(128)
+        when 4
+            return Byte(127)
+        when others
+            return Byte(bit_and(shift_right(state, 7), 255))
+    end case
+end hostile_byte
+
+# One mutation of data, chosen and placed by the state.
+function mutate(data: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    if count(data) == 0 or count(data) > 1_000_000
+        return data
+    end if
+    at: Place = place_in(state, count(data))
+    kind: Kind = Kind(shift_right(Wide(next_seed(state)) * 4, 31) + 1)
+    case kind is
+        when 1
+            flipped: List(Byte) = append(piece(data, 1, at), hostile_byte(next_seed(next_seed(state))))
+            return join(flipped, piece(data, at + 1, count(data) + 1))
+        when 2
+            return piece(data, 1, at)
+        when 3
+            return join(join(piece(data, 1, at), piece(data, 1, count(data) + 1)), piece(data, at, count(data) + 1))
+        when 4
+            return join(piece(data, at, count(data) + 1), piece(data, 1, at))
+    end case
+end mutate
+
+# Three mutations in a row, from the corpus, each from the state before.
+function mutant(corpus: List(Byte), state: Seed) return List(Byte) require none ensure none is
+    first_state: Seed = next_seed(state)
+    once: List(Byte) = mutate(corpus, first_state)
+    second_state: Seed = next_seed(first_state)
+    twice: List(Byte) = mutate(once, second_state)
+    return mutate(twice, next_seed(second_state))
+end mutant
+
+function fuzz_hash(seed: Seed) return Tally require none ensure none is
+    corpus: List(Byte) = List(Byte(104), Byte(101), Byte(108), Byte(108), Byte(111), Byte(0), Byte(255), Byte(128),
+        Byte(0), Byte(1), Byte(2), Byte(3), Byte(250), Byte(251), Byte(252), Byte(253))
+    mutable state: Seed = seed
+    mutable done: Tally = 0
+    for round in 1..ROUNDS
+        state = next_seed(state)
+        data: List(Byte) = mutant(corpus, state)
+        short: Digest = sha_256(data)
+        long: Digest = sha_512(data)
+        if count(short.bytes) <> 32 or count(long.bytes) <> 64
+            panic "digest of the wrong length"
+        end if
+        if count(to_hex(short)) <> 64 or count(to_hex(long)) <> 128
+            panic "hex text of the wrong length"
+        end if
+        tag: Digest = hmac_256(data, data)
+        again: Digest = hmac_256(data, data)
+        if count(tag.bytes) <> 32 or not constant_time_equal(tag, again) or tag <> again
+            panic "hmac_256 is not deterministic or not 32 bytes"
+        end if
+        at: Place = place_in(next_seed(state), count(data))
+        old_byte: @Byte = get(data, at)
+        if old_byte?
+            other_key: List(Byte) = append(piece(data, 1, at), Byte(bit_xor(old_byte, Byte(1))))
+            other_key = join(other_key, piece(data, at + 1, count(data) + 1))
+            other: Digest = hmac_256(other_key, data)
+            if constant_time_equal(tag, other)
+                panic "two keys differing in one byte gave one tag"
+            end if
+        end if
+        different: Digest = Digest(bytes = mutate(short.bytes, next_seed(state)))
+        if not constant_time_equal(short, short)
+            panic "constant_time_equal rejects a digest equal to itself"
+        end if
+        if (short == different) <> constant_time_equal(short, different)
+            panic "constant_time_equal disagrees with =="
+        end if
+        done = Tally(round)
+    end for
+    return done
+end fuzz_hash
+
+function sized(length: Integral) return List(Byte) require none ensure none is
+    out: List(Byte) = List()
+    for walk in 1..length
+        out = append(out, Byte(bit_and(walk * 7, 255)))
+    end for
+    return out
+end sized
+
+function fuzz_lengths() return Boolean require none ensure none is
+    message: List(Byte) = sized(40)
+    for key_length in 0..200
+        tag: Digest = hmac_256(sized(key_length), message)
+        if count(tag.bytes) <> 32
+            return FALSE
+        end if
+    end for
+    mutable checked: Boolean = TRUE
+    reference: Digest = sha_256(message)
+    for digest_length in 0..70
+        hostile: Digest = Digest(bytes = sized(digest_length))
+        if constant_time_equal(reference, hostile) and digest_length <> 32
+            checked = FALSE
+        end if
+        if count(to_hex(hostile)) <> 2 * digest_length
+            checked = FALSE
+        end if
+    end for
+    return checked
+end fuzz_lengths
+
+function main() require none ensure none is
+    Io.print_line(f"hash: {fuzz_hash(20261214)} mutated messages hashed and authenticated")
+    if fuzz_lengths()
+        Io.print_line("hash: key lengths 0 to 200 and digest lengths 0 to 70 compared")
+    end if
+end main

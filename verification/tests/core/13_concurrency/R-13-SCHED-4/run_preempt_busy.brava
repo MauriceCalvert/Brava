@@ -1,0 +1,86 @@
+#@test_id:           T-13-SCHED-4-run_preempt_busy
+#@spec:              R-13-SCHED-3, R-13-SCHED-4, R-13-SCHED-5, R-13-KILL-1, R-13-KILL-2
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     both workers ran
+#@expect-stdout:     timed out
+#@expect-stdout:     worker cancelled
+#@expect-stdout:     done
+#@requires-backend:  llvm
+#@prove:             off
+
+# Sec. 13.10.1 (finding #586): every loop iteration is a preemption
+# point, so busy tasks that never wait cannot monopolise the processor.
+# Two spinning workers both make progress while the program root waits;
+# the §13.7 "bounded timeout against a long computation" pattern then
+# times out on real time and kills a computation that never waits: the
+# kill is delivered at its next preemption point (R-13-KILL-1).
+use Io
+use Panic
+use Concurrent
+use Clock
+use Time
+use Task
+
+type Num is 0..1_000_000
+
+function spin(progress: SharedSender(Num)) require none ensure none is
+    value_i: Num = 0
+    sent: Boolean = FALSE
+    while TRUE
+        value_i = value_i + 1
+        if value_i == 1000
+            if not sent
+                send(progress, Num(1))
+                sent = TRUE
+            end if
+            value_i = 0
+        end if
+    end while
+end spin
+
+function compute(results: SharedSender(Num)) require none ensure none is
+    value_i: Num = 0
+    try
+        while TRUE
+            value_i = value_i + 1
+            if value_i == 1_000_000
+                value_i = 0
+            end if
+        end while
+    when panic(e)
+        case e is
+            when TaskCancelled
+                Io.print_line("worker cancelled")
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end compute
+
+function main() require none ensure none is
+    progress_out: SharedSender(Num), progress: SharedReceiver(Num) = channel()
+    results_out: SharedSender(Num), results: SharedReceiver(Num) = channel()
+    with fleet: TaskScope = Task.scope()
+        Task.detach(fleet, spin, progress_out)
+        Task.detach(fleet, spin, progress_out)
+        value_a: Num = receive(progress)
+        value_b: Num = receive(progress)
+        Io.print_line("both workers ran")
+    end with
+    with root: TaskScope = Task.scope()
+        worker: Task() = Task.start(root, compute, results_out)
+        select
+            when r: Num = receive(results)
+                Io.print_line("finished")
+            when timeout(milliseconds(50))
+                Io.print_line("timed out")
+                Concurrent.kill(worker)
+                Task.join(worker)
+        end select
+    end with
+    Io.print_line("done")
+end main

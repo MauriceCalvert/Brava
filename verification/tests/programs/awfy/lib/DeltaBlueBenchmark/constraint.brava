@@ -1,0 +1,485 @@
+# Port of deltablue/AbstractConstraint.java, UnaryConstraint.java,
+# BinaryConstraint.java, EditConstraint.java, StayConstraint.java,
+# EqualityConstraint.java, ScaleConstraint.java and Direction.java
+# (Are-We-Fast-Yet).
+#
+# Brava has no inheritance: the four concrete classes are one group with
+# a `kind`, and each overridden method is a `case` over it, the override
+# in each arm (PORTING.md, DeltaBlue). Constraints live in the planner's
+# arena; a reference is a ConstraintId. Java's null direction is the
+# member `Undetermined`. The lambdas of inputsDo / inputsHasOne become
+# the input lists the call sites walk with `for`.
+
+package DeltaBlueBenchmark is
+
+    use Collections
+    use Memory
+    use Math
+    use Som
+
+internal
+
+    type ConstraintKind is (Edit, Stay, Equality, Scale)
+
+    # Direction, with Java's null.
+    type Direction is (Forward, Backward, Undetermined)
+
+    # The fields of every subclass: a unary constraint's `output` is in
+    # v1 (and v2); scale and offset belong to ScaleConstraint.
+    group Constraint is
+        kind: ConstraintKind
+        strength: Strength
+        v1: VariableId
+        v2: VariableId
+        scale: VariableId
+        offset: VariableId
+        direction: Direction
+        satisfied: Boolean
+    end Constraint
+
+    # new EditConstraint / StayConstraint (UnaryConstraint's constructor).
+    function new_unary_constraint(mutable planner: Planner, kind: ConstraintKind,
+                                  v: VariableId, strength: Sym) return ConstraintId
+        require none
+        ensure  none
+    is
+        constraint: Constraint = Constraint(kind = kind, strength = strength_of(strength),
+                                            v1 = v, v2 = v, scale = v, offset = v,
+                                            direction = Direction.Undetermined,
+                                            satisfied = FALSE)
+        id: ConstraintId = store_constraint(mutable planner, constraint)
+        add_constraint(mutable planner, id)
+        return id
+    end new_unary_constraint
+
+    # new EqualityConstraint (BinaryConstraint's constructor).
+    function new_equality_constraint(mutable planner: Planner, var1: VariableId,
+                                     var2: VariableId, strength: Sym) return ConstraintId
+        require none
+        ensure  none
+    is
+        constraint: Constraint = Constraint(kind = ConstraintKind.Equality,
+                                            strength = strength_of(strength),
+                                            v1 = var1, v2 = var2, scale = var1, offset = var1,
+                                            direction = Direction.Undetermined,
+                                            satisfied = FALSE)
+        id: ConstraintId = store_constraint(mutable planner, constraint)
+        add_constraint(mutable planner, id)
+        return id
+    end new_equality_constraint
+
+    # new ScaleConstraint.
+    function new_scale_constraint(mutable planner: Planner, src: VariableId,
+                                  scale: VariableId, offset: VariableId,
+                                  dest: VariableId, strength: Sym) return ConstraintId
+        require none
+        ensure  none
+    is
+        constraint: Constraint = Constraint(kind = ConstraintKind.Scale,
+                                            strength = strength_of(strength),
+                                            v1 = src, v2 = dest, scale = scale, offset = offset,
+                                            direction = Direction.Undetermined,
+                                            satisfied = FALSE)
+        id: ConstraintId = store_constraint(mutable planner, constraint)
+        add_constraint(mutable planner, id)
+        return id
+    end new_scale_constraint
+
+    function get_strength(planner: Planner, c: ConstraintId) return Strength
+        require none
+        ensure  none
+    is
+        return constraint_at(planner, c).strength
+    end get_strength
+
+    function is_input(planner: Planner, c: ConstraintId) return Boolean
+        require none
+        ensure  none
+    is
+        # EditConstraint overrides isInput.
+        return constraint_at(planner, c).kind == ConstraintKind.Edit
+    end is_input
+
+    function is_satisfied(planner: Planner, c: ConstraintId) return Boolean
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                return constraint.satisfied
+            when Equality, Scale
+                return constraint.direction <> Direction.Undetermined
+        end case
+    end is_satisfied
+
+    function add_constraint(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        add_to_graph(mutable planner, c)
+        incremental_add(mutable planner, c)
+    end add_constraint
+
+    function add_to_graph(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                add_constraint_to(mutable planner, constraint.v1, c)
+                update_constraint(mutable planner, c, Constraint(from constraint, satisfied = FALSE))
+            when Equality
+                add_constraint_to(mutable planner, constraint.v1, c)
+                add_constraint_to(mutable planner, constraint.v2, c)
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint, direction = Direction.Undetermined))
+            when Scale
+                add_constraint_to(mutable planner, constraint.v1, c)
+                add_constraint_to(mutable planner, constraint.v2, c)
+                add_constraint_to(mutable planner, constraint.scale, c)
+                add_constraint_to(mutable planner, constraint.offset, c)
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint, direction = Direction.Undetermined))
+        end case
+    end add_to_graph
+
+    function destroy_constraint(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        if is_satisfied(planner, c)
+            incremental_remove(mutable planner, c)
+        end if
+        remove_from_graph(mutable planner, c)
+    end destroy_constraint
+
+    # Java tests each variable for null; a constraint's are never null.
+    function remove_from_graph(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                remove_constraint_from(mutable planner, constraint.v1, c)
+                update_constraint(mutable planner, c, Constraint(from constraint, satisfied = FALSE))
+            when Equality
+                remove_constraint_from(mutable planner, constraint.v1, c)
+                remove_constraint_from(mutable planner, constraint.v2, c)
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint, direction = Direction.Undetermined))
+            when Scale
+                remove_constraint_from(mutable planner, constraint.v1, c)
+                remove_constraint_from(mutable planner, constraint.v2, c)
+                remove_constraint_from(mutable planner, constraint.scale, c)
+                remove_constraint_from(mutable planner, constraint.offset, c)
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint, direction = Direction.Undetermined))
+        end case
+    end remove_from_graph
+
+    # chooseMethod; Java's Direction result is never read.
+    function choose_method(mutable planner: Planner, c: ConstraintId, mark: Mark)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                output: VariableId = constraint.v1
+                satisfied: Boolean = get_mark(planner, output) <> mark
+                                     and stronger(constraint.strength, get_walk_strength(planner, output))
+                update_constraint(mutable planner, c, Constraint(from constraint, satisfied = satisfied))
+            when Equality, Scale
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint,
+                                             direction = binary_direction(planner, constraint, mark)))
+        end case
+    end choose_method
+
+    function execute(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                # Edit and stay constraints do nothing.
+            when Equality
+                if constraint.direction == Direction.Forward
+                    set_value(mutable planner, constraint.v2, get_value(planner, constraint.v1))
+                else
+                    set_value(mutable planner, constraint.v1, get_value(planner, constraint.v2))
+                end if
+            when Scale
+                execute_scale(mutable planner, constraint)
+        end case
+    end execute
+
+    # inputsDo: the variables Java hands the lambda.
+    function inputs_do(constraint: Constraint) return List(VariableId)
+        require none
+        ensure  none
+    is
+        case constraint.kind is
+            when Edit, Stay
+                return List()
+            when Equality
+                if constraint.direction == Direction.Forward
+                    return List(constraint.v1)
+                end if
+                return List(constraint.v2)
+            when Scale
+                if constraint.direction == Direction.Forward
+                    return List(constraint.v1, constraint.scale, constraint.offset)
+                end if
+                return List(constraint.v2, constraint.scale, constraint.offset)
+        end case
+    end inputs_do
+
+    # inputsHasOne: the variables Java tests (ScaleConstraint keeps
+    # BinaryConstraint's).
+    function inputs_has_one(constraint: Constraint) return List(VariableId)
+        require none
+        ensure  none
+    is
+        case constraint.kind is
+            when Edit, Stay
+                return List()
+            when Equality, Scale
+                if constraint.direction == Direction.Forward
+                    return List(constraint.v1)
+                end if
+                return List(constraint.v2)
+        end case
+    end inputs_has_one
+
+    function inputs_known(planner: Planner, c: ConstraintId, mark: Mark) return Boolean
+        require none
+        ensure  none
+    is
+        for v in inputs_has_one(constraint_at(planner, c))
+            if not (get_mark(planner, v) == mark or get_stay(planner, v)
+                    or get_determined_by(planner, v) == NO_CONSTRAINT)
+                return FALSE
+            end if
+        end for
+        return TRUE
+    end inputs_known
+
+    function mark_unsatisfied(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                update_constraint(mutable planner, c, Constraint(from constraint, satisfied = FALSE))
+            when Equality, Scale
+                update_constraint(mutable planner, c,
+                                  Constraint(from constraint, direction = Direction.Undetermined))
+        end case
+    end mark_unsatisfied
+
+    function get_output(planner: Planner, c: ConstraintId) return VariableId
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                return constraint.v1
+            when Equality, Scale
+                if constraint.direction == Direction.Forward
+                    return constraint.v2
+                end if
+                return constraint.v1
+        end case
+    end get_output
+
+    function recalculate(mutable planner: Planner, c: ConstraintId)
+        require none
+        ensure  none
+    is
+        constraint: Constraint = constraint_at(planner, c)
+        case constraint.kind is
+            when Edit, Stay
+                output: VariableId = constraint.v1
+                set_walk_strength(mutable planner, output, constraint.strength)
+                set_stay(mutable planner, output, not is_input(planner, c))
+                if get_stay(planner, output)
+                    execute(mutable planner, c)  # stay optimization
+                end if
+            when Equality, Scale
+                input: VariableId = constraint.v2
+                out: VariableId = constraint.v1
+                if constraint.direction == Direction.Forward
+                    input = constraint.v1
+                    out = constraint.v2
+                end if
+                set_walk_strength(mutable planner, out,
+                                  weakest(constraint.strength, get_walk_strength(planner, input)))
+                stay: Boolean = get_stay(planner, input)
+                if constraint.kind == ConstraintKind.Scale
+                    stay = stay and get_stay(planner, constraint.scale)
+                           and get_stay(planner, constraint.offset)
+                end if
+                set_stay(mutable planner, out, stay)
+                if get_stay(planner, out)
+                    execute(mutable planner, c)  # stay optimization
+                end if
+        end case
+    end recalculate
+
+    # AbstractConstraint.satisfy: the overridden constraint, or
+    # NO_CONSTRAINT.
+    function satisfy(mutable planner: Planner, c: ConstraintId, mark: Mark) return ConstraintRef
+        require none
+        ensure  none
+    is
+        overridden: ConstraintRef = NO_CONSTRAINT
+        choose_method(mutable planner, c, mark)
+        if is_satisfied(planner, c)
+            for input in inputs_do(constraint_at(planner, c))
+                set_mark(mutable planner, input, mark)
+            end for
+            out: VariableId = get_output(planner, c)
+            overridden = get_determined_by(planner, out)
+            overridden_id: @ConstraintId = ConstraintId'try(overridden)
+            if overridden_id?
+                mark_unsatisfied(mutable planner, overridden_id)
+            end if
+            set_determined_by(mutable planner, out, c)
+            if not add_propagate(mutable planner, c, mark)
+                panic "Cycle encountered"
+            end if
+            set_mark(mutable planner, out, mark)
+        else
+            overridden = NO_CONSTRAINT
+            if same_as(get_strength(planner, c), required())
+                panic "Could not satisfy a required constraint"
+            end if
+        end if
+        return overridden
+    end satisfy
+
+    function constraint_at(planner: Planner, c: ConstraintId) return Constraint
+        require none
+        ensure  none
+    is
+        constraints: List(Constraint) = planner.constraints
+        position: @Position(constraints) = Position(constraints)'try(c)
+        if not position?
+            panic "no such constraint"
+        end if
+        return constraints[position]
+    end constraint_at
+
+private
+
+    function store_constraint(mutable planner: Planner, constraint: Constraint) return ConstraintId
+        require none
+        ensure  none
+    is
+        constraints: List(Constraint) = planner.constraints
+        planner = Planner(from planner, constraints = List())
+        constraints = append(constraints, constraint)
+        planner = Planner(from planner, constraints = constraints)
+        id: @ConstraintId = ConstraintId'try(count(constraints))
+        if not id?
+            panic "too many constraints"
+        end if
+        return id
+    end store_constraint
+
+    function update_constraint(mutable planner: Planner, c: ConstraintId, constraint: Constraint)
+        require none
+        ensure  none
+    is
+        constraints: List(Constraint) = planner.constraints
+        planner = Planner(from planner, constraints = List())
+        position: @Position(constraints) = Position(constraints)'try(c)
+        if not position?
+            panic "no such constraint"
+        end if
+        constraints[position] = constraint
+        planner = Planner(from planner, constraints = constraints)
+    end update_constraint
+
+    # BinaryConstraint.chooseMethod.
+    function binary_direction(planner: Planner, constraint: Constraint, mark: Mark) return Direction
+        require none
+        ensure  none
+    is
+        v1: VariableId = constraint.v1
+        v2: VariableId = constraint.v2
+        strength: Strength = constraint.strength
+        if get_mark(planner, v1) == mark
+            if get_mark(planner, v2) <> mark and stronger(strength, get_walk_strength(planner, v2))
+                return Direction.Forward
+            end if
+            return Direction.Undetermined
+        end if
+        if get_mark(planner, v2) == mark
+            if get_mark(planner, v1) <> mark and stronger(strength, get_walk_strength(planner, v1))
+                return Direction.Backward
+            end if
+            return Direction.Undetermined
+        end if
+        if weaker(get_walk_strength(planner, v1), get_walk_strength(planner, v2))
+            if stronger(strength, get_walk_strength(planner, v1))
+                return Direction.Backward
+            end if
+            return Direction.Undetermined
+        end if
+        if stronger(strength, get_walk_strength(planner, v2))
+            return Direction.Forward
+        end if
+        return Direction.Undetermined
+    end binary_direction
+
+    # ScaleConstraint.execute.
+    function execute_scale(mutable planner: Planner, constraint: Constraint)
+        require none
+        ensure  none
+    is
+        scale: VariableValue = get_value(planner, constraint.scale)
+        offset: VariableValue = get_value(planner, constraint.offset)
+        if constraint.direction == Direction.Forward
+            forward: @VariableValue = VariableValue'try(get_value(planner, constraint.v1) * scale + offset)
+            if not forward?
+                panic "ScaleConstraint value overflows a Java int"
+            end if
+            set_value(mutable planner, constraint.v2, forward)
+        else
+            backward: @VariableValue = VariableValue'try(java_divide(get_value(planner, constraint.v2) - offset, scale))
+            if not backward?
+                panic "ScaleConstraint value overflows a Java int"
+            end if
+            set_value(mutable planner, constraint.v1, backward)
+        end if
+    end execute_scale
+
+    type Difference is -4_294_967_295..4_294_967_295
+    type Divisor is Difference 1..2_147_483_648
+
+    # Java's int `/`: truncates toward zero (Math.quotient is Euclidean).
+    function java_divide(dividend: Difference, divisor: VariableValue) return Difference
+        require none
+        ensure  none
+    is
+        dividend_magnitude: Difference = abs(dividend)
+        divisor_magnitude: @Divisor = Divisor'try(abs(Difference(divisor)))
+        if not divisor_magnitude?
+            panic "/ by zero"
+        end if
+        magnitude: Difference = Math.quotient(dividend_magnitude, Difference(divisor_magnitude))
+        if (dividend < 0) xor (divisor < 0)
+            return -magnitude
+        end if
+        return magnitude
+    end java_divide
+
+end DeltaBlueBenchmark

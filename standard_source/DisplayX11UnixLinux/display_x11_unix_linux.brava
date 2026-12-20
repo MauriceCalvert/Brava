@@ -1,0 +1,171 @@
+# display_x11_unix_linux.brava
+#
+# DisplayX11Unix on Linux (R-17-DISPLAY-X11-0): the socket, connect,
+# poll, send, receive and close system calls that NetLinuxNative binds,
+# with address family AF_UNIX and type SOCK_STREAM, connecting only to
+# `/tmp/.X11-unix/X<n>`. The runtime entries are Net's Linux provider's
+# own; nothing here binds, listens or uses the abstract namespace.
+
+gateway DisplayX11UnixLinux provides DisplayX11Unix is
+    use Collections
+    use DisplayX11Unix
+    use Hardware
+    use Memory
+    use Utf8
+    function unix_connect(display: UnixDisplayNumber) return UnixOpened
+        require none ensure none is
+        AF_UNIX: Hardware.Int64 = 1
+        opened: Hardware.Int64 = open_native(AF_UNIX, FALSE, FALSE)
+        socket: @UnixSocket = UnixSocket'try(opened)
+        if opened < Hardware.Int64(0) or not socket?
+            return UnixOpened(socket = NO_UNIX_SOCKET, outcome = UnixFailed)
+        end if
+        # struct sockaddr_un: family AF_UNIX (1, 16 bits little-endian), the
+        # path, its terminating zero.
+        address: List(Byte) = List(Byte(1), Byte(0)) & Utf8.encode(f"/tmp/.X11-unix/X{display}") & List(Byte(0))
+        status: Hardware.Int64 = connect_os(opened, buffer_data(address), Hardware.Int64(count(address)))
+        # The address list is read after the call, so it outlives the pointer.
+        if count(address) < 3
+            close_native(opened)
+            return UnixOpened(socket = NO_UNIX_SOCKET, outcome = UnixFailed)
+        end if
+        # errno: EISCONN; EAGAIN, EINPROGRESS, EALREADY, EINTR; ENOENT,
+        # ENOTDIR; ECONNREFUSED, EACCES, EPERM
+        outcome: UnixOutcome = UnixFailed
+        if status == Hardware.Int64(0) or status == Hardware.Int64(-106)
+            outcome = UnixDone
+        elsif status == Hardware.Int64(-11) or status == Hardware.Int64(-115) or status == Hardware.Int64(-114) or
+              status == Hardware.Int64(-4)
+            outcome = UnixPending
+        elsif status == Hardware.Int64(-2) or status == Hardware.Int64(-20)
+            outcome = UnixAbsent
+        elsif status == Hardware.Int64(-111) or status == Hardware.Int64(-13) or status == Hardware.Int64(-1)
+            outcome = UnixRefused
+        else
+            outcome = UnixFailed
+        end if
+        case outcome is
+            when UnixDone | UnixPending
+                return UnixOpened(socket = socket, outcome = outcome)
+            when UnixAbsent | UnixRefused | UnixClosed | UnixFailed
+                close_native(opened)
+                return UnixOpened(socket = NO_UNIX_SOCKET, outcome = outcome)
+        end case
+    end unix_connect
+
+    function unix_finish(socket: UnixSocket) return UnixOutcome
+        require none ensure none is
+        status: Hardware.Int64 = finish_connect_os(Hardware.Int64(socket))
+        # errno: EISCONN; EAGAIN, EINPROGRESS, EALREADY, EINTR, ENOTCONN;
+        # ECONNREFUSED
+        if status == Hardware.Int64(0) or status == Hardware.Int64(-106)
+            return UnixDone
+        end if
+        if status == Hardware.Int64(-11) or status == Hardware.Int64(-115) or status == Hardware.Int64(-114) or
+           status == Hardware.Int64(-4) or status == Hardware.Int64(-107)
+            return UnixPending
+        end if
+        if status == Hardware.Int64(-111)
+            return UnixRefused
+        end if
+        return UnixFailed
+    end unix_finish
+
+    function unix_wait(socket: UnixSocket, writing: Boolean, timeout: UnixMilliseconds) return UnixWaitOutcome
+        require none ensure none is
+        status: Hardware.Int64 = wait_os(Hardware.Int64(socket), writing, Hardware.Int64(timeout))
+        if status == Hardware.Int64(0)
+            return UnixReady
+        end if
+        if status == Hardware.Int64(1)
+            return UnixTimedOut
+        end if
+        if status == Hardware.Int64(2)
+            return UnixCancelled
+        end if
+        return UnixWaitFailed
+    end unix_wait
+
+    function unix_send(socket: UnixSocket, bytes: List(Byte)) return UnixSent
+        require none ensure none is
+        size: Hardware.Int64 = Hardware.Int64(count(bytes))
+        if size > Hardware.Int64(UNIX_CHUNK_BYTES)
+            size = Hardware.Int64(UNIX_CHUNK_BYTES)
+        end if
+        if size == Hardware.Int64(0)
+            return UnixSent(sent = 0, outcome = UnixDone)
+        end if
+        prefix: List(Byte) = byte_prefix(bytes, size)
+        got: Hardware.Int64 = send_os(Hardware.Int64(socket), buffer_data(prefix), size)
+        # The prefix is read after the call, so it outlives the pointer.
+        sent: @UnixCount = UnixCount'try(got)
+        if got > size or Hardware.Int64(count(prefix)) <> size
+            return UnixSent(sent = 0, outcome = UnixFailed)
+        end if
+        if sent?
+            if got == Hardware.Int64(0)
+                return UnixSent(sent = 0, outcome = UnixClosed)
+            end if
+            return UnixSent(sent = sent, outcome = UnixDone)
+        end if
+        # errno: EAGAIN; EPIPE, ECONNRESET, ENOTCONN
+        if got == Hardware.Int64(-11)
+            return UnixSent(sent = 0, outcome = UnixPending)
+        end if
+        if got == Hardware.Int64(-32) or got == Hardware.Int64(-104) or got == Hardware.Int64(-107)
+            return UnixSent(sent = 0, outcome = UnixClosed)
+        end if
+        return UnixSent(sent = 0, outcome = UnixFailed)
+    end unix_send
+
+    function unix_receive(socket: UnixSocket) return UnixReceived
+        require none ensure none is
+        bytes: List(Byte) = byte_buffer(Hardware.Int64(UNIX_CHUNK_BYTES))
+        got: Hardware.Int64 = receive_os(Hardware.Int64(socket), buffer_data(bytes), Hardware.Int64(UNIX_CHUNK_BYTES))
+        if got < Hardware.Int64(0)
+            # errno: EAGAIN; EPIPE, ECONNRESET, ENOTCONN
+            if got == Hardware.Int64(-11)
+                return UnixReceived(bytes = List(), outcome = UnixPending)
+            end if
+            if got == Hardware.Int64(-32) or got == Hardware.Int64(-104) or got == Hardware.Int64(-107)
+                return UnixReceived(bytes = List(), outcome = UnixClosed)
+            end if
+            return UnixReceived(bytes = List(), outcome = UnixFailed)
+        end if
+        if got > Hardware.Int64(UNIX_CHUNK_BYTES)
+            return UnixReceived(bytes = List(), outcome = UnixFailed)
+        end if
+        limit_buffer(bytes, got)
+        return UnixReceived(bytes = bytes, outcome = UnixDone)
+    end unix_receive
+
+    function unix_close(socket: UnixSocket)
+        require none ensure none is
+        if socket >= 0
+            close_native(Hardware.Int64(socket))
+        end if
+    end unix_close
+
+    function open_native(domain: Hardware.Int64, ipv6: Boolean, datagram: Boolean) return Hardware.Int64
+        is external "" "brava_rt_net_linux_open"
+    function connect_os(endpoint: Hardware.Int64, address: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_connect"
+    function finish_connect_os(endpoint: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_finish_connect"
+    function wait_os(endpoint: Hardware.Int64, write_ready: Boolean, timeout: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_wait"
+    function send_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_send_stream"
+    function receive_os(endpoint: Hardware.Int64, buffer: Hardware.Pointer, size: Hardware.Int64)
+        return Hardware.Int64 is external "" "brava_rt_net_linux_receive_stream"
+    function close_native(endpoint: Hardware.Int64)
+        is external "" "brava_rt_net_linux_close"
+    function byte_buffer(capacity: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_new"
+    function byte_prefix(data: List(Byte), size: Hardware.Int64) return List(Byte)
+        is external "" "brava_rt_net_bytes_prefix"
+    function buffer_data(data: List(Byte)) return Hardware.Pointer
+        is external "" "brava_rt_net_bytes_data"
+    function limit_buffer(data: List(Byte), size: Hardware.Int64)
+        is external "" "brava_rt_net_bytes_set_length"
+end DisplayX11UnixLinux

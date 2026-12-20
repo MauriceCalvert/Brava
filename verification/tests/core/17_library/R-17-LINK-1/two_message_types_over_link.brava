@@ -1,0 +1,125 @@
+#@test_id:           T-17-LINK-1-two_message_types_over_link
+#@spec:              R-17-LINK-1, R-16-LAYOUT-7, R-13-SEND-3
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     question 3 asks why
+#@expect-stdout:     answer 3 says because
+#@expect-stdout:     question 4 asks how
+#@expect-stdout:     answer 4 says carefully
+# Each end of a link carries its own message type: the parent sends
+# Question groups and receives Answer unions, the child the reverse. One
+# program holds the send and the receive of both types, so the link's
+# generic send and receive are each instantiated twice; each instance
+# must use the codec of its own type (finding #2247: the codecs were keyed
+# on the type parameter, so every instance used the first one's).
+use Args
+use Clock
+use Collections
+use Concurrent
+use File
+use Io
+use Memory
+use Process
+use Streams
+use Time
+
+type Number is 1..1_000
+type Text is BoundedString(64)
+group Question is
+    number: Number
+    words: Text
+    urgent: Boolean
+end Question
+type Answer is (Said(number: Number, words: Text), Silent)
+
+function reply_to(question: Question) return Answer require none ensure none is
+    reply: Text = "carefully"
+    if to_string(question.words) == "why"
+        reply = "because"
+    end if
+    return Said(number = question.number, words = reply)
+end reply_to
+
+# The child: answers each question until the link ends.
+function answer() require none ensure none is
+    deadline: Instant = mark() + seconds(20)
+    with link: Link(Answer, Question) = parent_link(deadline)
+        with incoming: RemoteReceiver(Question) = take_receiver(link)
+            with outgoing: RemoteSender(Answer) = take_sender(link)
+                open: Boolean = TRUE
+                while open
+                    message: Result(Question, LinkError) = Concurrent.receive(incoming, deadline)
+                    case message is
+                        when Ok
+                            _ = Concurrent.send(outgoing, reply_to(message.value), deadline)
+                        when Err
+                            open = FALSE
+                    end case
+                end while
+            when Err(failure)
+                panic f"child could not take its sender: {failure.kind}"
+            end with
+        when Err(failure)
+            panic f"child could not take its receiver: {failure.kind}"
+        end with
+    when Err(failure)
+        panic f"child link failed: {failure.kind}"
+    end with
+end answer
+
+function main() require none ensure none is
+    if arg_count() == 1
+        answer()
+        return
+    end if
+    argument: @OsName = from_string("child")
+    if not argument?
+        panic "no argument"
+    end if
+    deadline: Instant = mark() + seconds(20)
+    why: Text = "why"
+    how: Text = "how"
+    questions: List(Question) = List(Question(number = 3, words = why, urgent = TRUE),
+                                     Question(number = 4, words = how, urgent = FALSE))
+    with child: Child = Process.start(linked(program_name(), List(argument)), deadline)
+        with link: Link(Question, Answer) = take_link(child, deadline)
+            with outgoing: RemoteSender(Question) = take_sender(link)
+                with incoming: RemoteReceiver(Answer) = take_receiver(link)
+                    for question in questions
+                        print_line(f"question {question.number} asks " & to_string(question.words))
+                        sent: Result(ByteOffset, LinkError) = Concurrent.send(outgoing, question, deadline)
+                        case sent is
+                            when Ok
+                            when Err
+                                panic f"send failed: {sent.error.kind}"
+                        end case
+                        back: Result(Answer, LinkError) = Concurrent.receive(incoming, deadline)
+                        case back is
+                            when Ok
+                                said: Answer = back.value
+                                case said is
+                                    when Said
+                                        print_line(f"answer {said.number} says " & to_string(said.words))
+                                    when Silent
+                                        panic "the child said nothing"
+                                end case
+                            when Err
+                                panic f"receive failed: {back.error.kind}"
+                        end case
+                    end for
+                when Err(failure)
+                    panic f"parent could not take its receiver: {failure.kind}"
+                end with
+            when Err(failure)
+                panic f"parent could not take its sender: {failure.kind}"
+            end with
+        when Err(failure)
+            panic f"parent link failed: {failure.kind}"
+        end with
+    when Err(failure)
+        panic f"could not start the child: {failure.kind}"
+    end with
+end main
