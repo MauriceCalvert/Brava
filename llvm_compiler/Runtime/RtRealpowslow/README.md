@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtRealpowslow/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The slow path of power.
 

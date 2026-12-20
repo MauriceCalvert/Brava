@@ -2,7 +2,7 @@
 
 # `standard_source/Curve25519/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Raw RFC 7748 X25519 Montgomery ladder.
 

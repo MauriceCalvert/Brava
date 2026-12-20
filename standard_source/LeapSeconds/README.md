@@ -2,7 +2,7 @@
 
 # `standard_source/LeapSeconds/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The leap-second table (§17.14.5, R-17-CLOCK-19): the relation between TAI and UTC as versioned library data.
 

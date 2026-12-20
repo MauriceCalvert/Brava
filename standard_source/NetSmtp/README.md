@@ -2,7 +2,7 @@
 
 # `standard_source/NetSmtp/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 SMTP submission values consumed by Net.smtp_submit.
 

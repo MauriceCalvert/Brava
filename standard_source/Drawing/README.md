@@ -2,7 +2,7 @@
 
 # `standard_source/Drawing/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.46 Drawing: pictures as data (docs/graphics/04_drawing.md) and their exact rasterization (docs/graphics/06_rasterizer.md).
 

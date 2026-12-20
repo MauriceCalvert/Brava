@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtNetBuffers/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Socket gateways hand the OS a packed byte buffer owned by a Brava list.
 

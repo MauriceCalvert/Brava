@@ -2,7 +2,7 @@
 
 # `examples/astar/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A* pathfinding on a 2D grid.
 

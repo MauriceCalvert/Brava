@@ -2,7 +2,7 @@
 
 # `examples/htmlformat/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A pretty-printer for HTML.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/ClockWindows/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The Windows provider for Clock's is separate slots (§12.14, §17.14.6 R-17-CLOCK-20).
 

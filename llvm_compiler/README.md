@@ -18,7 +18,7 @@ bravac, the Brava compiler, written in Go: scanner, parser, checker, prover and 
 | [`parse/`](parse/README.md) | Package parse implements Pass 2 of the Brava LLVM compiler. |
 | [`pkg/`](pkg/README.md) | Package pkg implements the .bravai interface-file reader and writer. |
 | [`prove/`](prove/README.md) | Package prove is the proof layer of bravac: the path-sensitive interval analysis of R-00-VERIFY-7 that discharges every logic-panic site of R-00-VERIFY-4 or reports it as E_UNPROVEN. |
-| [`Runtime/`](Runtime/) | The language runtime, written in Brava. Each package is built as its own unit; a package ending in Plat holds platform-specific parts, and one ending in L0 or L1 is a lower layer of the package of the same stem. |
+| [`Runtime/`](Runtime/README.md) | The language runtime, written in Brava. Each package is built as its own unit; a package ending in Plat holds platform-specific parts, and one ending in L0 or L1 is a lower layer of the package of the same stem. |
 | [`runtime_debug_src/`](runtime_debug_src/README.md) | Guarded debug allocator (-debug-heap). |
 | [`scan/`](scan/README.md) | Package scan implements Pass 1 of the Brava LLVM compiler: lexical analysis. |
 | [`go.mod`](go.mod) |  |

@@ -2,7 +2,7 @@
 
 # `standard_source/NetDer/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 DER identifier, definite length and primitive values used by certificates (X.690).
 

@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsHandshakeWire/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Framing and bounded parsing of the TLS 1.3 server handshake flight.
 

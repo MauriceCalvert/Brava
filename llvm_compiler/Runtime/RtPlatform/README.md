@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtPlatform/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The Linux platform layer (x86-64, no C library).
 

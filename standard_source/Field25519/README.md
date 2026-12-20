@@ -2,7 +2,7 @@
 
 # `standard_source/Field25519/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Arithmetic modulo 2^255 - 19, represented by sixteen radix-2^16 limbs.
 

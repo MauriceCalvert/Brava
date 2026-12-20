@@ -2,7 +2,7 @@
 
 # `standard_source/IoChannels/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Common bounded message construction for byte-oriented I/O services.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/ClockZoneWindows/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Windows ICU adapter for ClockWindows.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/Io/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Console input and output.
 

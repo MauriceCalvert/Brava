@@ -2,7 +2,7 @@
 
 # `examples/iterable_indexing/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Five real-world programs that select elements of a collection with another iterable — the lazy query s.at (ix), whose argument is any Iterable of positions (a List) or keys (a Map).
 

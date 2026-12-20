@@ -2,7 +2,7 @@
 
 # `standard_source/NetSmtpSubmission/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 SMTP submission state transitions and envelope formatting.
 

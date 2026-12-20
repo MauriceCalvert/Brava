@@ -2,7 +2,7 @@
 
 # `standard_source/NetSystem/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The monomorphic provider boundary for Net.
 

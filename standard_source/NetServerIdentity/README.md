@@ -2,7 +2,7 @@
 
 # `standard_source/NetServerIdentity/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The parts of a TLS server identity (R-17-NET-15): a PEM certificate chain and a PKCS#8 private key read from two files, checked against each other.
 

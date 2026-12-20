@@ -2,7 +2,7 @@
 
 # `verification/tests/core/claims/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 These six directories belong to an earlier register of safety claims, whose ids have the form C-<chapter>-<n>.
 

@@ -2,7 +2,7 @@
 
 # `examples/forex/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A currency conversion system that handles five currencies (EUR, GBP, USD, CHF, JPY) with market-convention pair ordering, exact decimal arithmetic for monetary amounts, and approximate (IEEE double) arithmetic for …
 

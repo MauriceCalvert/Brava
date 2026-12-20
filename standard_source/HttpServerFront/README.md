@@ -2,7 +2,7 @@
 
 # `standard_source/HttpServerFront/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The front end's logic for one connection (§17.50.3 to §17.50.6), shared by the front end over sockets and the scripted front end (R-17-HTTPD-18).
 

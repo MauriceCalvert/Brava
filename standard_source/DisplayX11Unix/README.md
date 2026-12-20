@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayX11Unix/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49.9 R-17-DISPLAY-X11-0: the one Unix-domain form Brava permits, a stream connection to an X server's socket /tmp/.X11-unix/X<n>.
 

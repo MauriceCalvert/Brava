@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtStoreCount/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The Store's count primitives for the runtime's own Brava code.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsServer/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and fail-closed rules apply with the roles swapped (R-17-NET-4).
 

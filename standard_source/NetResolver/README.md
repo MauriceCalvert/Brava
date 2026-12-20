@@ -2,7 +2,7 @@
 
 # `standard_source/NetResolver/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 DNS resolution over the shared socket provider.
 

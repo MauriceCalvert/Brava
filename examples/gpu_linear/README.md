@@ -2,7 +2,7 @@
 
 # `examples/gpu_linear/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Demonstrates the full CPU → GPU → CPU pipeline for a single linear layer with ReLU activation, addressing the five issues a skilled GPU programmer would raise about a naive design.
 

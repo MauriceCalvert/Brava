@@ -2,7 +2,7 @@
 
 # `standard_source/Time/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Time (§17.14): the pure half of the time library.
 

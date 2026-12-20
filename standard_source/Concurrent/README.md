@@ -2,7 +2,7 @@
 
 # `standard_source/Concurrent/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Lightweight concurrency: typed channels and cancellation.
 

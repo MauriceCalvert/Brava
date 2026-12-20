@@ -2,7 +2,7 @@
 
 # `standard_source/ChachaAeadCore/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 IETF ChaCha20-Poly1305 AEAD (RFC 8439).
 

@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsClient/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS 1.3 client handshake shared by HTTPS and SMTP.
 

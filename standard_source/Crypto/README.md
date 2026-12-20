@@ -2,7 +2,7 @@
 
 # `standard_source/Crypto/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Software candidate for the public cryptographic primitives.
 

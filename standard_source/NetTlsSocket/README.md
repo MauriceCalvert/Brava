@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsSocket/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS 1.3 record transport over a borrowed connected socket.
 

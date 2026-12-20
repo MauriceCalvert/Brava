@@ -2,7 +2,7 @@
 
 # `examples/bit_buffer/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A package for reading and writing values at arbitrary bit widths and offsets within a byte buffer.
 

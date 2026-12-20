@@ -2,7 +2,7 @@
 
 # `standard_source/DirectoryStringPrep/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 RFC 4518 caseIgnoreMatch for stored values, using the pinned Unicode 3.2 tables.
 

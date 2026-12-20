@@ -2,7 +2,7 @@
 
 # `standard_source/Ascii/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Text whose every character is one of the 128 ASCII code points (§17.34).
 

@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtCallbacks/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 A gateway callback's record and ring (§16.4, R-16-CB-*).
 

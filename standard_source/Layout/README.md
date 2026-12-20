@@ -2,7 +2,7 @@
 
 # `standard_source/Layout/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Layouts over bytes, for ordinary code (§17.32, §16.11.6 R-16-LAYOUT-11): a pure package, usable outside gateways, that decodes a List (Byte) already in hand into a domain value and encodes one back.
 

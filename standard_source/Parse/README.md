@@ -2,7 +2,7 @@
 
 # `standard_source/Parse/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Text recognition and parsing through typed combinators.
 

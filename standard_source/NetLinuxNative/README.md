@@ -2,7 +2,7 @@
 
 # `standard_source/NetLinuxNative/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Brava bindings for the Linux runtime's socket system calls.
 

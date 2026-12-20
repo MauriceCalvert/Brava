@@ -2,7 +2,7 @@
 
 # `standard_source/NetCertificatePolicy/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 RFC 5280 policy validation with RFC 9618's per-depth policy state.
 

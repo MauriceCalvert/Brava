@@ -2,7 +2,7 @@
 
 # `standard_source/Poly1305Core/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Poly1305 in radix 2^26 (RFC 8439).
 

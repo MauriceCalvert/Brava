@@ -2,7 +2,7 @@
 
 # `standard_source/NetX509/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Structural X.509 certificate reader.
 

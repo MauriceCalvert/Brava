@@ -2,7 +2,7 @@
 
 # `examples/genome/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A Smith-Waterman local sequence alignment implementation for DNA.
 

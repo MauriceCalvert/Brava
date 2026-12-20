@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtProcessStreamL0Plat/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 A layer of process_stream_linux.brava.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/ProcessHostLinux/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Bind ProcessHost's pathname operations to the target runtime.
 

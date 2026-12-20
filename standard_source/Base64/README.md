@@ -2,7 +2,7 @@
 
 # `standard_source/Base64/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.43 Base64: RFC 4648 §4 encoding (standard alphabet, = padding) with strict decoding (R-17-BASE64-1..2, docs/graphics/01_inflate.md §2).
 

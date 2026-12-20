@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtStaticBlock/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The runtime's static storage.
 

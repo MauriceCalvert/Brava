@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayHostBrowser/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display, the browser host (R-17-DISPLAY-WEB-1..4): one page served over HTTP on 127.0.0.1 and one WebSocket (RFC 6455) to it.
 

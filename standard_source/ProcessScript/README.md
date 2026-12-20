@@ -2,7 +2,7 @@
 
 # `standard_source/ProcessScript/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Supplies the expected launches to ProcessHostScripted.
 

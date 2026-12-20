@@ -2,7 +2,7 @@
 
 # `standard_source/ClockLinux/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The Linux provider for Clock's is separate slots (§12.14, §17.14.6 R-17-CLOCK-20), the counterpart of ClockWindows.
 

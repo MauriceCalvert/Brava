@@ -2,7 +2,7 @@
 
 # `examples/game/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A game engine architecture with 100 entities, three concurrent tasks (physics, rendering, AI), and no shared mutable state.
 

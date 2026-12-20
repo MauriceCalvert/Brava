@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtSecretMemoryL0/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 A layer of secret_memory.brava.
 

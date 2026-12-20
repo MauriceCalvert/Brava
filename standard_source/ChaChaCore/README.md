@@ -2,7 +2,7 @@
 
 # `standard_source/ChaChaCore/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Common ChaCha block permutation for ChaCha8Rand and IETF ChaCha20.
 

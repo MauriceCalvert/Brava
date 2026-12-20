@@ -2,7 +2,7 @@
 
 # `examples/tlb_shootdown/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 This is a complete, production-quality SMP TLB shootdown implementation in Brava.
 

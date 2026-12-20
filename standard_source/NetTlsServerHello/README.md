@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsServerHello/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS 1.3 server role: the ClientHello codec and the server's choices (R-17-NET-17).
 

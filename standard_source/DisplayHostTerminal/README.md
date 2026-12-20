@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayHostTerminal/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display, the terminal host (R-17-DISPLAY-TERM-1..2): frames are written to standard output with Io in the kitty graphics protocol, as DEC sixel, or as half-block text cells.
 

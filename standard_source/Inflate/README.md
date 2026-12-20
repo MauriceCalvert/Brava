@@ -2,7 +2,7 @@
 
 # `standard_source/Inflate/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.42 Inflate: DEFLATE (RFC 1951) decoding and encoding, its zlib (RFC 1950) and gzip (RFC 1952) wrappers, and their checksums CRC-32 and Adler-32 (R-17-INFLATE-1..11, docs/graphics/01_inflate.md).
 

@@ -2,7 +2,7 @@
 
 # `standard_source/Random/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Random (§17.16): the platform's entropy source and the generator it seeds.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayHostX11/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49.9 Display, the X11 host (R-17-DISPLAY-X11-0..3): a client of the X Window System protocol (X11R7) written in Brava, without Xlib or XCB, in the program's process.
 

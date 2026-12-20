@@ -2,7 +2,7 @@
 
 # `standard_source/HttpServerScript/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The scripted front end (§17.50.9, R-17-HTTPD-18): the front end's logic on one scripted connection, with no socket, no process and no file.
 

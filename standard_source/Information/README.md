@@ -2,7 +2,7 @@
 
 # `standard_source/Information/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 From its tables INFORMATION_BASE, PREFIXES and BINARY_PREFIXES.
 

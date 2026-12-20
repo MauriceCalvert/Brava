@@ -2,7 +2,7 @@
 
 # `examples/rocket/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A sounding rocket flown from the launch rail to impact: thrust and fuel burn, drag on the airspeed in a wind that grows with height, moist air from the standard atmosphere, gravity from the mass of whatever body it …
 

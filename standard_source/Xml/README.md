@@ -2,7 +2,7 @@
 
 # `standard_source/Xml/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 XML 1.0 well-formedness parsing into a document tree (§17.24, §20.5).
 

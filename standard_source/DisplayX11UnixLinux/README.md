@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayX11UnixLinux/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 DisplayX11Unix on Linux (R-17-DISPLAY-X11-0): the socket, connect, poll, send, receive and close system calls that NetLinuxNative binds, with address family AF_UNIX and type SOCK_STREAM, connecting only to …
 

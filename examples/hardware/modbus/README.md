@@ -2,7 +2,7 @@
 
 # `examples/hardware/modbus/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A Modbus TCP client that connects to a PLC, scans for responding devices, and polls holding registers at a fixed interval (five polls, one second apart).
 

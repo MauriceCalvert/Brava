@@ -2,7 +2,7 @@
 
 # `examples/vehicles/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 The textbook hierarchy Vehicle ← MotorVehicle ← Car, written the Brava way: contracts for the "is-a" relation, classes for the data, composition for reuse.
 

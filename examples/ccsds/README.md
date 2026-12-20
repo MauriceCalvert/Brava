@@ -2,7 +2,7 @@
 
 # `examples/ccsds/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A CCSDS telemetry frame decoder that parses transfer frames from a satellite downlink, demultiplexes virtual channels, extracts space packets, and maps APIDs to instruments.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/Display/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display (docs/graphics/08_display.md): showing frames and receiving input.
 

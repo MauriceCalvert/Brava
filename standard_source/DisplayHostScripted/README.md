@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayHostScripted/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display, the scripted host (R-17-DISPLAY-TEST-1): a deterministic provider for tests.
 

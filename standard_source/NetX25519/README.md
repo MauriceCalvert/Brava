@@ -2,7 +2,7 @@
 
 # `standard_source/NetX25519/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS validation around the shared RFC 7748 X25519 implementation.
 

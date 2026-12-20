@@ -2,7 +2,7 @@
 
 # `standard_source/NetHttpRequest/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 HTTP request-target, authority and header encoding (RFC 9110 and RFC 9112).
 

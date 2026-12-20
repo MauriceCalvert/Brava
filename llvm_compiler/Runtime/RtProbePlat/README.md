@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtProbePlat/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The foreign library of the Linux runtime's tests (operator ruling 2026-12-12, archive/root_2026-12/linux_port_report.md "Decisions taken", item 3).
 

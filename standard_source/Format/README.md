@@ -2,7 +2,7 @@
 
 # `standard_source/Format/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The Format package (§17.5): default and fixed-precision string formatting.
 

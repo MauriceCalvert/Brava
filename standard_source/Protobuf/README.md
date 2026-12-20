@@ -2,7 +2,7 @@
 
 # `standard_source/Protobuf/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Size-delimited Protobuf messages over Streams.
 

@@ -2,7 +2,7 @@
 
 # `verification/tests/core/05_union_types/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 One row per normative rule R-05-* of the specification, in document order.
 

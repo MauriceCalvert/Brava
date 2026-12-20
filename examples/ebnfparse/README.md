@@ -2,7 +2,7 @@
 
 # `examples/ebnfparse/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Ebnfparse reads a grammar written in the EBNF notation of the W3C XML Recommendation (section 6, "Notation") and writes a Brava package that matches the same language with Parse.
 

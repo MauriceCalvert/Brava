@@ -2,7 +2,7 @@
 
 # `standard_source/NetSmtpWire/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 SMTP reply framing and seven-bit DATA transparency (RFC 5321).
 

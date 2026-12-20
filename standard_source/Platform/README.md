@@ -2,7 +2,7 @@
 
 # `standard_source/Platform/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The Platform package describes the build target.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/Clock/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Clock (§17.14): the clocks, waiting and loading time zones.
 

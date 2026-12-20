@@ -2,7 +2,7 @@
 
 # `examples/ebnfparser/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Each language here is a grammar x.ebnf in W3C EBNF and an example text.
 

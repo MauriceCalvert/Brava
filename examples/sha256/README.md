@@ -2,7 +2,7 @@
 
 # `examples/sha256/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A complete SHA-256 implementation following FIPS 180-4.
 

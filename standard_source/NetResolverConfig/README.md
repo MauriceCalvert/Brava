@@ -2,7 +2,7 @@
 
 # `standard_source/NetResolverConfig/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Pure readers for the standard hosts and resolv.conf file formats.
 

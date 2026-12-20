@@ -2,7 +2,7 @@
 
 # `examples/binary_tree/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A complete AVL-balanced binary search tree implementation written entirely in brava, with no compiler support and no is external functions.
 

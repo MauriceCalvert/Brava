@@ -2,7 +2,7 @@
 
 # `standard_source/Uuid/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Universally unique 128-bit identifiers (RFC 4122).
 

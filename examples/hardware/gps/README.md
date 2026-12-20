@@ -2,7 +2,7 @@
 
 # `examples/hardware/gps/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A complete GPS receiver application that reads binary position reports from a serial port, decodes bit-packed fields into typed values, converts raw protocol coordinates to decimal degrees, and computes distance from a …
 

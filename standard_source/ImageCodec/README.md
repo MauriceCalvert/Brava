@@ -2,7 +2,7 @@
 
 # `standard_source/ImageCodec/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.45 ImageCodec: converts between bytes and Raster values (docs/graphics/03_codecs.md).
 

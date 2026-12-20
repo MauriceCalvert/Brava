@@ -2,7 +2,7 @@
 
 # `standard_source/AesGcmCore/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 AES-GCM with a 96-bit nonce and a 128-bit tag (NIST SP 800-38D).
 

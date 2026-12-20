@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayWorkerWindows/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49.10 The Windows display worker, brava-display-windows (R-17-DISPLAY-WIN-1..3).
 

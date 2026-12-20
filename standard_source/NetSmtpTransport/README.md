@@ -2,7 +2,7 @@
 
 # `standard_source/NetSmtpTransport/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Synchronous SMTP submission over a leased stream with an absolute deadline.
 

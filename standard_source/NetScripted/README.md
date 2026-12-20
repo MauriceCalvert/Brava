@@ -2,7 +2,7 @@
 
 # `standard_source/NetScripted/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Deterministic provider for socket acquisition and transfer outcomes.
 

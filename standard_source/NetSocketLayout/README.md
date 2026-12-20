@@ -2,7 +2,7 @@
 
 # `standard_source/NetSocketLayout/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The sockaddr_in and sockaddr_in6 layouts shared by x86-64 Winsock and Linux.
 

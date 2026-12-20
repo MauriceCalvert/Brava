@@ -2,7 +2,7 @@
 
 # `standard_source/NetCertificateIdentity/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS service identity matching against subjectAltName (RFC 9525).
 

@@ -2,7 +2,7 @@
 
 # `verification/tests/core/00_general/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 | Name | Description |
 |---|---|

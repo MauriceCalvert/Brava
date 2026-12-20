@@ -2,7 +2,7 @@
 
 # `standard_source/RandomLinux/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The Linux provider for Random's is separate slot (§12.14, §17.16 R-17-RANDOM-10).
 

@@ -2,7 +2,7 @@
 
 # `standard_source/Svg/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.47 Svg: converts between Drawing.Picture and SVG 1.1 text (docs/graphics/05_svg.md).
 

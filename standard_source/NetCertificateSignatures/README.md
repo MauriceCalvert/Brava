@@ -2,7 +2,7 @@
 
 # `standard_source/NetCertificateSignatures/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Public-key algorithms accepted by the Net TLS and certificate profile.
 

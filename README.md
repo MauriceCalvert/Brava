@@ -36,9 +36,9 @@ end add_bonus
 ## Quick links
 
 - **The language in a few pages:** [`docs/tldr.md`](docs/tldr.md)
-- **Sample programs:** [`examples/`](examples/), from [`basics/`](examples/basics/) to a [ray tracer](examples/raytracer/), a [sounding rocket](examples/rocket/), [SHA-256](examples/sha256/), an [order book](examples/orderbook/) and the [hardware set](examples/hardware/)
-- **Rationale, specification and rules:** [why each feature is the way it is](docs/rationale/README.md); [the normative specification](docs/spec/00_general.md), chapter by chapter; [every rule id](docs/spec/crossref.md), with the conformance fixtures under [`verification/tests/core/`](verification/tests/core/)
-- **The runtime, in Brava:** [`llvm_compiler/Runtime/`](llvm_compiler/Runtime/), and Core, the built-in library, in [`standard_source/`](standard_source/)
+- **Sample programs:** [`examples/`](examples/README.md), from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md)
+- **Rationale, specification and rules:** [why each feature is the way it is](docs/rationale/README.md); [the normative specification](docs/spec/00_general.md), chapter by chapter; [every rule id](docs/spec/crossref.md), with the conformance fixtures under [`verification/tests/core/`](verification/tests/core/README.md)
+- **The runtime, in Brava:** [`llvm_compiler/Runtime/`](llvm_compiler/Runtime/README.md), and Core, the built-in library, in [`standard_source/`](standard_source/README.md)
 - **Verification:** [claims](docs/claims.md), each with its assumptions and the command that checks it; [tightness ledger](docs/tightness.md), how tight each guarantee is today and what closes the gap; [Featherweight Brava](lean/featherweight/README.md), the core calculus and its Lean proofs
 - **Platforms:** the compiler runs on, and targets, Windows and Linux on x86-64. Embedded targets are planned, not built: ARM Cortex-M microcontrollers (STM32 and the like), AArch64, and AVR. The specification already requires a program to be accepted or rejected identically on every target (R-00-VERIFY-7).
 
@@ -64,14 +64,14 @@ What follows from that:
 
 - **Pure code needs no mocks.** A pure function's outcome is fixed by its arguments, so testing it means inputs in and outputs out. The compiler is free to reorder, memoise or parallelise it.
 - **The program's whole contact with the world is a short list a reviewer can read.** Proof stops at gateways and only there. What Brava assumes about them is stated once, as the trust premise (R-16-TRUST-1).
-- **Real and simulated hardware are interchangeable.** A gateway is bound to its provider in the build manifest, so swapping a servo drive for a simulated one changes one line and none of the program. Every program in [`examples/hardware/`](examples/hardware/) ships a `…Mocked` provider.
+- **Real and simulated hardware are interchangeable.** A gateway is bound to its provider in the build manifest, so swapping a servo drive for a simulated one changes one line and none of the program. Every program in [`examples/hardware/`](examples/hardware/README.md) ships a `…Mocked` provider.
 
   ```brava
   providers = List(ProviderBinding(consumer = "ServoHw", provider = "ServoHwMocked"))
   ```
 
 - **The boundary cannot fail on bad bits.** Every parameter and return type of a foreign binding accepts every bit pattern. Foreign data enters Brava's ranged types only through a proven or checked conversion, and a foreign function's `ensure` is checked on return (`ForeignFault`).
-- **Foreign code stays out of the process.** Application-supplied foreign code runs in its own process and talks to Brava over IPC, without shared writable memory. Brava's own runtime is written in Brava ([`llvm_compiler/Runtime/`](llvm_compiler/Runtime/)), so no C, C++ or assembly ships with a program.
+- **Foreign code stays out of the process.** Application-supplied foreign code runs in its own process and talks to Brava over IPC, without shared writable memory. Brava's own runtime is written in Brava ([`llvm_compiler/Runtime/`](llvm_compiler/Runtime/README.md)), so no C, C++ or assembly ships with a program.
 
 ### Every unit is proven, not just the ones you opt in
 
@@ -103,11 +103,11 @@ Brava has no macros, lambdas, inheritance, implicit conversions, shadowing, per-
 
 | You are… | Read |
 |---|---|
-| **New to Brava** | [`docs/tldr.md`](docs/tldr.md), the language on a few pages; then the small programs in [`examples/basics/`](examples/basics/) |
+| **New to Brava** | [`docs/tldr.md`](docs/tldr.md), the language on a few pages; then the small programs in [`examples/basics/`](examples/basics/README.md) |
 | **A language designer** | [`docs/rationale/`](docs/rationale/README.md), why each feature is the way it is; [`docs/faq/`](docs/faq/faq_index.md), short answers to "why not X?"; the grammar in [`tree-sitter-brava/brava.ebnf`](tree-sitter-brava/brava.ebnf) |
 | **Into verification** | [`docs/claims.md`](docs/claims.md), every claim with its assumptions and the command that checks it; [`docs/tightness.md`](docs/tightness.md); the Lean proofs in [`lean/featherweight/`](lean/featherweight/README.md) |
-| **An embedded or safety engineer** | the hardware examples in [`examples/hardware/`](examples/hardware/) (PID servo, Modbus, GPS, power grid, audio, depth camera), each with a mocked device; [`docs/rationale/12_gateways.md`](docs/rationale/12_gateways.md) on how impure code is fenced off; [`docs/rationale/21_floating_point.md`](docs/rationale/21_floating_point.md) |
-| **Checking a specific rule** | the normative specification, [`docs/spec/`](docs/spec/00_general.md). Rules carry stable ids such as `R-00-VERIFY-4`; the conformance fixtures in [`verification/tests/core/`](verification/tests/core/) sit in one directory per rule id |
+| **An embedded or safety engineer** | the hardware examples in [`examples/hardware/`](examples/hardware/README.md) (PID servo, Modbus, GPS, power grid, audio, depth camera), each with a mocked device; [`docs/rationale/12_gateways.md`](docs/rationale/12_gateways.md) on how impure code is fenced off; [`docs/rationale/21_floating_point.md`](docs/rationale/21_floating_point.md) |
+| **Checking a specific rule** | the normative specification, [`docs/spec/`](docs/spec/00_general.md). Rules carry stable ids such as `R-00-VERIFY-4`; the conformance fixtures in [`verification/tests/core/`](verification/tests/core/README.md) sit in one directory per rule id |
 
 ## What is proven, and where
 
@@ -184,7 +184,7 @@ The Lean proofs build with `lake build` in `lean/featherweight/`, using the tool
 | `verification/` | `brava-verify` and the conformance fixtures, one directory per rule |
 | `lean/featherweight/` | The core calculus, its interpreter and the theorems T1 to T7 |
 | `tree-sitter-brava/` | The authoritative grammar (EBNF) and a tree-sitter parser |
-| [`examples/`](examples/) | Worked programs, from [`basics/`](examples/basics/) to a [ray tracer](examples/raytracer/), a [sounding rocket](examples/rocket/), [SHA-256](examples/sha256/), an [order book](examples/orderbook/) and the [hardware set](examples/hardware/) |
+| [`examples/`](examples/README.md) | Worked programs, from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md) |
 | `vscode-brava/`, `tools/` | Editor support, syntax highlighting, the documentation-site builder |
 
 This repository is exported from a private development tree at each release; its history is one commit per release.

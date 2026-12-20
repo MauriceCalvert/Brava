@@ -2,7 +2,7 @@
 
 # `standard_source/Kernel/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.48 Kernel (docs/spec/library/kernel.md, docs/graphics/07_kernels.md): a kernel is an ordinary pure Brava function f (at: PixelPoint, input: K) return Pixel that the compiler also checks against the rules a GPU adds …
 

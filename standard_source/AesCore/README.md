@@ -2,7 +2,7 @@
 
 # `standard_source/AesCore/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 AES-128 and AES-256 forward cipher (FIPS 197).
 

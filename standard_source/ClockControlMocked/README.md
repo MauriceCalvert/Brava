@@ -2,7 +2,7 @@
 
 # `standard_source/ClockControlMocked/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The provider of ClockControl's slots over the runtime's virtual clock, the same count ClockMocked reads (§17.14.6 R-17-CLOCK-21).
 

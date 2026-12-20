@@ -2,7 +2,7 @@
 
 # `examples/basics/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Small single-file programs, each with a short note: a first look at the syntax and at Core.
 

@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtPanicFloor/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Allocation-free formatting for the manifest floor sinks.
 

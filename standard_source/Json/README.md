@@ -2,7 +2,7 @@
 
 # `standard_source/Json/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 JSON (RFC 8259) parsing and serialisation (§17.25, §20.6).
 

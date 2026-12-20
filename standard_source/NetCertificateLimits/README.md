@@ -2,7 +2,7 @@
 
 # `standard_source/NetCertificateLimits/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Bounds on input consumed by the shared TLS certificate readers.
 

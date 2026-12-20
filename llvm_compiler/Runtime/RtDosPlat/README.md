@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtDosPlat/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Dos.run / Dos.run_shell over system calls: the command line is the arguments separated by U+0000 (no argument holds one, so there is nothing to quote or parse back); dos_exec forks, the child dup2s its three pipe ends …
 

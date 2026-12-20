@@ -2,7 +2,7 @@
 
 # `examples/hardware/pid/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A PID position controller for a two-axis servo motor.
 

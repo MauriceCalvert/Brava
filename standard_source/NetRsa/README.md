@@ -2,7 +2,7 @@
 
 # `standard_source/NetRsa/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 RSA-PSS/SHA-256 and PKCS #1 v1.5/SHA-256 public verification (RFC 8017).
 

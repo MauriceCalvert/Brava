@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtFatal/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The fatal end (R-15-CAT-6, R-15-CAT-7, R-15-CAT-9, R-15-EXIT-3, R-15-EXIT-4, R-13-KILL-5).
 

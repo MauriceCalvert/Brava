@@ -2,7 +2,7 @@
 
 # `standard_source/Pseudorandom/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 ChaCha8Rand pseudorandom number generation (§17.16): the pure half of random numbers.
 

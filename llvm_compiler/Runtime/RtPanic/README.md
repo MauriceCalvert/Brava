@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtPanic/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Panic delivery and the sink machinery (R-15-SINK-, R-15-FLOOR-, R-15-EXIT-*).
 

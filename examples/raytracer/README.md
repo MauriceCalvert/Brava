@@ -2,7 +2,7 @@
 
 # `examples/raytracer/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A Monte Carlo path tracer of the Cornell Box, the room of red, green and white walls with two white blocks and a square lamp that the Cornell graphics group first rendered in 1984 and that every global-illumination …
 

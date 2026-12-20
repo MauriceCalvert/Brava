@@ -2,7 +2,7 @@
 
 # `examples/hardware/power/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A smart meter aggregator that monitors multiple electricity meters concurrently, computes demand statistics via pure reductions, and drives a grid state machine through four states: Normal, Peak, Curtailment and Outage.
 

@@ -2,7 +2,7 @@
 
 # `examples/json/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A complete JSON parser with two layers: a tokeniser built on brava's Parse pattern combinators, and a recursive descent parser that builds a JsonValue tree.
 

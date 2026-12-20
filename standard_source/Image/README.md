@@ -2,7 +2,7 @@
 
 # `standard_source/Image/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.44 Image: the in-memory image, Raster, and the pure operations on it.
 

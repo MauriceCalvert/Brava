@@ -2,7 +2,7 @@
 
 # `standard_source/NetHttpResponse/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Incremental HTTP response head and framing validation (RFC 9112).
 

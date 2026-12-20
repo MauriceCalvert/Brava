@@ -2,7 +2,7 @@
 
 # `examples/hardware/vision/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A depth camera system built on Intel's RealSense D435.
 

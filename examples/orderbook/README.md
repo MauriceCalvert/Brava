@@ -2,7 +2,7 @@
 
 # `examples/orderbook/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A limit order book with price-time priority matching.
 

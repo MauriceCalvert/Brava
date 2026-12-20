@@ -2,7 +2,7 @@
 
 # `examples/linux/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Small programs for the Linux target.
 

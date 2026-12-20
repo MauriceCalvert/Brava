@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtPanicInfoL1/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 A layer of panic_info.brava.
 

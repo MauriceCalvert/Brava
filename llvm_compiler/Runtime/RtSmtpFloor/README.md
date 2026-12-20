@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtSmtpFloor/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The SMTP conversation shared by the floor's two platform socket adapters.
 

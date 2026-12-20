@@ -2,7 +2,7 @@
 
 # `standard_source/HttpServerPool/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 HttpServerPool (§17.50.2, R-17-HTTPD-5): one service's worker pool as a pure state machine, shared by the front end over processes (HttpServer) and the scripted front end (HttpServerScript, R-17-HTTPD-18).
 

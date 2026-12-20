@@ -2,7 +2,7 @@
 
 # `standard_source/HttpServerConfiguration/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The HttpServer configuration file (§17.50.1, R-17-HTTPD-3, R-17-HTTPD-4): one strict JSON object read whole into one typed value.
 

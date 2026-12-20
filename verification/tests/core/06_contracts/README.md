@@ -2,7 +2,7 @@
 
 # `verification/tests/core/06_contracts/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 One row per normative rule R-06-* of the specification, in document order.
 

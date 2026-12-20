@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsClientAuth/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Certificate authentication of the TLS client (R-17-NET-11, R-17-NET-19): the CertificateRequest a link server sends, the schemes a link client reads from one, the client's choice of scheme, the content a client …
 

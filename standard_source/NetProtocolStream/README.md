@@ -2,7 +2,7 @@
 
 # `standard_source/NetProtocolStream/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Shared byte-stream operations for application protocols over TCP or TLS.
 

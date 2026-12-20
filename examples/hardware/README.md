@@ -2,7 +2,7 @@
 
 # `examples/hardware/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Six embedded programs: a PID servo, Modbus, GPS, a power grid, audio and a depth camera. Each binds its device gateway to a real or a simulated provider in its manifest.brava.
 

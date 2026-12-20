@@ -2,7 +2,7 @@
 
 # `standard_source/NetWindows/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Bind NetSystem to the native Windows socket gateway.
 

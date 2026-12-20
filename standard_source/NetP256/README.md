@@ -2,7 +2,7 @@
 
 # `standard_source/NetP256/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 P-256 ECDH, ECDSA/SHA-256 verification for the TLS 1.3 profile, and ECDSA/SHA-256 signing for the server role (R-17-NET-18).
 

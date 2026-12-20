@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtMapindexStr/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The Patricia trie index of a large Map with String (List-of-scalar) keys, the String counterpart of mapindex.brava's B+ tree: the same tree mode (the flat seq of pairs stays the Map's one list of pairs, order free while …
 

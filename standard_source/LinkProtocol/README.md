@@ -2,7 +2,7 @@
 
 # `standard_source/LinkProtocol/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The transport-neutral framing used after a remote link acquires its wire.
 

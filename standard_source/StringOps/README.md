@@ -2,7 +2,7 @@
 
 # `standard_source/StringOps/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 StringOps holds what is meaningful for text alone (R-03-OPS_PURE-1): the two line-ending strings (R-03-CONTROL-2).
 

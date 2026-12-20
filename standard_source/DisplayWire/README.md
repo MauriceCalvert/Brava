@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayWire/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display: the message table that the browser host speaks with its page and the Windows host with its worker (R-17-DISPLAY-WEB-4, R-17-DISPLAY-WIN-0).
 

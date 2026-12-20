@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayX11UnixNone/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 DisplayX11Unix for targets without Unix-domain X sockets (Windows): no server socket exists, so a local display :n is Absent and the X11 host answers Err (Unavailable).
 

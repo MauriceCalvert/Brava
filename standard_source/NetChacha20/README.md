@@ -2,7 +2,7 @@
 
 # `standard_source/NetChacha20/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 IETF ChaCha20 stream and block functions for RFC 8439.
 

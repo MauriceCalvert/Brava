@@ -2,7 +2,7 @@
 
 # `standard_source/Net/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Networking interfaces and socket operations (§17.12).
 

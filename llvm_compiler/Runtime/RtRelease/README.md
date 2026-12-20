@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtRelease/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The release queue: bounded release (R-00-PERF-4, R-00-PERF-6).
 

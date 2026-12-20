@@ -8,6 +8,6 @@ Conformance fixtures.
 
 | Name | Description |
 |---|---|
-| [`core/`](core/) | Conformance fixtures: one folder per chapter of the specification and one subfolder per rule id. Each file's header names the rule it checks and the expected outcome. |
+| [`core/`](core/README.md) | Conformance fixtures: one folder per chapter of the specification and one subfolder per rule id. Each file's header names the rule it checks and the expected outcome. |
 | [`integration/`](integration/README.md) |  |
 | [`programs/`](programs/README.md) |  |

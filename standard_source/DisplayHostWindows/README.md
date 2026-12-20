@@ -2,7 +2,7 @@
 
 # `standard_source/DisplayHostWindows/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.49 Display, the Windows host (R-17-DISPLAY-WIN-0): the window is drawn by a worker process, brava-display-windows, so that the program's own process never runs the code Windows loads into a thread that owns a window.
 

@@ -2,7 +2,7 @@
 
 # `verification/tests/core/20_structured_text/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 One row per normative rule R-20-* of the specification, in document order.
 

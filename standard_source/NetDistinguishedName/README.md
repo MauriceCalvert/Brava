@@ -2,7 +2,7 @@
 
 # `standard_source/NetDistinguishedName/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 X.509 RDNSequence structure and DER SET OF ordering.
 

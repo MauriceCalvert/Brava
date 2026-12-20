@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsProtection/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 TLS 1.3 AEAD record protection for both negotiated cipher suites.
 

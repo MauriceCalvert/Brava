@@ -2,7 +2,7 @@
 
 # `standard_source/NetEd25519/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Ed25519 (RFC 8032): verification for certificates and TLS CertificateVerify, and signing for the server role (R-17-NET-18) and Crypto.ed25519_sign.
 

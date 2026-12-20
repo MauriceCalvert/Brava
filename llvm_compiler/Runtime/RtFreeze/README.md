@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtFreeze/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 The memory freeze of the fixed mode (R-14-NOALLOC-10).
 

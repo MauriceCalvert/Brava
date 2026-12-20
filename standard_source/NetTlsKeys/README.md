@@ -2,7 +2,7 @@
 
 # `standard_source/NetTlsKeys/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 SHA-256 HKDF and the TLS 1.3 key schedule for the Net profile.
 

@@ -2,7 +2,7 @@
 
 # `standard_source/NetPkcs8/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 PKCS#8 private keys in strict DER (R-17-NET-15): an RFC 5208 PrivateKeyInfo (RFC 5958 version v1) holding an ECDSA P-256 key (RFC 5915 ECPrivateKey on the RFC 5480 named curve secp256r1) or an Ed25519 key (RFC 8410).
 

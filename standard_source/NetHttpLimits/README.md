@@ -2,7 +2,7 @@
 
 # `standard_source/NetHttpLimits/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Byte and field bounds shared by the HTTP/1.1 request and response codecs.
 

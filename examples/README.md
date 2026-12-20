@@ -9,7 +9,7 @@ Worked Brava programs, one folder per program; a program of several packages add
 | Name | Description |
 |---|---|
 | [`astar/`](astar/README.md) | A* pathfinding on a 2D grid. |
-| [`basics/`](basics/) | Small single-file programs, each with a short note: a first look at the syntax and at Core. |
+| [`basics/`](basics/README.md) | Small single-file programs, each with a short note: a first look at the syntax and at Core. |
 | [`binary_tree/`](binary_tree/README.md) | A complete AVL-balanced binary search tree implementation written entirely in brava, with no compiler support and no is external functions. |
 | [`bit_buffer/`](bit_buffer/README.md) | A package for reading and writing values at arbitrary bit widths and offsets within a byte buffer. |
 | [`ccsds/`](ccsds/README.md) | A CCSDS telemetry frame decoder that parses transfer frames from a satellite downlink, demultiplexes virtual channels, extracts space packets, and maps APIDs to instruments. |
@@ -23,7 +23,7 @@ Worked Brava programs, one folder per program; a program of several packages add
 | [`gpu_linear/`](gpu_linear/README.md) | Demonstrates the full CPU → GPU → CPU pipeline for a single linear layer with ReLU activation, addressing the five issues a skilled GPU programmer would raise about a naive design. |
 | [`graph/`](graph/README.md) | Three data structures that are traditionally considered impossible without pointers: a weighted directed graph (with BFS, DFS, and Dijkstra), a doubly-linked list with O (1) insert and remove, and a tree with parent … |
 | [`graphics_demo/`](graphics_demo/README.md) | Graphics demo: an animated Drawing scene in a window, with a frames-per-second counter drawn as seven-segment digits. |
-| [`hardware/`](hardware/) | Six embedded programs: a PID servo, Modbus, GPS, a power grid, audio and a depth camera. Each binds its device gateway to a real or a simulated provider in its manifest.brava. |
+| [`hardware/`](hardware/README.md) | Six embedded programs: a PID servo, Modbus, GPS, a power grid, audio and a depth camera. Each binds its device gateway to a real or a simulated provider in its manifest.brava. |
 | [`htmlformat/`](htmlformat/README.md) | A pretty-printer for HTML. |
 | [`infusion/`](infusion/README.md) | An infusion pump rate controller with an alarm state machine. |
 | [`iterable_indexing/`](iterable_indexing/README.md) | Five real-world programs that select elements of a collection with another iterable — the lazy query s.at (ix), whose argument is any Iterable of positions (a List) or keys (a Map). |

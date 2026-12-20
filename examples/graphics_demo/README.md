@@ -2,7 +2,7 @@
 
 # `examples/graphics_demo/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Graphics demo: an animated Drawing scene in a window, with a frames-per-second counter drawn as seven-segment digits.
 

@@ -2,7 +2,7 @@
 
 # `examples/graph/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 Three data structures that are traditionally considered impossible without pointers: a weighted directed graph (with BFS, DFS, and Dijkstra), a doubly-linked list with O (1) insert and remove, and a tree with parent …
 

@@ -2,7 +2,7 @@
 
 # `examples/flight/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A simplified flight data recorder that reads ARINC 429 words from an avionics data bus, decodes them into flight parameters (altitude, airspeed, heading, etc.), and drives a pure state machine that tracks seven flight …
 

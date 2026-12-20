@@ -2,7 +2,7 @@
 
 # `standard_source/NetBase64/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Canonical padded base64 (RFC 4648).
 

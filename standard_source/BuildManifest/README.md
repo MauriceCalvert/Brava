@@ -2,7 +2,7 @@
 
 # `standard_source/BuildManifest/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The BuildManifest package defines the types that describe a Brava build manifest — the static declarative description of the target triple and the panic floor sink (core spec §14.3).
 

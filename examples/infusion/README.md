@@ -2,7 +2,7 @@
 
 # `examples/infusion/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 An infusion pump rate controller with an alarm state machine.
 

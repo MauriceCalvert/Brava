@@ -2,7 +2,7 @@
 
 # `standard_source/NetConfigFile/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Read one bounded configuration snapshot through the standard File stream.
 

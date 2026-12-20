@@ -2,7 +2,7 @@
 
 # `standard_source/Fonts/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 §17.46 Fonts: TrueType outline fonts for Drawing's text (docs/graphics/04_drawing.md §5, R-17-FONT-1..3).
 

@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtPanicInfo/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 A raise's PanicInfo and the task's reserved panic block (R-15-INFO-1, R-15-SINK-11, R-15-SINK-20).
 

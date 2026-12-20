@@ -2,7 +2,7 @@
 
 # `examples/database/`
 
-Up: [`examples/`](../) · [Repository README](../../README.md)
+Up: [`examples/`](../README.md) · [Repository README](../../README.md)
 
 A school administration programme that demonstrates brava's approach to SQL databases: the programmer writes SQL, the compiler validates it against a DDL schema file at compile time.
 

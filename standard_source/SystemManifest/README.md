@@ -2,7 +2,7 @@
 
 # `standard_source/SystemManifest/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 The SystemManifest package defines the types that describe a BrOS system manifest.
 

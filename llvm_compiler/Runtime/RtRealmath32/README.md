@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtRealmath32/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Correctly rounded binary32 maths.
 

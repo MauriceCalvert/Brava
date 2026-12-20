@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtIoPlat/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Standard input's readiness on Linux (R-17-IO-5).
 

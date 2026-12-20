@@ -2,7 +2,7 @@
 
 # `standard_source/NetConfigText/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Scan bounded configuration lines without decoding an oversized line.
 

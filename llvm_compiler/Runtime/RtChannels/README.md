@@ -2,7 +2,7 @@
 
 # `llvm_compiler/Runtime/RtChannels/`
 
-Up: [`llvm_compiler/Runtime/`](../) · [Repository README](../../../README.md)
+Up: [`llvm_compiler/Runtime/`](../README.md) · [Repository README](../../../README.md)
 
 Channels (§13.1, §13.8).
 

@@ -2,7 +2,7 @@
 
 # `examples/hardware/audio/`
 
-Up: [`examples/hardware/`](../) · [Repository README](../../../README.md)
+Up: [`examples/hardware/`](../README.md) · [Repository README](../../../README.md)
 
 A two-oscillator drone synthesiser that plays a sine wave at 220 Hz (A3) and a detuned sawtooth at 221 Hz through a low-pass filter to the default audio output device.
 

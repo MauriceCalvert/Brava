@@ -2,7 +2,7 @@
 
 # `standard_source/Channel/`
 
-Up: [`standard_source/`](../) · [Repository README](../../README.md)
+Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
 Channels (§13.0, §13.1): a typed pipe between tasks with one sender and one receiver.
 

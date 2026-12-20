@@ -2,7 +2,7 @@
 
 # `verification/tests/core/08_references/`
 
-Up: [`verification/tests/core/`](../) · [Repository README](../../../../README.md)
+Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../../README.md)
 
 One row per normative rule R-08-* of the specification, in document order.
 
