@@ -27,7 +27,7 @@ LEAN_PIN = re.compile(rb'(def kernelVersion : String := ")([0-9a-f]*)(")')
 GROUPS = {
     # binary64: the Math bodies and their generated kernels
     "binary64": ["standard_source/Math/" + f + ".brava" for f in
-                 ("math", "trig_kernels", "atan_kernels", "exp_kernels",
+                 ("math", "wide_words", "trig_kernels", "atan_kernels", "exp_kernels",
                   "log_kernels", "cbrt_kernel")],
     # runtime: the binary32 kernels and the `**` kernels (both formats),
     # with the rounding and error-free transforms they share

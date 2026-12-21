@@ -1,0 +1,228 @@
+#@test_id:           T-17-HTTPD-14-client_keys_proxy
+#@spec:              R-17-HTTPD-14, R-17-HTTPD-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     key of 2001:db8:1:2:aaaa::1 is 2001:db8:1:2::/64
+#@expect-stdout:     key of ::ffff:192.0.2.7 is 192.0.2.7
+#@expect-stdout:     IPv6 client: HTTP/1.1 200 OK; 2001:db8:1:2::/64
+#@expect-stdout:     forwarded-for ignored: HTTP/1.1 200 OK; 192.0.2.1
+#@expect-stdout:     balancer over IPv4: HTTP/1.1 200 OK; 198.51.100.7
+#@expect-stdout:     balancer over IPv6: HTTP/1.1 200 OK; 2001:db8:1:2::/64
+#@expect-stdout:     balancer health check: HTTP/1.1 200 OK; 10.0.0.5
+#@expect-stdout:     balancer unspecified family: HTTP/1.1 200 OK; 10.0.0.5
+#@expect-stdout:     balancer without header: closed;
+#@expect-stdout:     balancer version 1 text: closed;
+#@expect-stdout:     balancer bad version: closed;
+#@expect-stdout:     balancer bad command: closed;
+#@expect-stdout:     balancer over UDP: closed;
+#@expect-stdout:     balancer short addresses: closed;
+#@expect-stdout:     balancer oversize: closed;
+#@expect-stdout:     header from a client: closed;
+#@expect-stdout:     version 1 from a client: closed;
+#@expect-stdout:     balancer header in two parts: HTTP/1.1 200 OK; 198.51.100.7
+#@expect-stdout:     balancer header past the deadline: closed;
+# R-17-HTTPD-14: the client key is the IPv4 address or the IPv6 /64
+# prefix; X-Forwarded-For is never read. A PROXY version 2 header is read
+# only from a trusted balancer and supplies the client address (LOCAL and
+# an unspecified family keep the balancer's); a balancer's connection
+# without a valid version 2 header, and any PROXY header from another
+# address, end the connection without a response.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+use HttpServerLimits
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""0.0.0.0"",""port"":8080,""hosts"":[""exa" &
+        "mple.test""],""public_plain"":true}],""balancers"":[""10.0.0.5""],""services"":[{" &
+        """name"":""orders"",""routes"":[{""host"":""example.test"",""path"":""/orders/{id}""}]" &
+        ",""methods"":[""GET""],""pool"":{""program"":""orders"",""arguments"":[],""workers"":1" &
+        ",""queue"":4,""queue_deadline_milliseconds"":1000}}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+REPLY: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+function request_text() return String
+    require none
+    ensure  none
+is
+    return "GET /orders/1 HTTP/1.1" & CRLF & "Host: example.test" & CRLF & CRLF
+end request_text
+
+function answers(n: ElementCount) return List(WorkerAction)
+    require none
+    ensure  none
+is
+    mutable actions: List(WorkerAction) = List()
+    for at in 1..n
+        actions = append(actions, Answer(reply = REPLY))
+    end for
+    result: List(WorkerAction) = actions
+    return result
+end answers
+
+function requests(n: ElementCount) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for at in 1..n
+        text = text & request_text()
+    end for
+    result: String = text
+    return encode(result)
+end requests
+
+function clients(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for record in outcome.records
+        text = text & " " & record_part(record, "client")
+    end for
+    result: String = text
+    return result
+end clients
+
+SIGNATURE: List(Byte) = List(0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A)
+
+function proxy_v4(command: Byte, family: Byte) return List(Byte)
+    require none
+    ensure  none
+is
+    return SIGNATURE & List(command, family) & List(0, 12, 198, 51, 100, 7, 10, 0, 0, 1, 0x30, 0x39, 0x1F, 0x90)
+end proxy_v4
+
+function proxy_v6() return List(Byte)
+    require none
+    ensure  none
+is
+    mutable header: List(Byte) = SIGNATURE & List(0x21, 0x21, 0, 36)
+    header = header & List(0x20, 0x01, 0x0D, 0xB8, 0, 1, 0, 2, 0xAA, 0xAA, 0, 0, 0, 0, 0, 1)
+    header = header & List(0x20, 0x01, 0x0D, 0xB8, 0, 9, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1)
+    return header & List(0x30, 0x39, 0x01, 0xBB)
+end proxy_v6
+
+function attempt(label: String, client: String, input: List(Byte))
+    require none
+    ensure  none
+is
+    outcome: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, client = client,
+                                                             input = input, workers = answers(1)))
+    print_line(label & ": " & statuses(outcome) & ";" & clients(outcome))
+end attempt
+
+function main() require none ensure none is
+    print_line("key of 2001:db8:1:2:aaaa::1 is " & client_key("2001:db8:1:2:aaaa::1"))
+    print_line("key of ::ffff:192.0.2.7 is " & client_key("::ffff:192.0.2.7"))
+    attempt("IPv6 client", "2001:db8:1:2:aaaa::1", encode(request_text()))
+    attempt("forwarded-for ignored", "192.0.2.1", encode("GET /orders/1 HTTP/1.1" & CRLF & "Host: example.test" &
+                                                         CRLF & "X-Forwarded-For: 203.0.113.9" & CRLF & CRLF))
+    attempt("balancer over IPv4", "10.0.0.5", proxy_v4(0x21, 0x11) & encode(request_text()))
+    attempt("balancer over IPv6", "10.0.0.5", proxy_v6() & encode(request_text()))
+    attempt("balancer health check", "10.0.0.5", proxy_v4(0x20, 0x11) & encode(request_text()))
+    attempt("balancer unspecified family", "10.0.0.5", SIGNATURE & List(0x21, 0x00, 0, 0) & encode(request_text()))
+    attempt("balancer without header", "10.0.0.5", encode(request_text()))
+    attempt("balancer version 1 text", "10.0.0.5",
+            encode("PROXY TCP4 198.51.100.7 10.0.0.1 12345 8080" & CRLF & request_text()))
+    attempt("balancer bad version", "10.0.0.5", proxy_v4(0x11, 0x11) & encode(request_text()))
+    attempt("balancer bad command", "10.0.0.5", proxy_v4(0x22, 0x11) & encode(request_text()))
+    attempt("balancer over UDP", "10.0.0.5", proxy_v4(0x21, 0x12) & encode(request_text()))
+    attempt("balancer short addresses", "10.0.0.5", SIGNATURE & List(0x21, 0x11, 0, 4, 1, 2, 3, 4) & encode(request_text()))
+    attempt("balancer oversize", "10.0.0.5", SIGNATURE & List(0x21, 0x11, 0x08, 0x01) & encode(request_text()))
+    attempt("header from a client", "192.0.2.1", proxy_v4(0x21, 0x11) & encode(request_text()))
+    attempt("version 1 from a client", "192.0.2.1",
+            encode("PROXY TCP4 198.51.100.7 10.0.0.1 12345 8080" & CRLF & request_text()))
+    split: List(Byte) = proxy_v4(0x21, 0x11) & encode(request_text())
+    trickled: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, client = "10.0.0.5",
+        input = split, pauses = List(ScriptedPause(after = 7, milliseconds = 2_000)), workers = answers(1)))
+    print_line("balancer header in two parts: " & statuses(trickled) & ";" & clients(trickled))
+    stalled: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, client = "10.0.0.5",
+        input = split, pauses = List(ScriptedPause(after = 7, milliseconds = 11_000)), workers = answers(1)))
+    print_line("balancer header past the deadline: " & statuses(stalled) & ";" & clients(stalled))
+end main

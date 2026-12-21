@@ -194,6 +194,18 @@ def main():
              "undecided and decided by the 128-bit tier; 0 mismatches) were re-run on this "
              "version; the sweeps of the other functions ran on previous versions of the group, "
              "whose sources for them are byte-identical.")
+    L.append("")
+    L.append("Revision: the binary64 `atan`, `atan2`, `asin` and `acos` kernels were restructured "
+             "to meet the engineering law BL-8 (a function has at most 60 executable statements): "
+             "the repeated multi-word steps (add, subtract, truncated multiply, normalise, shift) "
+             "are helper functions of the generated package `wide_words`, and each kernel is a "
+             "chain of stage functions. The truncated product is now accumulated one word of the "
+             "multiplier at a time (a floor of the exact partial sum at every step, identical to "
+             "the column form), so every result is bit-identical to the previous version; the "
+             "sweeps of the four functions (0 mismatches) and the forced-tier comparisons "
+             "against the previous kernels (20,000 arguments per function and tier, identical "
+             "outputs) were re-run on this version; the sweeps of the other functions ran on "
+             "previous versions of the group, whose sources for them are byte-identical.")
     (EV / "report.md").write_text("\n".join(L) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {EV / 'report.md'}")
 

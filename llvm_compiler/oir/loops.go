@@ -42,9 +42,11 @@ import (
 // LoopOptions are the unit's facts the pass needs.
 type LoopOptions struct {
 	// Tasks: the unit starts tasks, so a loop's back edge is a preemption
-	// point (lowerer.preemptPoint). A fast copy holds no such call; the
-	// chunked point of the loop rules (one per 1024 iterations) departs
-	// from R-13-SCHED-3's letter and stays off (ChunkedPreempt).
+	// point (lowerer.preemptPoint). The fast copy of a loop holds none per
+	// iteration: it runs in chunks of exactly the iterations the budget has
+	// left and charges each chunk (section 3 of the loop rules; the chunk
+	// ops of apply). A loop whose form has no chunk keeps its per-iteration
+	// point and is not versioned.
 	Tasks bool
 	// Debug: a debug build (a debugger steps the source loop).
 	Debug bool
@@ -59,12 +61,6 @@ type LoopOptions struct {
 	// NoIntervals: no interval analysis (-loops=shapes).
 	NoIntervals bool
 }
-
-// ChunkedPreempt would version loops of a unit that starts tasks, charging
-// the scheduler's budget once per chunk of 1024 iterations. It is off until
-// the operator rules on R-13-SCHED-3 (question Q1 of the loop rules): in a
-// unit that starts tasks no loop is versioned.
-const ChunkedPreempt = false
 
 // LoopNote is the pass's report on one loop: it was versioned, or Code says
 // why it was kept as specified.
@@ -89,8 +85,6 @@ func (bl *Builder) VersionLoops(fn *Func, o LoopOptions) []LoopNote {
 		global = "generic-instance"
 	case o.Debug:
 		global = "debug-build"
-	case o.Tasks && !ChunkedPreempt:
-		global = "task-unit"
 	case fn.Decl == nil:
 		global = "no-source"
 	case fn.Decl.Yields:
@@ -108,10 +102,16 @@ func (bl *Builder) VersionLoops(fn *Func, o LoopOptions) []LoopNote {
 		if code == "" {
 			plan, code = bl.analyzeLoop(fn, lp, o)
 		}
+		if plan != nil && o.Tasks && !(plan.interval && len(plan.extra) == 0) && !plan.chunkable() {
+			// no chunk for this form: the per-iteration point stays
+			notes = append(notes, LoopNote{Src: lp.Src, Code: "task-unit"})
+			continue
+		}
 		if plan != nil {
 			if plan.interval && len(plan.extra) == 0 {
 				plan.applyInPlace()
 			} else {
+				plan.chunk = o.Tasks
 				plan.apply()
 			}
 			notes = append(notes, LoopNote{Src: lp.Src, Versioned: true})
@@ -169,6 +169,11 @@ type loopPlan struct {
 	// (none: the checks are dropped in place)
 	extra    []*Instr
 	interval bool
+	// chunk: the unit starts tasks, so the fast copy runs in chunks and
+	// charges the scheduler's budget per chunk (apply)
+	chunk      bool
+	chunkVars  [2]int // the budget and the chunk's length
+	chunkFound int
 	// the fast copy's marks, by the original instruction
 	noCheck    map[*Instr]bool
 	widthKnown map[*Instr]bool
@@ -285,6 +290,35 @@ func (bl *Builder) analyzeLoop(fn *Func, lp *Loop, o LoopOptions) (*loopPlan, st
 	return nil, code
 }
 
+// naturalLoop records the predecessors of every block and returns the loop's
+// blocks: the natural loop of the back edge Cont -> Head.
+func (a *loopAnalysis) naturalLoop() map[int]bool {
+	fn, lp := a.fn, a.lp
+	a.preds = make([][]int, len(fn.Blocks))
+	for bi, b := range fn.Blocks {
+		for _, t := range b.Succs() {
+			a.preds[t] = append(a.preds[t], bi)
+		}
+	}
+	in := map[int]bool{lp.Head: true}
+	stack := []int{}
+	if !in[lp.Cont] {
+		in[lp.Cont] = true
+		stack = append(stack, lp.Cont)
+	}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, p := range a.preds[b] {
+			if !in[p] {
+				in[p] = true
+				stack = append(stack, p)
+			}
+		}
+	}
+	return in
+}
+
 func (a *loopAnalysis) run() string {
 	fn, lp := a.fn, a.lp
 	head := (*Block)(nil)
@@ -311,29 +345,7 @@ func (a *loopAnalysis) run() string {
 			return "head-shape"
 		}
 	}
-	a.preds = make([][]int, len(fn.Blocks))
-	for bi, b := range fn.Blocks {
-		for _, t := range b.Succs() {
-			a.preds[t] = append(a.preds[t], bi)
-		}
-	}
-	// the loop's blocks: the natural loop of the back edge Cont -> Head
-	in := map[int]bool{lp.Head: true}
-	stack := []int{}
-	if !in[lp.Cont] {
-		in[lp.Cont] = true
-		stack = append(stack, lp.Cont)
-	}
-	for len(stack) > 0 {
-		b := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		for _, p := range a.preds[b] {
-			if !in[p] {
-				in[p] = true
-				stack = append(stack, p)
-			}
-		}
-	}
+	in := a.naturalLoop()
 	a.pre = -1
 	for _, pb := range a.preds[lp.Head] {
 		if !in[pb] {

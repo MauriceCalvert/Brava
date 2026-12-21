@@ -110,6 +110,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`narrowing_test.go`](narrowing_test.go) |  |
 | [`nested_eq.go`](nested_eq.go) |  |
 | [`oir_auto.go`](oir_auto.go) |  |
+| [`oir_chunk.go`](oir_chunk.go) |  |
 | [`oir_clock_other.go`](oir_clock_other.go) |  |
 | [`oir_clock_windows.go`](oir_clock_windows.go) |  |
 | [`oir_const.go`](oir_const.go) |  |

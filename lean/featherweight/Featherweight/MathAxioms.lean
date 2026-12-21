@@ -44,7 +44,7 @@ open Core Core.IeeeSound
 `combined`) of `standard_source/Math/{math,trig_kernels,atan_kernels,exp_kernels,log_kernels,
 cbrt_kernel}.brava` and `llvm_compiler/Runtime/{realmath32,realtrig32,realpow,realpowslow}.brava`,
 as recorded in `verification/tools/crmath/evidence/kernel_versions.json`. -/
-def kernelVersion : String := "89eecd8e60cf4b61c764cbf8a012db598b896fc0accbec1af00fffe9ba3c37ac"
+def kernelVersion : String := "81456deedd5597fad1bf9d6f4a73939647e48332ce39e4b9f688bd479b77939c"
 
 /-! ## Exact values -/
 

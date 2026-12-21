@@ -1,0 +1,518 @@
+# The front end's limits and counts (R-17-HTTPD-13 to R-17-HTTPD-15): client
+# keys, the PROXY protocol version 2 header, the token buckets of request
+# and handshake rates in one bounded table, the connection caps, and the
+# counters served on the counters endpoint.
+#
+# Pure and deterministic: the caller owns the clock (milliseconds) and the
+# transport, and keeps the tables between calls. The scripted front end and
+# the front end over sockets share every rule here.
+package HttpServerLimits is
+    use Collections
+    use HttpServerConfiguration
+    use HttpServerPool
+    use HttpServerWire
+    use Math
+    use Memory
+    use NetAddress
+    use Si
+public
+
+    MAX_BUCKETS = 16_777_216
+    MAX_RETRY_SECONDS = 1_048_576
+    PROXY_HEADER_BYTES = 16              # the fixed part of a version 2 header
+    MAX_PROXY_ADDRESS_BYTES = 2_048      # the longest address and TLV part read
+    LINGER_BYTES = 65_536                # R-17-HTTPD-13: input read and discarded at close
+    LINGER_MILLISECONDS = 2_000
+
+    type BucketBound is 1..MAX_BUCKETS
+    type RetryAfterSeconds is 1..MAX_RETRY_SECONDS
+    type TouchNumber is 0..MAX_POOL_MILLISECONDS
+    type BucketLevel is 0..100_000_000_000
+    type ConnectionNumber is 0..1_048_576
+    type BucketRefill is 1..100_000     # bucket units per millisecond (a plain count)
+
+    # -------------------------------------------------------------------
+    # Client keys (R-17-HTTPD-14)
+    # -------------------------------------------------------------------
+
+    # The client key of an address: an IPv4 address as itself, an IPv6
+    # address truncated to its /64 prefix (written with `/64`). An
+    # IPv4-mapped IPv6 address is its IPv4 client. Text that is no IP
+    # literal is its own key.
+    function client_key(address: String) return String require none ensure none is
+        literal: @IpLiteral = parse_ip(address)
+        if not literal?
+            return address
+        end if
+        case literal.address is
+            when Ipv4
+                return format_ip(literal.address)
+            when Ipv6
+                text: String = format_ip(Ipv6(high = literal.address.high,
+                                              upper_middle = literal.address.upper_middle,
+                                              lower_middle = literal.address.lower_middle, low = literal.address.low,
+                                              scope = 0))
+                if starts_with(text, "::ffff:") and includes(text, ".")
+                    return right(text, count(text) - 7)
+                end if
+                zero: IpWord = IpWord(first = 0, second = 0, third = 0, fourth = 0)
+                return format_ip(Ipv6(high = literal.address.high, upper_middle = literal.address.upper_middle,
+                                      lower_middle = zero, low = zero, scope = 0)) & "/64"
+        end case
+    end client_key
+
+    # -------------------------------------------------------------------
+    # The PROXY protocol version 2 header (R-17-HTTPD-14)
+    # -------------------------------------------------------------------
+
+    type ProxyLook is (NotProxy, MaybeProxy, IsProxy)
+
+    type ProxyOutcome is
+        (ProxyIncomplete,
+         ProxyRefused(reason: String),
+         ProxyRead(address: @String, size: ElementCount))   # NONE: the connection's own address
+
+    # Whether input starts with a PROXY header of either version: the
+    # version 2 signature or the version 1 text `PROXY `. MaybeProxy while
+    # the bytes so far are a prefix of one.
+    function proxy_look(input: List(Byte)) return ProxyLook require none ensure none is
+        v2: ProxyLook = prefix_look(input, PROXY_SIGNATURE)
+        if v2 == IsProxy
+            return IsProxy
+        end if
+        v1: ProxyLook = prefix_look(input, PROXY_TEXT)
+        if v1 == IsProxy
+            return IsProxy
+        end if
+        if v2 == MaybeProxy or v1 == MaybeProxy
+            return MaybeProxy
+        end if
+        return NotProxy
+    end proxy_look
+
+    # The version 2 header at the start of input from a trusted balancer.
+    # PROXY over TCP gives the source address; LOCAL (the balancer's own
+    # health check) and an unspecified family give NONE, so the
+    # connection's own address stands. Every other version, command or
+    # family, and an address part longer than MAX_PROXY_ADDRESS_BYTES, is
+    # refused. TLVs are read and ignored.
+    function read_proxy(input: List(Byte)) return ProxyOutcome require none ensure none is
+        look: ProxyLook = prefix_look(input, PROXY_SIGNATURE)
+        case look is
+            when NotProxy
+                return ProxyRefused(reason = "the connection does not start with a PROXY version 2 header")
+            when MaybeProxy
+                return ProxyIncomplete
+            when IsProxy
+        end case
+        if count(input) < PROXY_HEADER_BYTES
+            return ProxyIncomplete
+        end if
+        version_command: Byte = input[13]
+        family: Byte = input[14]
+        length: ElementCount = ElementCount(input[15] * 256 + input[16])
+        if quotient(version_command, 16) <> 2
+            return ProxyRefused(reason = "the PROXY header is not version 2")
+        end if
+        command: Byte = Byte(remainder(version_command, 16))
+        if command > 1
+            return ProxyRefused(reason = "the PROXY header's command is neither LOCAL nor PROXY")
+        end if
+        if length > MAX_PROXY_ADDRESS_BYTES
+            return ProxyRefused(reason = "the PROXY header is longer than the front end reads")
+        end if
+        size: ElementCount = ElementCount(PROXY_HEADER_BYTES + length)
+        if count(input) < size
+            return ProxyIncomplete
+        end if
+        if command == 0
+            return ProxyRead(address = NONE, size = size)
+        end if
+        if family == UNSPECIFIED_FAMILY
+            return ProxyRead(address = NONE, size = size)
+        end if
+        if family == TCP_OVER_IPV4
+            if length < IPV4_ADDRESS_PART
+                return ProxyRefused(reason = "the PROXY header's IPv4 addresses are cut short")
+            end if
+            word: IpWord = IpWord(first = input[17], second = input[18], third = input[19], fourth = input[20])
+            return ProxyRead(address = format_ip(Ipv4(address = word)), size = size)
+        end if
+        if family == TCP_OVER_IPV6
+            if length < IPV6_ADDRESS_PART
+                return ProxyRefused(reason = "the PROXY header's IPv6 addresses are cut short")
+            end if
+            high: IpWord = IpWord(first = input[17], second = input[18], third = input[19], fourth = input[20])
+            upper: IpWord = IpWord(first = input[21], second = input[22], third = input[23], fourth = input[24])
+            lower: IpWord = IpWord(first = input[25], second = input[26], third = input[27], fourth = input[28])
+            low: IpWord = IpWord(first = input[29], second = input[30], third = input[31], fourth = input[32])
+            return ProxyRead(address = format_ip(Ipv6(high = high, upper_middle = upper, lower_middle = lower,
+                                                       low = low, scope = 0)), size = size)
+        end if
+        return ProxyRefused(reason = "the PROXY header's family is not TCP over IPv4 or IPv6")
+    end read_proxy
+
+    # -------------------------------------------------------------------
+    # Token buckets (R-17-HTTPD-14)
+    # -------------------------------------------------------------------
+
+    # A rate in the bucket's units: 1 / (front_ends * 1000) of a token, so
+    # each front end's share of the declared rate is exact. A request costs
+    # cost units; a full bucket holds capacity units; refill units arrive
+    # each millisecond.
+    group BucketRate is
+        refill: BucketRefill            # units per millisecond: the declared per_second
+        capacity: BucketLevel           # burst * 1000
+        cost: BucketLevel               # front_ends * 1000
+    end BucketRate
+
+    group Bucket is
+        level: BucketLevel
+        stamp: PoolMilliseconds         # when level was last computed
+        touch: TouchNumber              # the bucket's place in the order of use
+    end Bucket
+
+    # The bounded table of buckets, one per key, holding at most bound
+    # buckets: when it is full, the least recently used bucket is dropped
+    # (its key starts full again next time).
+    group BucketTable is
+        bound: BucketBound
+        entries: Map(String, Bucket)
+        order: Map(TouchNumber, String) # touch number to key: the oldest is the least recently used
+        last_touch: TouchNumber
+        floor: TouchNumber              # no touch number below it is in order
+    end BucketTable
+
+    group Taken is
+        table: BucketTable
+        allowed: Boolean
+        retry: RetryAfterSeconds        # when not allowed: whole seconds until a token is available
+    end Taken
+
+    function bucket_table(bound: BucketBound) return BucketTable require none ensure none is
+        return BucketTable(bound = bound, entries = Map(), order = Map(), last_touch = 0, floor = 1)
+    end bucket_table
+
+    function bucket_count(table: BucketTable) return ElementCount require none ensure none is
+        return ElementCount(count(table.entries))
+    end bucket_count
+
+    function has_bucket(table: BucketTable, key: String) return Boolean require none ensure none is
+        return contains_key(table.entries, key)
+    end has_bucket
+
+    # A service's rate on each of front_ends front ends (R-17-HTTPD-2):
+    # the declared rate and burst divided by front_ends.
+    function service_rate(rate: Rate, front_ends: FrontEndCount) return BucketRate require none ensure none is
+        return BucketRate(refill = BucketRefill(rate.per_second * Second), capacity = BucketLevel(rate.burst * 1_000),
+                          cost = BucketLevel(front_ends * 1_000))
+    end service_rate
+
+    # The handshake rate of one front end (R-17-HTTPD-14).
+    function handshake_rate(limits: Limits) return BucketRate require none ensure none is
+        return BucketRate(refill = BucketRefill(limits.handshakes_per_second * Second),
+                          capacity = BucketLevel(limits.handshake_burst * 1_000), cost = 1_000)
+    end handshake_rate
+
+    # The bucket key of a service's rate for a client key, and of the
+    # handshake rate; service names are lower_snake words, so the two never
+    # meet.
+    function service_bucket(service: String, client: String) return String require none ensure none is
+        return service & " " & client
+    end service_bucket
+
+    function handshake_bucket(client: String) return String require none ensure none is
+        return "/handshake " & client
+    end handshake_bucket
+
+    # Takes one token from key's bucket at now. A key with no bucket starts
+    # full. A refused take still counts as a use of the bucket.
+    function take_token(table: BucketTable, key: String, rate: BucketRate, now: PoolMilliseconds) return Taken
+        require none ensure none is
+        mutable level: BucketLevel = rate.capacity
+        found: @Bucket = get(table.entries, key)
+        mutable current: BucketTable = table
+        if found?
+            level = found.level
+            if now > found.stamp
+                elapsed: PoolMilliseconds = PoolMilliseconds(now - found.stamp)
+                if elapsed >= FULL_REFILL_MILLISECONDS
+                    level = rate.capacity
+                else
+                    if elapsed * rate.refill >= rate.capacity - level
+                        level = rate.capacity
+                    else
+                        level = BucketLevel(level + elapsed * rate.refill)
+                    end if
+                end if
+            end if
+            current = BucketTable(from current, order = remove(current.order, found.touch))
+        else
+            current = make_room(current)
+        end if
+        allowed: Boolean = level >= rate.cost
+        retry: RetryAfterSeconds = 1
+        if allowed
+            level = BucketLevel(level - rate.cost)
+        else
+            missing: BucketLevel = BucketLevel(rate.cost - level)
+            milliseconds: BucketLevel = BucketLevel(quotient(missing + rate.refill - 1, rate.refill))
+            seconds: @RetryAfterSeconds = RetryAfterSeconds'try(quotient(milliseconds + 999, 1_000))
+            if seconds?
+                retry = seconds
+            else
+                retry = MAX_RETRY_SECONDS
+            end if
+        end if
+        touch: TouchNumber = TouchNumber(plus(PoolMilliseconds(current.last_touch), 1))
+        bucket: Bucket = Bucket(level = level, stamp = now, touch = touch)
+        current = BucketTable(from current, entries = put(current.entries, key, bucket),
+                              order = put(current.order, touch, key), last_touch = touch)
+        result: BucketTable = current
+        return Taken(table = result, allowed = allowed, retry = retry)
+    end take_token
+
+    # -------------------------------------------------------------------
+    # Connection caps (R-17-HTTPD-14)
+    # -------------------------------------------------------------------
+
+    group ConnectionTable is
+        per_client: ClientConnections
+        cap: FrontEndConnections
+        total: ConnectionNumber
+        clients: Map(String, ConnectionNumber)   # open connections per client key; no zero entry
+    end ConnectionTable
+
+    type Admission is
+        (Admitted(table: ConnectionTable),
+         ClosedBeforeTls(reason: String))       # closed before TLS, no byte read
+
+    function connection_table(limits: Limits) return ConnectionTable require none ensure none is
+        return ConnectionTable(per_client = limits.connections_per_client, cap = limits.connections, total = 0,
+                               clients = Map())
+    end connection_table
+
+    # Whether the front end calls accept: at the front end's cap, accept
+    # waits until a connection closes.
+    function accepting(table: ConnectionTable) return Boolean require none ensure none is
+        return table.total < table.cap
+    end accepting
+
+    function open_connections(table: ConnectionTable, client: String) return ConnectionNumber
+        require none ensure none is
+        held: @ConnectionNumber = get(table.clients, client)
+        if held?
+            return held
+        end if
+        return 0
+    end open_connections
+
+    # A connection accepted from client (its client key): at the
+    # per-client cap it is closed before TLS; on an HTTPS listener a new
+    # handshake takes a token from the client's handshake bucket, and is
+    # closed before TLS when the bucket is empty. The buckets change only
+    # for a connection that reaches the handshake check.
+    group AdmitStep is
+        admission: Admission
+        buckets: BucketTable
+    end AdmitStep
+
+    function admit(table: ConnectionTable, buckets: BucketTable, client: String, https: Boolean, limits: Limits,
+                   now: PoolMilliseconds) return AdmitStep require none ensure none is
+        held: ConnectionNumber = open_connections(table, client)
+        if held >= table.per_client
+            return AdmitStep(admission = ClosedBeforeTls(reason = "connections_per_client"), buckets = buckets)
+        end if
+        if table.total >= table.cap
+            return AdmitStep(admission = ClosedBeforeTls(reason = "connections"), buckets = buckets)
+        end if
+        mutable current: BucketTable = buckets
+        if https
+            taken: Taken = take_token(buckets, handshake_bucket(client), handshake_rate(limits), now)
+            current = taken.table
+            if not taken.allowed
+                kept: BucketTable = current
+                return AdmitStep(admission = ClosedBeforeTls(reason = "handshakes_per_second"), buckets = kept)
+            end if
+        end if
+        opened: ConnectionTable = ConnectionTable(from table, total = ConnectionNumber(table.total + 1),
+                                                  clients = put(table.clients, client,
+                                                                ConnectionNumber(held + 1)))
+        result: BucketTable = current
+        return AdmitStep(admission = Admitted(table = opened), buckets = result)
+    end admit
+
+    # The table once a connection from client has closed.
+    function release_connection(table: ConnectionTable, client: String) return ConnectionTable
+        require none ensure none is
+        held: ConnectionNumber = open_connections(table, client)
+        if held == 0
+            return table
+        end if
+        mutable clients: Map(String, ConnectionNumber) = table.clients
+        if held == 1
+            clients = remove(clients, client)
+        else
+            clients = put(clients, client, ConnectionNumber(held - 1))
+        end if
+        total: ConnectionNumber = 0
+        if table.total > 0
+            total = ConnectionNumber(table.total - 1)
+        end if
+        kept: Map(String, ConnectionNumber) = clients
+        return ConnectionTable(from table, total = total, clients = kept)
+    end release_connection
+
+    # -------------------------------------------------------------------
+    # Counters (R-17-HTTPD-15)
+    # -------------------------------------------------------------------
+
+    # Responses per service and status, with a latency histogram of
+    # cumulative buckets (milliseconds from the request's start to its
+    # response).
+    group CounterEntry is
+        service: String
+        status: WireStatus
+        responses: PoolMilliseconds
+        milliseconds: PoolMilliseconds  # the sum of the latencies
+        buckets: List(PoolMilliseconds) # per bound of LATENCY_BOUNDS: responses within it
+    end CounterEntry
+
+    group Counters is
+        entries: Map(String, CounterEntry)
+    end Counters
+
+    function counters() return Counters require none ensure none is
+        return Counters(entries = Map())
+    end counters
+
+    function count_response(given: Counters, service: String, status: WireStatus, milliseconds: PoolMilliseconds)
+        return Counters require none ensure none is
+        key: String = service & f" {status}"
+        found: @CounterEntry = get(given.entries, key)
+        mutable entry: CounterEntry = CounterEntry(service = service, status = status, responses = 0,
+                                                   milliseconds = 0, buckets = List())
+        if found?
+            entry = found
+        end if
+        mutable buckets: List(PoolMilliseconds) = List()
+        at: ElementCount = 0
+        for bound in LATENCY_BOUNDS
+            at = ElementCount(at + 1)
+            held: @PoolMilliseconds = get(entry.buckets, at)
+            mutable within: PoolMilliseconds = 0
+            if held?
+                within = held
+            end if
+            if milliseconds <= bound
+                within = plus(within, 1)
+            end if
+            buckets = append(buckets, within)
+        end for
+        kept: List(PoolMilliseconds) = buckets
+        entry = CounterEntry(from entry, responses = plus(entry.responses, 1),
+                             milliseconds = plus(entry.milliseconds, milliseconds),
+                             buckets = kept)
+        return Counters(entries = put(given.entries, key, entry))
+    end count_response
+
+    # The counters in the Prometheus text exposition format (version
+    # 0.0.4), served on the counters endpoint: a counter of responses and a
+    # latency histogram, each labelled with the service ("-" before
+    # routing) and the status.
+    function counters_text(given: Counters) return String require none ensure none is
+        mutable text: String = "# TYPE brava_http_responses_total counter" & LINE_END
+        for key, entry in given.entries
+            text = text & "brava_http_responses_total" & labels(entry) & f" {entry.responses}" & LINE_END
+        end for
+        text = text & "# TYPE brava_http_response_milliseconds histogram" & LINE_END
+        for key, entry in given.entries
+            at: ElementCount = 0
+            for bound in LATENCY_BOUNDS
+                at = ElementCount(at + 1)
+                within: @PoolMilliseconds = get(entry.buckets, at)
+                shown: PoolMilliseconds = 0
+                if within?
+                    shown = within
+                end if
+                text = text & "brava_http_response_milliseconds_bucket" & bucket_labels(entry, f"{bound}") &
+                       f" {shown}" & LINE_END
+            end for
+            text = text & "brava_http_response_milliseconds_bucket" & bucket_labels(entry, "+Inf") &
+                   f" {entry.responses}" & LINE_END
+            text = text & "brava_http_response_milliseconds_sum" & labels(entry) & f" {entry.milliseconds}" &
+                   LINE_END
+            text = text & "brava_http_response_milliseconds_count" & labels(entry) & f" {entry.responses}" &
+                   LINE_END
+        end for
+        result: String = text
+        return result
+    end counters_text
+
+private
+    UNSPECIFIED_FAMILY: Byte = 0x00
+    TCP_OVER_IPV4: Byte = 0x11
+    TCP_OVER_IPV6: Byte = 0x21
+    IPV4_ADDRESS_PART = 12
+    IPV6_ADDRESS_PART = 36
+    # Longer than any bucket takes to fill (capacity at most 10^8 units,
+    # refill at least 1 unit per millisecond).
+    FULL_REFILL_MILLISECONDS = 100_000_000
+    PROXY_SIGNATURE: List(Byte) = List(0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A)
+    PROXY_TEXT: List(Byte) = List(0x50, 0x52, 0x4F, 0x58, 0x59, 0x20)
+    LATENCY_BOUNDS: List(PoolMilliseconds) = List(1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000,
+                                                  30_000, 60_000)
+    LINE_END: String = String(LineFeed)
+
+    function prefix_look(input: List(Byte), prefix: List(Byte)) return ProxyLook require none ensure none is
+        at: ElementCount = 0
+        for octet in prefix
+            at = ElementCount(at + 1)
+            given: @Byte = get(input, at)
+            if not given?
+                if at == 1
+                    return NotProxy
+                end if
+                return MaybeProxy
+            end if
+            if given <> octet
+                return NotProxy
+            end if
+        end for
+        return IsProxy
+    end prefix_look
+
+    # Drops the least recently used bucket when the table is full.
+    function make_room(table: BucketTable) return BucketTable require none ensure none is
+        if count(table.entries) < table.bound
+            return table
+        end if
+        mutable floor: TouchNumber = table.floor
+        while floor <= table.last_touch
+            oldest: @String = get(table.order, floor)
+            if oldest?
+                return BucketTable(from table, entries = remove(table.entries, oldest),
+                                   order = remove(table.order, floor),
+                                   floor = TouchNumber(plus(PoolMilliseconds(floor), 1)))
+            end if
+            floor = TouchNumber(floor + 1)
+        end while
+        return BucketTable(from table, floor = floor)
+    end make_room
+
+    # a + b, held at the clock's end.
+    function plus(a: PoolMilliseconds, b: PoolMilliseconds) return PoolMilliseconds require none ensure none is
+        if a >= MAX_POOL_MILLISECONDS - b
+            return MAX_POOL_MILLISECONDS
+        end if
+        return PoolMilliseconds(a + b)
+    end plus
+
+    function labels(entry: CounterEntry) return String require none ensure none is
+        return "{service=""" & entry.service & """,status=""" & f"{entry.status}" & """}"
+    end labels
+
+    function bucket_labels(entry: CounterEntry, bound: String) return String require none ensure none is
+        return "{service=""" & entry.service & """,status=""" & f"{entry.status}" & """,le=""" & bound & """}"
+    end bucket_labels
+end HttpServerLimits

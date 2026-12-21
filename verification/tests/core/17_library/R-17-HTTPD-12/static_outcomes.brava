@@ -1,0 +1,229 @@
+#@test_id:           T-17-HTTPD-12-static_outcomes
+#@spec:              R-17-HTTPD-12, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     file: HTTP/1.1 200 OK
+#@expect-stdout:     content type: text/javascript; charset=utf-8
+#@expect-stdout:     etag: "35c146f76e129477c64061bc84511e1090f3d4d8059713e6663dd4b35b1f7642"
+#@expect-stdout:     last modified: Tue, 14 Nov 2023 22:13:20 GMT
+#@expect-stdout:     root: HTTP/1.1 200 OK
+#@expect-stdout:     root type: text/html; charset=utf-8
+#@expect-stdout:     nested type: HTTP/1.1 200 OK text/css; charset=utf-8
+#@expect-stdout:     unknown type: application/octet-stream
+#@expect-stdout:     missing: HTTP/1.1 404 Not Found
+#@expect-stdout:     if-none-match same: HTTP/1.1 304 Not Modified
+#@expect-stdout:     if-none-match weak: HTTP/1.1 304 Not Modified
+#@expect-stdout:     if-none-match other: HTTP/1.1 200 OK
+#@expect-stdout:     if-none-match star: HTTP/1.1 304 Not Modified
+#@expect-stdout:     if-none-match wins over date: HTTP/1.1 200 OK
+#@expect-stdout:     if-modified-since later: HTTP/1.1 304 Not Modified
+#@expect-stdout:     if-modified-since earlier: HTTP/1.1 200 OK
+#@expect-stdout:     if-modified-since invalid: HTTP/1.1 200 OK
+#@expect-stdout:     if-modified-since wrong weekday: HTTP/1.1 200 OK
+#@expect-stdout:     if-match same: HTTP/1.1 200 OK
+#@expect-stdout:     if-match star: HTTP/1.1 200 OK
+#@expect-stdout:     if-match weak: HTTP/1.1 412 Precondition Failed
+#@expect-stdout:     if-match other: HTTP/1.1 412 Precondition Failed
+#@expect-stdout:     if-match malformed: HTTP/1.1 412 Precondition Failed
+#@expect-stdout:     if-unmodified-since earlier: HTTP/1.1 412 Precondition Failed
+#@expect-stdout:     if-unmodified-since later: HTTP/1.1 200 OK
+#@expect-stdout:     if-match wins over date: HTTP/1.1 200 OK
+#@expect-stdout:     range ignored: HTTP/1.1 200 OK length 15
+#@expect-stdout:     head: HTTP/1.1 200 OK length 15 etag "35c146f76e129477c64061bc84511e1090f3d4d8059713e6663dd4b35b1f7642"
+#@expect-stdout:     post: HTTP/1.1 405 Method Not Allowed
+#@expect-stdout:     dot segment: HTTP/1.1 400 Bad Request
+#@expect-stdout:     encoded slash: HTTP/1.1 400 Bad Request
+#@expect-stdout:     persistent: HTTP/1.1 304 Not Modified | HTTP/1.1 200 OK
+# R-17-HTTPD-12: the front end serves a static directory itself: the
+# route's parameter segments name the file (index.html for none), with a
+# strong SHA-256 ETag, Last-Modified and a media type from the extension;
+# the preconditions of RFC 9110 section 13.2.2 give 304 and 412; Range is
+# ignored; HEAD carries no content; dot segments and encoded slashes are
+# 400; 200 and 304 keep the connection.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+use Hash
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""e" &
+        "xample.test""]}],""services"":[{""name"":""site"",""routes"":[{""host"":""example.te" &
+        "st"",""path"":""/""},{""host"":""example.test"",""path"":""/site/{file}""},{""host"":""e" &
+        "xample.test"",""path"":""/site/{folder}/{file}""}],""methods"":[""GET"",""HEAD""],""" &
+        "static"":""site""}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+MODIFIED: ModifiedSeconds = 1_700_000_000
+
+function files() return List(ScriptedFile)
+    require none
+    ensure  none
+is
+    return List(ScriptedFile(path = "index.html", content = encode("<p>home</p>"), modified_seconds = MODIFIED),
+                ScriptedFile(path = "app.js", content = encode("console.log(1);"), modified_seconds = MODIFIED),
+                ScriptedFile(path = "styles/main.CSS", content = encode("p{}"), modified_seconds = MODIFIED),
+                ScriptedFile(path = "data.bin", content = List(1, 2, 3), modified_seconds = MODIFIED))
+end files
+
+function get_with(target: String, extra: List(String)) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    mutable lines: List(String) = List("GET " & target & " HTTP/1.1", "Host: example.test")
+    lines = lines & extra
+    lines = append(lines, "")
+    return outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = lines_of(lines), files = files()))
+end get_with
+
+function show(label: String, outcome: ScriptedOutcome)
+    require none
+    ensure  none
+is
+    print_line(label & ": " & statuses(outcome))
+end show
+
+function main() require none ensure none is
+    app: ScriptedOutcome = get_with("/site/app.js", List())
+    show("file", app)
+    print_line("content type: " & field(app, "Content-Type"))
+    print_line("etag: " & field(app, "ETag"))
+    print_line("last modified: " & field(app, "Last-Modified"))
+    tag: String = field(app, "ETag")
+    expected: String = """" & to_hex(sha_256(encode("console.log(1);"))) & """"
+    if tag <> expected
+        panic "the ETag is not the file's SHA-256"
+    end if
+    home: ScriptedOutcome = get_with("/", List())
+    show("root", home)
+    print_line("root type: " & field(home, "Content-Type"))
+    nested: ScriptedOutcome = get_with("/site/styles/main.CSS", List())
+    print_line("nested type: " & statuses(nested) & " " & field(nested, "Content-Type"))
+    print_line("unknown type: " & field(get_with("/site/data.bin", List()), "Content-Type"))
+    show("missing", get_with("/site/none.html", List()))
+    show("if-none-match same", get_with("/site/app.js", List("If-None-Match: " & tag)))
+    show("if-none-match weak", get_with("/site/app.js", List("If-None-Match: ""x"", W/" & tag)))
+    show("if-none-match other", get_with("/site/app.js", List("If-None-Match: ""x""")))
+    show("if-none-match star", get_with("/site/app.js", List("If-None-Match: *")))
+    show("if-none-match wins over date", get_with("/site/app.js", List("If-None-Match: ""x""",
+                                                                   "If-Modified-Since: Wed, 01 Jan 2025 00:00:00 GMT")))
+    show("if-modified-since later", get_with("/site/app.js", List("If-Modified-Since: Wed, 01 Jan 2025 00:00:00 GMT")))
+    show("if-modified-since earlier", get_with("/site/app.js", List("If-Modified-Since: Sun, 01 Jan 2023 00:00:00 GMT")))
+    show("if-modified-since invalid", get_with("/site/app.js", List("If-Modified-Since: 2025-01-01")))
+    show("if-modified-since wrong weekday", get_with("/site/app.js",
+                                                     List("If-Modified-Since: Mon, 01 Jan 2025 00:00:00 GMT")))
+    show("if-match same", get_with("/site/app.js", List("If-Match: " & tag)))
+    show("if-match star", get_with("/site/app.js", List("If-Match: *")))
+    show("if-match weak", get_with("/site/app.js", List("If-Match: W/" & tag)))
+    show("if-match other", get_with("/site/app.js", List("If-Match: ""x""")))
+    show("if-match malformed", get_with("/site/app.js", List("If-Match: x")))
+    show("if-unmodified-since earlier", get_with("/site/app.js",
+                                                 List("If-Unmodified-Since: Sun, 01 Jan 2023 00:00:00 GMT")))
+    show("if-unmodified-since later", get_with("/site/app.js",
+                                               List("If-Unmodified-Since: Wed, 01 Jan 2025 00:00:00 GMT")))
+    show("if-match wins over date", get_with("/site/app.js", List("If-Match: " & tag,
+                                                              "If-Unmodified-Since: Sun, 01 Jan 2023 00:00:00 GMT")))
+    ranged: ScriptedOutcome = get_with("/site/app.js", List("Range: bytes=0-1"))
+    print_line("range ignored: " & statuses(ranged) & " length " & field(ranged, "Content-Length"))
+    head: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("HEAD /site/app.js HTTP/1.1", "Host: example.test", "")), files = files()))
+    if includes(decode_replacing(head.output), "console")
+        panic "a HEAD response carries content"
+    end if
+    print_line("head: " & statuses(head) & " length " & field(head, "Content-Length") & " etag " &
+               field(head, "ETag"))
+    posted: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("POST /site/app.js HTTP/1.1", "Host: example.test", "Content-Length: 0", "")),
+        files = files()))
+    show("post", posted)
+    show("dot segment", get_with("/site/%2e%2e", List()))
+    show("encoded slash", get_with("/site/..%2Fsecret", List()))
+    kept: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION,
+        input = lines_of(List("GET /site/app.js HTTP/1.1", "Host: example.test", "If-None-Match: " & tag, "",
+                              "GET /site/app.js HTTP/1.1", "Host: example.test", "")), files = files()))
+    show("persistent", kept)
+end main

@@ -61,6 +61,7 @@ Core, Brava's built-in library, as Brava source, one folder per package. The ref
 | [`HttpServer/`](HttpServer/README.md) | HttpServer (§17.50): HTTP/1.1 and HTTPS for services written as ordinary Brava programs (R-17-HTTPD-1). |
 | [`HttpServerConfiguration/`](HttpServerConfiguration/README.md) | The HttpServer configuration file (§17.50.1, R-17-HTTPD-3, R-17-HTTPD-4): one strict JSON object read whole into one typed value. |
 | [`HttpServerFront/`](HttpServerFront/README.md) | The front end's logic for one connection (§17.50.3 to §17.50.6), shared by the front end over sockets and the scripted front end (R-17-HTTPD-18). |
+| [`HttpServerLimits/`](HttpServerLimits/README.md) | The front end's limits and counts (R-17-HTTPD-13 to R-17-HTTPD-15): client keys, the PROXY protocol version 2 header, the token buckets of request and handshake rates in one bounded table, the connection caps, and the … |
 | [`HttpServerPool/`](HttpServerPool/README.md) | HttpServerPool (§17.50.2, R-17-HTTPD-5): one service's worker pool as a pure state machine, shared by the front end over processes (HttpServer) and the scripted front end (HttpServerScript, R-17-HTTPD-18). |
 | [`HttpServerScript/`](HttpServerScript/README.md) | The scripted front end (§17.50.9, R-17-HTTPD-18): the front end's logic on one scripted connection, with no socket, no process and no file. |
 | [`HttpServerWire/`](HttpServerWire/README.md) | The front end's HTTP/1.1 wire format, server direction (§17.50.3, §17.50.4): the request parser of R-17-HTTPD-7 and the response writer of R-17-HTTPD-9. |

@@ -1,0 +1,56 @@
+#@test_id:           T-17-HTTPD-14-bucket_table_bound
+#@spec:              R-17-HTTPD-14, R-17-HTTPD-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     largest table: 1024
+#@expect-stdout:     table at the end: 1024
+#@expect-stdout:     first key kept: TRUE
+#@expect-stdout:     second key dropped: FALSE
+#@expect-stdout:     last key held: TRUE
+#@expect-stdout:     dropped key allowed: TRUE
+#@expect-stdout:     held key after its burst: FALSE retry 1
+# R-17-HTTPD-14: the bucket table holds at most its bound; under 5,000
+# client keys it stays at 1,024, dropping the least recently used bucket,
+# so a key in use stays and an idle one is dropped and starts full again.
+use Collections
+use HttpServerLimits
+use Io
+use Math
+
+RATE: BucketRate = BucketRate(refill = 1, capacity = 2_000, cost = 1_000)
+
+function main() require none ensure none is
+    mutable table: BucketTable = bucket_table(1_024)
+    mutable largest: ElementCount = 0
+    for at in 1..5_000
+        taken: Taken = take_token(table, f"198.51.{at}", RATE, 0)
+        table = taken.table
+        # The first key is used again every 100 keys, so it stays.
+        position: ElementCount = at
+        if remainder(position, 100) == 0
+            kept: Taken = take_token(table, "198.51.1", RATE, 0)
+            table = kept.table
+        end if
+        if bucket_count(table) > largest
+            largest = bucket_count(table)
+        end if
+    end for
+    print_line(f"largest table: {largest}")
+    print_line(f"table at the end: {bucket_count(table)}")
+    first: Boolean = has_bucket(table, "198.51.1")
+    second: Boolean = has_bucket(table, "198.51.2")
+    last: Boolean = has_bucket(table, "198.51.5000")
+    print_line(f"first key kept: {first}")
+    print_line(f"second key dropped: {second}")
+    print_line(f"last key held: {last}")
+    # A dropped key starts full again.
+    again: Taken = take_token(table, "198.51.2", RATE, 0)
+    print_line(f"dropped key allowed: {again.allowed}")
+    # A held key keeps its level: two tokens, then refused.
+    once: Taken = take_token(again.table, "198.51.5000", RATE, 0)
+    spent: Taken = take_token(once.table, "198.51.5000", RATE, 0)
+    print_line(f"held key after its burst: {spent.allowed} retry {spent.retry}")
+end main

@@ -1020,6 +1020,26 @@ func compilePackageDirAs(dirPath string, ctx *compileContext, isStdlib bool, exp
 	return compileParsed(absDir, leaf, pkg, ctx, isStdlib)
 }
 
+// loopOptions sets the loop pass's options from -loop-report and -loops.
+func loopOptions(f flags, lopts *lower.Options) error {
+	switch f.loopReport {
+	case "", "on", "all":
+		lopts.LoopReport = f.loopReport
+	default:
+		return fmt.Errorf("bravac: -loop-report=%q (want on or all)", f.loopReport)
+	}
+	switch f.loops {
+	case "", "on":
+	case "off":
+		lopts.NoLoops = true
+	case "shapes":
+		lopts.NoIntervals = true
+	default:
+		return fmt.Errorf("bravac: -loops=%q (want on, shapes or off)", f.loops)
+	}
+	return nil
+}
+
 // compileParsed runs the post-parse pipeline (resolve / check / lower /
 // opt / llc) on an already-parsed *parse.Package. It mirrors the back
 // end of compileOne so single-file (file-path) and multi-file
@@ -1260,20 +1280,8 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 		return nil, fmt.Errorf("bravac: %v", err)
 	}
 	lopts.Promises = mode
-	switch f.loopReport {
-	case "", "on", "all":
-		lopts.LoopReport = f.loopReport
-	default:
-		return nil, fmt.Errorf("bravac: -loop-report=%q (want on or all)", f.loopReport)
-	}
-	switch f.loops {
-	case "", "on":
-	case "off":
-		lopts.NoLoops = true
-	case "shapes":
-		lopts.NoIntervals = true
-	default:
-		return nil, fmt.Errorf("bravac: -loops=%q (want on, shapes or off)", f.loops)
+	if err := loopOptions(f, &lopts); err != nil {
+		return nil, err
 	}
 	lopts.InstructionSet = f.targetRecord().Set
 	if lopts.Runtime {

@@ -8,4 +8,6 @@ Conformance fixtures for rule `R-17-HTTPD-15`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`log_audit.brava`](log_audit.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-15, R-17-HTTPD-18). |
 | [`record_without_query.brava`](record_without_query.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-15, R-17-HTTPD-17, R-17-HTTPD-18). |
+| [`records_and_counters.brava`](records_and_counters.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-15, R-17-HTTPD-18). |

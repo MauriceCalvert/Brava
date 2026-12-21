@@ -14,3 +14,4 @@ Brava math library.
 | [`log_kernels.brava`](log_kernels.brava) | The correctly rounded binary64 ln, log2 and log10. |
 | [`math.brava`](math.brava) | Brava math library. |
 | [`trig_kernels.brava`](trig_kernels.brava) | The correctly rounded binary64 sin, cos and tan. |
+| [`wide_words.brava`](wide_words.brava) | The multi-word integer steps of the correctly rounded binary64 kernels, as functions: a number is K = 2..6 words of Word64, the most significant first; add, subtract (with the carry or borrow out), the top K words of a … |

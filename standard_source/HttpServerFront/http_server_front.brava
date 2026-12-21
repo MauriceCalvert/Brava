@@ -7,24 +7,21 @@
 # deadline gives when the bytes stop. Both are pure: the caller owns the
 # transport and the clock, and passes the date a response carries.
 #
-# The checks run in the order of R-17-HTTPD-8. Net server plan status:
-#   S7 (this step): the request line and header limits (R-17-HTTPD-7),
-#       Host and routing (404, 421), the method (405, and OPTIONS answered
-#       with Allow), content limits and media type (413, 415), the
-#       content's framing (400, 413), the deadlines of a waiting head
-#       (408) and of an idle connection.
-#   S10: authentication (401) and the rate limit (429) come between the
-#       method and the content limits; CORS, static content, records.
-#       Until then a request to a service that declares authentication
-#       or a rate stops at `Unfinished` there, so no request goes past a
-#       check that is not written.
-#   S9: the content's syntax (400) for JSON and form content, then the
-#       queue and the workers: the pool's failures (500, 502, 503, 504)
-#       and event streams (R-17-HTTPD-5, R-17-HTTPD-6, R-17-HTTPD-9).
+# The checks run in the order of R-17-HTTPD-8: the request line and
+# header limits (R-17-HTTPD-7), Host and routing (404, 421, `OPTIONS *`),
+# the CORS preflight (R-17-HTTPD-10), the method (405, and OPTIONS
+# answered with Allow), authentication (401, R-17-HTTPD-11), the rate
+# limit (429, R-17-HTTPD-14), content limits and media type (413, 415),
+# the content's framing and syntax (400), then the queue or the static
+# directory (R-17-HTTPD-12). The pool's answers and event streams
+# (R-17-HTTPD-5, R-17-HTTPD-6, R-17-HTTPD-9) and static content are
+# written by the driver with the functions here.
 package HttpServerFront is
     use Collections
     use Discrete
+    use Hash
     use HttpServerConfiguration
+    use HttpServerLimits
     use HttpServerPool
     use HttpServerWire
     use Json
@@ -32,6 +29,7 @@ package HttpServerFront is
     use Memory
     use NetAddress
     use NetDns
+    use NetEd25519
     use Si
     use Utf8
 public
@@ -47,7 +45,50 @@ public
         listener: Listener              # the listener that accepted the connection
         tls_names: @List(String)        # canonical names of the identity the handshake used; NONE: plain
         client: String                  # the client's IP literal
+        key: String = ""                # its client key (R-17-HTTPD-14)
+        certificate: @PeerCertificate = NONE   # a verified TLS client certificate
     end ConnectionSetting
+
+    # A client certificate the TLS handshake verified: its name, and the
+    # anchor files (a service's `client_certificate`) its chain validated
+    # against (R-17-HTTPD-11).
+    group PeerCertificate is
+        name: String
+        anchors: List(String)
+    end PeerCertificate
+
+    # The verified identity a request carries to its worker
+    # (R-17-HTTPD-11).
+    type Verified is (NoIdentity, CertificateIdentity(name: String), TokenIdentity(subject: String))
+
+    # What the front end's driver knows when it looks at a connection's
+    # bytes: the date a response carries, its clock, when the request's
+    # deadline clock began, the request id and the traceparent it would
+    # give the next request (R-17-HTTPD-15), whether it drains, and its
+    # bucket table (R-17-HTTPD-14).
+    group RequestContext is
+        date: UnixSeconds
+        now: PoolMilliseconds
+        started: PoolMilliseconds
+        request_id: String
+        trace: String
+        draining: Boolean
+        buckets: BucketTable
+    end RequestContext
+
+    # A step and the bucket table after it: a rate's token is taken only
+    # by a request that is answered or routed, never by one still waiting
+    # for its content.
+    group Stepped is
+        step: FrontStep
+        buckets: BucketTable
+    end Stepped
+
+    # A file of a static service (R-17-HTTPD-12).
+    group StaticFile is
+        content: List(Byte)
+        modified_seconds: UnixSeconds
+    end StaticFile
 
     group RouteParameter is
         name: String
@@ -61,6 +102,10 @@ public
         route: Route
         parameters: List(RouteParameter)
         content: List(Byte)
+        identity: Verified = NoIdentity
+        request_id: String = ""
+        trace: String = ""                  # the client's traceparent, or the one generated
+        cors: List(HeaderField) = List()    # the CORS fields every response to it carries
     end RoutedRequest
 
     # Where a connection stands when its bytes run out.
@@ -68,52 +113,66 @@ public
 
     type FrontStep is
         (NeedBytes(waiting: Waiting),
-         Respond(response: List(Byte), record: String, used: ElementCount, close: Boolean),
-         Routed(request: RoutedRequest, used: ElementCount),
-         # The request passed every check written so far; the next one is
-         # named (net server plan S9, S10).
-         Unfinished(stage: String, used: ElementCount))
+         Respond(response: List(Byte), record: String, used: ElementCount, close: Boolean,
+                 status: WireStatus, service: String),   # service: "-" before routing
+         Routed(request: RoutedRequest, used: ElementCount))
 
     # The next thing the front end does with bytes, the connection's input
-    # not yet used.
-    # draining: the front end drains (R-17-HTTPD-3), so a request that
-    # reaches the queue gets 503.
-    function step(setting: ConnectionSetting, bytes: List(Byte), date: UnixSeconds, draining: Boolean)
-        return FrontStep require none ensure none is
+    # not yet used. A draining front end (R-17-HTTPD-3) answers a request
+    # that reaches the queue with 503.
+    function step(setting: ConnectionSetting, bytes: List(Byte), context: RequestContext)
+        return Stepped require none ensure none is
         if count(bytes) == 0
-            return NeedBytes(waiting = BetweenRequests)
+            return Stepped(step = NeedBytes(waiting = BetweenRequests), buckets = context.buckets)
         end if
         outcome: HeadOutcome = read_head(bytes)
         case outcome is
             when HeadIncomplete
-                return NeedBytes(waiting = InRequestHead)
+                return Stepped(step = NeedBytes(waiting = InRequestHead), buckets = context.buckets)
             when HeadRefused
-                return refuse(setting, outcome.status, NONE, NONE, FALSE, count(bytes), date)
+                return Stepped(step = refuse(setting, context, outcome.status, NONE, NONE, FALSE, count(bytes),
+                                             List()),
+                               buckets = context.buckets)
             when HeadParsed
-                return route(setting, outcome.head, right(bytes, count(bytes) - outcome.size), outcome.size, date,
-                             draining)
+                return route(setting, outcome.head, right(bytes, count(bytes) - outcome.size), outcome.size,
+                             context)
         end case
     end step
+
+    # A context with the clock at now (and the date that goes with it).
+    function context_at(context: RequestContext, now: PoolMilliseconds, date: UnixSeconds) return RequestContext
+        require none ensure none is
+        return RequestContext(from context, now = now, date = date)
+    end context_at
 
     # What the front end does when bytes stop arriving while it waits, once
     # the deadline for that wait has passed (R-17-HTTPD-13): a late head
     # gets 408; a late content and an idle connection close.
-    function late(setting: ConnectionSetting, waiting: Waiting, used: ElementCount, date: UnixSeconds)
+    function late(setting: ConnectionSetting, waiting: Waiting, used: ElementCount, context: RequestContext)
         return @LateAnswer require none ensure none is
         case waiting is
             when InRequestHead
-                response: List(Byte) = front_end_response(REQUEST_TIMEOUT, List(), FALSE, date)
+                response: List(Byte) = front_end_response(REQUEST_TIMEOUT, List(), FALSE, context.date)
                 return LateAnswer(response = response,
-                                  record = record(setting, NONE, NONE, REQUEST_TIMEOUT, used, count(response)))
+                                  record = record(setting, context, NONE, NONE, REQUEST_TIMEOUT, used,
+                                                  count(response)))
             when InRequestContent | BetweenRequests
                 return NONE
         end case
     end late
 
-    # A record of R-17-HTTPD-15: never content, header values or the query.
-    function record(setting: ConnectionSetting, method: @RequestMethod, routed: @RoutedSummary,
-                    status: WireStatus, received: ElementCount, sent: ElementCount)
+    # A record of R-17-HTTPD-15: the request id, the client key, the
+    # service, method and route pattern, the status, the octets received
+    # and sent, the milliseconds from the start of the request's deadline
+    # clock to the response, and the version; never content, a credential,
+    # a token, a cookie, a header value or the query.
+    function record(setting: ConnectionSetting, context: RequestContext, method: @RequestMethod,
+                    routed: @RoutedSummary, status: WireStatus, received: ElementCount, sent: ElementCount)
         return String require none ensure none is
+        elapsed: PoolMilliseconds = 0
+        if context.now > context.started
+            elapsed = PoolMilliseconds(context.now - context.started)
+        end if
         method_text: String = "-"
         if method?
             method_text = method_name(method)
@@ -124,9 +183,13 @@ public
             service_text = routed.service
             route_text = routed.route
         end if
-        return "client=" & setting.client & " method=" & method_text & " service=" & service_text &
-               " route=" & route_text & f" status={status} received={received} sent={sent}" &
-               f" version={setting.configuration.version}"
+        key: String = setting.key
+        if count(key) == 0
+            key = client_key(setting.client)
+        end if
+        return "request=" & context.request_id & " client=" & key & " method=" & method_text & " service=" &
+               service_text & " route=" & route_text & f" status={status} received={received} sent={sent}" &
+               f" milliseconds={elapsed} version={setting.configuration.version}"
     end record
 
     group LateAnswer is
@@ -183,7 +246,7 @@ public
             return NONE
         end if
         return ConnectionSetting(configuration = state.running, listener = listener, tls_names = tls_names,
-                                 client = client)
+                                 client = client, key = client_key(client))
     end accept_connection
 
     # A drain that begins at now: the front end stops accepting, answers
@@ -276,33 +339,44 @@ public
     # whose record carries the reason and never the reply's content
     # (R-17-HTTPD-9). used counts the request's bytes.
     function answer_reply(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
-                          status: WireStatus, fields: List(HeaderField), content: List(Byte), date: UnixSeconds)
+                          status: WireStatus, fields: List(HeaderField), content: List(Byte), context: RequestContext)
         return FrontStep require none ensure none is
         head_only: Boolean = request.head.method == MethodHead
         summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
         failure: @String = reply_failure(request, status, fields, count(content))
         if failure?
-            return refused_reply(setting, request, used, failure, date)
+            return refused_reply(setting, request, used, failure, context)
         end if
-        response: List(Byte) = write_response(status, fields, content, head_only, request.head.close, date)
-        return Respond(response = response,
-                      record = record(setting, request.head.method, summary, status, used, count(response)),
-                      used = used, close = request.head.close)
+        response: List(Byte) = write_response(status, fields & request.cors, content, head_only, request.head.close,
+                                              context.date)
+        return responded(setting, context, request.head.method, summary, status, response, used,
+                         request.head.close, "")
     end answer_reply
 
     # The front end's 500 for a worker's reply that failed the check: its
     # record carries the reason and never the reply's content
     # (R-17-HTTPD-9).
     function refused_reply(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
-                           failure: String, date: UnixSeconds) return FrontStep require none ensure none is
+                           failure: String, context: RequestContext) return FrontStep require none ensure none is
         head_only: Boolean = request.head.method == MethodHead
         summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
-        response: List(Byte) = front_end_response(INTERNAL_ERROR, List(), head_only, date)
-        return Respond(response = response,
-                      record = record(setting, request.head.method, summary, INTERNAL_ERROR, used,
-                                      count(response)) & " refused_reply=""" & failure & """",
-                      used = used, close = TRUE)
+        response: List(Byte) = front_end_response(INTERNAL_ERROR, request.cors, head_only, context.date)
+        return responded(setting, context, request.head.method, summary, INTERNAL_ERROR, response, used, TRUE,
+                         " refused_reply=""" & failure & """")
     end refused_reply
+
+    # A response and its record (R-17-HTTPD-15); suffix ends the record.
+    function responded(setting: ConnectionSetting, context: RequestContext, method: @RequestMethod,
+                       routed: @RoutedSummary, status: WireStatus, response: List(Byte), used: ElementCount,
+                       close: Boolean, suffix: String) return FrontStep require none ensure none is
+        service: String = "-"
+        if routed?
+            service = routed.service
+        end if
+        return Respond(response = response,
+                      record = record(setting, context, method, routed, status, used, count(response)) & suffix,
+                      used = used, close = close, status = status, service = service)
+    end responded
 
     # -------------------------------------------------------------------
     # Content syntax (R-17-HTTPD-6, R-17-HTTPD-8)
@@ -401,7 +475,7 @@ public
     # connection, as every front-end error does, and its record names the
     # cause.
     function pool_answer(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
-                         cause: FailureCause, retry: RetrySeconds, date: UnixSeconds)
+                         cause: FailureCause, retry: RetrySeconds, context: RequestContext)
         return FrontStep require none ensure none is
         status: WireStatus = WireStatus(failure_status(cause))
         head_only: Boolean = request.head.method == MethodHead
@@ -409,13 +483,11 @@ public
         if status == SERVICE_UNAVAILABLE
             extra = append(extra, HeaderField(name = "Retry-After", value = f"{retry}"))
         end if
-        given: List(HeaderField) = extra
+        given: List(HeaderField) = extra & request.cors
         summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
-        response: List(Byte) = front_end_response(status, given, head_only, date)
-        return Respond(response = response,
-                      record = record(setting, request.head.method, summary, status, used, count(response)) &
-                               " failure=" & cause_name(cause),
-                      used = used, close = TRUE)
+        response: List(Byte) = front_end_response(status, given, head_only, context.date)
+        return responded(setting, context, request.head.method, summary, status, response, used, TRUE,
+                         " failure=" & cause_name(cause))
     end pool_answer
 
     # -------------------------------------------------------------------
@@ -542,12 +614,716 @@ public
     # The record of a stream when it ends: sent counts every byte of it,
     # and ending names why it ended.
     function stream_record(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
-                           sent: ElementCount, ending: String) return String require none ensure none is
+                           sent: ElementCount, ending: String, context: RequestContext) return String
+        require none ensure none is
         summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
-        return record(setting, request.head.method, summary, OK, used, sent) & " stream=" & ending
+        return record(setting, context, request.head.method, summary, OK, used, sent) & " stream=" & ending
     end stream_record
 
+    # -------------------------------------------------------------------
+    # CORS (R-17-HTTPD-10)
+    # -------------------------------------------------------------------
+
+    # The fields every response to a request carries when its service has
+    # a CORS policy and its one Origin is in the policy's list:
+    # Access-Control-Allow-Origin naming that origin, Vary: Origin, and
+    # Access-Control-Allow-Credentials when the policy allows credentials.
+    # A request whose origin is not allowed gets none, so the browser
+    # blocks the response; the request is still answered.
+    function cors_fields(service: Service, head: RequestHead) return List(HeaderField) require none ensure none is
+        policy: @Cors = service.cors
+        if not policy?
+            return List()
+        end if
+        origins: List(String) = cors_origins(head)
+        if count(origins) <> 1
+            return List()
+        end if
+        origin: String = origins[1]
+        if not has_text(policy.origins, origin)
+            return List()
+        end if
+        mutable fields: List(HeaderField) = List(HeaderField(name = "Access-Control-Allow-Origin", value = origin),
+                                                 HeaderField(name = "Vary", value = "Origin"))
+        if policy.credentials
+            fields = append(fields, HeaderField(name = "Access-Control-Allow-Credentials", value = "true"))
+        end if
+        result: List(HeaderField) = fields
+        return result
+    end cors_fields
+
+    # The fields of the front end's 204 to a preflight: when the origin is
+    # allowed, the requested method is one of the policy's and every
+    # requested field is one of the policy's, the CORS fields with the
+    # policy's methods, fields and cache lifetime; otherwise only
+    # Vary: Origin, and the browser does not send the request.
+    function preflight_fields(service: Service, head: RequestHead) return List(HeaderField)
+        require none ensure none is
+        policy: @Cors = service.cors
+        refused: List(HeaderField) = List(HeaderField(name = "Vary", value = "Origin"))
+        if not policy?
+            return refused
+        end if
+        base: List(HeaderField) = cors_fields(service, head)
+        if count(base) == 0
+            return refused
+        end if
+        requested: List(String) = list_elements(head.fields, "access-control-request-method")
+        if count(requested) <> 1
+            return refused
+        end if
+        method: @RequestMethod = method_of_name(requested[1])
+        if not method?
+            return refused
+        end if
+        if not has_method(policy.methods, method)
+            return refused
+        end if
+        for field in list_elements(head.fields, "access-control-request-headers")
+            if count(field) > 0
+                named: Boolean = FALSE
+                for allowed_field in policy.fields
+                    if lower_ascii(allowed_field) == lower_ascii(field)
+                        named = TRUE
+                    end if
+                end for
+                if not named
+                    return refused
+                end if
+            end if
+        end for
+        mutable methods: String = ""
+        for allowed_method in policy.methods
+            if count(methods) > 0
+                methods = methods & ", "
+            end if
+            methods = methods & method_name(allowed_method)
+        end for
+        mutable fields: List(HeaderField) = base & List(HeaderField(name = "Access-Control-Allow-Methods",
+                                                                    value = methods))
+        if count(policy.fields) > 0
+            mutable names: String = ""
+            for name in policy.fields
+                if count(names) > 0
+                    names = names & ", "
+                end if
+                names = names & name
+            end for
+            fields = append(fields, HeaderField(name = "Access-Control-Allow-Headers", value = names))
+        end if
+        fields = append(fields, HeaderField(name = "Access-Control-Max-Age", value = f"{policy.max_age_seconds / Second}"))
+        result: List(HeaderField) = fields
+        return result
+    end preflight_fields
+
+    # -------------------------------------------------------------------
+    # Authentication (R-17-HTTPD-11)
+    # -------------------------------------------------------------------
+
+    type AuthOutcome is (Authenticated(identity: Verified), Challenged(challenge: String))
+
+    # The identity a request proves to its service: none for a service
+    # without authentication; the verified client certificate's name when
+    # its chain validated against the service's anchors; the subject of a
+    # valid bearer token. A missing or invalid credential is challenged:
+    # `Bearer` (RFC 6750), with `error="invalid_token"` when a token was
+    # sent and failed, or `Certificate` for a client certificate.
+    function authenticate(service: Service, head: RequestHead, setting: ConnectionSetting, date: UnixSeconds)
+        return AuthOutcome require none ensure none is
+        case service.authentication is
+            when NoAuthentication
+                return Authenticated(identity = NoIdentity)
+            when ClientCertificate
+                certificate: @PeerCertificate = setting.certificate
+                if certificate?
+                    if has_text(certificate.anchors, service.authentication.anchors)
+                        return Authenticated(identity = CertificateIdentity(name = certificate.name))
+                    end if
+                end if
+                return Challenged(challenge = "Certificate")
+            when TokenVerifier
+                credentials: List(String) = List()
+                for field in head.fields
+                    if field.name == "authorization"
+                        credentials = append(credentials, field.value)
+                    end if
+                end for
+                if count(credentials) == 0
+                    return Challenged(challenge = "Bearer")
+                end if
+                if count(credentials) == 1
+                    token: @String = bearer_token(credentials[1])
+                    if token?
+                        subject: @String = verify_token(service.authentication.key, token, date)
+                        if subject?
+                            return Authenticated(identity = TokenIdentity(subject = subject))
+                        end if
+                    end if
+                end if
+                return Challenged(challenge = "Bearer error=""invalid_token""")
+        end case
+    end authenticate
+
+    # The subject of a valid token, else NONE. A token is a JSON Web Token
+    # (RFC 7519) in compact form signed with EdDSA over Ed25519 (RFC 8037):
+    # three base64url parts without padding, joined by `.`. The signature
+    # over the first two parts is checked with key first, so nothing else
+    # of an unsigned token is read. Then the header is exactly
+    # {"alg":"EdDSA"}, with an optional "typ":"JWT"; the claims are a JSON
+    # object holding `sub`, a string of 1 to 255 characters, and `exp`, a
+    # whole number of seconds since 1970-01-01T00:00:00Z later than now; a
+    # `nbf` claim, when present, is a whole number not later than now.
+    # Other claims are not read.
+    function verify_token(key: List(Byte), token: String, now: UnixSeconds) return @String
+        require none ensure none is
+        if count(token) > MAX_TOKEN_CHARACTERS
+            return NONE
+        end if
+        parts: List(String) = split(token, ".")
+        if count(parts) <> 3
+            return NONE
+        end if
+        signature: @List(Byte) = base64url_octets(parts[3])
+        header_octets: @List(Byte) = base64url_octets(parts[1])
+        claim_octets: @List(Byte) = base64url_octets(parts[2])
+        if not signature? or not header_octets? or not claim_octets?
+            return NONE
+        end if
+        if count(signature) <> 64 or count(key) <> 32
+            return NONE
+        end if
+        signed: List(Byte) = octets_of(parts[1] & "." & parts[2])
+        if not verify_ed25519(key, signed, signature)
+            return NONE
+        end if
+        header: @Map(String, JsonValue) = json_object(header_octets)
+        claims: @Map(String, JsonValue) = json_object(claim_octets)
+        if not header? or not claims?
+            return NONE
+        end if
+        for name in keys(header)
+            if name <> "alg" and name <> "typ"
+                return NONE
+            end if
+        end for
+        if json_text(get(header, "alg")) <> "EdDSA"
+            return NONE
+        end if
+        if contains_key(header, "typ") and json_text(get(header, "typ")) <> "JWT"
+            return NONE
+        end if
+        subject: String = json_text(get(claims, "sub"))
+        if count(subject) == 0 or count(subject) > MAX_SUBJECT_CHARACTERS
+            return NONE
+        end if
+        expiry: @UnixSeconds = json_seconds(get(claims, "exp"))
+        if not expiry?
+            return NONE
+        end if
+        if expiry <= now
+            return NONE
+        end if
+        if contains_key(claims, "nbf")
+            start: @UnixSeconds = json_seconds(get(claims, "nbf"))
+            if not start?
+                return NONE
+            end if
+            if start > now
+                return NONE
+            end if
+        end if
+        return subject
+    end verify_token
+
+    # -------------------------------------------------------------------
+    # Tracing (R-17-HTTPD-15)
+    # -------------------------------------------------------------------
+
+    # The request's traceparent: the client's when it sent exactly one
+    # valid W3C Trace Context version 00 value, otherwise generated (the
+    # driver's).
+    function trace_of(head: RequestHead, generated: String) return String require none ensure none is
+        sent: List(String) = List()
+        for field in head.fields
+            if field.name == "traceparent"
+                sent = append(sent, field.value)
+            end if
+        end for
+        if count(sent) == 1
+            if valid_traceparent(sent[1])
+                return sent[1]
+            end if
+        end if
+        return generated
+    end trace_of
+
+    function valid_traceparent(value: String) return Boolean require none ensure none is
+        if count(value) <> 55
+            return FALSE
+        end if
+        parts: List(String) = split(value, "-")
+        if count(parts) <> 4
+            return FALSE
+        end if
+        if parts[1] <> "00" or count(parts[2]) <> 32 or count(parts[3]) <> 16 or count(parts[4]) <> 2
+            return FALSE
+        end if
+        for part in parts
+            for glyph in part
+                if not includes(HEX_DIGITS, "" & glyph)
+                    return FALSE
+                end if
+            end for
+        end for
+        return parts[2] <> "00000000000000000000000000000000" and parts[3] <> "0000000000000000"
+    end valid_traceparent
+
+    # -------------------------------------------------------------------
+    # Static content (R-17-HTTPD-12)
+    # -------------------------------------------------------------------
+
+    # The file a static request names, below the service's directory: the
+    # path segments its route's parameters matched, joined by `/`, with
+    # `index.html` for a route without parameters or an empty last
+    # segment. path_segments has already refused `.`, `..`, an encoded `/`
+    # and NUL, so the path stays below the directory.
+    function static_path(request: RoutedRequest) return String require none ensure none is
+        mutable path: String = ""
+        for parameter in request.parameters
+            if count(path) > 0
+                path = path & "/"
+            end if
+            path = path & parameter.value
+        end for
+        if count(path) == 0 or ends_with(path, "/")
+            path = path & "index.html"
+        end if
+        result: String = path
+        return result
+    end static_path
+
+    # The strong entity tag of content: its SHA-256 in hexadecimal.
+    function entity_tag(content: List(Byte)) return String require none ensure none is
+        return """" & to_hex(sha_256(content)) & """"
+    end entity_tag
+
+    # The media type of a static file, from its extension (lower case);
+    # application/octet-stream for every other name.
+    function media_type_of(path: String) return String require none ensure none is
+        name: String = lower_ascii(path)
+        for entry in MEDIA_TYPES
+            parts: List(String) = split(entry, " ")
+            if ends_with(name, "." & parts[1])
+                return right(entry, count(entry) - count(parts[1]) - 1)
+            end if
+        end for
+        return "application/octet-stream"
+    end media_type_of
+
+    # The front end's answer to a static request (R-17-HTTPD-12): 404 when
+    # the file is absent; otherwise the preconditions of RFC 9110 section
+    # 13.2.2 in order: If-Match, else If-Unmodified-Since (412 when it
+    # fails), then If-None-Match, else If-Modified-Since (304 when the
+    # client's copy is current); otherwise 200 with the whole file. Each
+    # 200 and 304 carries the file's strong ETag and Last-Modified. Range is
+    # ignored. A malformed If-Match fails; a malformed If-None-Match and a
+    # date that is not an IMF-fixdate are ignored.
+    function serve_static(setting: ConnectionSetting, request: RoutedRequest, used: ElementCount,
+                          file: @StaticFile, context: RequestContext) return FrontStep require none ensure none is
+        head: RequestHead = request.head
+        head_only: Boolean = head.method == MethodHead
+        summary: RoutedSummary = RoutedSummary(service = request.service.name, route = request.route.path)
+        if not file?
+            return refuse(setting, context, NOT_FOUND, head.method, summary, head_only, used, request.cors)
+        end if
+        tag: String = entity_tag(file.content)
+        validators: List(HeaderField) = List(HeaderField(name = "ETag", value = tag),
+                                             HeaderField(name = "Last-Modified",
+                                                         value = http_date(file.modified_seconds)))
+        if count(values_of(head.fields, "if-match")) > 0
+            if not tag_matches(values_of(head.fields, "if-match"), tag, FALSE)
+                return refuse(setting, context, PRECONDITION_FAILED, head.method, summary, head_only, used,
+                              request.cors)
+            end if
+        else
+            unmodified: @UnixSeconds = single_date(head.fields, "if-unmodified-since")
+            if unmodified?
+                if file.modified_seconds > unmodified
+                    return refuse(setting, context, PRECONDITION_FAILED, head.method, summary, head_only, used,
+                                  request.cors)
+                end if
+            end if
+        end if
+        not_modified: Boolean = FALSE
+        if count(values_of(head.fields, "if-none-match")) > 0
+            not_modified = tag_matches(values_of(head.fields, "if-none-match"), tag, TRUE)
+        else
+            since: @UnixSeconds = single_date(head.fields, "if-modified-since")
+            if since?
+                not_modified = file.modified_seconds <= since
+            end if
+        end if
+        if not_modified
+            response: List(Byte) = write_response(NOT_MODIFIED, validators & request.cors, List(), head_only,
+                                                  head.close, context.date)
+            return responded(setting, context, head.method, summary, NOT_MODIFIED, response, used, head.close, "")
+        end if
+        fields: List(HeaderField) = List(HeaderField(name = "Content-Type",
+                                                     value = media_type_of(static_path(request)))) & validators &
+                                    request.cors
+        response: List(Byte) = write_response(OK, fields, file.content, head_only, head.close, context.date)
+        return responded(setting, context, head.method, summary, OK, response, used, head.close, "")
+    end serve_static
+
+    # The seconds of an IMF-fixdate (RFC 9110 section 5.6.7), NONE for any
+    # other text or a date that does not exist.
+    function parse_http_date(text: String) return @UnixSeconds require none ensure none is
+        if not imf_fixdate(text)
+            return NONE
+        end if
+        day: DateNumber = number_at(text, 6, 2)
+        month: DateNumber = 0
+        at: DateNumber = 0
+        for name in MONTH_NAMES
+            at = DateNumber(at + 1)
+            if name == slice(text, 9..11)
+                month = at
+            end if
+        end for
+        year: DateNumber = number_at(text, 13, 4)
+        hour: DateNumber = number_at(text, 18, 2)
+        minute: DateNumber = number_at(text, 21, 2)
+        second: DateNumber = number_at(text, 24, 2)
+        if month == 0 or day == 0 or day > 31 or year < 1970 or hour > 23 or minute > 59 or second > 59
+            return NONE
+        end if
+        # Days from 1970-01-01 to the date (H. Hinnant's days_from_civil).
+        shifted_year: DateNumber = year
+        if month <= 2
+            shifted_year = DateNumber(year - 1)
+        end if
+        era: DateNumber = DateNumber(quotient(shifted_year, 400))
+        year_of_era: DateNumber = DateNumber(shifted_year - era * 400)
+        march_month: DateNumber = DateNumber(month + 9)
+        if month > 2
+            march_month = DateNumber(month - 3)
+        end if
+        day_of_year: DateNumber = DateNumber(quotient(153 * march_month + 2, 5) + day - 1)
+        day_of_era: DateNumber = DateNumber(year_of_era * 365 + quotient(year_of_era, 4) -
+                                            quotient(year_of_era, 100) + day_of_year)
+        days: DateNumber = DateNumber(era * 146_097 + day_of_era - 719_468)
+        seconds: @UnixSeconds = UnixSeconds'try(days * 86_400 + hour * 3_600 + minute * 60 + second)
+        if not seconds?
+            return NONE
+        end if
+        # A day that does not exist (31 April) or a wrong weekday does not
+        # write back to the same text.
+        if http_date(seconds) <> text
+            return NONE
+        end if
+        return seconds
+    end parse_http_date
+
 private
+    PRECONDITION_FAILED: WireStatus = 412
+    MAX_TOKEN_CHARACTERS = 8_192
+    MAX_SUBJECT_CHARACTERS = 255
+    MAX_SECONDS_DIGITS = 12
+    type DateNumber is 0..10_000_000
+    type Sextet is 0..63
+    type TagStage is (BeforeTag, SawWeak, SawSlash, InsideTag, AfterTag)
+    MEDIA_TYPES: List(String) = List("html text/html; charset=utf-8", "htm text/html; charset=utf-8",
+                                     "css text/css; charset=utf-8", "js text/javascript; charset=utf-8",
+                                     "mjs text/javascript; charset=utf-8", "json application/json",
+                                     "txt text/plain; charset=utf-8", "csv text/csv; charset=utf-8",
+                                     "md text/markdown; charset=utf-8", "xml application/xml",
+                                     "svg image/svg+xml", "png image/png", "jpg image/jpeg", "jpeg image/jpeg",
+                                     "gif image/gif", "webp image/webp", "avif image/avif",
+                                     "ico image/vnd.microsoft.icon", "woff font/woff", "woff2 font/woff2",
+                                     "ttf font/ttf", "otf font/otf", "wasm application/wasm",
+                                     "pdf application/pdf", "map application/json",
+                                     "webmanifest application/manifest+json", "mp4 video/mp4",
+                                     "webm video/webm", "mp3 audio/mpeg", "ogg audio/ogg", "wav audio/wav")
+    BASE64URL: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    # The values of the request's Origin fields, each as sent.
+    function cors_origins(head: RequestHead) return List(String) require none ensure none is
+        return values_of(head.fields, "origin")
+    end cors_origins
+
+    # The methods of every service with a route on host.
+    function host_methods(configuration: Configuration, host: String) return List(RequestMethod)
+        require none ensure none is
+        mutable methods: List(RequestMethod) = List()
+        for service in configuration.services
+            served: Boolean = FALSE
+            for candidate in service.routes
+                if candidate.host == host
+                    served = TRUE
+                end if
+            end for
+            if served
+                for method in service.methods
+                    if not has_method(methods, method)
+                        methods = append(methods, method)
+                    end if
+                end for
+            end if
+        end for
+        result: List(RequestMethod) = methods
+        return result
+    end host_methods
+
+    # The token of an Authorization value `Bearer <token>` (the scheme
+    # without case, RFC 6750 section 2.1), else NONE.
+    function bearer_token(value: String) return @String require none ensure none is
+        parts: List(String) = split(value, " ")
+        if count(parts) < 2
+            return NONE
+        end if
+        if lower_ascii(parts[1]) <> "bearer"
+            return NONE
+        end if
+        token: String = trim_whitespace(right(value, count(value) - count(parts[1])))
+        if count(token) == 0 or includes(token, " ") or includes(token, String(Tab))
+            return NONE
+        end if
+        return token
+    end bearer_token
+
+    # base64url (RFC 4648 section 5) without padding, canonical: the
+    # unused low bits of the last glyph are zero. NONE for any other text.
+    function base64url_octets(text: String) return @List(Byte) require none ensure none is
+        if count(text) == 0 or remainder(count(text), 4) == 1
+            return NONE
+        end if
+        mutable octets: List(Byte) = List()
+        mutable values: List(Sextet) = List()
+        for glyph in text
+            value: @Sextet = sextet_of(glyph)
+            if not value?
+                return NONE
+            end if
+            values = append(values, value)
+            if count(values) == 4
+                octets = append(octets, Byte(values[1] * 4 + quotient(values[2], 16)))
+                octets = append(octets, Byte(remainder(values[2], 16) * 16 + quotient(values[3], 4)))
+                octets = append(octets, Byte(remainder(values[3], 4) * 64 + values[4]))
+                values = List()
+            end if
+        end for
+        if count(values) == 2
+            if remainder(values[2], 16) <> 0
+                return NONE
+            end if
+            octets = append(octets, Byte(values[1] * 4 + quotient(values[2], 16)))
+        elsif count(values) == 3
+            if remainder(values[3], 4) <> 0
+                return NONE
+            end if
+            octets = append(octets, Byte(values[1] * 4 + quotient(values[2], 16)))
+            octets = append(octets, Byte(remainder(values[2], 16) * 16 + quotient(values[3], 4)))
+        else
+            # nothing to do
+        end if
+        result: List(Byte) = octets
+        return result
+    end base64url_octets
+
+    function sextet_of(glyph: CodePoint) return @Sextet require none ensure none is
+        at: ElementCount = 0
+        for candidate in BASE64URL
+            if candidate == glyph
+                return Sextet(at)
+            end if
+            at = ElementCount(at + 1)
+        end for
+        return NONE
+    end sextet_of
+
+    # The members of a JSON object in UTF-8 octets, else NONE.
+    function json_object(octets: List(Byte)) return @Map(String, JsonValue) require none ensure none is
+        if not validate(octets)
+            return NONE
+        end if
+        parsed: ParseResult = Json.parse(decode_replacing(octets))
+        if count(parsed.errors) > 0
+            return NONE
+        end if
+        case parsed.value is
+            when JsonObject
+                members: Map(String, JsonValue) = parsed.value.members
+                return members
+            when JsonArray | JsonString | JsonNumber | JsonBool | JsonNull
+                return NONE
+        end case
+    end json_object
+
+    # A JSON string's text; "" for an absent member or another kind.
+    function json_text(value: @JsonValue) return String require none ensure none is
+        if not value?
+            return ""
+        end if
+        found: JsonValue = value
+        case found is
+            when JsonString
+                return found.value
+            when JsonObject | JsonArray | JsonNumber | JsonBool | JsonNull
+                return ""
+        end case
+    end json_text
+
+    # A JSON whole number of seconds (digits only), else NONE.
+    function json_seconds(value: @JsonValue) return @UnixSeconds require none ensure none is
+        if not value?
+            return NONE
+        end if
+        found: JsonValue = value
+        digits: String = ""
+        case found is
+            when JsonNumber
+                digits = found.value
+            when JsonObject | JsonArray | JsonString | JsonBool | JsonNull
+                return NONE
+        end case
+        if count(digits) == 0 or count(digits) > MAX_SECONDS_DIGITS
+            return NONE
+        end if
+        mutable seconds: UnixSeconds = 0
+        for glyph in digits
+            digit: @Byte = digit_of(glyph)
+            if not digit?
+                return NONE
+            end if
+            next: @UnixSeconds = UnixSeconds'try(seconds * 10 + digit)
+            if not next?
+                return NONE
+            end if
+            seconds = next
+        end for
+        result: UnixSeconds = seconds
+        return result
+    end json_seconds
+
+    # Whether the entity tags of values (If-Match, If-None-Match) match tag:
+    # `*` matches any file; otherwise the strong comparison, or with weak
+    # the weak comparison of RFC 9110 section 8.8.3.2. A malformed value
+    # matches nothing.
+    function tag_matches(values: List(String), tag: String, weak: Boolean) return Boolean
+        require none ensure none is
+        for value in values
+            if trim_whitespace(value) == "*"
+                return TRUE
+            end if
+            tags: @List(String) = entity_tags(value)
+            if not tags?
+                return FALSE
+            end if
+            for element in tags
+                if starts_with(element, "W/")
+                    if weak and right(element, count(element) - 2) == tag
+                        return TRUE
+                    end if
+                elsif element == tag
+                    return TRUE
+                else
+                    # nothing to do
+                end if
+            end for
+        end for
+        return FALSE
+    end tag_matches
+
+    # The entity tags of a list (RFC 9110 section 8.8.3), each as written
+    # (`W/"x"` or `"x"`), else NONE.
+    function entity_tags(value: String) return @List(String) require none ensure none is
+        mutable tags: List(String) = List()
+        mutable current: String = ""
+        mutable stage: TagStage = BeforeTag
+        for glyph in value
+            case stage is
+                when BeforeTag
+                    if glyph == "W"
+                        current = "W"
+                        stage = SawWeak
+                    elsif glyph == """"
+                        current = """"
+                        stage = InsideTag
+                    elsif glyph <> Space and glyph <> Tab and glyph <> ","
+                        return NONE
+                    else
+                        # nothing to do
+                    end if
+                when SawWeak
+                    if glyph <> "/"
+                        return NONE
+                    end if
+                    current = current & "/"
+                    stage = SawSlash
+                when SawSlash
+                    if glyph <> """"
+                        return NONE
+                    end if
+                    current = current & """"
+                    stage = InsideTag
+                when InsideTag
+                    current = current & glyph
+                    if glyph == """"
+                        tags = append(tags, current)
+                        current = ""
+                        stage = AfterTag
+                    elsif Discrete.code(glyph) < 0x21 or Discrete.code(glyph) == 0x7F
+                        return NONE
+                    else
+                        # nothing to do
+                    end if
+                when AfterTag
+                    if glyph == ","
+                        stage = BeforeTag
+                    elsif glyph <> Space and glyph <> Tab
+                        return NONE
+                    else
+                        # nothing to do
+                    end if
+            end case
+        end for
+        if count(tags) == 0
+            return NONE
+        end if
+        case stage is
+            when BeforeTag | AfterTag
+                result: List(String) = tags
+                return result
+            when SawWeak | SawSlash | InsideTag
+                return NONE
+        end case
+    end entity_tags
+
+    # The date of the one field named name, NONE when there is not exactly
+    # one or it is not an IMF-fixdate.
+    function single_date(fields: List(HeaderField), name: String) return @UnixSeconds require none ensure none is
+        found: List(String) = values_of(fields, name)
+        if count(found) <> 1
+            return NONE
+        end if
+        return parse_http_date(found[1])
+    end single_date
+
+    # The decimal number of length digits of text from start (checked by
+    # imf_fixdate).
+    function number_at(text: String, start: ElementCount, length: ElementCount) return DateNumber
+        require none ensure none is
+        mutable number: DateNumber = 0
+        for at in start..start + length - 1
+            digit: @Byte = digit_of(text[at])
+            if digit?
+                number = DateNumber(number * 10 + digit)
+            end if
+        end for
+        result: DateNumber = number
+        return result
+    end number_at
+
     OK: WireStatus = 200
     BAD_REQUEST: WireStatus = 400
     NOT_FOUND: WireStatus = 404
@@ -815,112 +1591,159 @@ private
         parameters: List(RouteParameter)
     end RouteMatch
 
-    function refuse(setting: ConnectionSetting, status: WireStatus, method: @RequestMethod,
-                    routed: @RoutedSummary, head_only: Boolean, used: ElementCount, date: UnixSeconds)
+    function refuse(setting: ConnectionSetting, context: RequestContext, status: WireStatus, method: @RequestMethod,
+                    routed: @RoutedSummary, head_only: Boolean, used: ElementCount, extra: List(HeaderField))
         return FrontStep require none ensure none is
-        response: List(Byte) = front_end_response(status, List(), head_only, date)
-        return Respond(response = response, record = record(setting, method, routed, status, used, count(response)),
-                      used = used, close = TRUE)
+        response: List(Byte) = front_end_response(status, extra, head_only, context.date)
+        return responded(setting, context, method, routed, status, response, used, TRUE, "")
     end refuse
 
-    # Host and routing, the method, then the content (R-17-HTTPD-8).
+    # Host and routing, the CORS preflight, the method, authentication,
+    # the rate, then the content (R-17-HTTPD-8).
     function route(setting: ConnectionSetting, head: RequestHead, after: List(Byte), head_size: ElementCount,
-                   date: UnixSeconds, draining: Boolean)
-        return FrontStep require none ensure none is
+                   context: RequestContext)
+        return Stepped require none ensure none is
+        buckets: BucketTable = context.buckets
         head_only: Boolean = head.method == MethodHead
         if not has_text(setting.listener.hosts, head.host)
-            return refuse(setting, MISDIRECTED, head.method, NONE, head_only, head_size, date)
+            return Stepped(step = refuse(setting, context, MISDIRECTED, head.method, NONE, head_only, head_size,
+                                         List()), buckets = buckets)
         end if
         if setting.tls_names?
             if not has_text(setting.tls_names, head.host)
-                return refuse(setting, MISDIRECTED, head.method, NONE, head_only, head_size, date)
+                return Stepped(step = refuse(setting, context, MISDIRECTED, head.method, NONE, head_only, head_size,
+                                             List()), buckets = buckets)
             end if
         end if
         if head.asterisk
-            # OPTIONS * asks about the server, not a resource: S10.
-            return Unfinished(stage = "OPTIONS * (net server plan S10)", used = head_size)
+            # OPTIONS * asks about the server: the methods of every service
+            # with a route on this host, and OPTIONS.
+            allow: List(HeaderField) = List(HeaderField(name = "Allow",
+                                                        value = allowed(host_methods(setting.configuration,
+                                                                                     head.host))))
+            response: List(Byte) = write_response(NO_CONTENT, allow, List(), FALSE, head.close, context.date)
+            return Stepped(step = responded(setting, context, head.method, NONE, NO_CONTENT, response, head_size,
+                                            head.close, ""),
+                           buckets = buckets)
         end if
         split: PathOutcome = path_segments(head.path)
         segments: List(String) = List()
         case split is
             when PathRefused
-                return refuse(setting, split.status, head.method, NONE, head_only, head_size, date)
+                return Stepped(step = refuse(setting, context, split.status, head.method, NONE, head_only, head_size,
+                                             List()), buckets = buckets)
             when PathSegments
                 segments = split.segments
         end case
         found: @RouteMatch = match_route(setting.configuration, head.host, segments)
         if not found?
-            return refuse(setting, NOT_FOUND, head.method, NONE, head_only, head_size, date)
+            return Stepped(step = refuse(setting, context, NOT_FOUND, head.method, NONE, head_only, head_size,
+                                         List()), buckets = buckets)
         end if
-        summary: RoutedSummary = RoutedSummary(service = found.service.name, route = found.route.path)
-        if found.service.cors? and count(list_elements(head.fields, "origin")) > 0
-            # Preflight and the Access-Control-* fields of replies: S10.
-            return Unfinished(stage = "CORS (net server plan S10)", used = head_size)
+        service: Service = found.service
+        summary: RoutedSummary = RoutedSummary(service = service.name, route = found.route.path)
+        cors: List(HeaderField) = cors_fields(service, head)
+
+        # The CORS preflight (R-17-HTTPD-10) is the front end's own answer,
+        # before the method: a browser sends it without credentials.
+        if service.cors? and head.method == MethodOptions and count(cors_origins(head)) > 0 and
+           count(list_elements(head.fields, "access-control-request-method")) > 0
+            response: List(Byte) = write_response(NO_CONTENT, preflight_fields(service, head), List(), FALSE,
+                                                  head.close, context.date)
+            return Stepped(step = responded(setting, context, head.method, summary, NO_CONTENT, response, head_size,
+                                            head.close, " preflight"),
+                           buckets = buckets)
         end if
 
-        if not has_method(found.service.methods, head.method)
-            allow: List(HeaderField) = List(HeaderField(name = "Allow", value = allowed(found.service.methods)))
+        if not has_method(service.methods, head.method)
+            allow: List(HeaderField) = List(HeaderField(name = "Allow", value = allowed(service.methods)))
             if head.method == MethodOptions
-                response: List(Byte) = write_response(NO_CONTENT, allow, List(), FALSE, head.close, date)
-                return Respond(response = response,
-                              record = record(setting, head.method, summary, NO_CONTENT, head_size,
-                                              count(response)),
-                              used = head_size, close = head.close)
+                response: List(Byte) = write_response(NO_CONTENT, allow & cors, List(), FALSE, head.close,
+                                                      context.date)
+                return Stepped(step = responded(setting, context, head.method, summary, NO_CONTENT, response,
+                                                head_size, head.close, ""),
+                               buckets = buckets)
             end if
-            response: List(Byte) = front_end_response(METHOD_NOT_ALLOWED, allow, head_only, date)
-            return Respond(response = response,
-                          record = record(setting, head.method, summary, METHOD_NOT_ALLOWED, head_size,
-                                          count(response)),
-                          used = head_size, close = TRUE)
+            return Stepped(step = refuse(setting, context, METHOD_NOT_ALLOWED, head.method, summary, head_only,
+                                         head_size, allow & cors), buckets = buckets)
         end if
 
-        case found.service.authentication is
-            when NoAuthentication
-            when TokenVerifier | ClientCertificate
-                return Unfinished(stage = "authentication (net server plan S10)", used = head_size)
+        checked: AuthOutcome = authenticate(service, head, setting, context.date)
+        identity: Verified = NoIdentity
+        case checked is
+            when Challenged
+                challenge: List(HeaderField) = List(HeaderField(name = "WWW-Authenticate",
+                                                                value = checked.challenge))
+                return Stepped(step = refuse(setting, context, UNAUTHORIZED, head.method, summary, head_only,
+                                             head_size, challenge & cors), buckets = buckets)
+            when Authenticated
+                identity = checked.identity
         end case
-        if found.service.rate?
-            return Unfinished(stage = "rate limit (net server plan S10)", used = head_size)
+
+        mutable taken_buckets: BucketTable = buckets
+        rate: @Rate = service.rate
+        if rate?
+            taken: Taken = take_token(buckets, service_bucket(service.name, setting.key),
+                                      service_rate(rate, setting.configuration.front_ends), context.now)
+            taken_buckets = taken.table
+            if not taken.allowed
+                retry: List(HeaderField) = List(HeaderField(name = "Retry-After", value = f"{taken.retry}"))
+                kept: BucketTable = taken_buckets
+                return Stepped(step = refuse(setting, context, TOO_MANY_REQUESTS, head.method, summary, head_only,
+                                             head_size, retry & cors), buckets = kept)
+            end if
         end if
+        after_rate: BucketTable = taken_buckets
 
         case head.framing is
             when LengthContent
-                if head.framing.size > found.service.body_limit
-                    return refuse(setting, CONTENT_TOO_LARGE, head.method, summary, head_only, head_size, date)
+                if head.framing.size > service.body_limit
+                    return Stepped(step = refuse(setting, context, CONTENT_TOO_LARGE, head.method, summary,
+                                                 head_only, head_size, cors), buckets = after_rate)
                 end if
             when NoContent | ChunkedContent
         end case
-        if carries_content(head.framing) and not media_type_matches(head.fields, found.service.media_type)
-            return refuse(setting, UNSUPPORTED_MEDIA_TYPE, head.method, summary, head_only, head_size, date)
+        if carries_content(head.framing) and not media_type_matches(head.fields, service.media_type)
+            return Stepped(step = refuse(setting, context, UNSUPPORTED_MEDIA_TYPE, head.method, summary, head_only,
+                                         head_size, cors), buckets = after_rate)
         end if
 
-        content: ContentOutcome = read_content(head.framing, found.service.body_limit, after)
+        content: ContentOutcome = read_content(head.framing, service.body_limit, after)
         case content is
             when ContentIncomplete
-                return NeedBytes(waiting = InRequestContent)
+                # No token is taken while the content is still on its way.
+                return Stepped(step = NeedBytes(waiting = InRequestContent), buckets = buckets)
             when ContentRefused
-                return refuse(setting, content.status, head.method, summary, head_only,
-                              head_size + count(after), date)
+                return Stepped(step = refuse(setting, context, content.status, head.method, summary, head_only,
+                                             head_size + count(after), cors), buckets = after_rate)
             when ContentRead
                 used: ElementCount = ElementCount(head_size + content.size)
-                if not content_syntax(found.service.media_type, content.content)
+                if not content_syntax(service.media_type, content.content)
                     # Content syntax comes before the queue (R-17-HTTPD-8),
                     # so malformed content never wakes a worker (R-17-HTTPD-6).
-                    return refuse(setting, BAD_REQUEST, head.method, summary, head_only, used, date)
+                    return Stepped(step = refuse(setting, context, BAD_REQUEST, head.method, summary, head_only,
+                                                 used, cors), buckets = after_rate)
                 end if
-                if draining
+                static: Boolean = FALSE
+                case service.backend is
+                    when StaticDirectory
+                        static = TRUE
+                    when LocalPool | RemotePool
+                end case
+                if context.draining and not static
                     # The queue takes nothing while the front end drains
-                    # (R-17-HTTPD-3, R-17-HTTPD-17).
-                    response: List(Byte) = front_end_response(SERVICE_UNAVAILABLE,
-                        List(HeaderField(name = "Retry-After", value = DRAIN_RETRY_SECONDS)), head_only, date)
-                    return Respond(response = response,
-                                  record = record(setting, head.method, summary, SERVICE_UNAVAILABLE, used,
-                                                  count(response)),
-                                  used = used, close = TRUE)
+                    # (R-17-HTTPD-3, R-17-HTTPD-17); the front end serves a
+                    # static file itself, with no queue.
+                    unavailable: List(HeaderField) = List(HeaderField(name = "Retry-After",
+                                                                      value = DRAIN_RETRY_SECONDS))
+                    return Stepped(step = refuse(setting, context, SERVICE_UNAVAILABLE, head.method, summary,
+                                                 head_only, used, unavailable & cors), buckets = after_rate)
                 end if
-                return Routed(request = RoutedRequest(head = head, service = found.service, route = found.route,
-                                                      parameters = found.parameters, content = content.content),
-                              used = used)
+                routed: RoutedRequest = RoutedRequest(head = head, service = service, route = found.route,
+                                                      parameters = found.parameters, content = content.content,
+                                                      identity = identity, request_id = context.request_id,
+                                                      trace = trace_of(head, context.trace), cors = cors)
+                return Stepped(step = Routed(request = routed, used = used), buckets = after_rate)
         end case
     end route
 

@@ -8,4 +8,7 @@ Conformance fixtures for rule `R-13-SCHED-3`, defined in [its specification chap
 
 | Name | Description |
 |---|---|
+| [`run_kill_exact/`](run_kill_exact/README.md) |  |
+| [`run_poll_exact/`](run_poll_exact/README.md) |  |
+| [`run_poll_failing_chunk/`](run_poll_failing_chunk/README.md) |  |
 | [`pos.brava`](pos.brava) | Compiles (checks R-13-SCHED-3). |

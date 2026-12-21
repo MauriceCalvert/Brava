@@ -1,0 +1,231 @@
+#@test_id:           T-17-HTTPD-11-token_outcomes
+#@spec:              R-17-HTTPD-11, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     valid: HTTP/1.1 200 OK; WWW-Authenticate=-
+#@expect-stdout:     valid without typ: HTTP/1.1 200 OK; WWW-Authenticate=-
+#@expect-stdout:     missing: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer
+#@expect-stdout:     other signer: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     expired: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     not yet valid: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     wrong algorithm: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     extra header member: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     no subject: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     fractional expiry: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     basic scheme: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     two credentials: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     padded: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+#@expect-stdout:     two parts: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Bearer error="invalid_token"
+# R-17-HTTPD-11: a token-verified service takes a request only with one
+# valid bearer token: an Ed25519-signed JWT (RFC 7519, RFC 8037) whose
+# signature, header, subject and expiry check. A missing credential is 401
+# with a Bearer challenge; any other failure is 401 with
+# error="invalid_token". No record holds the credential.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+use Base64
+use Crypto
+
+CONFIGURATION_HEAD: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""e" &
+        "xample.test""]}],""services"":[{""name"":""account"",""routes"":[{""host"":""example" &
+        ".test"",""path"":""/account""}],""methods"":[""GET""],""authentication"":{""token_ve" &
+        "rifier"":"""
+CONFIGURATION_TAIL: String = """},""pool"":{""program"":""account"",""arguments"":[],""workers"":1,""queue"":4,""que" &
+        "ue_deadline_milliseconds"":1000}}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return Utf8.encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+REPLY: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+HEADER: String = "{""alg"":""EdDSA"",""typ"":""JWT""}"
+
+function seed(first: Byte) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable bytes: List(Byte) = List()
+    for at in 1..32
+        bytes = append(bytes, first)
+    end for
+    result: List(Byte) = bytes
+    return result
+end seed
+
+# base64url without padding (RFC 4648 section 5).
+function url64(bytes: List(Byte)) return String
+    require none
+    ensure  none
+is
+    if count(bytes) > 1_000_000
+        panic "url64: too long"
+    end if
+    mutable text: String = ""
+    for glyph in Base64.encode(bytes)
+        if glyph == "+"
+            text = text & "-"
+        elsif glyph == "/"
+            text = text & "_"
+        elsif glyph == "="
+            # padding is left out
+        else
+            text = text & glyph
+        end if
+    end for
+    result: String = text
+    return result
+end url64
+
+function token(signer: List(Byte), header: String, claims: String) return String
+    require none
+    ensure  none
+is
+    if count(signer) <> 32
+        panic "token: the seed is not 32 bytes"
+    end if
+    signed: String = url64(Utf8.encode(header)) & "." & url64(Utf8.encode(claims))
+    return signed & "." & url64(ed25519_sign(signer, Utf8.encode(signed)))
+end token
+
+function configuration() return String
+    require none
+    ensure  none
+is
+    seeded: List(Byte) = seed(7)
+    if count(seeded) <> 32
+        panic "configuration: the seed is not 32 bytes"
+    end if
+    keys: Ed25519Keypair = ed25519_keypair_from_seed(seeded)
+    verifier: List(Byte) = keys.public_key
+    if count(verifier) > 64
+        panic "configuration: the public key is too long"
+    end if
+    return CONFIGURATION_HEAD & Base64.encode(verifier) & CONFIGURATION_TAIL
+end configuration
+
+function attempt(label: String, authorization: List(String))
+    require none
+    ensure  none
+is
+    mutable lines: List(String) = List("GET /account HTTP/1.1", "Host: example.test")
+    for value in authorization
+        lines = append(lines, "Authorization: " & value)
+    end for
+    lines = append(lines, "")
+    outcome: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = configuration(),
+                                                             input = lines_of(lines),
+                                                             workers = List(Answer(reply = REPLY))))
+    for record in outcome.records
+        for value in authorization
+            if includes(record, value)
+                panic "a record holds the credential"
+            end if
+        end for
+    end for
+    print_line(label & ": " & statuses(outcome) & "; WWW-Authenticate=" & field(outcome, "WWW-Authenticate"))
+end attempt
+
+function main() require none ensure none is
+    good: List(Byte) = seed(7)
+    other: List(Byte) = seed(9)
+    claims: String = "{""sub"":""alice"",""exp"":1900000000}"
+    attempt("valid", List("Bearer " & token(good, HEADER, claims)))
+    attempt("valid without typ", List("bearer " & token(good, "{""alg"":""EdDSA""}", claims)))
+    attempt("missing", List())
+    attempt("other signer", List("Bearer " & token(other, HEADER, claims)))
+    attempt("expired", List("Bearer " & token(good, HEADER, "{""sub"":""alice"",""exp"":1700000000}")))
+    attempt("not yet valid", List("Bearer " & token(good, HEADER,
+                                                     "{""sub"":""alice"",""exp"":1900000000,""nbf"":1800000000}")))
+    attempt("wrong algorithm", List("Bearer " & token(good, "{""alg"":""HS256""}", claims)))
+    attempt("extra header member", List("Bearer " & token(good, "{""alg"":""EdDSA"",""kid"":""1""}", claims)))
+    attempt("no subject", List("Bearer " & token(good, HEADER, "{""exp"":1900000000}")))
+    attempt("fractional expiry", List("Bearer " & token(good, HEADER, "{""sub"":""alice"",""exp"":1900000000.5}")))
+    attempt("basic scheme", List("Basic YWxpY2U6c2VjcmV0"))
+    attempt("two credentials", List("Bearer " & token(good, HEADER, claims), "Bearer " & token(good, HEADER, claims)))
+    attempt("padded", List("Bearer " & token(good, HEADER, claims) & "="))
+    attempt("two parts", List("Bearer " & url64(Utf8.encode(HEADER)) & "." & url64(Utf8.encode(claims))))
+end main

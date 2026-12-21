@@ -1,0 +1,237 @@
+#@test_id:           T-17-HTTPD-8-order_of_checks
+#@spec:              R-17-HTTPD-8, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     host before route: HTTP/1.1 421 Misdirected Request
+#@expect-stdout:     route before method: HTTP/1.1 404 Not Found
+#@expect-stdout:     method before authentication: HTTP/1.1 405 Method Not Allowed
+#@expect-stdout:     authentication before rate and content: HTTP/1.1 401 Unauthorized
+#@expect-stdout:     rate before content: HTTP/1.1 200 OK | HTTP/1.1 429 Too Many Requests
+#@expect-stdout:     content limit before media type: HTTP/1.1 413 Content Too Large
+#@expect-stdout:     media type before syntax: HTTP/1.1 415 Unsupported Media Type
+#@expect-stdout:     syntax before the queue: HTTP/1.1 400 Bad Request
+#@expect-stdout:     the queue: HTTP/1.1 503 Service Unavailable
+#@expect-stdout:     the worker: HTTP/1.1 200 OK
+#@expect-stdout:     options asterisk: HTTP/1.1 204 No Content; Allow=POST, OPTIONS
+# R-17-HTTPD-8: a request that fails several checks gets the first in the
+# order Host, route, method, authentication, rate, content limit, media
+# type, content syntax, queue. OPTIONS * is answered with the methods of
+# the host's services.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+use Base64
+use Crypto
+
+CONFIGURATION_HEAD: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""e" &
+        "xample.test""]}],""services"":[{""name"":""account"",""routes"":[{""host"":""example" &
+        ".test"",""path"":""/account""}],""methods"":[""POST""],""media_type"":""application/" &
+        "json"",""body_limit"":8,""rate"":{""per_second"":1,""burst"":1},""authentication"":" &
+        "{""token_verifier"":"""
+CONFIGURATION_TAIL: String = """},""pool"":{""program"":""account"",""arguments"":[],""workers"":1,""queue"":4,""que" &
+        "ue_deadline_milliseconds"":1000}}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return Utf8.encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+HEADER: String = "{""alg"":""EdDSA""}"
+
+function seed(first: Byte) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable bytes: List(Byte) = List()
+    for at in 1..32
+        bytes = append(bytes, first)
+    end for
+    result: List(Byte) = bytes
+    return result
+end seed
+
+function url64(bytes: List(Byte)) return String
+    require none
+    ensure  none
+is
+    if count(bytes) > 1_000_000
+        panic "url64: too long"
+    end if
+    mutable text: String = ""
+    for glyph in Base64.encode(bytes)
+        if glyph == "+"
+            text = text & "-"
+        elsif glyph == "/"
+            text = text & "_"
+        elsif glyph == "="
+            # padding is left out
+        else
+            text = text & glyph
+        end if
+    end for
+    result: String = text
+    return result
+end url64
+
+function token(signer: List(Byte), claims: String) return String
+    require none
+    ensure  none
+is
+    if count(signer) <> 32
+        panic "token: the seed is not 32 bytes"
+    end if
+    signed: String = url64(Utf8.encode(HEADER)) & "." & url64(Utf8.encode(claims))
+    return signed & "." & url64(ed25519_sign(signer, Utf8.encode(signed)))
+end token
+
+function configuration() return String
+    require none
+    ensure  none
+is
+    seeded: List(Byte) = seed(7)
+    if count(seeded) <> 32
+        panic "configuration: the seed is not 32 bytes"
+    end if
+    keys: Ed25519Keypair = ed25519_keypair_from_seed(seeded)
+    verifier: List(Byte) = keys.public_key
+    if count(verifier) > 64
+        panic "configuration: the public key is too long"
+    end if
+    return CONFIGURATION_HEAD & Base64.encode(verifier) & CONFIGURATION_TAIL
+end configuration
+
+REPLY: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+
+function request(method: String, host: String, path: String, credential: String, media: String, content: String)
+    return List(Byte)
+    require none
+    ensure  none
+is
+    mutable lines: List(String) = List(method & " " & path & " HTTP/1.1", "Host: " & host)
+    if count(credential) > 0
+        lines = append(lines, "Authorization: Bearer " & credential)
+    end if
+    lines = append(lines, "Content-Type: " & media)
+    lines = append(lines, f"Content-Length: {count(Utf8.encode(content))}")
+    lines = append(lines, "")
+    text: String = ""
+    for line in lines
+        text = text & line & CRLF
+    end for
+    return Utf8.encode(text & content)
+end request
+
+function show(label: String, input: List(Byte), draining: Boolean)
+    require none
+    ensure  none
+is
+    outcome: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = configuration(), input = input,
+                                                             draining = draining,
+                                                             workers = List(Answer(reply = REPLY),
+                                                                            Answer(reply = REPLY))))
+    print_line(label & ": " & statuses(outcome))
+end show
+
+function main() require none ensure none is
+    valid: String = token(seed(7), "{""sub"":""alice"",""exp"":1900000000}")
+    big: String = "[1,2,3,4,5,6]"
+    show("host before route", request("PUT", "other.test", "/nowhere", "", "text/plain", big), FALSE)
+    show("route before method", request("PUT", "example.test", "/nowhere", "", "text/plain", big), FALSE)
+    show("method before authentication", request("PUT", "example.test", "/account", "", "text/plain", big), FALSE)
+    show("authentication before rate and content", request("POST", "example.test", "/account", "", "text/plain", big),
+         FALSE)
+    show("rate before content", request("POST", "example.test", "/account", valid, "application/json", "[]") &
+                                request("POST", "example.test", "/account", valid, "text/plain", big), FALSE)
+    show("content limit before media type", request("POST", "example.test", "/account", valid, "text/plain", big),
+         FALSE)
+    show("media type before syntax", request("POST", "example.test", "/account", valid, "text/plain", "[1"), FALSE)
+    show("syntax before the queue", request("POST", "example.test", "/account", valid, "application/json", "[1"),
+         TRUE)
+    show("the queue", request("POST", "example.test", "/account", valid, "application/json", "[1]"), TRUE)
+    show("the worker", request("POST", "example.test", "/account", valid, "application/json", "[1]"), FALSE)
+    asterisk: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = configuration(),
+        input = lines_of(List("OPTIONS * HTTP/1.1", "Host: example.test", ""))))
+    print_line("options asterisk: " & statuses(asterisk) & "; Allow=" & field(asterisk, "Allow"))
+end main

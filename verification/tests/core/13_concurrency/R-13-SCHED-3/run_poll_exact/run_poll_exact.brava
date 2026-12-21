@@ -1,0 +1,153 @@
+#@test_id:           T-13-SCHED-3-run_poll_exact
+#@spec:              R-13-SCHED-3, R-13-SCHED-4, R-13-KILL-1, R-10-LOOP-1
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     none: 1000 1000 same
+#@expect-stdout:     short: 500 500 same
+#@expect-stdout:     exact: 2 2 same
+#@expect-stdout:     one over: 1001 1001 same
+#@expect-stdout:     two budgets: 500 500 same
+#@expect-stdout:     list walk: 500 500 same
+#@expect-stdout:     short list walk: 960 960 same
+#@requires-backend:  llvm
+#@prove:             off
+
+# The chunked preemption point of the loop pass (finding #2331, loop rules
+# section 3) enters the scheduler after exactly the iteration a point on every
+# back edge does. A ticker task waits for `go`; the first poll after `go` is
+# sent switches to it, and it sends one tick. `until_tick` counts the
+# iterations of its own loop until the tick is there, which is the budget the
+# last measured loop left. Each line runs the same prefix twice from a
+# synchronised budget: once as the pure loop (versioned, one charge per
+# chunk) and once with an early exit it never takes (kept as built, one
+# charge per iteration), and prints the count after each.
+use Io
+use Task
+use Concurrent
+use Memory
+use Collections
+
+type Steps is 0..100_000
+type Total is 0..2_000_000_000
+type Capped is 0..2_100_000
+
+function ticker(go: SharedReceiver(Steps), tick: SharedSender(Steps)) require none ensure none is
+    while TRUE
+        token: Steps = receive(go)
+        send(tick, token)
+    end while
+end ticker
+
+function until_tick(tick: SharedReceiver(Steps)) return Total require none ensure none is
+    count: Total = 0
+    while TRUE
+        count = count + 1
+        exit when try_receive(tick)?
+    end while
+    return count
+end until_tick
+
+function prefix_fast(span: Steps) return Total require none ensure none is
+    sum: Total = 0
+    for i in 1..span
+        sum += i
+    end for
+    return sum
+end prefix_fast
+
+function prefix_slow(span: Steps) return Total require none ensure none is
+    sum: Total = 0
+    for i in 1..span
+        sum += i
+        exit when sum > Total(1_999_999_999)
+    end for
+    return sum
+end prefix_slow
+
+function walk_fast(items: List(Steps)) return Total require none ensure none is
+    sum: Total = 0
+    for item in items
+        sum += item
+    end for
+    return sum
+end walk_fast
+
+function walk_slow(items: List(Steps)) return Total require none ensure none is
+    sum: Total = 0
+    for item in items
+        sum += item
+        exit when sum > Total(1_999_999_999)
+    end for
+    return sum
+end walk_slow
+
+-- Runs one prefix from a synchronised budget (the poll that wakes the
+-- ticker resets the budget, and the ticker's one iteration leaves it at a
+-- known value) and returns the iterations of `until_tick` that follow it.
+function measure_fast(span: Steps, go: SharedSender(Steps), tick: SharedReceiver(Steps)) return Total require none ensure none is
+    send(go, Steps(1))
+    ignore: Total = until_tick(tick)
+    spent: Total = prefix_fast(span)
+    send(go, Steps(1))
+    return until_tick(tick) + spent - spent + ignore - ignore
+end measure_fast
+
+function measure_slow(span: Steps, go: SharedSender(Steps), tick: SharedReceiver(Steps)) return Total require none ensure none is
+    send(go, Steps(1))
+    ignore: Total = until_tick(tick)
+    spent: Total = prefix_slow(span)
+    send(go, Steps(1))
+    return until_tick(tick) + spent - spent + ignore - ignore
+end measure_slow
+
+function measure_walk(items: List(Steps), chunked: Boolean, go: SharedSender(Steps), tick: SharedReceiver(Steps)) return Total require none ensure none is
+    send(go, Steps(1))
+    ignore: Total = until_tick(tick)
+    spent: Total = 0
+    if chunked
+        spent = walk_fast(items)
+    else
+        spent = walk_slow(items)
+    end if
+    send(go, Steps(1))
+    return until_tick(tick) + spent - spent + ignore - ignore
+end measure_walk
+
+function line_walk(label: String, count_wanted: Steps, go: SharedSender(Steps), tick: SharedReceiver(Steps)) require none ensure none is
+    items: List(Steps) = repeat(List(Steps(1)), count_wanted)
+    chunked: Total = measure_walk(items, TRUE, go, tick)
+    per_iteration: Total = measure_walk(items, FALSE, go, tick)
+    if chunked == per_iteration
+        Io.print_line(f"{label}: {chunked} {per_iteration} same")
+    else
+        Io.print_line(f"{label}: {chunked} {per_iteration} DIFFERENT")
+    end if
+end line_walk
+
+function line(label: String, span: Steps, go: SharedSender(Steps), tick: SharedReceiver(Steps)) require none ensure none is
+    chunked: Total = measure_fast(span, go, tick)
+    per_iteration: Total = measure_slow(span, go, tick)
+    if chunked == per_iteration
+        Io.print_line(f"{label}: {chunked} {per_iteration} same")
+    else
+        Io.print_line(f"{label}: {chunked} {per_iteration} DIFFERENT")
+    end if
+end line
+
+function main() require none ensure none is
+    go_out: SharedSender(Steps), go: SharedReceiver(Steps) = channel()
+    tick_out: SharedSender(Steps), tick: SharedReceiver(Steps) = channel()
+    with root: TaskScope = Task.scope()
+        Task.detach(root, ticker, go, tick_out)
+        line("none", 0, go_out, tick)
+        line("short", 500, go_out, tick)
+        line("exact", 998, go_out, tick)
+        line("one over", 999, go_out, tick)
+        line("two budgets", 2500, go_out, tick)
+        line_walk("list walk", 2500, go_out, tick)
+        line_walk("short list walk", 40, go_out, tick)
+    end with
+end main

@@ -1,6 +1,6 @@
-# <img src="docs/Logo128.png" alt="Brava logo" height="40"> Brava: proven before it's run
-
 > **Work in progress. Version v2.9, pre-1.0.** This is a preview for language designers, verification people and embedded engineers. It is not ready for production use. Issues and discussion are welcome. Pull requests are not being accepted yet, because the language still changes from week to week.
+
+# <img src="docs/Logo128.png" alt="Brava logo" height="40"> Brava: proven before it's run
 
 **A language whose compiler must prove that your program cannot fail. The soundness of that proof is itself machine-checked in Lean.**
 

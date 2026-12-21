@@ -1,0 +1,92 @@
+#@test_id:           T-17-HTTPD-14-connection_caps
+#@spec:              R-17-HTTPD-14, R-17-HTTPD-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     first of A: admitted
+#@expect-stdout:     second of A: admitted
+#@expect-stdout:     third of A: closed before TLS: connections_per_client
+#@expect-stdout:     first of B: admitted
+#@expect-stdout:     accepting at 3: FALSE
+#@expect-stdout:     accepting after a close: TRUE
+#@expect-stdout:     open for A: 1
+#@expect-stdout:     handshake 1 at 0 ms: admitted
+#@expect-stdout:     handshake 2 at 0 ms: admitted
+#@expect-stdout:     handshake 3 at 0 ms: closed before TLS: handshakes_per_second
+#@expect-stdout:     handshake of another client: admitted
+#@expect-stdout:     plain connection of the first: admitted
+#@expect-stdout:     handshake at 1000 ms: admitted
+# R-17-HTTPD-14: connections are capped per client key (a connection over
+# the cap is closed before TLS) and per front end (accept waits while the
+# front end is at its cap); new TLS handshakes take a token from the
+# client key's handshake bucket, and one over it is closed before TLS.
+use HttpServerConfiguration
+use HttpServerLimits
+use Io
+use Si
+
+LIMITS: Limits = Limits(connections_per_client = 2, connections = 3, handshakes_per_second = 1 / Second,
+                        handshake_burst = 2, buckets = 1_024)
+
+function verdict(step: AdmitStep) return String
+    require none
+    ensure  none
+is
+    case step.admission is
+        when Admitted
+            return "admitted"
+        when ClosedBeforeTls
+            return "closed before TLS: " & step.admission.reason
+    end case
+end verdict
+
+function table_of(step: AdmitStep, otherwise: ConnectionTable) return ConnectionTable
+    require none
+    ensure  none
+is
+    case step.admission is
+        when Admitted
+            return step.admission.table
+        when ClosedBeforeTls
+            return otherwise
+    end case
+end table_of
+
+function main() require none ensure none is
+    mutable table: ConnectionTable = connection_table(LIMITS)
+    mutable buckets: BucketTable = bucket_table(1_024)
+    first: AdmitStep = admit(table, buckets, "192.0.2.1", FALSE, LIMITS, 0)
+    table = table_of(first, table)
+    print_line("first of A: " & verdict(first))
+    second: AdmitStep = admit(table, buckets, "192.0.2.1", FALSE, LIMITS, 0)
+    table = table_of(second, table)
+    print_line("second of A: " & verdict(second))
+    third: AdmitStep = admit(table, buckets, "192.0.2.1", FALSE, LIMITS, 0)
+    table = table_of(third, table)
+    print_line("third of A: " & verdict(third))
+    other: AdmitStep = admit(table, buckets, "192.0.2.2", FALSE, LIMITS, 0)
+    table = table_of(other, table)
+    print_line("first of B: " & verdict(other))
+    print_line(f"accepting at {table.total}: {accepting(table)}")
+    table = release_connection(table, "192.0.2.1")
+    print_line(f"accepting after a close: {accepting(table)}")
+    held: ConnectionNumber = open_connections(table, "192.0.2.1")
+    print_line(f"open for A: {held}")
+
+    # Handshakes: one a second, burst two, per client key.
+    mutable tls: ConnectionTable = connection_table(LIMITS)
+    for at in 1..3
+        step: AdmitStep = admit(tls, buckets, "198.51.100.1", TRUE, LIMITS, 0)
+        buckets = step.buckets
+        print_line(f"handshake {at} at 0 ms: " & verdict(step))
+        tls = release_connection(table_of(step, tls), "198.51.100.1")
+    end for
+    elsewhere: AdmitStep = admit(tls, buckets, "198.51.100.2", TRUE, LIMITS, 0)
+    print_line("handshake of another client: " & verdict(elsewhere))
+    plain: AdmitStep = admit(tls, buckets, "198.51.100.1", FALSE, LIMITS, 0)
+    print_line("plain connection of the first: " & verdict(plain))
+    after: AdmitStep = admit(tls, buckets, "198.51.100.1", TRUE, LIMITS, 1_000)
+    print_line("handshake at 1000 ms: " & verdict(after))
+end main

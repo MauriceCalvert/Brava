@@ -1,0 +1,202 @@
+#@test_id:           T-17-HTTPD-13-deadline_outcomes
+#@spec:              R-17-HTTPD-13, R-17-HTTPD-18
+#@kind:              rule
+#@category:          robust
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     silent connection: closed;
+#@expect-stdout:     idle 25 s: HTTP/1.1 200 OK | HTTP/1.1 200 OK; 0 0
+#@expect-stdout:     idle 31 s: HTTP/1.1 200 OK; 0
+#@expect-stdout:     second head from its first byte: HTTP/1.1 200 OK | HTTP/1.1 200 OK; 0 9000
+#@expect-stdout:     connection close: HTTP/1.1 200 OK; 0
+#@expect-stdout:     discarded after close: 46
+#@expect-stdout:     refused: HTTP/1.1 400 Bad Request; 0
+#@expect-stdout:     discarded within 2 s: 65536
+#@expect-stdout:     discarded after 2 s: 0
+#@expect-stdout:     client ends: HTTP/1.1 200 OK; 0
+# R-17-HTTPD-13: a connection that sends nothing closes at the head
+# deadline without a response; an idle persistent connection closes after
+# 30 s; a later request's deadline runs from its first byte; the client's
+# Connection: close ends the connection after its response; before the
+# transport closes the front end reads and discards input for up to
+# 64 KiB or 2 s.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""127.0.0.1"",""port"":8080,""hosts"":[""e" &
+        "xample.test""]}],""services"":[{""name"":""orders"",""routes"":[{""host"":""example." &
+        "test"",""path"":""/orders/{id}""}],""methods"":[""GET"",""POST""],""media_type"":""app" &
+        "lication/json"",""body_limit"":1024,""pool"":{""program"":""orders"",""arguments"":" &
+        "[],""workers"":1,""queue"":4,""queue_deadline_milliseconds"":1000}}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+REPLY: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+
+function answers(n: ElementCount) return List(WorkerAction)
+    require none
+    ensure  none
+is
+    mutable actions: List(WorkerAction) = List()
+    for at in 1..n
+        actions = append(actions, Answer(reply = REPLY))
+    end for
+    result: List(WorkerAction) = actions
+    return result
+end answers
+
+# A pause of milliseconds after every byte of input from first on.
+function trickle(input: List(Byte), first: ElementCount, milliseconds: PauseMilliseconds) return List(ScriptedPause)
+    require none
+    ensure  none
+is
+    mutable pauses: List(ScriptedPause) = List()
+    for at in 1..count(input)
+        if at >= first and at < count(input)
+            pauses = append(pauses, ScriptedPause(after = ElementCount(at), milliseconds = milliseconds))
+        end if
+    end for
+    result: List(ScriptedPause) = pauses
+    return result
+end trickle
+
+# The status lines, and the milliseconds of each record.
+function show(label: String, outcome: ScriptedOutcome)
+    require none
+    ensure  none
+is
+    mutable times: String = ""
+    for record in outcome.records
+        times = times & " " & record_part(record, "milliseconds")
+    end for
+    print_line(label & ": " & statuses(outcome) & ";" & times)
+end show
+
+function request_text() return String
+    require none
+    ensure  none
+is
+    return "GET /orders/1 HTTP/1.1" & CRLF & "Host: example.test" & CRLF & CRLF
+end request_text
+
+function main() require none ensure none is
+    show("silent connection", outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = List())))
+    once: List(Byte) = encode(request_text() & request_text())
+    at: ElementCount = 46
+    show("idle 25 s", outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = once,
+        pauses = List(ScriptedPause(after = at, milliseconds = 25_000)), workers = answers(2))))
+    show("idle 31 s", outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = once,
+        pauses = List(ScriptedPause(after = at, milliseconds = 31_000)), workers = answers(2))))
+    # The second head's deadline runs from its own first byte.
+    show("second head from its first byte", outcome_of(ScriptedConnection(configuration = CONFIGURATION,
+        input = once, pauses = List(ScriptedPause(after = at, milliseconds = 20_000),
+                                    ScriptedPause(after = 47, milliseconds = 9_000)),
+        workers = answers(2))))
+    closing: List(Byte) = encode("GET /orders/1 HTTP/1.1" & CRLF & "Host: example.test" & CRLF &
+                                 "Connection: close" & CRLF & CRLF & request_text())
+    closed: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = closing,
+                                                            workers = answers(2)))
+    show("connection close", closed)
+    print_line(f"discarded after close: {closed.discarded}")
+    # A refusal closes the connection; input that follows within 2 s is
+    # read and discarded, at most 64 KiB.
+    bad: List(Byte) = encode("GET /orders/1 HTTP/1.1" & CRLF & CRLF)
+    mutable flood: List(Byte) = bad
+    for index in 1..70_000
+        flood = append(flood, 120)
+    end for
+    soon: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = flood,
+        pauses = List(ScriptedPause(after = ElementCount(count(bad)), milliseconds = 1_000))))
+    show("refused", soon)
+    print_line(f"discarded within 2 s: {soon.discarded}")
+    later: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = flood,
+        pauses = List(ScriptedPause(after = ElementCount(count(bad)), milliseconds = 3_000))))
+    print_line(f"discarded after 2 s: {later.discarded}")
+    ended: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION, input = encode(request_text()),
+                                                           closes = TRUE, workers = answers(1)))
+    show("client ends", ended)
+end main

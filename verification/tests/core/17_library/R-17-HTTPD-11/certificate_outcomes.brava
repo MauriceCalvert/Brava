@@ -1,0 +1,137 @@
+#@test_id:           T-17-HTTPD-11-certificate_outcomes
+#@spec:              R-17-HTTPD-11, R-17-HTTPD-18
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     validated: HTTP/1.1 200 OK; WWW-Authenticate=-
+#@expect-stdout:     other anchors: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Certificate
+#@expect-stdout:     no certificate: HTTP/1.1 401 Unauthorized; WWW-Authenticate=Certificate
+#@expect-stdout:     script: listener 1 is HTTPS: tls_names must name the identity the handshake used
+# R-17-HTTPD-11: a service with client_certificate takes a request only
+# over a TLS connection whose client certificate validated against the
+# service's anchors; otherwise 401 with a Certificate challenge.
+use Collections
+use HttpServer
+use HttpServerScript
+use Io
+use Memory
+use StringOps
+use Utf8
+
+CONFIGURATION: String = "{""version"":1,""listeners"":[{""address"":""0.0.0.0"",""port"":8443,""hosts"":[""exa" &
+        "mple.test""],""identities"":[{""chain"":""example.pem"",""key"":""example.key""}]}]" &
+        ",""services"":[{""name"":""admin"",""routes"":[{""host"":""example.test"",""path"":""/a" &
+        "dmin""}],""methods"":[""GET""],""authentication"":{""client_certificate"":""operat" &
+        "ors.pem""},""pool"":{""program"":""admin"",""arguments"":[],""workers"":1,""queue"":4" &
+        ",""queue_deadline_milliseconds"":1000}}]}"
+
+function lines_of(parts: List(String)) return List(Byte)
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for part in parts
+        text = text & part & CRLF
+    end for
+    return encode(text)
+end lines_of
+
+function outcome_of(connection: ScriptedConnection) return ScriptedOutcome
+    require none
+    ensure  none
+is
+    result: Result(ScriptedOutcome, String) = exchange(connection)
+    case result is
+        when Err
+            panic "refused: " & result.error
+        when Ok
+            return result.value
+    end case
+end outcome_of
+
+# The status lines the front end sent, joined by " | "; "closed" for none.
+function statuses(outcome: ScriptedOutcome) return String
+    require none
+    ensure  none
+is
+    mutable text: String = ""
+    for line in split(decode_replacing(outcome.output), CRLF)
+        if starts_with(line, "HTTP/1.1 ")
+            if count(text) > 0
+                text = text & " | "
+            end if
+            text = text & line
+        end if
+    end for
+    if count(text) == 0
+        return "closed"
+    end if
+    result: String = text
+    return result
+end statuses
+
+# The value of the first field called name, "-" when there is none.
+function field(outcome: ScriptedOutcome, name: String) return String
+    require none
+    ensure  none
+is
+    for line in split(decode_replacing(outcome.output), CRLF)
+        parts: List(String) = split(line, ": ")
+        named: @String = get(parts, 1)
+        value: @String = get(parts, 2)
+        if named? and value?
+            if named == name
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end field
+
+# The text after `name=` in a record, up to the next space; "-" if absent.
+function record_part(record: String, name: String) return String
+    require none
+    ensure  none
+is
+    for part in split(record, " ")
+        if starts_with(part, name & "=")
+            pieces: List(String) = split(part, "=")
+            value: @String = get(pieces, 2)
+            if value?
+                return value
+            end if
+        end if
+    end for
+    return "-"
+end record_part
+
+REPLY: ServiceReply = ServiceReply(status = 200, fields = List(), content = List())
+
+function attempt(label: String, certificate: @ScriptedCertificate)
+    require none
+    ensure  none
+is
+    outcome: ScriptedOutcome = outcome_of(ScriptedConnection(configuration = CONFIGURATION,
+        tls_names = List("example.test"), client_certificate = certificate,
+        input = lines_of(List("GET /admin HTTP/1.1", "Host: example.test", "")),
+        workers = List(Answer(reply = REPLY))))
+    print_line(label & ": " & statuses(outcome) & "; WWW-Authenticate=" & field(outcome, "WWW-Authenticate"))
+end attempt
+
+function main() require none ensure none is
+    attempt("validated", ScriptedCertificate(name = "operator-1", anchors = List("operators.pem")))
+    attempt("other anchors", ScriptedCertificate(name = "operator-1", anchors = List("customers.pem")))
+    nothing: @ScriptedCertificate = NONE
+    attempt("no certificate", nothing)
+    plain: Result(ScriptedOutcome, String) = exchange(ScriptedConnection(configuration = CONFIGURATION,
+        client_certificate = ScriptedCertificate(name = "x", anchors = List("operators.pem")),
+        input = lines_of(List("GET /admin HTTP/1.1", "Host: example.test", ""))))
+    case plain is
+        when Ok
+            panic "a client certificate was taken without TLS"
+        when Err
+            print_line("script: " & plain.error)
+    end case
+end main

@@ -8,9 +8,11 @@ Conformance fixtures for rule `R-17-HTTPD-10`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`cors_outcomes.brava`](cors_outcomes.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-18). |
 | [`refuse_cors_method_undeclared.brava`](refuse_cors_method_undeclared.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
 | [`refuse_cors_no_origin.brava`](refuse_cors_no_origin.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
 | [`refuse_credentials_null_origin.brava`](refuse_credentials_null_origin.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
 | [`refuse_inexact_origin.brava`](refuse_inexact_origin.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
 | [`refuse_null_origin.brava`](refuse_null_origin.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
 | [`refuse_wildcard_origin.brava`](refuse_wildcard_origin.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-3, R-17-HTTPD-18). |
+| [`status_204_preflight.brava`](status_204_preflight.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-10, R-17-HTTPD-17, R-17-HTTPD-18). |

@@ -1,0 +1,111 @@
+#@test_id:           T-13-SCHED-3-run_poll_failing_chunk
+#@spec:              R-13-SCHED-3, R-13-SCHED-4, R-10-LOOP-1, R-02-ARITH-4
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     failing chunk: 952 952 same
+#@requires-backend:  llvm
+#@prove:             off
+
+# A chunk whose post-test fails (finding #2331, loop rules 5.2): the earlier
+# chunks have been charged and have polled, so the replay of the loop as
+# specified starts at the failing chunk's first iteration, not at the loop's
+# first. Two workers run the same summing loop, which leaves Capped at the
+# 2049th iteration: one as the pure loop (versioned, chunked), one with an
+# early exit it never takes (kept as built, one charge per iteration). Each
+# panics RangeOverflow and ends at its panic boundary; the release of its
+# `with` runs first, and counts the iterations of `until_tick` that follow
+# the loop, which is the budget the loop left. The two counts must be the
+# same: a replay that began at the first iteration would charge the
+# iterations of the earlier chunks twice.
+use Io
+use Memory
+use Task
+use Concurrent
+
+type Steps is 0..100_000
+type Total is 0..2_000_000_000
+type Capped is 0..2_100_000
+
+function ticker(go: SharedReceiver(Steps), tick: SharedSender(Steps)) require none ensure none is
+    while TRUE
+        token: Steps = receive(go)
+        send(tick, token)
+    end while
+end ticker
+
+function until_tick(tick: SharedReceiver(Steps)) return Total require none ensure none is
+    count: Total = 0
+    while TRUE
+        count = count + 1
+        exit when try_receive(tick)?
+    end while
+    return count
+end until_tick
+
+class Probe is Releasable
+public
+    function probe(go_end: SharedSender(Steps), tick_end: SharedReceiver(Steps), result_end: SharedSender(Total)) return Probe require none ensure none is
+        return Probe(go_end, tick_end, result_end)
+    end probe
+
+    function release(held: Probe) require none ensure none is
+        send(held.go_end, Steps(1))
+        send(held.result_end, until_tick(held.tick_end))
+    end release
+private
+    constructor Probe(go_value: SharedSender(Steps), tick_value: SharedReceiver(Steps), result_value: SharedSender(Total))
+        require none
+    is
+        go_end = go_value
+        tick_end = tick_value
+        result_end = result_value
+    end Probe
+
+    go_end: SharedSender(Steps)
+    tick_end: SharedReceiver(Steps)
+    result_end: SharedSender(Total)
+end Probe
+
+function capped_fast(span: Steps, go_end: SharedSender(Steps), tick_end: SharedReceiver(Steps), result_end: SharedSender(Total)) require none ensure none is
+    with held: Probe = probe(go_end, tick_end, result_end)
+        sum: Capped = 0
+        for i in 1..span
+            sum += i
+        end for
+    end with
+end capped_fast
+
+function capped_slow(span: Steps, go_end: SharedSender(Steps), tick_end: SharedReceiver(Steps), result_end: SharedSender(Total)) require none ensure none is
+    with held: Probe = probe(go_end, tick_end, result_end)
+        sum: Capped = 0
+        for i in 1..span
+            sum += i
+            exit when sum > Capped(2_099_999)
+        end for
+    end with
+end capped_slow
+
+function main() require none ensure none is
+    go_out: SharedSender(Steps), go: SharedReceiver(Steps) = channel()
+    tick_out: SharedSender(Steps), tick: SharedReceiver(Steps) = channel()
+    result_out: SharedSender(Total), result: SharedReceiver(Total) = channel()
+    with root: TaskScope = Task.scope()
+        Task.detach(root, ticker, go, tick_out)
+        send(go_out, Steps(1))
+        ignore: Total = until_tick(tick)
+        fast: Task() = Task.start(root, capped_fast, Steps(3000), go_out, tick, result_out)
+        chunked: Total = receive(result)
+        send(go_out, Steps(1))
+        ignore = until_tick(tick)
+        slow: Task() = Task.start(root, capped_slow, Steps(3000), go_out, tick, result_out)
+        per_iteration: Total = receive(result)
+        if chunked == per_iteration
+            Io.print_line(f"failing chunk: {chunked} {per_iteration} same")
+        else
+            Io.print_line(f"failing chunk: {chunked} {per_iteration} DIFFERENT")
+        end if
+    end with
+end main

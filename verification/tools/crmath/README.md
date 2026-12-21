@@ -34,10 +34,12 @@ Exhaustive binary32 evidence harness (R-17-MATH-15): runs one one-argument binar
 | [`gen_t.py`](gen_t.py) |  |
 | [`gen_trig.py`](gen_trig.py) |  |
 | [`gen_trig64.py`](gen_trig64.py) |  |
+| [`gen_wide.py`](gen_wide.py) |  |
 | [`hard_trig.json`](hard_trig.json) |  |
 | [`kernel_version.py`](kernel_version.py) |  |
 | [`log64.py`](log64.py) |  |
 | [`make_report.py`](make_report.py) |  |
+| [`outline.py`](outline.py) |  |
 | [`sweep.brava`](sweep.brava) | Sampled evidence harness (R-17-MATH-15): reads lines (up to a line "end") "FN FMT AHI ALO BHI BLO" from standard input — a function, the format (32: a digits 6 instance, 64: a digits 15 one) and the bit patterns of the … |
 | [`sweep.py`](sweep.py) |  |
 | [`trig32.py`](trig32.py) |  |
@@ -45,6 +47,7 @@ Exhaustive binary32 evidence harness (R-17-MATH-15): runs one one-argument binar
 | [`trig64_errors.py`](trig64_errors.py) |  |
 | [`trig64_reduction_bound.py`](trig64_reduction_bound.py) |  |
 | [`wide64.py`](wide64.py) |  |
+| [`wide_ops.py`](wide_ops.py) |  |
 | [`wordgen64.py`](wordgen64.py) |  |
 | [`ziv_edge_atan.py`](ziv_edge_atan.py) |  |
 | [`ziv_edge_cbrt.py`](ziv_edge_cbrt.py) |  |

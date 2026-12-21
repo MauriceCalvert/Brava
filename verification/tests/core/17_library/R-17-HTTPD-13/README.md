@@ -8,4 +8,7 @@ Conformance fixtures for rule `R-17-HTTPD-13`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`deadline_outcomes.brava`](deadline_outcomes.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-13, R-17-HTTPD-18). |
+| [`slowloris_head.brava`](slowloris_head.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-13, R-17-HTTPD-18). |
 | [`status_408_head_deadline.brava`](status_408_head_deadline.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-13, R-17-HTTPD-17, R-17-HTTPD-18). |
+| [`trickled_body.brava`](trickled_body.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-13, R-17-HTTPD-18). |

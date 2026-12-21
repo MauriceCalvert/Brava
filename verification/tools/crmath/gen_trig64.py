@@ -73,7 +73,7 @@ class G:
             if d != v:
                 s.e('%s = %s' % (d, v))
 
-    def mul_trunc(s, a, b):
+    def mul_trunc_inline(s, a, b):
         """floor(a b / 2^64K): the top K words of the 2K-word product."""
         k = len(a)
         al = a[::-1]
@@ -122,7 +122,7 @@ class G:
                 res.append(v)
         return res
 
-    def sub(s, a, b, dst=None):
+    def sub_inline(s, a, b, dst=None):
         """a - b (mod 2^64K): borrow chain from the least significant word."""
         k = len(a)
         out = [None] * k
@@ -138,7 +138,7 @@ class G:
             return dst
         return out
 
-    def add(s, a, b):
+    def add_inline(s, a, b):
         """a + b and its carry out."""
         k = len(a)
         out = [None] * k
@@ -151,7 +151,7 @@ class G:
             carry = cy
         return out, carry
 
-    def shift_left_var(s, a, amount, extra=None):
+    def shift_left_var_inline(s, a, amount, extra=None):
         """In place: a = a << amount (1 <= amount <= 63 on this path), the
         bits of word `extra` (or zero) shifted in at the bottom."""
         k = len(a)
@@ -171,7 +171,7 @@ class G:
                 s.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, 64 - %s))'
                     % (a[i], up, nxt, amount))
 
-    def shift_right_var(s, a, amount):
+    def shift_right_var_inline(s, a, amount):
         k = len(a)
         for i in range(k - 1, -1, -1):
             if i == 0:
@@ -180,19 +180,126 @@ class G:
                 s.e('%s = Bits.bit_or(Bits.shift_right(%s, %s), %s)'
                     % (a[i], a[i], amount, shl_low(a[i - 1], '64 - %s' % amount, s)))
 
-    def normalise(s, a, shift_var):
+    def normalise_inline(s, a, shift_var, shift_type='WordShift'):
         """Shift a left until its top bit is set; shift_var gets the count."""
         lz = s.fresh('lead')
         s.e('%s: Word64BitCount = Bits.leading_zeros(%s)' % (lz, a[0]))
         s.e('# The top word is not zero (the value is at least 1/4), so the')
         s.e('# count is below 64.')
         s.e('if %s > 63 panic "Math: a normalised top word is zero" end if' % lz)
-        s.e('%s = ResultShift(%s)' % (shift_var, lz))
+        s.e('%s = %s(%s)' % (shift_var, shift_type, lz))
         s.e('if %s > 0' % lz)
         s.ind += 1
         s.shift_left_var(a, lz)
         s.ind -= 1
         s.e('end if')
+
+    # ── the K-word steps (K = 2..6) are calls of the functions of
+    #    wide_words.brava (wide_ops.py); a K = 1 step stays inline ──────────
+    def charge(s, kind, k):
+        """Add the primitive cost of one call of wide_<kind>_<k> to the open counter."""
+        if getattr(s, 'cstack', None):
+            import wide_ops
+            c, m = s.cstack[-1]
+            for key, v in wide_ops.cost_of(kind, k).items():
+                c[key] = c.get(key, 0) + v * m
+
+    def wide_call(s, kind, k, args, lhs):
+        """lhs = wide_<kind>_<k>(args); lhs entries are `name: Type` declarations
+        or existing names (or '_')."""
+        import wide_ops
+        s.charge(kind, k)
+        s.e('%s = %s(%s)' % (', '.join(lhs), wide_ops.fname(kind, k), ', '.join(args)))
+
+    def wide_fresh(s, prefix, n, ty='Word64'):
+        names = [s.fresh(prefix) for _ in range(n)]
+        return names, ['%s: %s' % (nm, ty) for nm in names]
+
+    def mul_trunc(s, a, b):
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('multiply', k):
+            return s.mul_trunc_inline(a, b)
+        names, decl = s.wide_fresh('pr', k)
+        s.wide_call('multiply', k, list(a) + list(b), decl)
+        return names
+
+    def add(s, a, b):
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('add', k):
+            return s.add_inline(a, b)
+        names, decl = s.wide_fresh('ad', k)
+        cy = s.fresh('ac')
+        s.wide_call('add', k, list(a) + list(b), decl + ['%s: CarryBit' % cy])
+        return names, cy
+
+    def sub_borrow(s, a, b):
+        """a - b (mod 2^64K) and the final borrow (1 when a < b)."""
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('subtract', k):
+            return s.sub_borrow_inline(a, b)
+        names, decl = s.wide_fresh('sd', k)
+        br = s.fresh('sb')
+        s.wide_call('subtract', k, list(a) + list(b), decl + ['%s: CarryBit' % br])
+        return names, br
+
+    def sub(s, a, b, dst=None):
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('subtract', k):
+            return s.sub_inline(a, b, dst)
+        if dst:
+            s.wide_call('subtract', k, list(a) + list(b), list(dst) + ['_'])
+            return dst
+        out, _ = s.sub_borrow(a, b)
+        return out
+
+    def mul_small(s, a, w):
+        """a * w exactly (w one word): len(a) + 1 words."""
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('multiply_word', k):
+            return s.mul_small_inline(a, w)
+        names, decl = s.wide_fresh('ms', k + 1)
+        s.wide_call('multiply_word', k, list(a) + [w], decl)
+        return names
+
+    def normalise(s, a, shift_var):
+        """Shift a left until its top bit is set; shift_var gets the count."""
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('normalise', k):
+            return s.normalise_inline(a, shift_var)
+        s.wide_call('normalise', k, list(a), list(a) + [shift_var])
+
+    def shift_right_var(s, a, amount):
+        """In place: a = a >> amount (1 <= amount <= 63)."""
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('shift_right', k):
+            return s.shift_right_var_inline(a, amount)
+        s.wide_call('shift_right', k, list(a) + [amount], list(a))
+
+    def shift_left_one_new(s, a):
+        """a << 1 as new words (the top word loses no set bit)."""
+        import wide_ops
+        k = len(a)
+        if not wide_ops.has('shift_left_one', k):
+            names = s.copy('sl', a)
+            s.shift_left_var_inline(names, '1')
+            return names
+        names, decl = s.wide_fresh('sl', k)
+        s.wide_call('shift_left_one', k, list(a), decl)
+        return names
+
+    def shift_left_var(s, a, amount, extra=None):
+        import wide_ops
+        k = len(a)
+        if str(amount) != '1' or extra is not None or not wide_ops.has('shift_left_one', k):
+            return s.shift_left_var_inline(a, amount, extra)
+        s.wide_call('shift_left_one', k, list(a), list(a))
 
 
 def coefficient_functions(g, name, table, count):

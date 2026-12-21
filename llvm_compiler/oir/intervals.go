@@ -459,7 +459,6 @@ func hasSeed(ss []seed, s seed) bool {
 // setup collects the region's variables and types and refuses what the
 // analysis does not follow.
 func (r *region) setup() string {
-	fn, a := r.fn, r.a
 	r.vty = map[int]*check.TypeInfo{}
 	r.defined = map[int]bool{}
 	r.stable = map[int]bool{}
@@ -468,6 +467,23 @@ func (r *region) setup() string {
 	r.def = map[int]*Instr{}
 	r.inRegion = map[*Instr]bool{}
 	r.iterOver = map[int]bool{}
+	r.indexDefs()
+	r.findIterOver()
+	r.typeVars()
+	if code := r.orderBlocks(); code != "" {
+		return code
+	}
+	if code := r.scanBlocks(); code != "" {
+		return code
+	}
+	r.findStable()
+	return ""
+}
+
+// indexDefs records the single definition of each variable and the
+// instructions of the region.
+func (r *region) indexDefs() {
+	fn := r.fn
 	multi := map[int]bool{}
 	for bi, b := range fn.Blocks {
 		for _, x := range b.Instrs {
@@ -485,6 +501,10 @@ func (r *region) setup() string {
 	for t := range multi {
 		delete(r.def, t)
 	}
+}
+
+// findIterOver records the iterators over a range.
+func (r *region) findIterOver() {
 	for _, x := range r.def {
 		if x.Op == IOp && x.Class == CIter && x.What == "iterator" && len(x.T) == 1 && len(x.Args) >= 1 {
 			if d := r.def[x.Args[0].V]; d != nil && d.Op == IOp && d.Class == CPrim && d.What == "range" {
@@ -492,6 +512,11 @@ func (r *region) setup() string {
 			}
 		}
 	}
+}
+
+// typeVars gives each parameter and each named binding its declared type.
+func (r *region) typeVars() {
+	fn := r.fn
 	if fn.Decl != nil {
 		if sym := r.cr.Symbols[fn.Decl]; sym != nil && sym.Type != nil && len(sym.Type.Params) == len(fn.Params) {
 			for i, p := range fn.Params {
@@ -517,6 +542,11 @@ func (r *region) setup() string {
 			}
 		}
 	}
+}
+
+// orderBlocks puts the region's blocks in reverse postorder from the head.
+func (r *region) orderBlocks() string {
+	fn := r.fn
 	// the region: reverse postorder from the head
 	seen := map[int]bool{}
 	var post []int
@@ -537,6 +567,13 @@ func (r *region) setup() string {
 	if len(r.blocks) != len(r.in) {
 		return "lr8-unreachable-block"
 	}
+	return ""
+}
+
+// scanBlocks records what the region defines and refuses the shapes the
+// analysis does not handle.
+func (r *region) scanBlocks() string {
+	fn := r.fn
 	for _, bi := range r.blocks {
 		b := fn.Blocks[bi]
 		for _, x := range b.Instrs {
@@ -559,6 +596,12 @@ func (r *region) setup() string {
 			}
 		}
 	}
+	return ""
+}
+
+// findStable marks the lists the region does not resize.
+func (r *region) findStable() {
+	fn, a := r.fn, r.a
 	// the lists the region does not resize: every definition is the rebinding
 	// of an in-place store
 	storeOut := map[int]int{} // store result -> list
@@ -597,7 +640,6 @@ func (r *region) setup() string {
 		}
 		r.stable[v] = ok
 	}
-	return ""
 }
 
 // symbol numbers a symbol (1 up).
@@ -832,111 +874,141 @@ func (r *region) pin(v int, iv ival) ival {
 }
 
 func (r *region) stepOp(st state, x *Instr, setAll func()) {
-	fn := r.fn
+	var known bool
 	switch x.Class {
 	case CPrim:
-		switch x.What {
-		case "binary":
-			if len(x.T) == 1 && len(x.Args) == 2 && !fn.Vars[x.Args[0].V].Kind.Ref || len(x.T) == 1 && len(x.Args) == 2 && r.boxedInt(x.Args[0].V) {
-				// (a boxed Integral intermediate holds its integer)
-				st[x.T[0]] = r.binary(st, x)
-				return
-			}
-		case "unary":
-			if len(x.T) == 1 && len(x.Args) == 1 {
-				if ux, ok := x.Src.(*parse.UnaryExpr); ok {
-					a := r.get(st, x.Args[0].V)
-					switch {
-					case ux.Op == scan.MINUS && !a.real:
-						st[x.T[0]] = negInt(a)
-						return
-					case ux.Op == scan.MINUS && a.real:
-						st[x.T[0]] = negReal(a)
-						return
-					case ux.Op == scan.KW_NOT:
-						st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
-						return
-					}
-				}
-			}
-		case "rebox":
-			if len(x.T) == 1 && len(x.Args) == 1 {
-				// (a boxed intermediate: the integer it holds)
-				st[x.T[0]] = r.get(st, x.Args[0].V)
-				return
-			}
-		case "exists":
-			if len(x.T) == 1 {
-				st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
-				return
-			}
-		case "range":
-			// lo..hi as a value: its hull is what an iterator over it yields
-			if len(x.T) == 1 && len(x.Args) == 2 {
-				lo, hi := r.get(st, x.Args[0].V), r.get(st, x.Args[1].V)
-				if !lo.real && !hi.real {
-					h := ival{lo: lo.lo, hi: hi.hi}
-					if s := r.symOfVar(x.Args[1].V); s != 0 {
-						h.sym, h.c = s, big.NewInt(0)
-					} else if hi.sym != 0 {
-						h.sym, h.c = hi.sym, hi.c
-					}
-					st[x.T[0]] = h
-					return
-				}
-			}
-		case "preempt":
-			return
-		}
-		if x.What == "attr:count" && len(x.T) == 1 && len(x.Args) == 1 && r.stable[x.Args[0].V] {
-			st[x.T[0]] = ival{lo: big.NewInt(0), sym: r.symbol(symKey{list: true, v: x.Args[0].V}), c: big.NewInt(0)}
-			return
-		}
+		known = r.stepPrim(st, x)
 	case CCall:
-		if c, ok := x.Src.(*parse.CallExpr); ok && len(x.T) == 1 && len(x.Args) == 1 && !fn.Vars[x.T[0]].Kind.Ref {
-			if id, ok := c.Func.(*parse.IdentExpr); ok && id.Name.Name == "count" && len(c.Args) == 1 && fn.Vars[x.Args[0].V].Kind.Ref && r.stable[x.Args[0].V] {
-				st[x.T[0]] = ival{lo: big.NewInt(0), sym: r.symbol(symKey{list: true, v: x.Args[0].V}), c: big.NewInt(0)}
-				return
-			}
-		}
-		if call, ok := x.Src.(*parse.CallExpr); ok && len(x.T) == 1 && len(x.Args) == 2 {
-			if at := check.TryAttrCall(call); at != nil && check.PositionTypeCall(at.X) != nil {
-				// the payload of a present position is the index tried
-				st[x.T[0]] = r.get(st, x.Args[1].V)
-				return
-			}
-		}
+		known = r.stepCall(st, x)
 	case CIter:
-		switch x.What {
-		case "iterator":
-			if len(x.T) == 1 && len(x.Args) >= 1 && r.iterOver[x.T[0]] {
-				st[x.T[0]] = r.get(st, x.Args[0].V) // the hull of its range
-			}
-			return
-		case "next":
-			if len(x.T) == 2 && len(x.Args) == 1 {
-				st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
-				if r.iterOver[x.Args[0].V] {
-					st[x.T[1]] = r.get(st, x.Args[0].V)
-				} else if !fn.Vars[x.T[1]].Kind.Ref {
-					st[x.T[1]] = r.elemOfNext(x)
+		known = r.stepIter(st, x)
+	case CGet:
+		known = r.stepGet(st, x)
+	}
+	if !known {
+		setAll()
+	}
+}
+
+// stepPrim is stepOp of a primitive; false when the region does not model it.
+func (r *region) stepPrim(st state, x *Instr) bool {
+	fn := r.fn
+	switch x.What {
+	case "binary":
+		if len(x.T) == 1 && len(x.Args) == 2 && !fn.Vars[x.Args[0].V].Kind.Ref || len(x.T) == 1 && len(x.Args) == 2 && r.boxedInt(x.Args[0].V) {
+			// (a boxed Integral intermediate holds its integer)
+			st[x.T[0]] = r.binary(st, x)
+			return true
+		}
+	case "unary":
+		if len(x.T) == 1 && len(x.Args) == 1 {
+			if ux, ok := x.Src.(*parse.UnaryExpr); ok {
+				a := r.get(st, x.Args[0].V)
+				switch {
+				case ux.Op == scan.MINUS && !a.real:
+					st[x.T[0]] = negInt(a)
+					return true
+				case ux.Op == scan.MINUS && a.real:
+					st[x.T[0]] = negReal(a)
+					return true
+				case ux.Op == scan.KW_NOT:
+					st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
+					return true
 				}
-				return
 			}
 		}
-	case CGet:
-		if x.What == "index" && len(x.T) == 1 && !fn.Vars[x.T[0]].Kind.Ref {
-			if e, ok := x.Src.(*parse.IndexExpr); ok {
-				if ti := r.cr.TypeOf[e]; ti != nil {
-					if iv, ok := ivalOfType(ti); ok {
-						st[x.T[0]] = iv
-						return
-					}
+	case "rebox":
+		if len(x.T) == 1 && len(x.Args) == 1 {
+			// (a boxed intermediate: the integer it holds)
+			st[x.T[0]] = r.get(st, x.Args[0].V)
+			return true
+		}
+	case "exists":
+		if len(x.T) == 1 {
+			st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
+			return true
+		}
+	case "range":
+		// lo..hi as a value: its hull is what an iterator over it yields
+		if len(x.T) == 1 && len(x.Args) == 2 {
+			lo, hi := r.get(st, x.Args[0].V), r.get(st, x.Args[1].V)
+			if !lo.real && !hi.real {
+				h := ival{lo: lo.lo, hi: hi.hi}
+				if s := r.symOfVar(x.Args[1].V); s != 0 {
+					h.sym, h.c = s, big.NewInt(0)
+				} else if hi.sym != 0 {
+					h.sym, h.c = hi.sym, hi.c
+				}
+				st[x.T[0]] = h
+				return true
+			}
+		}
+	case "preempt":
+		return true
+	}
+	if x.What == "attr:count" && len(x.T) == 1 && len(x.Args) == 1 && r.stable[x.Args[0].V] {
+		st[x.T[0]] = ival{lo: big.NewInt(0), sym: r.symbol(symKey{list: true, v: x.Args[0].V}), c: big.NewInt(0)}
+		return true
+	}
+	return false
+}
+
+// stepCall is stepOp of a call.
+func (r *region) stepCall(st state, x *Instr) bool {
+	fn := r.fn
+	if c, ok := x.Src.(*parse.CallExpr); ok && len(x.T) == 1 && len(x.Args) == 1 && !fn.Vars[x.T[0]].Kind.Ref {
+		if id, ok := c.Func.(*parse.IdentExpr); ok && id.Name.Name == "count" && len(c.Args) == 1 && fn.Vars[x.Args[0].V].Kind.Ref && r.stable[x.Args[0].V] {
+			st[x.T[0]] = ival{lo: big.NewInt(0), sym: r.symbol(symKey{list: true, v: x.Args[0].V}), c: big.NewInt(0)}
+			return true
+		}
+	}
+	if call, ok := x.Src.(*parse.CallExpr); ok && len(x.T) == 1 && len(x.Args) == 2 {
+		if at := check.TryAttrCall(call); at != nil && check.PositionTypeCall(at.X) != nil {
+			// the payload of a present position is the index tried
+			st[x.T[0]] = r.get(st, x.Args[1].V)
+			return true
+		}
+	}
+	return false
+}
+
+// stepIter is stepOp of an iterator operation.
+func (r *region) stepIter(st state, x *Instr) bool {
+	fn := r.fn
+	switch x.What {
+	case "iterator":
+		if len(x.T) == 1 && len(x.Args) >= 1 && r.iterOver[x.T[0]] {
+			st[x.T[0]] = r.get(st, x.Args[0].V) // the hull of its range
+		}
+		return true
+	case "next":
+		if len(x.T) == 2 && len(x.Args) == 1 {
+			st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
+			if r.iterOver[x.Args[0].V] {
+				st[x.T[1]] = r.get(st, x.Args[0].V)
+			} else if !fn.Vars[x.T[1]].Kind.Ref {
+				st[x.T[1]] = r.elemOfNext(x)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// stepGet is stepOp of a get.
+func (r *region) stepGet(st state, x *Instr) bool {
+	fn := r.fn
+	if x.What == "index" && len(x.T) == 1 && !fn.Vars[x.T[0]].Kind.Ref {
+		if e, ok := x.Src.(*parse.IndexExpr); ok {
+			if ti := r.cr.TypeOf[e]; ti != nil {
+				if iv, ok := ivalOfType(ti); ok {
+					st[x.T[0]] = iv
+					return true
 				}
 			}
 		}
 	}
-	setAll()
+	return false
 }
 
 // elemOfNext is the element of a list walk the region does not model.

@@ -204,6 +204,10 @@ type Instr struct {
 	// b, and the emitter computes `a * (b + b)`, which rounds the same real
 	// product once (scaling by two is exact)
 	Dbl bool
+	// Chunk: on an `iter:next` of the fast copy of a versioned loop in a unit
+	// that starts tasks (loops.go, the chunked preempt point): the step ends
+	// at the end of the chunk `iter:chunk` chose, not at the range's end
+	Chunk bool
 	// Fields names, for a take (`get:take-apart`, rule T, take.go), the field
 	// each result but the last (the token) holds, and for a rebuild
 	// (`new:reuse`) the field each operand after the first (the token)

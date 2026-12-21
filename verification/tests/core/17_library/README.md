@@ -434,10 +434,14 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-HTML-4/`](R-17-HTML-4/README.md) | Fixtures for rule R-17-HTML-4. |
 | [`R-17-HTTPD-1/`](R-17-HTTPD-1/README.md) | Fixtures for rule R-17-HTTPD-1. |
 | [`R-17-HTTPD-10/`](R-17-HTTPD-10/README.md) | Fixtures for rule R-17-HTTPD-10. |
+| [`R-17-HTTPD-11/`](R-17-HTTPD-11/README.md) | Fixtures for rule R-17-HTTPD-11. |
+| [`R-17-HTTPD-12/`](R-17-HTTPD-12/README.md) | Fixtures for rule R-17-HTTPD-12. |
 | [`R-17-HTTPD-13/`](R-17-HTTPD-13/README.md) | Fixtures for rule R-17-HTTPD-13. |
+| [`R-17-HTTPD-14/`](R-17-HTTPD-14/README.md) | Fixtures for rule R-17-HTTPD-14. |
 | [`R-17-HTTPD-15/`](R-17-HTTPD-15/README.md) | Fixtures for rule R-17-HTTPD-15. |
 | [`R-17-HTTPD-17/`](R-17-HTTPD-17/README.md) | Fixtures for rule R-17-HTTPD-17. |
 | [`R-17-HTTPD-18/`](R-17-HTTPD-18/README.md) | Fixtures for rule R-17-HTTPD-18. |
+| [`R-17-HTTPD-2/`](R-17-HTTPD-2/README.md) | Fixtures for rule R-17-HTTPD-2. |
 | [`R-17-HTTPD-3/`](R-17-HTTPD-3/README.md) | Fixtures for rule R-17-HTTPD-3. |
 | [`R-17-HTTPD-4/`](R-17-HTTPD-4/README.md) | Fixtures for rule R-17-HTTPD-4. |
 | [`R-17-HTTPD-5/`](R-17-HTTPD-5/README.md) | Fixtures for rule R-17-HTTPD-5. |

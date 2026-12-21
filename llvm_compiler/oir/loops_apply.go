@@ -11,6 +11,26 @@ import (
 // header): the pre-tests in blocks after the block that enters the loop, the
 // fast copy, the post-tests with the restore of the replay, and the loop as
 // built.
+// postAccumulators are the accumulators a test after the loop decides.
+func (p *loopPlan) postAccumulators() []*accumulator {
+	var post []*accumulator
+	for _, ac := range p.accs {
+		if !ac.guarded && !ac.real {
+			post = append(post, ac)
+		}
+	}
+	return post
+}
+
+// defineHoisted defines the constants the head's comparison reads before the
+// loop for the tests (the loop as built defines them again, each iteration).
+func (p *loopPlan) defineHoisted() {
+	pre := p.fn.Blocks[p.pre]
+	for _, c := range p.hoist {
+		pre.Instrs = append(pre.Instrs, instrCopy(c))
+	}
+}
+
 func (p *loopPlan) apply() {
 	fn, lp := p.fn, p.lp
 	pre := fn.Blocks[p.pre]
@@ -22,17 +42,8 @@ func (p *loopPlan) apply() {
 	}
 	rawVar := func(name string) int { return fn.NewVar(name, Raw) }
 	// the accumulators a test after the loop decides
-	var post []*accumulator
-	for _, ac := range p.accs {
-		if !ac.guarded && !ac.real {
-			post = append(post, ac)
-		}
-	}
-	// the constants the head's comparison reads are defined before the loop
-	// for the tests (the loop as built defines them again, each iteration)
-	for _, c := range p.hoist {
-		fn.Blocks[p.pre].Instrs = append(fn.Blocks[p.pre].Instrs, instrCopy(c))
-	}
+	post := p.postAccumulators()
+	p.defineHoisted()
 	// ---- the pre-tests, in blocks of their own after Pre
 	var tests []*Instr
 	prim := func(what string, res int, bind *check.TypeInfo, args ...int) *Instr {
@@ -132,13 +143,14 @@ func (p *loopPlan) apply() {
 	for _, ac := range post {
 		posts = append(posts, prim("lr-inrange", rawVar(""), ac.tryTI, ac.a))
 	}
-	exitTarget := lp.Exit
+	// in a unit that starts tasks the fast copy runs in chunks (loops_chunk.go)
+	chb, exitTarget := p.chunkBlocks(nb, rawVar)
 	// the decision chain, built back to front
 	dec := make([]int, len(posts))
 	for k := range posts {
 		dec[k] = nb("lr.decide", pre)
 	}
-	first := lp.Exit
+	first := exitTarget
 	if len(posts) > 0 {
 		first = dec[0]
 		for k, x := range posts {
@@ -188,7 +200,7 @@ func (p *loopPlan) apply() {
 				continue
 			}
 			s := fn.NewVar("", fn.Vars[v].Kind)
-			fpb.Instrs = append(fpb.Instrs, &Instr{Op: ICopy, T: []int{s}, Args: []Arg{{v, Val}}, Src: lp.Src})
+			p.snapshotBlock(fpb, chb).Instrs = append(p.snapshotBlock(fpb, chb).Instrs, &Instr{Op: ICopy, T: []int{s}, Args: []Arg{{v, Val}}, Src: lp.Src})
 			rb.Instrs = append(rb.Instrs, &Instr{Op: ICopy, T: []int{v}, Args: []Arg{{s, Val}}, Src: lp.Src, NoCheck: true})
 		}
 		rb.Term = Term{Tag: TGoto, To: []int{head}}
@@ -227,8 +239,8 @@ func (p *loopPlan) apply() {
 			if p.widthKnown[x] {
 				c.WidthKnown = true
 			}
-			if x.Class == CPrim && x.What == "preempt" {
-				c.Raise = false
+			if p.chunkClone(x, c) {
+				continue
 			}
 			dst.Instrs = append(dst.Instrs, c)
 		}
@@ -254,7 +266,7 @@ func (p *loopPlan) apply() {
 		}
 		dst.Term = nt
 	}
-	fpb.Term = Term{Tag: TGoto, To: []int{clone[lp.Head]}}
+	p.chunkTail(fpb, chb, clone[lp.Head], itFast, restore)
 }
 
 // applyInPlace is the loop whose checks the intervals decide with no test

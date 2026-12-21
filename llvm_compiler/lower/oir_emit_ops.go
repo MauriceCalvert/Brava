@@ -8723,9 +8723,9 @@ func (e *oirEmitter) iterOp(in *oir.Instr) {
 			e.nextList(in, it)
 			return
 		}
-		e.nextRange(in, it)
+		e.nextRangeStep(in, it)
 	default:
-		e.refuse("iter-%s", in.What)
+		e.chunkOp(in)
 	}
 }
 
@@ -8745,13 +8745,7 @@ func (e *oirEmitter) nextList(in *oir.Instr, it *oirIter) {
 			// (slotWidthKnown): an erased generic body steps a narrow List
 			// as words, finding #1774)
 			hoist := e.hoistListWords(it, in.Args[0].V)
-			var n string
-			if hoist {
-				n = e.reg()
-				e.l.b.EmitLoad(ir.Load{Dst: n, Ty: "i64", Addr: it.hi})
-			} else {
-				n = e.l.seqWord(xs.reg, 0, "i64")
-			}
+			n := e.listLimit(in, it, xs, hoist)
 			ok := e.reg()
 			e.emit("%s = icmp slt i64 %s, %s", ok, pos, n)
 			e.store(found, value{reg: ok, ty: "i1"})

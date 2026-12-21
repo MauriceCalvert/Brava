@@ -1,0 +1,108 @@
+#@test_id:           T-13-SCHED-3-run_kill_exact
+#@spec:              R-13-SCHED-3, R-13-KILL-1, R-10-LOOP-1
+#@kind:              rule
+#@category:          runtime
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     killed after: 999 999 same
+#@requires-backend:  llvm
+#@prove:             off
+
+# A kill is delivered at the poll of a chunked loop (finding #2331, loop rules
+# section 3) after exactly the iteration it is delivered at with a point on
+# every back edge. A worker counts its iterations and sends `up` before its
+# loop; the program root, woken by that, kills it at the first poll of the
+# loop, from a synchronised budget (see run_poll_exact). The worker's handler
+# reports how many iterations it had completed: those of the loop as the pure
+# versioned loop, then of the loop kept as built with an early exit it never
+# takes. The kill is raised after the chunk's tests, so the count is the
+# budget the loop began with in both.
+use Io
+use Memory
+use Panic
+use Task
+use Concurrent
+
+type Steps is 0..100_000
+type Total is 0..2_000_000_000
+
+function ticker(go: SharedReceiver(Steps), tick: SharedSender(Steps)) require none ensure none is
+    while TRUE
+        token: Steps = receive(go)
+        send(tick, token)
+    end while
+end ticker
+
+function until_tick(tick: SharedReceiver(Steps)) return Total require none ensure none is
+    count: Total = 0
+    while TRUE
+        count = count + 1
+        exit when try_receive(tick)?
+    end while
+    return count
+end until_tick
+
+function worker_fast(up: SharedSender(Steps), result: SharedSender(Total)) require none ensure none is
+    done: Total = 0
+    try
+        send(up, Steps(1))
+        for i in 1..Steps(60_000)
+            done += 1
+        end for
+    when panic(reason)
+        case reason is
+            when TaskCancelled
+                send(result, done)
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end worker_fast
+
+function worker_slow(up: SharedSender(Steps), result: SharedSender(Total)) require none ensure none is
+    done: Total = 0
+    try
+        send(up, Steps(1))
+        for i in 1..Steps(60_000)
+            done += 1
+            exit when done > Total(1_999_999_999)
+        end for
+    when panic(reason)
+        case reason is
+            when TaskCancelled
+                send(result, done)
+            when others
+                Io.print_line("other panic")
+        end case
+    end try
+end worker_slow
+
+function main() require none ensure none is
+    go_out: SharedSender(Steps), go: SharedReceiver(Steps) = channel()
+    tick_out: SharedSender(Steps), tick: SharedReceiver(Steps) = channel()
+    up_out: SharedSender(Steps), up: SharedReceiver(Steps) = channel()
+    result_out: SharedSender(Total), result: SharedReceiver(Total) = channel()
+    with root: TaskScope = Task.scope()
+        Task.detach(root, ticker, go, tick_out)
+        send(go_out, Steps(1))
+        ignore: Total = until_tick(tick)
+        fast: Task() = Task.start(root, worker_fast, up_out, result_out)
+        token: Steps = receive(up)
+        Concurrent.kill(fast)
+        chunked: Total = receive(result)
+        Task.join(fast)
+        send(go_out, Steps(1))
+        ignore = until_tick(tick)
+        slow: Task() = Task.start(root, worker_slow, up_out, result_out)
+        token = receive(up)
+        Concurrent.kill(slow)
+        per_iteration: Total = receive(result)
+        Task.join(slow)
+        if chunked == per_iteration
+            Io.print_line(f"killed after: {chunked} {per_iteration} same")
+        else
+            Io.print_line(f"killed after: {chunked} {per_iteration} DIFFERENT")
+        end if
+    end with
+end main

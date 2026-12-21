@@ -33,7 +33,7 @@ class G2(gen_trig64.G):
             names.append(nm)
         return names
 
-    def mul_small(s, a, w):
+    def mul_small_inline(s, a, w):
         """a * w exactly (w one word): len(a) + 1 words."""
         k = len(a)
         his = []
@@ -60,8 +60,14 @@ class G2(gen_trig64.G):
         return out
 
     def add_into(s, a, b, dst):
-        out, _ = s.add(a, b)
-        s.assign(dst, out)
+        """dst = a + b (the carry out dropped)."""
+        import wide_ops
+        k = len(a)
+        if wide_ops.has('add', k):
+            s.wide_call('add', k, list(a) + list(b), list(dst) + ['_'])
+        else:
+            out, _ = s.add(a, b)
+            s.assign(dst, out)
         return dst
 
     def add_free(s, a, b):
@@ -82,7 +88,7 @@ class G2(gen_trig64.G):
             terms.append('(%s and %s)' % (eq, lt) if eq else lt)
         return '(' + ' or '.join(terms) + ')'
 
-    def shift_right_words(s, a, amount, amount_type_max):
+    def shift_right_words_inline(s, a, amount, amount_type_max):
         """In place: a = a >> amount for 0 <= amount <= amount_type_max
         (any size; zero when amount >= 64 len(a)). `amount` is a
         variable of an integer range type."""
@@ -275,7 +281,7 @@ class G2(gen_trig64.G):
         other = sum(c.get(p, 0) for p in s.OTHER)
         return wide, other, c
 
-    def sub_borrow(s, a, b):
+    def sub_borrow_inline(s, a, b):
         """a - b (mod 2^64K) and the final borrow (1 when a < b)."""
         k = len(a)
         out = [None] * k

@@ -62,58 +62,74 @@ func (l *lowerer) loopLine(n parse.Node) string {
 	return "?"
 }
 
+// loopI64 is the integer operand v of a loop test, widened to i64.
+func (e *oirEmitter) loopI64(v int) string {
+	x, ti := e.plain(v)
+	if !isIntType(x.ty) || x.ty == "i128" {
+		e.refuse("loop-test-operand-%s", x.ty)
+	}
+	return e.l.widenIntTypedI64(x, ti)
+}
+
+// loopSym is the test of lr-sym (LR8): v <= count(xs) + c (in.Limit), the
+// precondition that a position or an index reaching v + k is an element.
+func (e *oirEmitter) loopSym(in *oir.Instr) string {
+	l, i64 := e.l, e.loopI64
+	v := i64(in.Args[0].V)
+	xs := e.load(in.Args[1].V)
+	if xs.ty != "ptr" {
+		e.refuse("loop-test-list")
+	}
+	n := l.seqWord(xs.reg, 0, "i64")
+	m, ok := e.reg(), e.reg()
+	e.emit("%s = add i64 %s, %d", m, n, in.Limit)
+	e.emit("%s = icmp sle i64 %s, %s", ok, v, m)
+	return ok
+}
+
+// loopAbs is the test of lr-abs (LR8): |v| <= 2^j (in.Aux), an integer by its
+// two bounds, a Real by its magnitude.
+func (e *oirEmitter) loopAbs(in *oir.Instr) string {
+	l, i64 := e.l, e.loopI64
+	// LR8: |v| <= 2^j (in.Aux): an integer by its two bounds, a Real by its
+	// magnitude
+	x, xt := e.plain(in.Args[0].V)
+	switch {
+	case x.ty == "double":
+		l.ensureExtern("@llvm.fabs.f64")
+		mag, ok := e.reg(), e.reg()
+		e.emit("%s = call double @llvm.fabs.f64(double %s)", mag, x.reg)
+		e.emit("%s = fcmp ole double %s, 0x%016X", ok, mag, math.Float64bits(math.Ldexp(1, int(in.Aux))))
+		return ok
+	case isIntType(x.ty) && x.ty != "i128" && xt != nil:
+		b := int64(0)
+		if in.Aux >= 0 {
+			b = int64(1) << uint(min(in.Aux, 62))
+		}
+		v := i64(in.Args[0].V)
+		ge, le, ok := e.reg(), e.reg(), e.reg()
+		e.emit("%s = icmp sge i64 %s, %d", ge, v, -b)
+		e.emit("%s = icmp sle i64 %s, %d", le, v, b)
+		e.emit("%s = and i1 %s, %s", ok, ge, le)
+		return ok
+	default:
+		e.refuse("loop-test-abs-%s", x.ty)
+	}
+	return ""
+}
+
 // loopPrim emits the tests the loop pass puts before and after a versioned
 // loop (oir/loops.go): each yields a Boolean, true when the fast copy may
 // run (a pre-test) or its result stands (a post-test).
 func (e *oirEmitter) loopPrim(in *oir.Instr) bool {
 	l := e.l
-	i64 := func(v int) string {
-		x, ti := e.plain(v)
-		if !isIntType(x.ty) || x.ty == "i128" {
-			e.refuse("loop-test-operand-%s", x.ty)
-		}
-		return l.widenIntTypedI64(x, ti)
-	}
+	i64 := e.loopI64
 	var r string
 	switch in.What {
 	case "lr-sym":
-		// LR8: v <= count(xs) + c (in.Limit), the precondition that a position
-		// or an index reaching v + k is an element
-		v := i64(in.Args[0].V)
-		xs := e.load(in.Args[1].V)
-		if xs.ty != "ptr" {
-			e.refuse("loop-test-list")
-		}
-		n := l.seqWord(xs.reg, 0, "i64")
-		m, ok := e.reg(), e.reg()
-		e.emit("%s = add i64 %s, %d", m, n, in.Limit)
-		e.emit("%s = icmp sle i64 %s, %s", ok, v, m)
-		r = ok
+		r = e.loopSym(in)
 	case "lr-abs":
-		// LR8: |v| <= 2^j (in.Aux): an integer by its two bounds, a Real by its
-		// magnitude
-		x, xt := e.plain(in.Args[0].V)
-		switch {
-		case x.ty == "double":
-			l.ensureExtern("@llvm.fabs.f64")
-			mag, ok := e.reg(), e.reg()
-			e.emit("%s = call double @llvm.fabs.f64(double %s)", mag, x.reg)
-			e.emit("%s = fcmp ole double %s, 0x%016X", ok, mag, math.Float64bits(math.Ldexp(1, int(in.Aux))))
-			r = ok
-		case isIntType(x.ty) && x.ty != "i128" && xt != nil:
-			b := int64(0)
-			if in.Aux >= 0 {
-				b = int64(1) << uint(min(in.Aux, 62))
-			}
-			v := i64(in.Args[0].V)
-			ge, le, ok := e.reg(), e.reg(), e.reg()
-			e.emit("%s = icmp sge i64 %s, %d", ge, v, -b)
-			e.emit("%s = icmp sle i64 %s, %d", le, v, b)
-			e.emit("%s = and i1 %s, %s", ok, ge, le)
-			r = ok
-		default:
-			e.refuse("loop-test-abs-%s", x.ty)
-		}
+		r = e.loopAbs(in)
 	case "lr-index":
 		// lo..hi is empty, or lies inside 1..count(xs): every position the
 		// loop reads is an element

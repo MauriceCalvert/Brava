@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-17-HTTPD-8`, defined in [its specification chap
 
 | Name | Description |
 |---|---|
+| [`order_of_checks.brava`](order_of_checks.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-8, R-17-HTTPD-18). |
 | [`status_404_no_route.brava`](status_404_no_route.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-8, R-17-HTTPD-17, R-17-HTTPD-18). |
 | [`status_405_method.brava`](status_405_method.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-8, R-17-HTTPD-17, R-17-HTTPD-18). |
 | [`status_415_media_type.brava`](status_415_media_type.brava) | Compiles and runs to the expected output (checks R-17-HTTPD-8, R-17-HTTPD-17, R-17-HTTPD-18). |

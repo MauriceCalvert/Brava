@@ -2807,8 +2807,8 @@ func (e *oirEmitter) typeOp(in *oir.Instr, set func(int, *check.TypeInfo)) {
 		}
 		set(res(0), setElemType(at))
 	case oir.CIter:
-		if in.What == "coro-yield" {
-			return
+		if in.What == "coro-yield" || e.typeChunkOp(in, set) {
+			return // (the loop pass's chunk ops: oir_chunk.go)
 		}
 		st, ok := in.Src.(*parse.ForStmt)
 		if !ok {
@@ -3104,7 +3104,7 @@ func (e *oirEmitter) emitBody() {
 		}
 		it.cur = fmt.Sprintf("%%o.it%d", v)
 		w := e.iterW(it)
-		e.emit("%s = alloca %s", it.cur, w)
+		e.allocIter(v, it, w)
 		if it.list {
 			// the walk's length, data pointer and capacity word (hoistListWords)
 			it.hi = it.cur + ".hi"

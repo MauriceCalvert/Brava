@@ -462,6 +462,15 @@ the TLS handshake, then the request line and header limits, then `Host`
 and routing (`404`, `421`), the method (`405`), authentication (`401`),
 the rate limit (`429`), content limits and media type (`413`, `415`),
 content syntax (`400`), and only then the queue (`503`) and the worker.
+The front end answers a CORS preflight (R-17-HTTPD-10) after routing and
+before the method check, since a browser sends it without credentials;
+`OPTIONS *` is answered after `Host` with `204` and an `Allow` listing
+the methods of every service with a route on that host, and `OPTIONS`.
+A static request (R-17-HTTPD-12) passes the same checks and is then
+served by the front end, also while it drains: it reaches no queue. A
+rate's token is taken only by a request that is answered or reaches the
+queue or the static directory, never by one whose content is still
+arriving.
 
 **Content syntax.** Content declared `application/json` is one JSON text
 (§17.25). Content declared `application/x-www-form-urlencoded` is empty
@@ -548,6 +557,21 @@ itself with `204` and adds `Access-Control-*` fields to replies.
   either rule is refused when the configuration is validated.
 - A request whose `Origin` is not allowed gets no CORS fields, so the
   browser blocks it; the front end still answers the request itself.
+- A request whose one `Origin` is in the list gets
+  `Access-Control-Allow-Origin` naming it, `Vary: Origin`, and
+  `Access-Control-Allow-Credentials: true` when the policy allows
+  credentials, on every response to it: the worker's reply, a static
+  file, and the front end's own answers after routing (`401`, `429` and
+  the rest), so a browser application can read them.
+- A preflight is an `OPTIONS` request with `Origin` and
+  `Access-Control-Request-Method` to a route of a service with a policy.
+  Its `204` carries the CORS fields above, with
+  `Access-Control-Allow-Methods` (the policy's methods),
+  `Access-Control-Allow-Headers` (the policy's fields, when it has some)
+  and `Access-Control-Max-Age`, only when the origin is allowed, the one
+  requested method is one of the policy's and every requested field is
+  one of the policy's (compared without case); otherwise it carries only
+  `Vary: Origin`.
 
 <!-- R-17-HTTPD-11, normal -->
 **Authentication.** Cryptographic authentication happens in the front
@@ -560,7 +584,26 @@ end, and the worker receives only its outcome as `identity`.
   a subject and an expiry. The front end verifies the signature and the
   expiry; the subject becomes `Token(subject)`. The token itself never
   reaches a worker.
-- A missing or invalid credential is `401` with `WWW-Authenticate`. A
+- The token is a JSON Web Token (RFC 7519) in compact form, signed with
+  EdDSA over Ed25519 (RFC 8037): three parts in base64url without padding
+  (canonical, the unused bits zero), joined by `.`. The request carries
+  exactly one `Authorization` field: `Bearer` (any case), one or more
+  spaces and the token. The signature over the first two parts is checked
+  with `key` first, so nothing else of an unsigned token is read. Then the
+  header is a JSON object with `alg` equal to `EdDSA` and no member but
+  `alg` and `typ` (equal to `JWT`); the claims are a JSON object whose
+  `sub` is a string of 1 to 255 characters and whose `exp` is a whole
+  number of seconds since 1970-01-01T00:00:00Z later than the front end's
+  clock; a `nbf` claim, when present, is a whole number not later than
+  it. Other claims are not read.
+- A client certificate is requested in the TLS handshake of a listener
+  that serves a service with `ClientCertificate`, and the name of a
+  certificate whose chain validates against the service's anchor file
+  becomes `Certificate(name)`.
+- A missing or invalid credential is `401` with `WWW-Authenticate`:
+  `Bearer` when no token was sent, `Bearer error="invalid_token"` when
+  one was sent and failed (RFC 6750), and `Certificate` for a service
+  with `ClientCertificate`. A
   service may still run its own logon as business logic: a logon
   service checks a password (Argon2id) and returns a token signed with a
   key that only it holds.
@@ -575,6 +618,37 @@ Each file gets a strong `ETag` from its SHA-256 and a `Last-Modified`.
 fixed table of file extensions, with `application/octet-stream` for the
 rest. `Range` is ignored: the whole file is sent with `200`.
 
+- The file is named by the request path's segments that the route's
+  parameter segments matched, joined by `/` below the directory; a route
+  with no parameter, and an empty last segment, name `index.html` there.
+  Routing has already refused `.`, `..`, an encoded `/` and NUL in a
+  segment (R-17-HTTPD-7). A file that does not exist is `404`.
+- The `ETag` is the file's SHA-256 in lower-case hexadecimal, quoted;
+  `Last-Modified` is its modification time as an IMF-fixdate.
+- The preconditions are evaluated as RFC 9110 section 13.2.2 orders
+  them: `If-Match` (strong comparison; `*` matches the file), else
+  `If-Unmodified-Since`; then `If-None-Match` (weak comparison; `*`
+  matches), else `If-Modified-Since`. A failing `If-Match` or
+  `If-Unmodified-Since` is `412`; a matching `If-None-Match`, or a file
+  not modified since `If-Modified-Since`, is `304` with the `ETag` and
+  `Last-Modified`. A malformed `If-Match` fails; a malformed
+  `If-None-Match`, and a date that is not exactly one valid IMF-fixdate,
+  are ignored.
+- The extension table, compared without case: `html` and `htm`
+  `text/html; charset=utf-8`; `css` `text/css; charset=utf-8`; `js` and
+  `mjs` `text/javascript; charset=utf-8`; `json` and `map`
+  `application/json`; `txt` `text/plain; charset=utf-8`; `csv`
+  `text/csv; charset=utf-8`; `md` `text/markdown; charset=utf-8`; `xml`
+  `application/xml`; `svg` `image/svg+xml`; `png`, `gif`, `webp`, `avif`
+  `image/` and the extension; `jpg` and `jpeg` `image/jpeg`; `ico`
+  `image/vnd.microsoft.icon`; `woff`, `woff2`, `ttf`, `otf` `font/` and
+  the extension; `wasm` `application/wasm`; `pdf` `application/pdf`;
+  `webmanifest` `application/manifest+json`; `mp4` and `webm` `video/`
+  and the extension; `mp3` `audio/mpeg`; `ogg` `audio/ogg`; `wav`
+  `audio/wav`.
+- `200` and `304` keep the connection; `404` and `412` close it, as
+  every front-end error does.
+
 ### 17.50.6 Connections and limits
 
 <!-- R-17-HTTPD-13, robust -->
@@ -585,13 +659,25 @@ never extends a deadline. A late head gets `408` when the connection can
 still carry it, and the connection closes otherwise. An idle persistent
 connection closes after 30 s.
 
+- The head and request deadlines of a later request on a persistent
+  connection count from its first byte, or from the previous response
+  when its bytes were already waiting.
+- A connection that sends no byte of its first request by the head
+  deadline closes without a response: there is no head to answer. A late
+  head of which some bytes arrived gets `408`; late content closes the
+  connection without a response.
+- The 60 s for a reply are the service's `reply_deadline_milliseconds`
+  (R-17-HTTPD-5), whose default they are.
+
 **Persistence and closing.** Requests on one connection are handled in
 order: the next is read only after the previous reply is sent. A
 connection closes after a front-end error response, at the client's
 `Connection: close`, or after 1,000 requests. Over HTTPS, closing sends
 `close_notify`. Before the transport closes, input is read and
 discarded for up to 64 KiB or 2 s, so a reset does not destroy the
-client's copy of the last response.
+client's copy of the last response. The input read and discarded is
+what the front end had received and not used when it decided to close,
+and what arrives within the 2 s after, at most 64 KiB in all.
 
 <!-- R-17-HTTPD-14, robust -->
 **Client keys and limits.** Every connection has a client key: its
@@ -613,6 +699,31 @@ read.
 - The bucket table is bounded (default 1,000,000 keys); when full, the
   least recently used bucket is dropped.
 
+The details:
+
+- An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is its IPv4 client. An
+  IPv6 key is written as its /64 prefix followed by `/64`.
+- A connection from a trusted balancer must start with a PROXY version 2
+  header; the connection ends without a response when it does not, when
+  the header is not version 2, its command is neither `LOCAL` nor
+  `PROXY`, its address part is longer than 2,048 bytes or too short for
+  its family, or its family is neither TCP over IPv4 nor TCP over IPv6.
+  `PROXY` gives the source address; `LOCAL` (the balancer's own check)
+  and an unspecified family keep the balancer's address. TLVs are
+  ignored. A connection from any other address that starts with the
+  version 2 signature or the version 1 text `PROXY ` ends without a
+  response. The header is read before TLS, within the head deadline.
+- A bucket counts in units of 1/(`front_ends` x 1000) of a token, so each
+  front end's share of a rate is exact: it holds at most `burst` x 1000
+  units, refills `per_second` units each millisecond, and a request costs
+  `front_ends` x 1000 units. A key without a bucket starts full. A
+  refused request still counts as a use of its bucket.
+- The handshake rate is per front end, not divided by `front_ends`. The
+  handshake buckets and the services' buckets share the one bounded
+  table. The per-client cap and the handshake rate are applied at accept,
+  after the PROXY header and before TLS; a refused connection is closed
+  without a byte read.
+
 <!-- R-17-HTTPD-15, normal -->
 **Records.** Each response is logged with request id, client key,
 service, method, route pattern, status, sizes and timings. Logs never
@@ -621,6 +732,22 @@ values. The request id and the `traceparent` field (generated when the
 client sent none) are passed to the worker, so a request can be traced
 across nodes. Counters per service and status, with latency histograms,
 are served on a configured loopback listener.
+
+- A record is one line of `name=value` parts: `request` (the request
+  id), `client` (the client key), `method`, `service`, `route` (the
+  pattern), `status`, `received` and `sent` (octets), `milliseconds`
+  (from the start of the request's deadline clock, R-17-HTTPD-13, to the
+  response) and `version`, then the parts a rule adds (`failure=`,
+  `stream=`, `refused_reply=`, and `preflight` for a CORS preflight). A
+  name that does not apply has the value `-`.
+- The front end keeps a client's `traceparent` when it sent exactly one
+  valid W3C Trace Context version `00` value, and generates one
+  otherwise.
+- The counters are served in the Prometheus text exposition format
+  (version 0.0.4): `brava_http_responses_total` and the histogram
+  `brava_http_response_milliseconds` (bounds 1, 5, 10, 25, 50, 100, 250,
+  500, 1000, 2500, 5000, 10000, 30000 and 60000 ms), each labelled with
+  `service` (`-` before routing) and `status`.
 
 ### 17.50.7 Deployment
 
@@ -695,6 +822,7 @@ public
 
     type ListenerNumber is 1..64                 # the configuration's listener count
     type ModifiedSeconds is 0..253_402_300_799   # up to 9999-12-31T23:59:59Z
+    type PauseMilliseconds is 1..86_400_000
 
     type WorkerAction is
         (Answer(reply: ServiceReply),   # the worker returns this reply
@@ -711,13 +839,25 @@ public
         modified_seconds: ModifiedSeconds   # seconds since 1970-01-01T00:00:00Z
     end ScriptedFile
 
+    group ScriptedPause is              # the client falls silent for milliseconds
+        after:        ElementCount      # once it has sent this many bytes of input
+        milliseconds: PauseMilliseconds
+    end ScriptedPause
+
+    group ScriptedCertificate is        # a client certificate the handshake verified
+        name:    String
+        anchors: List(String)           # the `client_certificate` files it validates against
+    end ScriptedCertificate
+
     group ScriptedConnection is
         configuration: String                  # the configuration file's text
         client:        String = "192.0.2.1"    # the client's IP literal
         listener:      ListenerNumber = 1      # 1-based index of the listener accepting
         tls_names:     @List(String) = NONE    # names of the identity a handshake used;
                                                # NONE: plain HTTP
+        client_certificate: @ScriptedCertificate = NONE   # HTTPS only
         input:         List(Byte)              # every byte the client sends
+        pauses:        List(ScriptedPause) = List()   # when the client falls silent
         closes:        Boolean = FALSE         # the client ends its output after `input`
         draining:      Boolean = FALSE         # a drain began before the connection
         workers:       List(WorkerAction) = List()   # one per request a worker receives
@@ -729,6 +869,8 @@ public
     group ScriptedOutcome is
         output:  List(Byte)             # every byte the front end sent, in order
         records: List(String)           # the records it wrote (R-17-HTTPD-15), one per response
+        discarded: ElementCount = 0     # input read and discarded at the close (R-17-HTTPD-13)
+        counters: String = ""           # the counters endpoint's text afterwards (R-17-HTTPD-15)
     end ScriptedOutcome
 
     function exchange(connection: ScriptedConnection)
@@ -759,3 +901,15 @@ R-17-HTTPD-13 pass without real time and the outcome depends only on
 `workers`; a request that finds the list empty is answered as `Vanish`.
 A `Stall` lasts until the service's reply deadline. The rate buckets
 start full, and the connection counts as the client key's only one.
+
+The input arrives at once except where `pauses` stops it: the bytes
+before each pause arrive when it begins, the rest when the last pause
+ends, so a head or content can be trickled past its deadline. A
+connection from a `balancers` address starts its input with the PROXY
+header, which stands before the TLS handshake. `client_certificate`
+stands for the client certificate the handshake verified. A static
+request is answered from `files`; a file that is not there is `404`.
+A request id is the request's number on the connection in 16
+hexadecimal digits, and a generated `traceparent` is `00-`, the number
+in 32 digits, `-`, the number in 16 digits and `-00`, so records are
+deterministic.
