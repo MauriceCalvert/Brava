@@ -93,6 +93,7 @@ One row per normative rule R-16-* of the specification, in document order.
 | [`R-16-REGION-5/`](R-16-REGION-5/README.md) | Fixtures for rule R-16-REGION-5. |
 | [`R-16-REGION-6/`](R-16-REGION-6/README.md) | Fixtures for rule R-16-REGION-6. |
 | [`R-16-REGION-7/`](R-16-REGION-7/README.md) | Fixtures for rule R-16-REGION-7. |
+| [`R-16-REGION-9/`](R-16-REGION-9/README.md) | Fixtures for rule R-16-REGION-9. |
 | [`R-16-TRAP-1/`](R-16-TRAP-1/README.md) | Fixtures for rule R-16-TRAP-1. |
 | [`R-16-TRAP-2/`](R-16-TRAP-2/README.md) | Fixtures for rule R-16-TRAP-2. |
 | [`R-16-TRAP-3/`](R-16-TRAP-3/README.md) | Fixtures for rule R-16-TRAP-3. |

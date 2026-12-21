@@ -4,8 +4,8 @@
 **Two packages.** Time lives in two packages, divided by purity
 (R-00-PURITY-1). `Time` is pure and in Core: it holds every type of time
 and every operation that is arithmetic on its values: `Duration`,
-`SignedDuration`, `Instant`, `Timestamp`, `Date`, `TimeOfDay`, `Zone`,
-their constructors, conversions, calendar arithmetic, zone offsets and
+`SignedDuration`, `Instant`, `Timestamp`, `Date`, `TimeOfDay`,
+`DailyTime`, `Zone`, their constructors, conversions, calendar arithmetic, zone offsets and
 conversions, and parsing. `Clock` holds every operation that reads the
 machine: `now`, `today`, `mark`, `elapsed`, `remaining`,
 `next_deadline`, `to_timestamp`, the waits, and loading a zone
@@ -264,6 +264,24 @@ public
     function to_utc(d: Date, t: TimeOfDay, from: Zone) return Date, TimeOfDay
         require none ensure none
     function from_utc(d: Date, t: TimeOfDay, to: Zone) return Date, TimeOfDay
+        require none ensure none
+
+    # ===================================================================
+    # Recurring time of day (§17.14.8): a point on the circle of one day
+    # ===================================================================
+
+    scale DayCircle as "µs" unit Microsecond modulo 86_400 * Second
+    type DailyTime is 0..86_399_999_999 scale DayCircle
+
+    function daily(t: TimeOfDay) return DailyTime
+        require t.second < 60 ensure none
+    function time_of_day(r: DailyTime) return TimeOfDay
+        require none ensure time_of_day'result.second < 60
+    function format_daily(r: DailyTime) return String
+        require none ensure none
+    function next_occurrence(r: DailyTime, after: Timestamp, z: Zone) return @Timestamp
+        require none ensure none
+    function previous_occurrence(r: DailyTime, before: Timestamp, z: Zone) return @Timestamp
         require none ensure none
 
 end Time
@@ -609,3 +627,115 @@ the bound Clock provider, so it keeps real time even when
   repeats local times, `to_utc` uses the preceding offset. This selects the
   earlier instant in a fold and shifts a time in a gap forward by the size
   of the gap when converted back to local time.
+
+### 17.14.8 Recurring time of day
+
+<!-- R-17-CLOCK-23, normal -->
+**A recurring time is a point on the circle of one day.** "Every day at
+07:00" has no date: it is a point on a circle, and `Time` declares the
+circle and the type on it with the modular scales of §2.15.2:
+
+```brava
+scale DayCircle as "µs" unit Microsecond modulo 86_400 * Second
+type DailyTime is 0..86_399_999_999 scale DayCircle
+```
+
+The period is 86 400 nominal seconds of one microsecond each, which is
+exact, and a quantity is modular only where its period is exact
+(R-02-MOD-1). The UTC time of day is not such a quantity: a leap second
+makes 23:59:60 a reading (R-17-CLOCK-16), so `TimeOfDay` stays the plain
+group it is. A `DailyTime` is a different kind: a reading of the wall
+clock that recurs, where a `TimeOfDay` is one time of one day. It moves
+and is measured by the rules of a modular scale and by no others
+(R-02-MOD-3 to R-02-MOD-5): `p + d` and `p - d` wrap and cannot fail,
+`ahead(p, to = q)`, `nearest(p, to = q)` and `within(p, a, to = b)`
+measure, `==` and `<>` compare, and `<`, `p - q` and sorting are rejected
+(`E_MODULAR_ORDER`, `E_MODULAR_DIFFERENCE`). An amount is a quantity in
+microseconds, so a `Duration` crosses as `total_microseconds(d) *
+Microsecond`, and an `ahead` or `nearest` result comes back as
+`microseconds(wait / Microsecond)`, each crossing naming its unit as in
+R-17-CLOCK-10. The circle counts the readings of the wall clock, not
+elapsed time: a local day is 23, 24 or 25 hours at a daylight-saving
+transition, so `ahead(p, to = q)` is the nominal wait, and the wait on the
+time line is the difference of two occurrences (R-17-CLOCK-24).
+
+`daily(t)` is the `DailyTime` that reads `t`, to the microsecond, and
+`time_of_day(r)` is the `TimeOfDay` that `r` reads, each the exact inverse
+of the other. Second 60 is a leap second, which falls on particular dates
+and on no day that recurs, so `daily` requires `t.second < 60`, and a call
+that cannot be shown to meet it is rejected with `E_UNPROVEN`. A program
+that reads a time of day from outside (`parse_time` accepts second 60)
+tests the second first; no leap second is read as 23:59:59 or as
+00:00:00. A plain number reaches the circle by naming the scale,
+`n * DayCircle`, reduced like any modular reading (R-02-MOD-3).
+`format_daily(r)` is the ISO 8601 text of `r`, `"07:00:00"`, with six
+fractional digits when the microsecond part is not zero, as for a
+`Timestamp` (R-17-CLOCK-15); an f-string that interpolates a `DailyTime`
+prints its reading with the symbol of the scale, `25200000000 µs`.
+
+```brava
+use Si
+use Time
+
+type Wait is 0..86_400_000_000 unit Microsecond
+
+evening: DailyTime = daily(TimeOfDay(hour = 19, minute = 0, second = 0, microsecond = 0))
+morning: DailyTime = daily(TimeOfDay(hour = 7, minute = 0, second = 0, microsecond = 0))
+wait:  Wait        = ahead(evening, to = morning)                 # 12 h, nominal
+pause: Duration    = microseconds(wait / Microsecond)
+later: DailyTime   = evening + total_microseconds(minutes(450)) * Microsecond   # 02:30:00
+first: Boolean     = evening < morning                            # compile error: E_MODULAR_ORDER
+leap:  DailyTime   = daily(TimeOfDay(hour = 23, minute = 59, second = 60, microsecond = 0))   # compile error: E_UNPROVEN
+```
+
+<!-- R-17-CLOCK-24, normal -->
+**Back to the timeline.** A recurring time becomes an instant through a
+date, a zone and the leap-second table, where the irregularity of the day
+belongs. `next_occurrence(r, after, z)` is the earliest `Timestamp`
+strictly after `after`, and `previous_occurrence(r, before, z)` the latest
+strictly before `before`, at which the wall clock of the zone `z` reads
+`r`. On each local date of `z` the reading `r` occurs once, at the instant
+that `to_utc` gives for that date and `r` (R-17-CLOCK-8), made a
+`Timestamp` through the leap-second table as `timestamp(d, t)` is
+(R-17-CLOCK-16). A date outside `Date`, the day before 0001-01-01 or the
+day after 9999-12-31, counts where its instant lies in the civil range.
+The two functions find the earliest and the latest of those instants on
+the required side. It follows that:
+
+- a reading in a gap (clocks forward) is the instant of the offset before
+  the gap, so it falls after the gap and the wall clock reads it later by
+  the size of the gap: 02:30 on the night the clocks go from 02:00 to
+  03:00 is the instant at which the wall clock reads 03:30;
+- a reading repeated (clocks back) occurs once, at the first of its two
+  instants, and the second instant is not an occurrence: the occurrence
+  after the first is on the next local date, 25 hours later;
+- a transition that skips a whole local date leaves the two dates one
+  occurrence, which is found once;
+- no occurrence is at second 60, and two occurrences that straddle a
+  leap second are one second further apart than the nominal day.
+
+The result is `@Timestamp`: it is `NONE` where no occurrence lies in the
+civil range (R-17-CLOCK-15), that is, for `next_occurrence` when the next
+occurrence lies at or after 10000-01-01 UTC, and for `previous_occurrence`
+when the previous lies before 0001-01-01 UTC. A `Timestamp` past the civil
+range is accepted: nothing follows it, and the last occurrence of the range
+precedes it. Both functions are pure and total. A program that waits for
+an occurrence reads the clock itself (`next_occurrence(r, now(), z)`, then
+`sleep_until_timestamp`), and it handles a `NONE`: a loop that took it for
+"now" would never wait.
+
+```brava
+use Clock
+use Memory
+use Time
+
+function every_morning(z: Zone) require none ensure none is
+    seven: DailyTime = daily(TimeOfDay(hour = 7, minute = 0, second = 0, microsecond = 0))
+    while TRUE
+        found: @Timestamp = next_occurrence(seven, now(), z)
+        exit when not found?
+        sleep_until_timestamp(found)
+        start_the_day()
+    end while
+end every_morning
+```

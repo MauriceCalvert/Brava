@@ -168,6 +168,9 @@ func (l *lowerer) lowerCallBody(x *parse.CallExpr) value {
 	if v, ok := l.lowerTryValCall(x); ok {
 		return v
 	}
+	if v, ok := l.lowerCyclicCall(x); ok { // R-02-CYCLIC-1, R-17-DISC-5
+		return v
+	}
 	if v, ok := l.lowerSuccPredCall(x); ok {
 		return v
 	}
@@ -257,8 +260,8 @@ func (l *lowerer) lowerCallBody(x *parse.CallExpr) value {
 // Finding #150: without this arm such a call fell through to
 // lowerCallOrdinary, whose final branch emits errorf("unknown
 // function") and returns vZero — emitting no instruction. Because
-// lowering diagnostics (l.errors) are never surfaced by the driver,
-// the call silently vanished: the function value was never invoked,
+// lowering diagnostics (l.errors) were not then surfaced by the driver
+// (they are a hard E_LOWER since #289), the call silently vanished: the function value was never invoked,
 // so a panic raised in its body never fired and an enclosing
 // `try ... when panic` never saw it. This blocked behavioural
 // verification of Testing.assert_panics (§17.15). The fix is to emit

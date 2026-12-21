@@ -14,6 +14,7 @@ Package core translates a checked Brava program into Featherweight core terms (d
 | [`chain_sum.go`](chain_sum.go) |  |
 | [`classes.go`](classes.go) |  |
 | [`contract_call.go`](contract_call.go) |  |
+| [`cyclic_enum.go`](cyclic_enum.go) |  |
 | [`discrete_parse.go`](discrete_parse.go) |  |
 | [`dsl.go`](dsl.go) |  |
 | [`enum_for.go`](enum_for.go) |  |
@@ -42,6 +43,8 @@ Package core translates a checked Brava program into Featherweight core terms (d
 | [`loan.go`](loan.go) |  |
 | [`loan_test.go`](loan_test.go) |  |
 | [`map_iterable.go`](map_iterable.go) |  |
+| [`modular.go`](modular.go) |  |
+| [`modular_test.go`](modular_test.go) |  |
 | [`multi_result.go`](multi_result.go) |  |
 | [`nested.go`](nested.go) |  |
 | [`numeric.go`](numeric.go) |  |

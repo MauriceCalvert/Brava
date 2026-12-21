@@ -21,18 +21,17 @@ type Wide is -40000..40000
 
 group Ball is Equatable
     flag: Boolean
-    px: Small
+    px: Mid
     name: String
     py: Signed
     big: Count
-    pz: Mid
     neg: Wide
 end Ball
 
 type Shape is (Circle(rad: Small, label: String, dd: Signed), Dot)
 
-function make(a: Small, b: Signed) return Ball require none ensure none is
-    return Ball(flag = TRUE, px = a, name = "n", py = b, big = 5, pz = 7, neg = -3)
+function make(a: Mid, b: Signed) return Ball require none ensure none is
+    return Ball(flag = TRUE, px = a, name = "n", py = b, big = 5, neg = -3)
 end make
 
 function read_py(bb: Ball) return Signed require none ensure none is
@@ -59,7 +58,7 @@ func TestCellLayoutOrderAndWidths(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, "cell_layout.ll"), []byte(ir), 0o644)
 	}
 	for _, want := range []string{
-		"%Ball = type { ptr, i64, i32, i16, i1, i8, i8 }",
+		"%Ball = type { ptr, i64, i32, i16, i1, i8 }",
 		"%Shape_Circle_var = type { i8, ptr, i8, i8 }",
 	} {
 		if !strings.Contains(ir, want) {

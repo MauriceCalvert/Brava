@@ -1,0 +1,103 @@
+#@test_id:           T-17-CLOCK-24-run_utc
+#@spec:              R-17-CLOCK-24, R-17-CLOCK-19
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     next 2025-06-16T07:30:00Z 2025-06-15T13:00:00Z 2025-06-16T12:00:00Z
+#@expect-stdout:     previous 2025-06-15T07:30:00Z 2025-06-14T13:00:00Z 2025-06-14T12:00:00Z
+#@expect-stdout:     micro 2025-06-15T12:00:00.000001Z 2025-06-15T11:59:59.999999Z
+#@expect-stdout:     edge 2025-06-15T12:00:00Z 2025-06-16T12:00:00Z 2025-06-15T12:00:00Z
+#@expect-stdout:     leap 2017-01-01T00:00:00Z 1000000 2016-12-31T00:00:00Z
+#@expect-stdout:     leap_day 2017-01-01T23:59:59Z 86401000000 2016-12-31T23:59:59Z
+#@expect-stdout:     ends NONE 9999-12-31T07:00:00Z 0001-01-02T07:00:00Z NONE
+#@expect-stdout:     past NONE 9999-12-31T07:00:00Z
+#@expect-stdout:     edge_days 9999-12-31T15:00:00Z NONE 0001-01-01T08:00:00Z NONE
+#@requires-backend:  llvm
+
+# R-17-CLOCK-24: the next and the previous instant at which a recurring time reads on a wall clock,
+# strictly after and strictly before the given Timestamp. Here the zone is UTC: the instants are
+# found through the leap-second table, so a leap second is a second between two occurrences and
+# no occurrence is ever at second 60. NONE is the answer past either end of the civil range.
+use Io
+use Memory
+use Time
+
+function stamp(value_s: String) return Timestamp require none ensure none is
+    parsed: Result(Timestamp, String) = parse_timestamp(value_s)
+    case parsed is
+        when Err
+            panic parsed.error
+        when Ok
+            return parsed.value
+    end case
+end stamp
+
+function at_time(hour: HourOfDay, minute: MinuteOfHour, second: SecondOfMinute, microsecond: MicrosecondOfSecond) return DailyTime
+    require second < 60 ensure none
+is
+    return daily(TimeOfDay(hour = hour, minute = minute, second = second, microsecond = microsecond))
+end at_time
+
+function text(found: @Timestamp) return String require none ensure none is
+    if found?
+        value_t: Timestamp = found
+        return f"{value_t}"
+    end if
+    return "NONE"
+end text
+
+# The microseconds from `from_t` to the instant found, NONE when nothing was.
+function span(from_t: Timestamp, found: @Timestamp) return String require none ensure none is
+    if found?
+        value_t: Timestamp = found
+        return f"{signed_microseconds(value_t - from_t)}"
+    end if
+    return "NONE"
+end span
+
+function main() require none ensure none is
+    noon: Timestamp = stamp("2025-06-15T12:00:00Z")
+    morning: DailyTime = at_time(7, 30, 0, 0)
+    afternoon: DailyTime = at_time(13, 0, 0, 0)
+    twelve: DailyTime = at_time(12, 0, 0, 0)
+    Io.print_line(f"next {text(next_occurrence(morning, noon, utc()))} {text(next_occurrence(afternoon, noon, utc()))} {text(next_occurrence(twelve, noon, utc()))}")
+    Io.print_line(f"previous {text(previous_occurrence(morning, noon, utc()))} {text(previous_occurrence(afternoon, noon, utc()))} {text(previous_occurrence(twelve, noon, utc()))}")
+
+    # Strictly after and strictly before, to the microsecond.
+    just_before: Timestamp = stamp("2025-06-15T11:59:59.999999Z")
+    just_after: Timestamp = stamp("2025-06-15T12:00:00.000001Z")
+    Io.print_line(f"micro {text(next_occurrence(at_time(12, 0, 0, 1), noon, utc()))} {text(previous_occurrence(at_time(11, 59, 59, 999_999), noon, utc()))}")
+    Io.print_line(f"edge {text(next_occurrence(twelve, just_before, utc()))} {text(next_occurrence(twelve, just_after, utc()))} {text(previous_occurrence(twelve, just_after, utc()))}")
+
+    # A leap second sits between two occurrences; none is at second 60.
+    in_leap: Timestamp = stamp("2016-12-31T23:59:60Z")
+    midnight: DailyTime = at_time(0, 0, 0, 0)
+    Io.print_line(f"leap {text(next_occurrence(midnight, in_leap, utc()))} {span(in_leap, next_occurrence(midnight, in_leap, utc()))} {text(previous_occurrence(midnight, in_leap, utc()))}")
+    last_second: DailyTime = at_time(23, 59, 59, 0)
+    eve: Timestamp = stamp("2016-12-31T23:59:59Z")
+    new_year: Timestamp = stamp("2017-01-01T00:00:00Z")
+    Io.print_line(f"leap_day {text(next_occurrence(last_second, eve, utc()))} {span(eve, next_occurrence(last_second, eve, utc()))} {text(previous_occurrence(last_second, new_year, utc()))}")
+
+    # Past either end of the civil range there is nothing to find on that side.
+    seven: DailyTime = at_time(7, 0, 0, 0)
+    final: Timestamp = stamp("9999-12-31T08:00:00Z")
+    first: Timestamp = stamp("0001-01-01T08:00:00Z")
+    first_seven: Timestamp = stamp("0001-01-01T07:00:00Z")
+    Io.print_line(f"ends {text(next_occurrence(seven, final, utc()))} {text(previous_occurrence(seven, final, utc()))} {text(next_occurrence(seven, first, utc()))} {text(previous_occurrence(seven, first_seven, utc()))}")
+    beyond: Timestamp = from_tai_seconds(TAI_SECONDS_SPAN, 0)
+    Io.print_line(f"past {text(next_occurrence(seven, beyond, utc()))} {text(previous_occurrence(seven, beyond, utc()))}")
+
+    # A zone a day away from UTC reads a date outside Date at an instant inside the range: the first
+    # reading of 10000-01-01 in UTC+14 and the last of 31 December of year 0 in UTC-12.
+    ahead_zone: Zone = Zone(name = "Test/Ahead", rules = List(ZoneRule(at = ZoneSecond'first, shift = 50400, dst = FALSE)))
+    behind_zone: Zone = Zone(name = "Test/Behind", rules = List(ZoneRule(at = ZoneSecond'first, shift = -43200, dst = FALSE)))
+    five: DailyTime = at_time(5, 0, 0, 0)
+    eight_pm: DailyTime = at_time(20, 0, 0, 0)
+    last_ten: Timestamp = stamp("9999-12-31T10:00:00Z")
+    last_fifteen: Timestamp = stamp("9999-12-31T15:00:00Z")
+    first_noon: Timestamp = stamp("0001-01-01T12:00:00Z")
+    first_eight: Timestamp = stamp("0001-01-01T08:00:00Z")
+    Io.print_line(f"edge_days {text(next_occurrence(five, last_ten, ahead_zone))} {text(next_occurrence(five, last_fifteen, ahead_zone))} {text(previous_occurrence(eight_pm, first_noon, behind_zone))} {text(previous_occurrence(eight_pm, first_eight, behind_zone))}")
+end main

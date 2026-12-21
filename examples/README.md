@@ -29,6 +29,7 @@ Worked Brava programs, one folder per program; a program of several packages add
 | [`iterable_indexing/`](iterable_indexing/README.md) | Five real-world programs that select elements of a collection with another iterable — the lazy query s.at (ix), whose argument is any Iterable of positions (a List) or keys (a Map). |
 | [`json/`](json/README.md) | A complete JSON parser with two layers: a tokeniser built on brava's Parse pattern combinators, and a recursive descent parser that builds a JsonValue tree. |
 | [`linux/`](linux/README.md) | Small programs for the Linux target. |
+| [`modular/`](modular/README.md) | A ship's day goes round. |
 | [`orderbook/`](orderbook/README.md) | A limit order book with price-time priority matching. |
 | [`parsing/`](parsing/README.md) | Worked examples of the Parse package (docs/spec/library/parse.md, §17.22). |
 | [`raytracer/`](raytracer/README.md) | A Monte Carlo path tracer of the Cornell Box, the room of red, green and white walls with two white blocks and a square lamp that the Cornell graphics group first rendered in 1984 and that every global-illumination … |

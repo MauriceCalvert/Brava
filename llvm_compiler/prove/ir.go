@@ -89,6 +89,26 @@ type Ty struct {
 	Ex     [][2]*big.Int
 	// Group: a named type's group (TNamed); empty for an open reference.
 	Group []NamedTy
+	// Win: an enumeration subset type (`type Weekday is Monday..Friday`,
+	// R-02-SUBSET-2): the first and last position of the subset in the
+	// enumeration Lits (finding #2780); nil for a whole enumeration.
+	Win []int
+}
+
+// enumOrds: the positions a value of the enumeration type t may be at.
+func (t *Ty) enumOrds() []int {
+	if t.Win != nil {
+		var out []int
+		for k := t.Win[0]; k <= t.Win[1] && k < len(t.Lits); k++ {
+			out = append(out, k)
+		}
+		return out
+	}
+	out := make([]int, len(t.Lits))
+	for k := range t.Lits {
+		out[k] = k
+	}
+	return out
 }
 
 // closeRefs replaces each open reference (a TNamed with no group) by one
@@ -159,8 +179,13 @@ func (a *Ty) Eq(b *Ty) bool {
 	case TFloat:
 		return a.Name == b.Name && a.Digits == b.Digits && a.FLo == b.FLo && a.FHi == b.FHi
 	case TEnum:
-		if a.Name != b.Name || len(a.Lits) != len(b.Lits) {
+		if a.Name != b.Name || len(a.Lits) != len(b.Lits) || len(a.Win) != len(b.Win) {
 			return false
+		}
+		for i := range a.Win {
+			if a.Win[i] != b.Win[i] {
+				return false
+			}
 		}
 		for i := range a.Lits {
 			if a.Lits[i] != b.Lits[i] {
@@ -733,6 +758,9 @@ func decTy(t any) *Ty {
 		ty := &Ty{K: TEnum, Name: str(a["name"])}
 		for _, l := range arr(a["literals"]) {
 			ty.Lits = append(ty.Lits, str(l))
+		}
+		if w := arr(a["window"]); len(w) == 2 {
+			ty.Win = []int{smallInt(w[0]), smallInt(w[1])}
 		}
 		return ty
 	case "record", "union":

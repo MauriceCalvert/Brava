@@ -228,7 +228,7 @@ theorem idConf_confId : ∀ (t : Ty), t.idConf = true → t.confId = true
   | .enum .., _ => by simp [Ty.confId]
   | .float .., h | .union .., h | .opt .., h | .list .., h | .set .., h
   | .map .., h | .position .., h | .fn .., h | .iter .., h | .handle .., h | .named .., h
-  | .opaque .., h => by simp [Ty.idConf, Ty.scalarId] at h
+  | .opaque .., h | .enumSub .., h => by simp [Ty.idConf, Ty.scalarId] at h
 theorem idConfFs_confIdFs : ∀ (fts : List (String × Ty)), Ty.idConfFs fts = true → Ty.confIdFs fts = true
   | [], _ => rfl
   | (_, t) :: fts, h => by
@@ -440,7 +440,7 @@ theorem conform_idnr : ∀ (t : Ty), t.idConf = true → ∀ v : Val,
         | (split <;> first | exact Hoare.pure' (fun _ _ => trivial) | exact nr_stuck')
   | .float .., h, _ | .union .., h, _ | .opt .., h, _ | .list .., h, _ | .set .., h, _
   | .map .., h, _ | .position .., h, _ | .fn .., h, _ | .iter .., h, _ | .handle .., h, _
-  | .named .., h, _ | .opaque .., h, _ => by simp [Ty.idConf, Ty.scalarId] at h
+  | .named .., h, _ | .opaque .., h, _ | .enumSub .., h, _ => by simp [Ty.idConf, Ty.scalarId] at h
 theorem conformFields_idnr : ∀ (fts : List (String × Ty)), Ty.idConfFs fts = true → ∀ fvs,
     Hoare PT (conformFields fts fvs) (fun _ => PT) NR
   | [], _, fvs => by
@@ -490,7 +490,7 @@ theorem idConf_noHandle : ∀ (t : Ty), t.idConf = true → t.hasHandle = false
   | .range .., _ | .integral, _ | .decimal .., _ | .boolean, _ | .enum .., _ => by simp [Ty.hasHandle]
   | .float .., h | .union .., h | .opt .., h | .list .., h | .set .., h
   | .map .., h | .position .., h | .fn .., h | .iter .., h | .handle .., h | .named .., h
-  | .opaque .., h => by simp [Ty.idConf, Ty.scalarId] at h
+  | .opaque .., h | .enumSub .., h => by simp [Ty.idConf, Ty.scalarId] at h
 theorem idConfFs_noHandle : ∀ (fts : List (String × Ty)), Ty.idConfFs fts = true →
     fieldsHaveHandle fts = false
   | [], _ => rfl

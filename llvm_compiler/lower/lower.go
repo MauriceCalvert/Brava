@@ -199,21 +199,6 @@ func LowerWithOptions(pkg *parse.Package, cr *check.CheckResult, externs []Exter
 			ll, diags = "", []string{string(rf)}
 		}
 	}()
-	if cr != nil && len(cr.ModularOps) > 0 {
-		// A circle's reductions are not free (R-02-UNIT-11 as amended, #2635):
-		// the checker erased `n * S`, `p + d`, `ahead`, `nearest`, `within`
-		// and `p to S` between circles to plain arithmetic, which would wrap
-		// nothing. Items 3 and 4 of #2635 prove and lower them; until then
-		// the unit is refused rather than compiled with the wrong meaning.
-		var first *check.ModularOp
-		for _, op := range cr.ModularOps {
-			if first == nil || op.Span.Start < first.Span.Start {
-				first = op
-			}
-		}
-		panic(Refusal(fmt.Sprintf("modular arithmetic is not lowered yet (finding #2635, item 4): %d operation(s) on a circle, the first `%s` at offset %d",
-			len(cr.ModularOps), first.Kind, first.Span.Start)))
-	}
 	if opts.OIRExport != "" {
 		// inert: reads pkg and cr, writes only the export
 		exportOIR(pkg, cr, opts)
@@ -769,7 +754,7 @@ type lowerer struct {
 	gatewayBinding map[*parse.FunctionDecl]*parse.ExternalFunction
 	// codeAddrs: the runtime functions whose address the unit takes
 	// (brava.code_address), emitted by emitCodeAddresses
-	codeAddrs map[string]bool
+	codeAddrs       map[string]bool
 	platformEntries map[string]bool
 	// externGatewayCR: a used package's gateway binding (registerExternGateway)
 	// to that package's check result, which types it
@@ -803,8 +788,10 @@ type lowerer struct {
 	heldWalkSyms map[string]bool
 	// nakedHelpers: ensureNakedHelpers ran; fiberEntry: ensureFiberEntry ran
 	nakedHelpers bool
-	fiberEntry   bool
-	p6QuietUsed  map[string]bool
+	// storeThreadAddr: ensureStoreThreadAddr ran
+	storeThreadAddr bool
+	fiberEntry      bool
+	p6QuietUsed     map[string]bool
 	// strings is a running pool of interned string literals. Each
 	// entry becomes a `@.str.N = private constant` line in the module
 	// and is referenced by index from the lowered expression.
@@ -829,7 +816,8 @@ type lowerer struct {
 	// loopsOff while a function is built again without it)
 	loopReport        string
 	noLoops, loopsOff bool
-	seqSlotPut  bool // @brava_seq_slot_put is defined (rt_accessors.go)
+	noIntervals       bool
+	seqSlotPut        bool // @brava_seq_slot_put is defined (rt_accessors.go)
 	// seqCap: a List literal of seqCap elements is being made: the seq is
 	// made with room for them (seq_new_cap); seqCapUsed: it was so made
 	seqCap       int
@@ -854,7 +842,7 @@ type lowerer struct {
 	testCellAlign int
 	// testInlineValues: Options.TestInlineValues (inlineHeld)
 	testInlineValues int
-	debugMode     bool
+	debugMode        bool
 	// proven: the unit's obligations were all discharged (Options.Proven)
 	proven bool
 	// contractChecks evaluates loop invariants, `'old` postconditions,
@@ -1178,7 +1166,7 @@ func (l *lowerer) emitRuntimeImageData() {
 		return
 	}
 	l.b.Mod.AddGlobal("@brava_sched_budget = external thread_local global i64, align 8")
-	l.b.Mod.AddGlobal("@brava_store_thread = external thread_local global [20 x i64], align 8")
+	l.b.Mod.AddGlobal("@brava_store_thread = external thread_local global [40 x i64], align 8")
 	if l.isLinux() {
 		for _, g := range []string{
 			"@__start_bravaft = extern_weak hidden global i8",
@@ -1207,9 +1195,10 @@ func (l *lowerer) emitRuntimeImageData() {
 // variables (the budget).
 func (l *lowerer) emitRuntimeThreadLocals() {
 	l.b.Mod.AddGlobal("@brava_sched_budget = thread_local global i64 1000, align 8")
-	// Four release-queue words followed by a head and count for
-	// each of the eight Store size classes.
-	l.b.Mod.AddGlobal("@brava_store_thread = thread_local global [20 x i64] zeroinitializer, align 8")
+	// Four release-queue words followed by a head and count for each of
+	// the eight Store size classes and for each of the nine classes of
+	// medium blocks the thread keeps (memory_l0.brava).
+	l.b.Mod.AddGlobal("@brava_store_thread = thread_local global [40 x i64] zeroinitializer, align 8")
 	if l.isLinux() {
 		// ELF: no TLS directory; the start code builds the thread control
 		// block from the image's PT_TLS segment (emitLinuxStart)
@@ -1246,6 +1235,27 @@ func (l *lowerer) emitStackProbe() {
 		"and $$-4096, %r10\\0A1: lea -4096(%r11), %r11\\0A\\09movb $$0, (%r11)\\0A\\09" +
 		"cmp %r11, %r10\\0A\\09jne 1b\\0A2: ret\", \"~{memory}\"()\n" +
 		"  " + pUnreachNaked + "\n}")
+}
+
+// ensureStoreThreadAddr defines, once, the helper that gives the address of
+// the running thread's Store words (brava.store_thread): a function of its
+// own that is never inlined and that LLVM cannot take for pure (the empty
+// asm with a memory clobber), so the call is not merged with an earlier one.
+// A task's fiber continues on another worker thread after any call that
+// blocks; an address LLVM kept across such a call would be the previous
+// thread's, and the Store's free lists of two threads would be updated by
+// one (finding #2824). linkonce_odr, as the naked helpers: every unit that
+// calls it has a copy, which the link merges.
+func (l *lowerer) ensureStoreThreadAddr() {
+	if l.storeThreadAddr {
+		return
+	}
+	l.storeThreadAddr = true
+	l.ensureLLVMDecl("@llvm.threadlocal.address.p0", "ptr @llvm.threadlocal.address.p0(ptr)")
+	l.b.Mod.AddGlobal("define linkonce_odr ptr @brava_store_thread_addr() noinline " + pNoUnwind + " {\n" +
+		"  %a = call ptr @llvm.threadlocal.address.p0(ptr @brava_store_thread)\n" +
+		"  call void asm sideeffect \"\", \"~{memory}\"()\n" +
+		"  ret ptr %a\n}")
 }
 
 // ensureNakedHelpers defines, once, the naked helpers the runtime's

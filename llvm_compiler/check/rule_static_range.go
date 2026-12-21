@@ -120,6 +120,9 @@ func (c *checker) checkStaticRange(e parse.Expr, to *TypeInfo, what string) {
 	if e == nil || to == nil {
 		return
 	}
+	if op := c.cr.ModularOps[e]; op != nil && modularReduces(op.Kind) {
+		return // `n * S`, `p + d`: reduced into the residues, whatever the plain sum is (R-02-MOD-3)
+	}
 	if to.Kind == TkRef && to.Elem != nil {
 		to = to.Elem // the T -> @T promotion binds the value to T
 	}

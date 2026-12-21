@@ -1,0 +1,845 @@
+# number.brava
+#
+# Number (§17.56): reading numbers from text. The text of a number is read
+# exactly (`read`), and from that reading a `delta` value is taken exactly
+# (`decimal`) and a `digits` value correctly rounded, once (`real`). A
+# quantity's text is the number, then the symbol Format prints after it
+# (R-17-FORMAT-6): `read_quantity` takes the symbol from a printed sample of
+# the expected type, so the text that printing a value gives is the text that
+# reading accepts (R-17-NUMBER-6).
+#
+# Pure, in Core. The reading is the one Json uses for its typed numbers,
+# with the grammar of R-17-NUMBER-1.
+#
+# Usage:
+#   use Number
+#
+#   sample: Altitude = 0.0 * Metre
+#   parsed: Result(Decimal, NumberError) = parse_decimal_quantity(text, f"{sample}", 1)
+#   case parsed is
+#       when Ok
+#           ...                        # R-17-NUMBER-8: attach the unit, check the range
+#       when Err
+#           ...
+#   end case
+
+package Number is
+
+    use Discrete
+    use Memory
+    use Collections
+    use Math
+
+public
+
+    # The most characters a number's text may have (R-17-NUMBER-1).
+    MAX_NUMBER_LENGTH = 4096
+
+    # Digits after the point a decimal reading may keep or a grid may have.
+    type Places is 0..18
+
+    # An exact decimal of at most 18 places and a magnitude below 10^20.
+    type Decimal is delta 1.0e-18 -1.0e20..1.0e20
+
+    # A finite binary64 value: what `real` returns (a Binary32 reading is
+    # one whose last 29 bits are zero).
+    type Real is digits 15 -1.7976931348623157e308..1.7976931348623157e308
+
+    # The significand of the `digits` value `real` returns: a `digits 1..6`
+    # type is binary32, a `digits 7..15` type binary64 (R-02-FLOAT-DIGITS-1).
+    type Width is (Binary32, Binary64)
+
+    # Why a text is not the number asked for (R-17-NUMBER-5).
+    type NumberFault is (Empty, Malformed, TooLong, BadSample, UnitMissing,
+                         UnitMismatch, OffGrid, OutOfRange)
+
+    # `position` is the 1-based character where the text stops being what
+    # was asked for (one past the end when it ends too soon).
+    group NumberError is
+        fault:    NumberFault
+        position: CharPos
+        message:  String
+    end NumberError
+
+    MAX_DIGITS = 800
+    MAX_EXPONENT = 100_000
+    type DigitCount is 0..MAX_DIGITS + 2
+    type Exponent10 is -4 * MAX_EXPONENT..4 * MAX_EXPONENT
+    type Digit is 0..9
+
+    # The exact value of a number's text: (-1)^negative · digits · 10^exponent,
+    # `digits` the significant digits without leading or trailing zeros (the
+    # empty list is zero). A set `sticky` stands for non-zero digits past the
+    # 800 kept.
+    group Reading is
+        negative: Boolean
+        digits:   List(Digit)
+        exponent: Exponent10
+        sticky:   Boolean
+        integer:  Boolean      # written without a fraction or exponent
+    end Reading
+
+    # R-17-NUMBER-1: the whole of `text` is a number.
+    function read(text: String) return Result(Reading, NumberError) require none ensure none is
+        if count(text) == 0
+            return Err(fault_at(Empty, 1, "empty text is not a number"))
+        end if
+        if count(text) > MAX_NUMBER_LENGTH
+            return Err(fault_at(TooLong, 1, "a number has at most 4096 characters"))
+        end if
+        used: ItemCount = number_length(text)
+        if used == 0
+            return Err(fault_at(Malformed, 1, "not a number: " & shown(text)))
+        end if
+        if used < count(text)
+            return Err(fault_at(Malformed, used + 1, "text after the number: " & shown(text)))
+        end if
+        return Ok(reading_of(text))
+    end read
+
+    # R-17-NUMBER-6: `text` is a number, then exactly the symbol that
+    # follows the number in `like`, a printed value of the expected type
+    # (`f"{Altitude'first}"`); a symbol of another unit, commensurable or
+    # not, is `UnitMismatch`, a missing one `UnitMissing`.
+    function read_quantity(text: String, like: String) return Result(Reading, NumberError)
+        require none
+        ensure  none
+    is
+        if count(text) == 0
+            return Err(fault_at(Empty, 1, "empty text is not a quantity"))
+        end if
+        if count(text) > MAX_NUMBER_LENGTH
+            return Err(fault_at(TooLong, 1, "a number has at most 4096 characters"))
+        end if
+        sample: ItemCount = number_length(like)
+        if sample == 0
+            return Err(fault_at(BadSample, 1, "the sample is not a printed quantity: " & shown(like)))
+        end if
+        symbol: String = right(like, count(like) - sample)
+        used: ItemCount = number_length(text)
+        if used == 0
+            return Err(fault_at(Malformed, 1, "not a quantity: " & shown(text)))
+        end if
+        rest: String = right(text, count(text) - used)
+        if rest <> symbol
+            if count(symbol) == 0
+                return Err(fault_at(Malformed, used + 1, "text after the number: " & shown(text)))
+            end if
+            if count(rest) == 0
+                return Err(fault_at(UnitMissing, used + 1,
+                                    "the unit is missing: write " & shown(symbol) & " after the number"))
+            end if
+            return Err(fault_at(UnitMismatch, used + 1,
+                                "expected the unit " & shown(symbol) & ", found " & shown(rest)))
+        end if
+        return Ok(reading_of(left(text, used)))
+    end read_quantity
+
+    # The number of digits after the point a reading needs: 0 for a whole
+    # number, 2 for 12.25, 0 for 1.0e3 (R-17-NUMBER-2).
+    function places(number: Reading) return Integral require none ensure none is
+        if count(number.digits) == 0 or number.exponent >= 0
+            return 0
+        end if
+        return 0 - number.exponent
+    end places
+
+    # R-17-NUMBER-3: the exact value as a Decimal, when it lies on the grid
+    # of `grid` places (`OffGrid` past them, or past a sticky tail) and
+    # within the range of Decimal (`OutOfRange`).
+    function decimal(number: Reading, grid: Places) return Result(Decimal, NumberError) require none ensure none is
+        if number.sticky or places(number) > grid
+            return Err(fault_at(OffGrid, 1, "the number has more decimal places than the grid"))
+        end if
+        if count(number.digits) == 0
+            zero: Decimal = 0.0
+            return Ok(zero)
+        end if
+        shift: Exponent10 = number.exponent + 18
+        if shift > 40
+            return Err(fault_at(OutOfRange, 1, "the number is outside -1.0e20..1.0e20"))
+        end if
+        if shift < 0
+            return Err(fault_at(OffGrid, 1, "the number has more than 18 decimal places"))
+        end if
+        magnitude: MagnitudeRead = exact_magnitude(number.digits, shift)
+        if not magnitude.fits or magnitude.value >= 10 ** 38
+            return Err(fault_at(OutOfRange, 1, "the number is outside -1.0e20..1.0e20"))
+        end if
+        whole: Whole = Math.quotient(magnitude.value, 10 ** 18)
+        rest: Fraction = Math.remainder(magnitude.value, 10 ** 18)
+        value: Decimal = Decimal(whole) + rest * TICK
+        if number.negative
+            negated: Decimal = 0.0 - value
+            return Ok(negated)
+        end if
+        return Ok(value)
+    end decimal
+
+    # R-17-NUMBER-4: the `digits` value nearest the number, once rounded
+    # (ties to even) in the significand of `width`; `OutOfRange` past the
+    # largest finite value of the width.
+    function real(number: Reading, width: Width) return Result(Real, NumberError) require none ensure none is
+        bits: Precision = 53
+        if width == Binary32
+            bits = 24
+        end if
+        read: RealRead = decimal_real(number.digits, number.exponent, number.sticky, bits)
+        if read.overflow
+            return Err(fault_at(OutOfRange, 1, "the number is larger than the largest finite value"))
+        end if
+        if number.negative
+            return Ok(negative_real(read.value))
+        end if
+        return Ok(positive_real(read.value))
+    end real
+
+    # The number in `text` as a Decimal (R-17-NUMBER-3).
+    function positive_real(value: Real64) return Real require none ensure none is
+        found: Real = value
+        return found
+    end positive_real
+
+    function negative_real(value: Real64) return Real require none ensure none is
+        found: Real = 0.0 - value
+        return found
+    end negative_real
+
+    function parse_decimal(text: String, grid: Places) return Result(Decimal, NumberError) require none ensure none is
+        parsed: Result(Reading, NumberError) = read(text)
+        case parsed is
+            when Ok
+                return decimal(parsed.value, grid)
+            when Err
+                return Err(parsed.error)
+        end case
+    end parse_decimal
+
+    # The number in `text` as a `digits` value (R-17-NUMBER-4).
+    function parse_real(text: String, width: Width) return Result(Real, NumberError) require none ensure none is
+        parsed: Result(Reading, NumberError) = read(text)
+        case parsed is
+            when Ok
+                return real(parsed.value, width)
+            when Err
+                return Err(parsed.error)
+        end case
+    end parse_real
+
+    # The quantity in `text` as a Decimal, its number on the grid of `grid`
+    # places (R-17-NUMBER-6).
+    function parse_decimal_quantity(text: String, like: String, grid: Places)
+        return Result(Decimal, NumberError) require none ensure none is
+        parsed: Result(Reading, NumberError) = read_quantity(text, like)
+        case parsed is
+            when Ok
+                return decimal(parsed.value, grid)
+            when Err
+                return Err(parsed.error)
+        end case
+    end parse_decimal_quantity
+
+    # The quantity in `text` as a `digits` value (R-17-NUMBER-6).
+    function parse_real_quantity(text: String, like: String, width: Width)
+        return Result(Real, NumberError) require none ensure none is
+        parsed: Result(Reading, NumberError) = read_quantity(text, like)
+        case parsed is
+            when Ok
+                return real(parsed.value, width)
+            when Err
+                return Err(parsed.error)
+        end case
+    end parse_real_quantity
+
+    # ---- The exact reading, for Json (§17.56, finding #2952) -----------
+    # `read_decimal` reads the text of a number already known to be one
+    # (R-17-NUMBER-1; Json checks its own grammar first); `scaled_value`
+    # is the integer it spells scaled by 10^places; `decimal_real` the
+    # correctly rounded real of R-17-NUMBER-4.
+
+    type Precision is 1..53
+
+
+    type Wide is -170_141_183_460_469_231_731_687_303_715_884_105_728..170_141_183_460_469_231_731_687_303_715_884_105_727
+
+
+    # The integer a Reading spells scaled by 10^places: `fraction`
+    # when it has digits below 10^-places, `too_big` when it is outside
+    # the signed 128-bit word.
+    group ScaledRead is
+        value:    Wide
+        fraction: Boolean
+        too_big:  Boolean
+    end ScaledRead
+
+
+    group RealRead is
+        value:    Real64
+        overflow: Boolean
+    end RealRead
+
+
+    # The optional exponent that ends a number (`e`, an optional sign, digits):
+    # whether one is present, its value clamped to MAX_EXPONENT, and the
+    # position after it.
+    group ExponentRead is
+        written: Exponent10
+        walk:    CharPos
+        present: Boolean
+    end ExponentRead
+
+
+    function read_exponent(text: String, start: CharPos) return ExponentRead require none ensure none is
+        walk: CharPos = start
+        written: Exponent10 = 0
+        if code_of(text, walk) == 101 or code_of(text, walk) == 69
+            walk = walk + 1
+            exponent_negative: Boolean = FALSE
+            if code_of(text, walk) == 45 or code_of(text, walk) == 43
+                exponent_negative = code_of(text, walk) == 45
+                walk = walk + 1
+            end if
+            while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+                if written < MAX_EXPONENT
+                    small: ExponentStep = ExponentStep(written)
+                    grown: ExponentGrowth = small * 10 + (code_of(text, walk) - 48)
+                    if grown > MAX_EXPONENT
+                        written = MAX_EXPONENT
+                    else
+                        written = Exponent10(grown)
+                    end if
+                end if
+                walk = walk + 1
+            end while
+            if exponent_negative
+                written = 0 - written
+            end if
+            return ExponentRead(written = written, walk = walk, present = TRUE)
+        end if
+        return ExponentRead(written = 0, walk = walk, present = FALSE)
+    end read_exponent
+
+
+    # The number text is RFC 8259 syntax (Json.parse checked it).
+    function read_decimal(text: String) return Reading require none ensure none is
+        walk: CharPos = 1
+        negative: Boolean = FALSE
+        if code_of(text, walk) == 45
+            negative = TRUE
+            walk = walk + 1
+        else
+            if code_of(text, walk) == 43
+                walk = walk + 1
+            end if
+        end if
+        mutable digits: List(Digit) = List()
+        kept: DigitCount = 0
+        sticky: Boolean = FALSE
+        integer: Boolean = TRUE
+        scale: Exponent10 = 0
+        while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+            value: Digit = code_of(text, walk) - 48
+            if kept > 0 or value > 0
+                if kept < MAX_DIGITS
+                    digits = append(digits, Digit(value))
+                    kept = kept + 1
+                else
+                    if value > 0
+                        sticky = TRUE
+                    end if
+                    if scale < MAX_EXPONENT
+                        scale = scale + 1
+                    end if
+                end if
+            end if
+            walk = walk + 1
+        end while
+        if code_of(text, walk) == 46
+            integer = FALSE
+            walk = walk + 1
+            while code_of(text, walk) >= 48 and code_of(text, walk) <= 57
+                value: Digit = code_of(text, walk) - 48
+                if kept > 0 or value > 0
+                    if kept < MAX_DIGITS
+                        digits = append(digits, Digit(value))
+                        kept = kept + 1
+                        if scale > 0 - MAX_EXPONENT
+                            scale = scale - 1
+                        end if
+                    elsif value > 0
+                        sticky = TRUE
+                    else
+                        sticky = sticky
+                    end if
+                elsif scale > 0 - MAX_EXPONENT
+                    scale = scale - 1
+                else
+                    scale = scale
+                end if
+                walk = walk + 1
+            end while
+        end if
+        tail: ExponentRead = read_exponent(text, walk)
+        walk = tail.walk
+        written: Exponent10 = tail.written
+        if tail.present
+            integer = FALSE
+        end if
+        exponent: Exponent10 = scale + written
+        if not sticky
+            while count(digits) > 0 and digits[count(digits)] == 0
+                digits = remove(digits, count(digits))
+                if exponent < 2 * MAX_EXPONENT
+                    exponent = exponent + 1
+                end if
+            end while
+        end if
+        return Reading(negative = negative, digits = digits, exponent = exponent, sticky = sticky,
+                       integer = integer)
+    end read_decimal
+
+
+    function scaled_value(number: Reading, places: Exponent10) return ScaledRead require none ensure none is
+        if count(number.digits) == 0
+            return ScaledRead(value = 0, fraction = FALSE, too_big = FALSE)
+        end if
+        shift: Wide = number.exponent + places
+        if number.sticky or shift < 0
+            return ScaledRead(value = 0, fraction = TRUE, too_big = FALSE)
+        end if
+        if shift > 40
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        read: MagnitudeRead = exact_magnitude(number.digits, Exponent10(shift))
+        if not read.fits
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        magnitude: Magnitude = read.value
+        if number.negative
+            return ScaledRead(value = 0 - magnitude, fraction = FALSE, too_big = FALSE)
+        end if
+        if magnitude > HIGHEST_WIDE
+            return ScaledRead(value = 0, fraction = FALSE, too_big = TRUE)
+        end if
+        return ScaledRead(value = magnitude, fraction = FALSE, too_big = FALSE)
+    end scaled_value
+
+
+    # The value nearest to digits · 10^exponent with a significand of
+    # `bits` bits (53: binary64, 24: binary32), ties to even; overflow
+    # when it rounds to the format's 2^1024 or 2^128 or past it.
+    function decimal_real(digits: List(Digit), exponent: Exponent10, sticky: Boolean, bits: Precision)
+        return RealRead require none ensure none is
+        used: DigitCount = count(digits)
+        if used == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        magnitude: Wide = used + exponent
+        if magnitude > 310
+            return RealRead(value = 0.0, overflow = TRUE)
+        end if
+        if magnitude < -326
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        if bits == 53 and used <= 15 and (not sticky) and exponent >= -22 and exponent <= 22
+            whole: LimbWide = 0
+            for k in 1..used
+                whole = whole * 10 + digits[k]
+            end for
+            mantissa: Real64 = Real64(whole)
+            if exponent >= 0
+                return RealRead(value = mantissa * exact_power(exponent), overflow = FALSE)
+            end if
+            return RealRead(value = mantissa / exact_power(0 - exponent), overflow = FALSE)
+        end if
+        mutable top: List(Limb) = List()
+        for k in 1..used
+            big_mul_add(mutable top, 10, LimbWide(digits[k]))
+        end for
+        exponent_left: Exponent10 = exponent
+        if sticky
+            big_mul_add(mutable top, 10, 1)
+            exponent_left = exponent_left - 1
+        end if
+        mutable bottom: List(Limb) = List(Limb(1))
+        if exponent_left >= 0
+            big_mul_pow10(mutable top, exponent_left)
+        else
+            big_mul_pow10(mutable bottom, 0 - exponent_left)
+        end if
+        shift: LimbWide = 56 - (big_bit_length(top) - big_bit_length(bottom))
+        if shift >= 0
+            big_shift_left(mutable top, shift)
+        else
+            big_shift_left(mutable bottom, 0 - shift)
+        end if
+        quotient: LimbWide, rest_nonzero: Boolean = big_divide(mutable top, bottom)
+        if quotient == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        length: LimbWide = 0
+        probe: LimbWide = quotient
+        while probe > 0
+            probe = Math.quotient(probe, 2)
+            length = length + 1
+        end while
+        drop: LimbWide = length - bits
+        binary: LimbWide = drop - shift            # value ≈ (quotient / 2^drop) · 2^binary
+        lowest: LimbWide = -1074
+        if bits == 24
+            lowest = -149
+        end if
+        if binary < lowest
+            drop = drop + (lowest - binary)
+            binary = lowest
+        end if
+        if drop > 58
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        mantissa: LimbWide = quotient
+        if drop > 0
+            unit: LimbWide = 2 ** drop
+            mantissa = Math.quotient(quotient, unit)
+            rest: LimbWide = quotient - mantissa * unit
+            half: LimbWide = Math.quotient(unit, 2)
+            if rest > half or (rest == half and (rest_nonzero or Math.remainder(mantissa, 2) == 1))
+                mantissa = mantissa + 1
+            end if
+        end if
+        if mantissa >= 2 ** bits
+            mantissa = Math.quotient(mantissa, 2)
+            binary = binary + 1
+        end if
+        if mantissa == 0
+            return RealRead(value = 0.0, overflow = FALSE)
+        end if
+        top_power: LimbWide = 1024
+        if bits == 24
+            top_power = 128
+        end if
+        if binary + bits > top_power
+            return RealRead(value = 0.0, overflow = TRUE)
+        end if
+        return RealRead(value = real_of(mantissa, binary), overflow = FALSE)
+    end decimal_real
+
+
+    type Magnitude is 0..170_141_183_460_469_231_731_687_303_715_884_105_728
+
+    type Tenth is 0..17_014_118_346_046_923_173_168_730_371_588_410_571
+
+    TENTH_EDGE = 17_014_118_346_046_923_173_168_730_371_588_410_572
+
+    HIGHEST_WIDE = 170_141_183_460_469_231_731_687_303_715_884_105_727
+
+    group MagnitudeRead is
+        value: Magnitude
+        fits:  Boolean
+    end MagnitudeRead
+
+    function ten_times(magnitude: Magnitude, digit: Digit) return MagnitudeRead require none ensure none is
+        if magnitude <= 17_014_118_346_046_923_173_168_730_371_588_410_571
+            small: Tenth = magnitude
+            return MagnitudeRead(value = small * 10 + digit, fits = TRUE)
+        end if
+        if magnitude == TENTH_EDGE and digit <= 8
+            edge: Magnitude = 170_141_183_460_469_231_731_687_303_715_884_105_720
+            return MagnitudeRead(value = edge + digit, fits = TRUE)
+        end if
+        return MagnitudeRead(value = 0, fits = FALSE)
+    end ten_times
+
+
+private
+
+    type Code is 0..1_114_111
+    type CharPos is 1..4_294_967_297
+    type ItemCount is 0..4_294_967_296
+    type Whole is 0..10 ** 20 - 1
+    type Fraction is 0..10 ** 18 - 1
+    TICK: Decimal = 1.0e-18
+
+    function fault_at(fault: NumberFault, at: CharPos, message: String) return NumberError require none ensure none is
+        return NumberError(fault = fault, position = at, message = message)
+    end fault_at
+
+    # The text quoted for a message, cut at 64 characters.
+    function shown(text: String) return String require none ensure none is
+        if count(text) > 64
+            return "'" & left(text, 64) & "...'"
+        end if
+        return "'" & text & "'"
+    end shown
+
+    # The characters of the longest number at the start of `text`
+    # (R-17-NUMBER-1): an optional sign, digits, an optional point with
+    # digits, an optional exponent with digits; 0 when there is none.
+    function number_length(text: String) return ItemCount require none ensure none is
+        walk: CharPos = 1
+        if code_of(text, walk) == 45 or code_of(text, walk) == 43
+            walk = walk + 1
+        end if
+        if not digit_code(code_of(text, walk))
+            return 0
+        end if
+        walk = after_digits(text, walk)
+        if code_of(text, walk) == 46 and digit_code(code_of(text, walk + 1))
+            walk = after_digits(text, walk + 1)
+        end if
+        if code_of(text, walk) == 101 or code_of(text, walk) == 69
+            probe: CharPos = walk + 1
+            if code_of(text, probe) == 43 or code_of(text, probe) == 45
+                probe = probe + 1
+            end if
+            if digit_code(code_of(text, probe))
+                walk = after_digits(text, probe)
+            end if
+        end if
+        return walk - 1
+    end number_length
+
+    function digit_code(code: Code) return Boolean require none ensure none is
+        return code >= 48 and code <= 57
+    end digit_code
+
+    function after_digits(text: String, from: CharPos) return CharPos require none ensure none is
+        walk: CharPos = from
+        while digit_code(code_of(text, walk))
+            walk = walk + 1
+        end while
+        return walk
+    end after_digits
+
+    function reading_of(text: String) return Reading require none ensure none is
+        return read_decimal(text)
+    end reading_of
+
+    function number_of(number: Reading) return Reading require none ensure none is
+        return number
+    end number_of
+
+    # ---- Exact reading, from Json ---------------------------------------
+
+    type PositiveBits is 0..9_223_372_036_854_775_807
+    function positive_bits_to_real(x: PositiveBits) return Real64
+        require none ensure none is intrinsic "brava.bitcast_i64_to_f64"
+
+    # A magnitude up to 2 ** 127 (fits), or none.
+
+
+    # magnitude · 10 + digit, when it is at most 2 ** 127.
+
+
+    # An exponent below MAX_EXPONENT, and one more digit of it.
+    type ExponentStep is 0..MAX_EXPONENT - 1
+    type ExponentGrowth is 0..10 * MAX_EXPONENT
+
+
+    function code_of(text: String, at: CharPos) return Code require none ensure none is
+        if at > count(text)
+            return 0
+        end if
+        return Discrete.code(text[at])
+    end code_of
+
+    # The integer digits · 10^shift spells, when it is at most 2 ** 127
+    # (fits); digits · 10^shift has count(digits) + shift digits.
+
+    function exact_magnitude(digits: List(Digit), shift: Exponent10) return MagnitudeRead require none ensure none is
+        if count(digits) + shift > 39
+            return MagnitudeRead(value = 0, fits = FALSE)
+        end if
+        magnitude: Magnitude = 0
+        steps: ItemCount = 0
+        total: ItemCount = count(digits) + shift
+        while steps < total
+            next: Digit = 0
+            if steps < count(digits)
+                next = digits[steps + 1]
+            end if
+            grown: MagnitudeRead = ten_times(magnitude, next)
+            if not grown.fits
+                return grown
+            end if
+            magnitude = grown.value
+            steps = steps + 1
+        end while
+        return MagnitudeRead(value = magnitude, fits = TRUE)
+    end exact_magnitude
+
+    # ---- Reals: correctly rounded decimal to binary (R-17-JSON-9) -------
+    #
+    # The conversion of Svg's reader (svg_number.brava), rounding to a
+    # significand of 53 bits (binary64) or 24 bits (binary32, the format
+    # of a digits 1..6 type) directly, so a binary32 value is rounded once.
+
+    LIMB_BASE = 268_435_456
+    type Limb      is 0..LIMB_BASE - 1
+    type LimbWide  is -2 ** 62..2 ** 62
+
+    function exact_power(k: Exponent10) return Real64 require none ensure none is
+        mutable power: Real64 = 1.0
+        for factor_index in 1..k
+            if factor_index <= 22
+                power = power * 10.0
+            end if
+        end for
+        done: Real64 = power
+        return done
+    end exact_power
+
+    # The binary64 value m · 2^e, for m < 2^53 and an exponent that keeps
+    # it a binary64 value.
+    function real_of(mantissa: LimbWide, binary: LimbWide) return Real64 require none ensure none is
+        if mantissa == 0
+            return 0.0
+        end if
+        significand: LimbWide = mantissa
+        power: LimbWide = binary
+        while significand < 2 ** 52 and power > -1074
+            significand = significand * 2
+            power = power - 1
+        end while
+        if significand < 2 ** 52
+            return positive_bits_to_real(PositiveBits(significand))
+        end if
+        biased: LimbWide = power + 1075
+        return positive_bits_to_real(PositiveBits(biased * 2 ** 52 + (significand - 2 ** 52)))
+    end real_of
+
+    # a := a · factor + addend (factor < 2^30, addend < 2^28).
+    function big_mul_add(mutable a: List(Limb), factor: LimbWide, addend: LimbWide) require none ensure none is
+        carry: LimbWide = addend
+        for k in 1..count(a)
+            product: LimbWide = a[k] * factor + carry
+            a[k] = Limb(Math.remainder(product, LIMB_BASE))
+            carry = Math.quotient(product, LIMB_BASE)
+        end for
+        while carry > 0
+            a = append(a, Limb(Math.remainder(carry, LIMB_BASE)))
+            carry = Math.quotient(carry, LIMB_BASE)
+        end while
+    end big_mul_add
+
+    function big_mul_pow10(mutable a: List(Limb), power: Exponent10) require none ensure none is
+        left: Exponent10 = power
+        while left >= 8
+            big_mul_add(mutable a, 100_000_000, 0)
+            left = left - 8
+        end while
+        factor: LimbWide = 1
+        for k in 1..left
+            factor = factor * 10
+        end for
+        if factor > 1
+            big_mul_add(mutable a, factor, 0)
+        end if
+    end big_mul_pow10
+
+    function big_bit_length(a: List(Limb)) return LimbWide require none ensure none is
+        if count(a) == 0
+            return 0
+        end if
+        top: LimbWide = LimbWide(a[count(a)])
+        bits: LimbWide = (count(a) - 1) * 28
+        while top > 0
+            top = Math.quotient(top, 2)
+            bits = bits + 1
+        end while
+        return bits
+    end big_bit_length
+
+    function big_shift_left(mutable a: List(Limb), bits: LimbWide) require none ensure none is
+        if count(a) == 0 or bits <= 0
+            return
+        end if
+        whole: LimbWide = Math.quotient(bits, 28)
+        part: LimbWide = bits - whole * 28
+        if whole > 0
+            mutable moved: List(Limb) = repeat(List(Limb(0)), whole)
+            for k in 1..count(a)
+                moved = append(moved, a[k])
+            end for
+            a = moved
+        end if
+        if part > 0
+            big_mul_add(mutable a, 2 ** part, 0)
+        end if
+    end big_shift_left
+
+    function big_halve(mutable a: List(Limb)) require none ensure none is
+        size: LimbWide = count(a)
+        carry: LimbWide = 0
+        position: LimbWide = size
+        while position >= 1
+            current: LimbWide = a[position] + carry * LIMB_BASE
+            a[position] = Limb(Math.quotient(current, 2))
+            carry = current - 2 * Math.quotient(current, 2)
+            position = position - 1
+        end while
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_halve
+
+    function big_compare(a: List(Limb), b: List(Limb)) return LimbWide require none ensure none is
+        if count(a) <> count(b)
+            if count(a) < count(b)
+                return -1
+            end if
+            return 1
+        end if
+        position: LimbWide = count(a)
+        while position >= 1
+            if a[position] < b[position]
+                return -1
+            end if
+            if a[position] > b[position]
+                return 1
+            end if
+            position = position - 1
+        end while
+        return 0
+    end big_compare
+
+    function big_subtract(mutable a: List(Limb), b: List(Limb)) require none ensure none is
+        borrow: LimbWide = 0
+        for k in 1..count(a)
+            taken: LimbWide = borrow
+            if k <= count(b)
+                taken = taken + b[k]
+            end if
+            current: LimbWide = a[k] - taken
+            if current < 0
+                current = current + LIMB_BASE
+                borrow = 1
+            else
+                borrow = 0
+            end if
+            a[k] = Limb(current)
+        end for
+        while count(a) > 0 and a[count(a)] == 0
+            a = remove(a, count(a))
+        end while
+    end big_subtract
+
+    function big_divide(mutable a: List(Limb), b: List(Limb)) return LimbWide, Boolean require none ensure none is
+        mutable divisor: List(Limb) = b
+        big_shift_left(mutable divisor, 56)
+        quotient: LimbWide = 0
+        for bit_index in 0..56
+            quotient = quotient * 2
+            if big_compare(a, divisor) >= 0
+                big_subtract(mutable a, divisor)
+                quotient = quotient + 1
+            end if
+            if bit_index < 56
+                big_halve(mutable divisor)
+            end if
+            if quotient >= 2 ** 57
+                quotient = 2 ** 57
+            end if
+        end for
+        return quotient, count(a) > 0
+    end big_divide
+end Number

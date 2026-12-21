@@ -255,7 +255,7 @@ theorem instTy_noHandle {sub : List (String × String)} : ∀ {t t' : Ty}, t.has
   | .range .., t', ht, h | .integral, t', ht, h | .decimal .., t', ht, h | .float .., t', ht, h
   | .boolean, t', ht, h | .enum .., t', ht, h | .record .., t', ht, h
   | .union .., t', ht, h | .list _, t', ht, h | .set _, t', ht, h | .map .., t', ht, h
-  | .fn .., t', ht, h | .iter _, t', ht, h | .handle _, t', ht, h | .opaque .., t', ht, h | .named .., t', ht, h => by
+  | .fn .., t', ht, h | .iter _, t', ht, h | .handle _, t', ht, h | .opaque .., t', ht, h | .enumSub .., t', ht, h | .named .., t', ht, h => by
       simp only [instTy, Option.some.injEq] at h; subst h; exact ht
 
 theorem resultTy_noHandle {sub : List (String × String)} {t : Ty} (ht : t.hasHandle = false) :
@@ -421,7 +421,7 @@ theorem wt_of_instTy {p : Program} {sub : List (String × String)} :
   | .range .., t', v, h, hw | .integral, t', v, h, hw | .decimal .., t', v, h, hw | .float .., t', v, h, hw
   | .boolean, t', v, h, hw | .enum .., t', v, h, hw | .record .., t', v, h, hw
   | .union .., t', v, h, hw | .list _, t', v, h, hw | .set _, t', v, h, hw | .map .., t', v, h, hw
-  | .fn .., t', v, h, hw | .iter _, t', v, h, hw | .handle _, t', v, h, hw | .opaque .., t', v, h, hw | .named .., t', v, h, hw => by
+  | .fn .., t', v, h, hw | .iter _, t', v, h, hw | .handle _, t', v, h, hw | .opaque .., t', v, h, hw | .enumSub .., t', v, h, hw | .named .., t', v, h, hw => by
       simp only [instTy, Option.some.injEq] at h; subst h; exact hw
 
 theorem wt_to_instTy {p : Program} {sub : List (String × String)} :
@@ -442,7 +442,7 @@ theorem wt_to_instTy {p : Program} {sub : List (String × String)} :
   | .range .., t', v, h, hw | .integral, t', v, h, hw | .decimal .., t', v, h, hw | .float .., t', v, h, hw
   | .boolean, t', v, h, hw | .enum .., t', v, h, hw | .record .., t', v, h, hw
   | .union .., t', v, h, hw | .list _, t', v, h, hw | .set _, t', v, h, hw | .map .., t', v, h, hw
-  | .fn .., t', v, h, hw | .iter _, t', v, h, hw | .handle _, t', v, h, hw | .opaque .., t', v, h, hw | .named .., t', v, h, hw => by
+  | .fn .., t', v, h, hw | .iter _, t', v, h, hw | .handle _, t', v, h, hw | .opaque .., t', v, h, hw | .enumSub .., t', v, h, hw | .named .., t', v, h, hw => by
       simp only [instTy, Option.some.injEq] at h; subst h; exact hw
 
 /-- A position result of a list not passed as a variable widens to an integer. -/

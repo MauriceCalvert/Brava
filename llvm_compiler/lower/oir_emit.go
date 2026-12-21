@@ -122,6 +122,7 @@ type oirEmitter struct {
 	debugDropSlot string // holds an owned value while its debugger-visible slot is cleared
 
 	reach       []bool
+	peeps       map[int]*peepDiamond // LR7: the diamonds emitted as selects (oir_select.go)
 	params      map[int]int      // variable -> parameter index
 	rng         map[int][2]int   // a range value: its bounds' variables (no run-time representation)
 	posRange    map[int]int      // `xs\'range`: the List or String whose positions it ranges over
@@ -135,12 +136,18 @@ type oirEmitter struct {
 	genericAt   map[int]*check.TypeInfo        // a generic group's construction typed by the instance it is bound to (typeNones)
 	typeRngWide map[int][2]*big.Int            // `T'range` of a 128-bit or word type read as a value: its exact bounds
 	frameSyms   map[string]*check.Symbol       // the frame locals (inline BoundedLists) by name (oir_frame.go)
+	frameTemp   map[int]bool                   // the frame blocks that are a call's result, not a local (frameTemps)
 	frame       map[int]*oirFrame              // their variables' blocks
 	pqf         map[int]*pqFrame               // the frame-form BoundedPriorityQueue locals' variables (bounded_pq.go)
 	pqOps       map[*parse.CallExpr]check.PQOp // the calls run in place on them
 	pqTmp       map[int]bool                   // the temporaries their rebindings bind
 	pqChecks    []*oir.Instr                   // the capacity checks of the rebinding being emitted
 	fgroup      map[int]*frameGroup            // the frame groups (oir_frame_group.go)
+	sretInl     *frameGroup                    // the by-value variable the call being emitted writes its result into (sub-step 7.4)
+	inlDefOn    bool                           // the instruction being emitted is a call defining the by-value variable inlDefV
+	inlDefV     int
+	inlStored   bool // ... and e.store has given it its value
+	inlTake     map[*oir.Instr]bool            // the reads of a by-value variable that move its reference out (oir_inline_value.go inlineTake)
 	escape      map[int]value                  // a frame local's heap copy read by the instruction being emitted
 	escapeDrop  map[int]bool                   // the escape copies of borrowed operands, dropped after the instruction (takeEscapeCopy)
 	sretBlock   string                         // the frame block the call being emitted writes its result into (.sret)
@@ -189,6 +196,7 @@ type oirEmitter struct {
 	// retMade: the results a `prim:ret-make` made (fitted, range-checked,
 	// off the frame), which the return only returns (#1067)
 	retMade       map[int]bool
+	sretMade      map[int]bool // the results an update wrote straight into the result slot (frameFromUpdate)
 	iterLists     map[*check.TypeInfo]*check.TypeInfo // an Iterable(T)'s List(T), by T (iterableList)
 	iterElemLists map[*check.TypeInfo]*check.TypeInfo // a List(Iterable(T))'s List(List(T)), by the List type
 	iterVar       map[int]bool                        // a variable declared an Iterable(T): it takes only a List (iterableFrom)
@@ -200,6 +208,10 @@ type oirEmitter struct {
 	nest     *oirNest
 	yieldTI  *check.TypeInfo
 	deltaLit map[parse.Expr]*check.TypeInfo
+	// modOut: the circle a variable's value was reduced into by a modular
+	// instruction (modular.go): it needs no range check where it is bound
+	// to a type holding every residue of that circle
+	modOut map[int]*check.Scale
 	witness  map[int]*check.Symbol // variables of a type named as an argument
 	qElem    *oirQElem             // a query step's element, while its argument is evaluated
 	qArgs    []oir.Arg             // the locals that argument reads
@@ -699,7 +711,7 @@ func (e *oirEmitter) llOf(ti *check.TypeInfo) string {
 		}
 		for _, c := range ti.Cases {
 			switch e.llOf(c.Fields[0].Type) {
-			case "i64", "i1", "i8", "i32", "ptr":
+			case "i64", "i1", "i8", "i32", "ptr", "double", "i128":
 			default:
 				return ""
 			}
@@ -1625,6 +1637,8 @@ func (e *oirEmitter) typeOp(in *oir.Instr, set func(int, *check.TypeInfo)) {
 			// (R-15-WITH-33): the test, the payload, the error
 			e.typeWithFail(in, set)
 			return
+		case "modular":
+			set(res(0), e.modularTI(in))
 		case "glyph-list":
 			ti := e.exprTI(in.Src.(parse.Expr))
 			if ti == nil || ti.Kind != check.TkSequence || glyphListElem(ti) == nil {
@@ -1700,7 +1714,7 @@ func (e *oirEmitter) typeOp(in *oir.Instr, set func(int, *check.TypeInfo)) {
 			}
 		case "exists":
 			set(res(0), boolTI)
-		case "lr-index", "lr-tag", "lr-trip", "lr-inrange", "lr-gpos", "lr-gacc", "lr-budget":
+		case "lr-index", "lr-tag", "lr-trip", "lr-inrange", "lr-gpos", "lr-gacc", "lr-budget", "lr-sym", "lr-abs":
 			set(res(0), boolTI) // the loop pass's tests (loops.go)
 		case "attr:range":
 			// `xs'range` of a List or String: 1..count(xs), iterated only
@@ -3145,6 +3159,7 @@ func (e *oirEmitter) emitBody() {
 	e.pqBlocks()
 	e.frameGroupBlocks()
 	e.emit("br label %%%s", blockLabel(0))
+	e.findPeeps()
 	for bi, b := range e.f.Blocks {
 		if !e.reach[bi] {
 			continue
@@ -3176,7 +3191,11 @@ func (e *oirEmitter) emitBody() {
 		if l.p6() {
 			e.p6Mark(p6Site{term: &b.Term, blk: bi})
 		}
-		e.term(b)
+		if d := e.peeps[bi]; d != nil {
+			e.emitPeep(b, d)
+		} else {
+			e.term(b)
+		}
 		if l.p6() && b.Term.Tag == oir.TRet {
 			e.p6RetLanding(bi, &b.Term)
 		}
@@ -3259,8 +3278,26 @@ func (e *oirEmitter) load(v int) value {
 }
 
 func (e *oirEmitter) store(v int, x value) {
-	if e.frame[v] != nil {
-		e.refuse("frame-store") // a frame local is written in its block only (frameInstr)
+	if e.inlDefOn && v == e.inlDefV {
+		// the result of a call defining a by-value variable: in its block
+		// already (a result-slot variant), or a heap cell copied into it
+		fg := e.fgroup[v]
+		e.inlStored = true
+		if x.reg != fg.value {
+			e.inlAdopt(v, fg, x)
+		}
+		x = value{reg: fg.value, ty: "ptr"}
+	}
+	if fr := e.frame[v]; fr != nil {
+		if !e.frameTemp[v] || x.ty != "ptr" {
+			e.refuse("frame-store") // a frame local is written in its block only (frameInstr)
+		}
+		// a call's temporary the result-slot variant or the in-place update
+		// did not carry: the value built on the heap is copied into the
+		// block and given back (frameTemps)
+		fr.copyFrom(e.l, x.reg)
+		e.drop(x, fr.ti)
+		return
 	}
 	if x.ty != e.ll[v] {
 		e.refuse("store-type-%s-%s", x.ty, e.ll[v])
@@ -3481,6 +3518,9 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 		}
 	}
 	if in.Op == oir.IDrop && len(in.Args) == 1 && e.fgroup[in.Args[0].V] != nil {
+		if fg := e.fgroup[in.Args[0].V]; fg.inl != nil {
+			e.l.dropRefClear(fg.inl, fg.value) // a by-value variable's drop: its reference, if it holds one
+		}
 		return // a frame group's block is never freed
 	}
 	if isMoveLike(in) {
@@ -3501,6 +3541,19 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 	}
 	defer e.frameEscapes(in)()
 	defer e.inlEscapes(in)()
+	if in.Op == oir.IOp && in.Class == oir.CCall && len(in.T) == 1 {
+		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil {
+			// a call defining a by-value variable: the result lands in its
+			// block (a result-slot variant) or is adopted by e.store
+			e.inlDefOn, e.inlDefV, e.inlStored = true, in.T[0], false
+			defer func() {
+				if !e.inlStored {
+					panic("lower: a call defining a by-value variable did not store its result (value-representation step 7.4): " + calleeNameOf(in.Src.(*parse.CallExpr)))
+				}
+				e.inlDefOn = false
+			}()
+		}
+	}
 	if e.l.p6() && in.Op != oir.IOp && in.Op != oir.IConst && len(in.Args) == 1 && e.panicRec[in.Args[0].V] {
 		if buf := e.p6Recovered[in.Args[0].V]; in.Op == oir.IDrop && buf != "" {
 			// the record of a panic a `try` handler took dies: the panic
@@ -3698,6 +3751,9 @@ func (e *oirEmitter) narrow(t, a int, x value, src parse.Node) {
 	if e.f.Vars[t].Name == "" || e.boundAs(a, e.ti[t]) {
 		return
 	}
+	if sc := e.modOut[a]; sc != nil && check.ModularHolds(e.ti[t], sc) {
+		return // a residue of the circle, bound to a type of every residue (R-02-MOD-3)
+	}
 	if e.l.provenWithinType(bindValueExpr(src), e.ti[t]) {
 		return // proven inside the variable's type (provenInterval)
 	}
@@ -3825,6 +3881,16 @@ func (e *oirEmitter) konst(in *oir.Instr) {
 			// (R-02-UNIT-5): the one of that type
 			e.store(t, realImmediate("1.0", e.ll[t] == "float"))
 			return
+		}
+		if e.ll[t] == "double" && e.deltaLit[x] != nil {
+			// a whole-number literal beside a digits point (a modular
+			// amount's comparison, `nearest(p, to = q) > 0`): the same
+			// number as a real, where it is exact
+			if v, ok := new(big.Int).SetString(strings.ReplaceAll(x.Text, "_", ""), 0); ok && v.BitLen() <= 53 {
+				e.store(t, realImmediate(v.String()+".0", false))
+				return
+			}
+			e.refuse("int-literal-double")
 		}
 		if e.ti[t].Kind == check.TkDecimal {
 			sc, ok := scaleIntLiteralToI128(x.Text, e.ti[t].DecScale)
@@ -4002,10 +4068,19 @@ func (e *oirEmitter) term(b *oir.Block) {
 				e.refuse("iterable-ret-%s", typeName(e.ti[t.Xs[0]]))
 			}
 			if sret := e.l.curSret; sret != "" {
+				if info, ok := e.l.vretInfo(e.retTI); ok {
+					e.retByValue(t.Xs[0], sret, info)
+					return
+				}
 				// a result-slot variant (lowerSretReturn): the result
 				// copied into the caller's block, which is returned; the
 				// value the function owned is dropped
 				c := inlineWords(e.retTI)
+				if e.sretMade[t.Xs[0]] {
+					// the update was made in the caller's block (frameFromUpdate)
+					e.emit("ret ptr %s", sret)
+					return
+				}
 				if fr := e.frame[t.Xs[0]]; fr != nil {
 					e.l.inlineCopyFromTag(sret, fr.block, c, true, inlineTagOf(e.retTI))
 				} else {
@@ -4311,7 +4386,7 @@ func (e *oirEmitter) borrows() {
 				// An edit can release the old outer store while this field
 				// is still in use. Take the child reference across a stop.
 				editable := e.l.debugMode && (check.DebugRecordOwner(e.ti[src]) || check.DebugUnionOwner(e.ti[src]))
-				if !editable && !e.borrowed[src] && e.borrowSpan(b, ii, t, src) {
+				if !editable && !e.borrowed[src] && !e.inlTake[in] && e.borrowSpan(b, ii, t, src) {
 					e.borrowed[t] = true
 				}
 			case in.Class == oir.CIter && in.What == "iterator":
@@ -6438,11 +6513,21 @@ func (e *oirEmitter) methodMeasure(call *parse.CallExpr) bool {
 func (e *oirEmitter) deltaLiterals() {
 	e.deltaLit = map[parse.Expr]*check.TypeInfo{}
 	oir.Walk(e.fd, func(n parse.Node) bool {
+		if call, isCall := n.(*parse.CallExpr); isCall {
+			e.modularCallLiterals(call)
+			return true
+		}
 		x, ok := n.(*parse.BinaryExpr)
 		if !ok {
 			return true
 		}
 		ctx := e.l.deltaContextFor(x.Left, x.Right)
+		if ctx == nil {
+			ctx = e.modularAmountContext(x.Left)
+		}
+		if ctx == nil {
+			ctx = e.modularAmountContext(x.Right)
+		}
 		if ctx == nil {
 			return true
 		}

@@ -77,6 +77,7 @@ func (l *lowerer) initOIRAuto(pkg *parse.Package, opts Options) {
 	}
 	st := &oirAutoState{core: opts.Core, name: name, unit: map[*parse.FunctionDecl]bool{}, pkg: pkg}
 	l.loopReport, l.noLoops = opts.LoopReport, opts.NoLoops
+	l.noIntervals = opts.NoIntervals
 	st.bl = oir.NewBuilder(name, l.cr)
 	st.bl.CheckOld, st.bl.CheckContracts = l.contractChecks, l.contractChecks
 	st.bl.CheckRefinedReads = l.debugMode
@@ -460,6 +461,11 @@ func (l *lowerer) oirCommit(fd *parse.FunctionDecl, em *oirEmitted, rec *AutoRec
 			}
 			l.p6W3[irfn] = em.e.w3Facts()
 		}
+	}
+	if strings.HasSuffix(strings.TrimSuffix(em.name, "\""), ".sret") {
+		// a result-slot variant called before its definition (a recursive
+		// call, a caller above its callee) was declared where it was called
+		l.b.Mod.RemoveExtern(em.name)
 	}
 	l.b.Mod.Funcs = append(l.b.Mod.Funcs, irfn)
 	l.b.Enter(irfn)

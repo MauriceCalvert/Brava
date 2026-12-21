@@ -9,5 +9,7 @@ Conformance fixtures for rule `R-00-REPR-2`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`run_by_value_locals.brava`](run_by_value_locals.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
+| [`run_by_value_refs.brava`](run_by_value_refs.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
+| [`run_by_value_results.brava`](run_by_value_results.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
 | [`run_optional_fields_in_cells.brava`](run_optional_fields_in_cells.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-REPR-1, R-08-CHECK-2). |
 | [`run_range_fields_in_cells.brava`](run_range_fields_in_cells.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-REPR-1). |

@@ -1107,6 +1107,23 @@ theorem bindTo_sound : ∀ (t : Ty) (what : String) (a a' : AVal) (v : Val) (s0 
                 rw [if_pos ⟨h1, h2⟩]
                 exact Hoare.pure' fun _ h => ⟨h, fun _ => ⟨.ofTy (.float hn h1 h2), .float hn h1 h2⟩⟩
       · simp [unproven, throw, throwThe, MonadExceptOf.throw] at hb
+    · -- a literal bound to a subset of its enumeration (finding #2780): no value has the type,
+      -- so the interpreter is stuck on the binding
+      rename_i nm ls w e o
+      split at hb
+      · cases hb
+        cases hc
+        simp only [conform]
+        exact stuck_bind
+      · simp [unproven, throw, throwThe, MonadExceptOf.throw] at hb
+    · -- literals, one of several, bound to a subset of their enumeration (finding #2780)
+      rename_i nm ls w e os
+      split at hb
+      · cases hb
+        cases hc
+        simp only [conform]
+        exact stuck_bind
+      · simp [unproven, throw, throwThe, MonadExceptOf.throw] at hb
     · -- known only by its type
       rename_i t' _
       split at hb

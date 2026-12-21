@@ -131,6 +131,13 @@ to JSON by its declared type, kind by kind:
 A type with an explicit `Layout` maps by its declared type all the same;
 the layout governs bytes, not JSON.
 
+A type on a unit or a scale (§2.14) maps as the same type without the
+clause: the number alone, no symbol. A type on a modular scale holds the
+residues of its scale (R-02-MOD-2), so a number that is not a residue is
+`OutsideType` and is not reduced (R-02-MOD-7): `360` for `0..359`, `-180`
+for a centred `-179..180`, `24.0` for a `delta 0.001` hour of the day. A
+cyclic enumeration (R-02-CYCLIC-1) maps as an enumeration.
+
 <!-- R-17-JSON-8, normal -->
 **Reading is strict.** `decode_as` is `Err(JsonTypeError)` when `source`
 is not a value of `T`, with the misfit, the member path where it was found

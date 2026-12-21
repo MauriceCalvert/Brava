@@ -8,4 +8,8 @@ Conformance fixtures for rule `R-02-FLOAT-STRICT`, defined in [its specification
 
 | Name | Description |
 |---|---|
+| [`ir_doubling_applied.brava`](ir_doubling_applied.brava) | Compiles (checks R-02-FLOAT-STRICT, R-02-FLOAT-CEILING). |
+| [`ir_doubling_not_applied_near_max.brava`](ir_doubling_not_applied_near_max.brava) | Compiles (checks R-02-FLOAT-STRICT, R-02-FLOAT-CEILING). |
+| [`ir_halving_not_rewritten.brava`](ir_halving_not_rewritten.brava) | Compiles (checks R-02-FLOAT-STRICT). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-FLOAT-STRICT). |
+| [`run_doubling_rewrite_bits.brava`](run_doubling_rewrite_bits.brava) | Compiles and runs to the expected output (checks R-02-FLOAT-STRICT, R-02-FLOAT-CEILING, R-10-LOOP-1). |

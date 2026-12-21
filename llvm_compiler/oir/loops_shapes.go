@@ -162,7 +162,7 @@ func (a *loopAnalysis) body() string {
 				case chained[x]:
 				case x == lp.Next:
 				case x.Class == CPrim && x.What == "preempt":
-				case x.Class == CPrim && (x.What == "binary" || x.What == "unary" || x.What == "exists"):
+				case x.Class == CPrim && (x.What == "binary" || x.What == "unary" || x.What == "exists" || x.What == "modular"):
 					if x.Raise && !p.noCheck[x] {
 						return "arithmetic-check"
 					}

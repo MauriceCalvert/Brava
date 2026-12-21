@@ -15,6 +15,7 @@ import (
 // BRAVAC_TOOLRUN_HELPER set it plays a wedged tool instead of running
 // the tests.
 //
+//	bravac       run the driver on the arguments (runtime_unit_failure_test.go)
 //	sleep        sleep for a minute
 //	spawn <file> start a sleeping grandchild, write its pid to <file>,
 //	             then sleep (a tool whose child outlives it)
@@ -27,6 +28,14 @@ func TestMain(m *testing.M) {
 			testRecordPath = p
 		}
 		os.Exit(m.Run())
+	case "bravac":
+		// the driver itself, as the bravac binary runs it (the front-end
+		// failure tests, which must be killable)
+		if err := run(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	case "sleep":
 		time.Sleep(time.Minute)
 		os.Exit(0)

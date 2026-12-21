@@ -1244,6 +1244,24 @@ func (l *lowerer) succPredTypeOK(ti *check.TypeInfo) bool {
 func (l *lowerer) succPredV(v value, ti *check.TypeInfo, isSucc bool) value {
 	isPred := !isSucc
 	v64 := coerce(l.b, v, "i64")
+	// R-02-CYCLIC-1, R-17-DISC-2: on a type that wraps, the first value
+	// follows the last and the last precedes the first; no panic site.
+	if check.WrapsAtEnds(ti) {
+		if low, n, ok := cyclicBase(ti); ok {
+			edge, wrapTo, step := low+n-1, low, int64(1)
+			if isPred {
+				edge, wrapTo, step = low, low+n-1, -1
+			}
+			atEdge, stepped, r := l.b.FreshReg(), l.b.FreshReg(), l.b.FreshReg()
+			l.b.Emit("%s = icmp eq i64 %s, %d", atEdge, v64, edge)
+			l.b.Emit("%s = add i64 %s, %d", stepped, v64, step)
+			l.b.Emit("%s = select i1 %s, i64 %d, i64 %s", r, atEdge, wrapTo, stepped)
+			if ti.Kind == check.TkEnum {
+				return l.memberValue(r, ti)
+			}
+			return value{reg: r, ty: "i64"}
+		}
+	}
 	// Finding #515 (R-02-EXCEPT-2): a subset steps within its own members
 	// — its window, holes skipped — and CodePoint over the surrogates.
 	if runs, ok := memberRuns(ti); ok && len(runs) > 0 {
@@ -2164,9 +2182,16 @@ func (l *lowerer) lowerIntrinsicCallTI(name, retType string, retTI *check.TypeIn
 		// queue, Runtime/release.brava; the free blocks per size class,
 		// memory.brava): thread_local words defined by the runtime's
 		// module (lower.go)
+		//
+		// The address comes from a call of the runtime's brava_store_thread_addr
+		// (lower.go), never from the intrinsic inline: a task's fiber may
+		// continue on another worker thread after any call that blocks, and
+		// llvm.threadlocal.address is a pure value LLVM merges across such a
+		// call, so the code after it would use the previous thread's words
+		// (finding #2824).
+		l.ensureStoreThreadAddr()
 		r := l.b.FreshReg()
-		l.b.Emit("%s = call ptr @llvm.threadlocal.address.p0(ptr @brava_store_thread)", r)
-		l.ensureLLVMDecl("@llvm.threadlocal.address.p0", "ptr @llvm.threadlocal.address.p0(ptr)")
+		l.b.Emit("%s = call ptr @brava_store_thread_addr()", r)
 		return value{reg: r, ty: "ptr"}
 	case "brava.call_status":
 		// an indirect call with the status ABI whose status the caller

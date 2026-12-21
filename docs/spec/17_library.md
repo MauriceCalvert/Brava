@@ -127,3 +127,6 @@ numbers and rule IDs are those of this chapter.
 | §17.51 | [Si](library/si.md) — the SI units, prefixes and exact constants |
 | §17.52 | [Customary](library/customary.md) — imperial and US customary units |
 | §17.53 | [Information](library/information.md) — bits, octets and their prefixes |
+| §17.54 | [Level](library/level.md) — level scales and decibel conversions |
+| §17.55 | [Codata2022](library/codata2022.md) — the measured physical constants of the 2022 CODATA adjustment |
+| §17.56 | [Number](library/number.md) — numbers and quantities read from text |

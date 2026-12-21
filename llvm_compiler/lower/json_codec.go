@@ -167,8 +167,7 @@ func (l *lowerer) jtField(gl groupLayout, obj, name string) string {
 func (l *lowerer) jtNext(seq, slot string) string {
 	i := l.b.FreshReg()
 	l.b.EmitLoad(ir.Load{Dst: i, Ty: "i64", Addr: slot})
-	r := l.b.FreshReg()
-	l.emitRTCallAssign(r, "i64 @brava_rt_seq_at(ptr %s, i64 %s)", seq, i)
+	r := l.seqAt(seq, i)
 	n := l.b.FreshReg()
 	l.b.Emit("%s = add i64 %s, 1", n, i)
 	l.b.Emit("store i64 %s, ptr %s", n, slot)
@@ -465,8 +464,7 @@ func (l *lowerer) jtEncode(k jtSink, ti *check.TypeInfo, v value, depth int) {
 
 func (l *lowerer) jtEncodeList(k jtSink, ti *check.TypeInfo, seq string, depth int) {
 	elem := seqElemTI(ti)
-	n := l.b.FreshReg()
-	l.emitRTCallAssign(n, "i64 @brava_rt_seq_length(ptr %s)", seq)
+	n := l.seqCount(seq)
 	l.jtPutWord(k, n)
 	iSlot := l.lyAlloca("i64")
 	l.b.Emit("store i64 0, ptr %s", iSlot)
@@ -481,8 +479,7 @@ func (l *lowerer) jtEncodeList(k jtSink, ti *check.TypeInfo, seq string, depth i
 	l.b.Emit("%s = icmp slt i64 %s, %s", more, i, n)
 	l.b.Emit("br i1 %s, label %%%s, label %%%s", more, bodyL, doneL)
 	l.b.StartBlock(bodyL)
-	raw := l.b.FreshReg()
-	l.emitRTCallAssign(raw, "i64 @brava_rt_seq_at(ptr %s, i64 %s)", seq, i)
+	raw := l.seqAt(seq, i)
 	ev := slotDecode(l.b, raw, ir.LLVMType(elem))
 	l.jtEncode(k, elem, ev, depth+1)
 	inc := l.b.FreshReg()

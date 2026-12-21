@@ -88,7 +88,12 @@ therefore serves strings the compiler can see (literals, constants);
 `try_parse` returns `Err` for an unrecognised string — use it for
 input. On a `Cyclic` type (R-02-MOD-8) `succ` of the last value is the
 first and `pred` of the first is the last, so neither carries a
-requirement.
+requirement; a subset of a cyclic enumeration is an arc and not a
+circle, so on it both keep theirs. `parse` and `try_parse` of an integer
+type on a modular scale read one of its residues and no other: `"23"` on
+`0..23`, `"-179"` and `"180"` on a centred `-179..180`; `"24"` is no image
+of a value and is not reduced to `0` (R-02-MOD-7), and of a `Cyclic`
+enumeration they read a member's name.
 
 <!-- R-17-DISC-3, normal -->
 `try_val(T, n)` is the panic-free counterpart of `val`: it returns the
@@ -114,7 +119,10 @@ integer type on a modular scale it is `v + steps` in the unit of its scale.
 `arc(start, to = stop)` yields `start`, each successor and `stop`, both
 ends included, across the last-to-first boundary where the arc crosses it;
 with `start == stop` it yields that one value. The arc is the one that
-`within(x, start, to = stop)` tests (R-02-MOD-5).
+`within(x, start, to = stop)` tests (R-02-MOD-5). A subset of a cyclic
+enumeration satisfies `Modular` and not `Cyclic`: a walk across its edge
+would yield values outside it, so `advance` and `arc` are not offered on it
+(`E_CONTRACT_MISSING`).
 
 ```brava
 use Discrete

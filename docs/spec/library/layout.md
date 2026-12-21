@@ -45,6 +45,11 @@ end Layout
   default layout (R-16-LAYOUT-7) and obey R-16-LAYOUT-6 with
   `List(Byte)` for `Raw`: the bit string is zero-padded to whole
   bytes, and `decode` rejects non-zero padding and trailing bytes.
+- A type on a modular scale has the layout of the same type without the
+  scale (R-02-UNIT-11), and a stored pattern that is not one of its
+  residues is `OutOfRange` (a code past the last member of a cyclic
+  enumeration, `UnknownCode`): `decode` never reduces a pattern
+  (R-02-MOD-7).
 - `encode_checked` uses the same encoding and always returns a
   `Result`, including for a total layout. Generic code can use it
   when the type argument determines whether encoding can fail.

@@ -29,6 +29,7 @@ Core, Brava's built-in library, as Brava source, one folder per package. The ref
 | [`ClockWindows/`](ClockWindows/README.md) | The Windows provider for Clock's is separate slots (§12.14, §17.14.6 R-17-CLOCK-20). |
 | [`ClockZoneUnix/`](ClockZoneUnix/README.md) | Unix zoneinfo loading. |
 | [`ClockZoneWindows/`](ClockZoneWindows/README.md) | Windows ICU adapter for ClockWindows. |
+| [`Codata2022/`](Codata2022/README.md) | From its tables TABLES and the NIST listing of the 2022 CODATA adjustment (workflow/data/codata2022_allascii.txt). |
 | [`Collections/`](Collections/README.md) | Parameterised collection types. |
 | [`Concurrent/`](Concurrent/README.md) | Lightweight concurrency: typed channels and cancellation. |
 | [`Crypto/`](Crypto/README.md) | Software candidate for the public cryptographic primitives. |
@@ -73,6 +74,7 @@ Core, Brava's built-in library, as Brava source, one folder per package. The ref
 | [`Kernel/`](Kernel/README.md) | §17.48 Kernel (docs/spec/library/kernel.md, docs/graphics/07_kernels.md): a kernel is an ordinary pure Brava function f (at: PixelPoint, input: K) return Pixel that the compiler also checks against the rules a GPU adds … |
 | [`Layout/`](Layout/README.md) | Layouts over bytes, for ordinary code (§17.32, §16.11.6 R-16-LAYOUT-11): a pure package, usable outside gateways, that decodes a List (Byte) already in hand into a domain value and encodes one back. |
 | [`LeapSeconds/`](LeapSeconds/README.md) | The leap-second table (§17.14.5, R-17-CLOCK-19): the relation between TAI and UTC as versioned library data. |
+| [`Level/`](Level/README.md) | Level (§17.54): levels in decibels. |
 | [`LinkProtocol/`](LinkProtocol/README.md) | The transport-neutral framing used after a remote link acquires its wire. |
 | [`Locale/`](Locale/README.md) |  |
 | [`LocaleNative/`](LocaleNative/README.md) | Native fallback used when Locale receives no environment override. |
@@ -132,6 +134,7 @@ Core, Brava's built-in library, as Brava source, one folder per package. The ref
 | [`NetWindowsNative/`](NetWindowsNative/README.md) | Winsock bindings and socket acquisition on Windows x86-64. |
 | [`NetX25519/`](NetX25519/README.md) | TLS validation around the shared RFC 7748 X25519 implementation. |
 | [`NetX509/`](NetX509/README.md) | Structural X.509 certificate reader. |
+| [`Number/`](Number/README.md) | Number (§17.56): reading numbers from text. |
 | [`Parse/`](Parse/README.md) | Text recognition and parsing through typed combinators. |
 | [`Platform/`](Platform/README.md) | The Platform package describes the build target. |
 | [`Poly1305Core/`](Poly1305Core/README.md) | Poly1305 in radix 2^26 (RFC 8439). |

@@ -773,7 +773,13 @@ of bounded local are held on the heap, and the profile rejects creating each
 in the steady state: a bounded local passed as a `from` argument; and a
 `BoundedSet` or `BoundedMap` local that is also a
 subscript-store target, a compound-assignment target, an operand of `&`, a
-destructure target, a `mutable` argument or captured by a nested function. The
+destructure target, a `mutable` argument or captured by a nested function. A function that returns a bounded List, Set, Map or String writes the
+result into its caller's storage (a result slot), and a call result is held in a block of the caller's frame, so
+the steady state calls such a function, passes its result on and returns it without taking a value from the
+Store. A function that is nested, generic or contains a nested function has no result slot: its bounded result
+is a heap value, and the profile rejects the function with `E_ALLOCATION_IN_STEADY_STATE`. A bounded value
+held in a group field is read, copied into a local and updated in place the same way, and `sort` of a bounded
+List works on its own storage at any length. The
 remaining representation choices of this compiler (an element type that holds
 heap data, a generator body, a generic instance) are not judged by that scan; a
 bounded local there may use the heap without a diagnostic, which is the

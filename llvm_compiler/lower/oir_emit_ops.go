@@ -1490,6 +1490,10 @@ func (e *oirEmitter) prim(in *oir.Instr) {
 		}
 		av, at := e.plain(a)
 		bv, bt := e.plain(b)
+		if in.Dbl {
+			e.store(in.T[0], e.doublingV(x, av, bv))
+			return
+		}
 		if op, ok := classArithOps[x.Op]; ok && at != nil && (at.Kind == check.TkGroup || at.Kind == check.TkClass) {
 			// a class's or group's operator function (R-01-OP_OVERLOAD-1):
 			// called with both operands borrowed, its result owned
@@ -1531,6 +1535,8 @@ func (e *oirEmitter) prim(in *oir.Instr) {
 		e.storeNone(in.T[0])
 	case "attr:first", "attr:last", "attr:count", "attr:bits", "attr:digits", "attr:ordinal", "attr:name", "attr:code":
 		e.staticAttr(in)
+	case "modular":
+		e.modular(in)
 	case "glyph-list":
 		// one ordinal per glyph (lowerGlyphListLiteral), a new List, owned
 		v, ok := e.l.lowerGlyphListLiteral(in.Src.(*parse.StringLiteral), e.ti[in.T[0]])
@@ -4246,6 +4252,37 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 		e.store(in.T[0], l.imageV(x, l.cr.TypeOf[arg], arg))
 		return
 	}
+	if name, ti, ok := l.cyclicCallOperand(call); ok {
+		// ahead / nearest / within / advance on a cyclic enumeration or a
+		// type on a modular scale (lowerCyclicCall's value core, cyclicV)
+		if len(in.Pos) != len(call.Args) || len(in.T) != 1 {
+			e.refuse("cyclic-form")
+		}
+		ops := make([]value, len(in.Pos))
+		for i, p := range in.Pos {
+			if p < 0 {
+				e.refuse("cyclic-operand")
+			}
+			v, _ := e.plain(p)
+			if !isIntType(v.ty) || v.ty == "i128" {
+				e.refuse("cyclic-arg-%s", v.ty)
+			}
+			ops[i] = v
+		}
+		r, ok := l.cyclicV(name, ti, ops)
+		if !ok {
+			e.refuse("cyclic-type")
+		}
+		if r.ty != e.ll[in.T[0]] {
+			from := ti
+			if name != "advance" {
+				from = nil
+			}
+			r = e.fit(r, from, e.ti[in.T[0]], e.ll[in.T[0]])
+		}
+		e.store(in.T[0], r)
+		return
+	}
 	if _, ti, isSucc, ok := l.succPredOperand(call); ok {
 		// Discrete.succ / pred (lowerSuccPredCall's value core, succPredV)
 		if len(in.Pos) != 1 || len(in.T) != 1 {
@@ -5002,22 +5039,54 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 		e.emitCall(in, call, fd, sym.Type.Params, returnType(l.cr, fd), ent.mangled, sym, pos)
 		return
 	}
-	if ok && l.sretEligible(fd) && len(in.T) == 1 && e.frame != nil {
+	if ok && len(in.T) == 1 && e.vretDef(in) == fd {
+		// a function whose result is held by value, called to define a
+		// by-value variable: its `.sret` variant writes the result into the
+		// variable's block (sub-step 7.4); any other call of it takes the
+		// plain symbol and a heap cell
+		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil && l.sameCellLayout(e.ti[in.T[0]], returnType(l.cr, fd)) {
+			e.sretBlock, e.sretInl = fg.value, fg
+			e.emitCall(in, call, fd, sym.Type.Params, returnType(l.cr, fd), ent.mangled, sym, pos)
+			if e.sretBlock != "" {
+				panic("lower: a by-value call's result block was not used (value-representation step 7.4)")
+			}
+			if e.sretInl != nil {
+				e.sretInl = nil // (a collected argument: the plain symbol, adopted by store)
+			}
+			return
+		}
+	}
+	if ok && l.sretEligible(fd) && len(in.T) == 1 && (e.frame != nil || l.curSret != "") {
 		// a function with a result-slot variant whose result is bound to
-		// a frame local: its `.sret` writes the result into the block
+		// a frame local, is the frame temporary of the call (frameTemps:
+		// an operand, an argument), or is returned by a result-slot
+		// variant: its `.sret` writes the result into that block
 		// (sretCallTo's conditions; R-14-NOALLOC-3)
-		if fr, mv := e.frameDest(b, ii, in.T[0]); fr != nil && sym.Type != nil && len(sym.Type.Returns) == 1 &&
-			sym.Type.Returns[0].BoundedCap <= fr.c && !mentionsTypeParamFn(sym.Type) {
-			argsOK := true
-			for _, a := range call.Args {
-				argsOK = argsOK && !a.Mutable && !a.From && a.Name.Name == ""
+		fr, mv := e.frameDest(b, ii, in.T[0])
+		var checks []*oir.Instr
+		toSret := false
+		if fr == nil {
+			if sfr, sc := e.sretDestPeek(b, ii, in.T[0]); sfr != nil {
+				fr, checks, toSret = sfr, sc, true
+			} else if tfr := e.frame[in.T[0]]; tfr != nil && e.frameTemp[in.T[0]] {
+				fr = tfr
 			}
-			if argsOK {
+		}
+		if fr != nil && e.sretCallOK(call, sym, fr.c) {
+			if toSret {
+				for _, c := range checks {
+					e.skip[c] = true
+				}
+				if e.sretMade == nil {
+					e.sretMade = map[int]bool{}
+				}
+				e.sretMade[in.T[0]] = true
+			} else if mv != nil {
 				e.skip[mv] = true
-				e.sretBlock = fr.block
-				e.emitCall(in, call, fd, sym.Type.Params, returnType(l.cr, fd), ent.mangled, sym, pos)
-				return
 			}
+			e.sretBlock = fr.block
+			e.emitCall(in, call, fd, sym.Type.Params, returnType(l.cr, fd), ent.mangled, sym, pos)
+			return
 		}
 	}
 	if ok && l.tupEligible(fd) && len(in.T) > 1 && e.frame != nil && e.tupCall(b, ii, in, call, fd, sym, ent, pos) {
@@ -5405,6 +5474,10 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 			}
 		}
 	}
+	if len(collectDrops) > 0 && e.sretInl != nil {
+		// a collected argument: the plain symbol, its heap result adopted
+		e.sretBlock, e.sretInl = "", nil
+	}
 	if len(collectDrops) > 0 && (e.sretBlock != "" || len(in.T) > 1) {
 		e.refuse("arg-collect-form")
 	}
@@ -5422,6 +5495,12 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 		leave := e.freezeBracket(fd)
 		e.emit("%s = call ptr %s(%s)", r, name, strings.Join(parts, ", "))
 		leave()
+		if inl := e.sretInl; inl != nil {
+			// the result is in the variable's block
+			e.sretInl = nil
+			finish()
+			e.store(in.T[0], value{reg: inl.value, ty: "ptr"})
+		}
 		return
 	}
 	rt := ir.LLVMType(retTI)
@@ -5935,6 +6014,12 @@ func (e *oirEmitter) collCall(b *oir.Block, ii int, in *oir.Instr, call *parse.C
 		slot := slotEncode(l.b, ev)
 		if e.loanAppend(b, ii, in, xs, lt, slot) || e.frameAppend(b, ii, in, xs, lt, slot) {
 			return
+		}
+		if e.frameFromUpdate(b, ii, in, xs, lt, func(cur value, inPlace bool) value {
+			l.emitRTCall("void @brava_rt_seq_append(ptr %s, i64 %s)", cur.reg, slot)
+			return cur
+		}) {
+			return // `ys = append(xs, v)` into a frame local: built in its block (R-14-NOALLOC-3)
 		}
 		// D-RC-4 (docs/spec/design/rc_reliability.md 2.2): `xs = append(xs, v)` with xs
 		// dead after the call is `isunique(xs) ? push in place : copy`,
@@ -6780,6 +6865,9 @@ func (e *oirEmitter) rebindUpdate(b *oir.Block, ii int, in *oir.Instr, xs int, c
 	t := in.T[0]
 	if e.ti[t] == nil || e.ll[t] != "ptr" {
 		e.refuse("update-result")
+	}
+	if e.frameFromUpdate(b, ii, in, xs, ct, op) {
+		return // `ys = op(xs, …)` into a frame local: built in its block (R-14-NOALLOC-3)
 	}
 	drop, mv := e.rebindAfter(b, ii, xs, t)
 	if drop != nil && e.frame[xs] != nil {
@@ -8179,10 +8267,17 @@ func (e *oirEmitter) field(in *oir.Instr) {
 		c := gl.inlineCap(i)
 		wasBorrowed := e.borrowed[in.T[0]]
 		inPlace := e.inlineFieldInPlace(in)
+		taken := !inPlace && !wasBorrowed && e.fieldTakenAtOnce(in)
 		if wasBorrowed && !inPlace {
 			e.refuse("inline-field-borrow") // a borrow (borrows) of a read that is not in place
 		}
-		e.store(in.T[0], value{reg: l.inlineSlotRead(c, r, inPlace), ty: "ptr"})
+		v := value{reg: l.inlineSlotRead(c, r, inPlace || taken), ty: "ptr"}
+		if taken {
+			// the block itself, one reference to an immortal value, which
+			// its one use copies and gives back (fieldTakenAtOnce)
+			e.dup(v, e.ti[in.T[0]])
+		}
+		e.store(in.T[0], v)
 		return
 	}
 	if !found || gl.inlineCap(i) != 0 || gl.fieldTypes[i] != e.ll[in.T[0]] {
@@ -8190,6 +8285,12 @@ func (e *oirEmitter) field(in *oir.Instr) {
 	}
 	fp := e.l.fieldGEP(gl, obj.reg, i)
 	r := e.l.loadField(gl, fp, i, e.fieldTI(ot, x.Member.Name))
+	take := e.inlTake[in] && !e.borrowed[in.T[0]] && gl.fieldTypes[i] == "ptr"
+	if take {
+		// a by-value variable's reference moves out (inlineTake): the word is cleared
+		// right after its load, which W3 reads as the move
+		e.emit("store ptr null, ptr %s", fp)
+	}
 	v := value{reg: r, ty: gl.fieldTypes[i]}
 	if e.l.debugMode && e.l.cr.NarrowedMembers[x] != nil {
 		if !in.Raise {
@@ -8199,7 +8300,7 @@ func (e *oirEmitter) field(in *oir.Instr) {
 			e.branchPanic(facts.CheckAssert, e.optionPresent(v).reg, "AssertError: read of an absent Option")
 		}
 	}
-	if !e.borrowed[in.T[0]] {
+	if !e.borrowed[in.T[0]] && !take {
 		e.dup(v, e.ti[in.T[0]])
 	}
 	e.store(in.T[0], l.singleResult(v, l.cr.TypeOf[x]))
@@ -9296,8 +9397,13 @@ func (e *oirEmitter) copyWithChanges(in *oir.Instr) {
 		e.dup(fv, ft)
 		l.storeField(gl, fp, i, fv.reg)
 	}
-	if e.fgroup[tv] == nil {
-		e.drop(tmpl, ti) // (a frame group's block is never freed)
+	if fg := e.fgroup[tv]; fg == nil {
+		e.drop(tmpl, ti)
+	} else if fg.inl != nil {
+		// a by-value template: its block is never freed, its reference (the
+		// kept field took a retain of its own, a given one is replaced) is
+		// given back, the operation having consumed it
+		e.l.dropRefClear(fg.inl, fg.value)
 	}
 	e.store(in.T[0], value{reg: obj, ty: "ptr"})
 	if reused != "" {
@@ -11644,6 +11750,15 @@ func (e *oirEmitter) clauseField(ov value, oti *check.TypeInfo, name string) (va
 	gl, ok := e.l.layoutForTypeInfo(oti)
 	ft := e.fieldTI(oti, name)
 	i, found := gl.fieldIndex(name)
+	if ok && found && ft != nil && gl.inlineCap(i) != 0 && gl.fieldTypes[i] == "ptr" && e.llOf(ft) == "ptr" {
+		// an inline bounded field (findings #839, #861): its slot points at
+		// the block, which holds the value in place; a clause owns nothing,
+		// so it reads the block itself, as a borrow does (lowerMember)
+		fp := e.l.fieldGEP(gl, ov.reg, i)
+		r := e.reg()
+		e.l.b.EmitLoad(ir.Load{Dst: r, Ty: "ptr", Addr: fp})
+		return value{reg: e.l.inlineSlotRead(gl.inlineCap(i), r, true), ty: "ptr"}, ft, true
+	}
 	if !ok || !found || ft == nil || gl.inlineCap(i) != 0 || gl.fieldTypes[i] != e.llOf(ft) {
 		return value{}, nil, false
 	}
@@ -12389,4 +12504,37 @@ func (e *oirEmitter) isContractFn(sym *check.Symbol) bool {
 		}
 	}
 	return false
+}
+
+// doublingV is the product `(2.0 * a) * b` (LR11, oir.doublingOperands) on
+// the values of a and b: `a * (b + b)` in a proven unit, where no check
+// sits on the intermediate `2.0 * a`; both round the real product 2ab once.
+// A unit that checks its intermediates (floatOpChecks) computes the product
+// as written, so the check on `2.0 * a` still runs.
+func (e *oirEmitter) doublingV(x *parse.BinaryExpr, a, b value) value {
+	l := e.l
+	if a.ty != "double" || b.ty != "double" {
+		e.refuse("doubling-operands")
+	}
+	inner, ok := x.Left.(*parse.BinaryExpr)
+	if !ok {
+		e.refuse("doubling-form")
+	}
+	bound := l.cr.TypeOf[x]
+	if dst := e.approxBindings[x]; dst != nil {
+		bound = dst
+	}
+	if l.floatOpChecks() {
+		two := value{reg: "0x4000000000000000", ty: "double"}
+		var t value
+		if oir.IsTwoLiteral(inner.Left) {
+			t = l.realArithV(inner, two, a, nil)
+		} else {
+			t = l.realArithV(inner, a, two, nil)
+		}
+		return l.realArithV(x, t, b, bound)
+	}
+	r := e.reg()
+	e.emit("%s = fadd double %s, %s", r, b.reg, b.reg)
+	return l.realArithV(x, a, value{reg: r, ty: "double"}, bound)
 }

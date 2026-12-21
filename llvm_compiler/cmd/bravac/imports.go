@@ -79,13 +79,17 @@ func parseCoffImports(out string) []importRef {
 
 // regionImports are the memory imports an image has: the program's arenas,
 // which the runtime takes with VirtualAlloc and gives back with VirtualFree
-// (R-16-REGION-1; the fixed mode takes one and keeps it). Every other way
-// the operating system gives memory (the Win32 heap, a further
-// VirtualAlloc-family call, a section, the C library's allocators) is
-// refused by name, whatever a module declares.
+// (R-16-REGION-1; the fixed mode takes one and keeps it), and the two calls
+// that make the fixed mode's region resident, SetProcessWorkingSetSize
+// (the working-set quota the lock needs) and VirtualLock (R-16-REGION-9).
+// Every other way the operating system gives or pins memory (the Win32
+// heap, a further VirtualAlloc-family call, a section, the C library's
+// allocators) is refused by name, whatever a module declares.
 var regionImports = []importRef{
 	{"kernel32.dll", "VirtualAlloc"},
 	{"kernel32.dll", "VirtualFree"},
+	{"kernel32.dll", "VirtualLock"},
+	{"kernel32.dll", "SetProcessWorkingSetSize"},
 }
 
 // verifyImports holds an image's imports to the declared set: each must be
@@ -120,7 +124,7 @@ func verifyImports(actual []importRef, declared map[importRef]bool) error {
 
 // isMemoryImport reports an import that hands out, maps or takes back
 // memory (check.MemoryAPIs, check.DynamicResolution) other than the
-// arenas' VirtualAlloc and VirtualFree.
+// region's memory calls (regionImports).
 func isMemoryImport(r importRef) bool {
 	for _, ok := range regionImports {
 		if r == ok {

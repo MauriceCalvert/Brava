@@ -1118,3 +1118,33 @@ end main
 		t.Errorf("brava_rt_panic's message parameter has no location in the -g image")
 	}
 }
+
+// TestDriverDebugQuantitySymbol: a quantity's unit has no run-time
+// representation (R-02-UNIT-11), so its symbol rides in the formatter
+// marker of the debug type, "<marker> | <symbol>" (R-17-FORMAT-6); a plain
+// number keeps the bare marker.
+func TestDriverDebugQuantitySymbol(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "probe.brava")
+	writeFile(t, src, "unit Metre as \"m\"\nunit Second as \"s\"\nunit Kelvin as \"K\"\nscale Celsius as \"°C\" unit Kelvin\n"+
+		"type Metres is digits 15 0.0..1000.0 unit Metre\n"+
+		"type Speed is delta 0.01 0.0..1000.0 unit Metre / Second\n"+
+		"type Cabin is delta 0.1 -60.0..60.0 scale Celsius\n"+
+		"type Plain is delta 0.01 0.0..1000.0\n"+
+		"function probe(a: Metres, b: Speed, c: Cabin, d: Plain) return Plain is\n    return d\nend probe\n")
+	out := filepath.Join(dir, "out")
+	fake := &fakeRunner{succeed: map[string]bool{"opt": true, "llc": true}, produceOutput: true}
+	if err := compile(src, flags{out: out, runner: fake.run, optPath: "opt", llcPath: "llc", debugInfo: true, optLevel: "0"}); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := os.ReadFile(filepath.Join(out, "probe.ll"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ll := string(buf)
+	for _, want := range []string{`name: "__BravaReal 64 | m"`, `name: "__BravaDelta 2 | m/s"`, `name: "__BravaDelta 1 | \C2\B0C"`, `name: "__BravaDelta 2"`} {
+		if !strings.Contains(ll, want) {
+			t.Errorf("debug module is missing %s", want)
+		}
+	}
+}

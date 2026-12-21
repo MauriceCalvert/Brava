@@ -266,7 +266,7 @@ theorem _root_.Core.Ty.inert_closeRefs {g : List (String × Ty)} (hg : fieldsIne
       simp only [Ty.closeRefs, Ty.inert, Ty.inert_closeRefs hg k, Ty.inert_closeRefs hg v]
   | .fn .. => by simp [Ty.closeRefs, Ty.inert]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem fieldsInert_closeFields {g : List (String × Ty)} (hg : fieldsInert g = true) :
     ∀ fs : List (String × Ty), fieldsInert (Ty.closeFields g fs) = fieldsInert fs
   | [] => by simp [Ty.closeFields]

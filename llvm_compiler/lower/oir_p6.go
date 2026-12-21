@@ -479,6 +479,10 @@ func (e *oirEmitter) p6ExitBlock(label string, used bool) {
 func (e *oirEmitter) p6RetLanding(bi int, t *oir.Term) {
 	e.l.b.StartBlock(fmt.Sprintf("p6.rl%d", bi))
 	for _, x := range t.Xs {
+		if fg := e.fgroup[x]; fg != nil && fg.inl != nil {
+			e.l.dropRef(fg.inl, fg.value) // a by-value result: its block's reference (nothing for k = 0)
+			continue
+		}
 		if e.ll[x] == "ptr" && e.countedTI(e.ti[x]) && e.frame[x] == nil && !e.borrowed[x] {
 			e.drop(e.load(x), e.ti[x])
 		}

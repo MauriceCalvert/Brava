@@ -14,7 +14,13 @@
 --                 one, R-14-MANIFEST-25; on Linux else the control group's
 --                 limit), is AllocationFailure at the acquire.
 --   Static(...)   fixed: one arena of the bytes `memory_region` declares,
---                 requested at start-up, never grown or released.
+--                 requested at start-up, never grown or released, and
+--                 made resident at start-up (R-16-REGION-9): committed by
+--                 the request, locked into RAM (region_os_resident) and
+--                 written once on every page (region_touch), so the steady
+--                 state never waits for a page and never meets a machine
+--                 that cannot back one. A system that cannot lock the whole
+--                 region ends the program at start-up with exit code 134.
 --
 -- Sizing (one place, the constants below): the first arena is ARENA_FIRST;
 -- a new arena is the larger of the request (rounded to a page, plus the
@@ -78,6 +84,8 @@
 --   +88   the bytes held       +96  the bytes of blocks in use
 --   +104  the ceiling (0 = none)    +112  the fixed flag
 --   +120  ready (the first arena is taken)  +128  the bytes last asked
+--   +136  the program's task is frozen (R-14-NOALLOC-10)
+--   +144  what the system refused at start-up (REGION_REFUSED_*)
 --
 -- Arithmetic is raw: every operand is a block's or an arena's geometry, so
 -- the allocator raises nothing (a drop and the Store's free never raise,
@@ -174,6 +182,15 @@ public
     -- 1 while the program's own task runs a call of the steady-state
     -- function (the memory freeze, Runtime/freeze.brava).
     REGION_MAIN_FROZEN: Count = 136
+
+    -- What the system refused at start-up, for region_refusal's message:
+    -- 0 nothing, 1 the region itself (R-16-REGION-3), 2 keeping it
+    -- resident (R-16-REGION-9).
+    REGION_REFUSAL: Count = 144
+
+    REGION_REFUSED_TAKE: Count = 1
+
+    REGION_REFUSED_RESIDENT: Count = 2
 
     -- The bytes the build declares: the word the program's link fragment
     -- defines (cmd/bravac memory_region.go), 0 when the build declares
@@ -631,12 +648,29 @@ public
         store_unlock(lock)
     end region_free
 
+    -- The pages from `from` for `bytes` bytes each get one write (a zero
+    -- word at the start of the page): the region is fresh zero pages, so
+    -- the write changes no value, and a page that is not resident becomes
+    -- so here, at start-up, and not at its first use. A plain loop of raw
+    -- arithmetic with one store per page: no check, no call.
+    function region_touch(from: @Byte, bytes: Count) is
+        at: Count = ptr_to_int(from)
+        stop: Count = raw_add(at, bytes)
+        while raw_ult(at, stop)
+            store_i64(int_to_ptr(at), 0)
+            at = raw_add(at, ARENA_PAGE)
+        end while
+    end region_touch
+
     -- region_init(): the program's first memory, before anything is
     -- allocated, on one thread. The fixed mode takes its one region of the
     -- bytes the build declares; the elastic mode takes its first arena and
-    -- sets the ceiling. TRUE; FALSE when the build declares what the mode
-    -- needs not, or the system refuses (the program ends at start-up,
-    -- R-16-REGION-3, with region_refusal's message).
+    -- sets the ceiling. The fixed mode's region is then made resident: locked
+    -- into RAM and written on every page (R-16-REGION-9). TRUE; FALSE when
+    -- the build declares what the mode needs not, or the system refuses the
+    -- region or its residency (the program ends at start-up, R-16-REGION-3
+    -- and R-16-REGION-9, with region_refusal's message for the reason it
+    -- recorded).
     function region_init() return Boolean is
         state: @Byte = region_state()
         bytes: Count = region_declared()
@@ -650,10 +684,17 @@ public
             if bytes < raw_mul(2, ARENA_HEADER)
                 return FALSE
             end if
+            store_i64(ptr_add(state, REGION_REFUSAL), REGION_REFUSED_TAKE)
             base: @Byte = region_os_take(bytes)
             if not base?
                 return FALSE
             end if
+            store_i64(ptr_add(state, REGION_REFUSAL), REGION_REFUSED_RESIDENT)
+            if not region_os_resident(base, bytes)
+                return FALSE
+            end if
+            region_touch(base, bytes)
+            store_i64(ptr_add(state, REGION_REFUSAL), 0)
             _ = region_adopt(base, bytes, 0)
         else
             ceiling: Count = bytes
@@ -680,7 +721,9 @@ public
     end region_init
 
     -- region_refusal(buf): the message a program ends with when the operating
-    -- system gave it no first memory (R-16-REGION-3), written at `buf`
+    -- system gave it no first memory (R-16-REGION-3) or would not keep its
+    -- fixed region resident (R-16-REGION-9; the rule number and the verb
+    -- differ), written at `buf`
     -- (8-aligned, at least 128 bytes: the static text buffer) and its
     -- length, 112 bytes: the text, the bytes asked for in a field of 16
     -- columns (right-aligned) and the rule. The platform writes it to
@@ -688,15 +731,28 @@ public
     -- unhandled AllocationFailure, 134 (R-15-EXIT-1). Raw words only: the
     -- start-up path raises nothing.
     function region_refusal(buf: @Byte) return Count is
-        store_i64(ptr_add(buf, 0), 0x74203a6176617262)
-        store_i64(ptr_add(buf, 8), 0x617265706f206568)
-        store_i64(ptr_add(buf, 16), 0x73797320676e6974)
-        store_i64(ptr_add(buf, 24), 0x75666572206d6574)
-        store_i64(ptr_add(buf, 32), 0x2065687420646573)
-        store_i64(ptr_add(buf, 40), 0x276d6172676f7270)
-        store_i64(ptr_add(buf, 48), 0x79726f6d656d2073)
-        store_i64(ptr_add(buf, 56), 0x206e6f6967657220)
-        store_i64(ptr_add(buf, 64), 0x20657a697320666f)
+        reason: Count = load_i64(ptr_add(region_state(), REGION_REFUSAL))
+        if reason == REGION_REFUSED_RESIDENT
+            store_i64(ptr_add(buf, 0), 0x74203a6176617262)
+            store_i64(ptr_add(buf, 8), 0x617265706f206568)
+            store_i64(ptr_add(buf, 16), 0x73797320676e6974)
+            store_i64(ptr_add(buf, 24), 0x6c756f63206d6574)
+            store_i64(ptr_add(buf, 32), 0x6f6c20746f6e2064)
+            store_i64(ptr_add(buf, 40), 0x7020656874206b63)
+            store_i64(ptr_add(buf, 48), 0x73276d6172676f72)
+            store_i64(ptr_add(buf, 56), 0x206e6f6967657220)
+            store_i64(ptr_add(buf, 64), 0x20657a697320666f)
+        else
+            store_i64(ptr_add(buf, 0), 0x74203a6176617262)
+            store_i64(ptr_add(buf, 8), 0x617265706f206568)
+            store_i64(ptr_add(buf, 16), 0x73797320676e6974)
+            store_i64(ptr_add(buf, 24), 0x75666572206d6574)
+            store_i64(ptr_add(buf, 32), 0x2065687420646573)
+            store_i64(ptr_add(buf, 40), 0x276d6172676f7270)
+            store_i64(ptr_add(buf, 48), 0x79726f6d656d2073)
+            store_i64(ptr_add(buf, 56), 0x206e6f6967657220)
+            store_i64(ptr_add(buf, 64), 0x20657a697320666f)
+        end if
         n: Count = load_i64(ptr_add(region_state(), REGION_ASKED))
         high: Count = 0
         low: Count = 0
@@ -719,7 +775,11 @@ public
         store_i64(ptr_add(buf, 80), low)
         store_i64(ptr_add(buf, 88), 0x2820736574796220)
         store_i64(ptr_add(buf, 96), 0x4745522d36312d52)
-        store_i64(ptr_add(buf, 104), 0x0a2e29332d4e4f49)
+        if reason == REGION_REFUSED_RESIDENT
+            store_i64(ptr_add(buf, 104), 0x0a2e29392d4e4f49)
+        else
+            store_i64(ptr_add(buf, 104), 0x0a2e29332d4e4f49)
+        end if
         return 112
     end region_refusal
 

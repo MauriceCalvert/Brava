@@ -356,3 +356,73 @@ func TestCyclicEnumeration(t *testing.T) {
 		t.Errorf("equality of cyclic members: %v", errs)
 	}
 }
+
+// Cyclic enumerations, #2635 item 5: the range value is rejected, a subset
+// is Modular and not Cyclic, and the types that wrap at their ends are the
+// non-subset cyclic enumeration and the integer type on a modular scale.
+func TestCyclicEnumRangeValueRejected(t *testing.T) {
+	wantMod(t, "for each in Saturday..Tuesday\n        Io.print_line(image(each))\n    end for", "E_MODULAR_ORDER", "cyclic enumeration", "arc(a, to = b)")
+	wantMod(t, "inside: Boolean = day in Monday..Friday", "E_MODULAR_ORDER", "range value")
+	// a plain enumeration keeps its declaration-order range, a subset
+	// declaration is not a range value, and Day'range is the whole list
+	errs, _, _ := modCheck(t, modPrelude+`
+type Suit is (Clubs, Diamonds, Hearts, Spades)
+
+function probe(day: Day) require none ensure none is
+    for each in Clubs..Hearts
+        Io.print_line(image(each))
+    end for
+    for each in Weekday'range
+        Io.print_line(image(each))
+    end for
+end probe
+`)
+	if len(errs) != 0 {
+		t.Errorf("errors: %v", errs)
+	}
+}
+
+func TestCyclicSubsetIsModularNotCyclic(t *testing.T) {
+	generic := modPrelude + `
+function steps_to(first: T: Cyclic, second: T) return Boolean
+    require none
+    ensure  none
+is
+    return within(first, second, to = first)
+end steps_to
+
+function near(first: T: Modular, second: T) return Boolean
+    require none
+    ensure  none
+is
+    return within(first, second, to = first)
+end near
+`
+	wantModSrc(t, generic+"\nfunction probe(work: Weekday, other: Weekday) require none ensure none is\n    ok: Boolean = steps_to(work, other)\nend probe\n", "E_CONTRACT_MISSING", "Cyclic")
+	errs, _, _ := modCheck(t, generic+"\nfunction probe(work: Weekday, other: Weekday) require none ensure none is\n    ok: Boolean = near(work, other)\nend probe\n")
+	if len(errs) != 0 {
+		t.Errorf("a subset is Modular: %v", errs)
+	}
+}
+
+func TestWrapsAtEnds(t *testing.T) {
+	errs, _, pkg := modCheck(t, modProbe("same: Boolean = day == other"))
+	if len(errs) != 0 {
+		t.Fatalf("errors: %v", errs)
+	}
+	want := map[string]bool{"Day": true, "Weekday": false, "SlotIndex": true, "HourOfDay": true, "Steps": false, "Delay": false, "Heading": false}
+	for name, wrap := range want {
+		var ti *TypeInfo
+		for _, s := range pkg.Symbols[name] {
+			if s.Kind == SymType {
+				ti = s.Type
+			}
+		}
+		if ti == nil {
+			t.Fatalf("no type %s", name)
+		}
+		if got := WrapsAtEnds(ti); got != wrap {
+			t.Errorf("WrapsAtEnds(%s) = %v, want %v", name, got, wrap)
+		}
+	}
+}

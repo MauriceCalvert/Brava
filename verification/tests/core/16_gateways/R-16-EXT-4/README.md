@@ -10,6 +10,8 @@ Conformance fixtures for rule `R-16-EXT-4`, defined in [its specification chapte
 |---|---|
 | [`neg_dynamic_resolution.brava`](neg_dynamic_resolution.brava) | Is rejected (checks R-16-EXT-4). |
 | [`neg_libc_malloc.brava`](neg_libc_malloc.brava) | Is rejected (checks R-16-EXT-4). |
+| [`neg_mlock.brava`](neg_mlock.brava) | Is rejected (checks R-16-EXT-4, R-16-REGION-9). |
 | [`neg_mmap.brava`](neg_mmap.brava) | Is rejected (checks R-16-EXT-4). |
 | [`neg_renamed_decorated.brava`](neg_renamed_decorated.brava) | Is rejected (checks R-16-EXT-4). |
+| [`neg_virtual_lock.brava`](neg_virtual_lock.brava) | Is rejected (checks R-16-EXT-4, R-16-REGION-9). |
 | [`pos_other_foreign.brava`](pos_other_foreign.brava) | Compiles (checks R-16-EXT-4). |

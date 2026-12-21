@@ -237,7 +237,7 @@ theorem instTy_fn {sub : List (String × String)} : ∀ {t t' : Ty}, instTy sub 
   | .range .., _, h, _ | .integral, _, h, _ | .decimal .., _, h, _ | .float .., _, h, _
   | .boolean, _, h, _ | .enum .., _, h, _ | .record .., _, h, _ | .union .., _, h, _
   | .list _, _, h, _ | .set _, _, h, _ | .map .., _, h, _ | .fn .., _, h, _ | .iter _, _, h, _
-  | .handle _, _, h, _ | .opaque .., _, h, _ | .named .., _, h, _ => by simp only [instTy, Option.some.injEq] at h; exact h.symm
+  | .handle _, _, h, _ | .opaque .., _, h, _ | .enumSub .., _, h, _ | .named .., _, h, _ => by simp only [instTy, Option.some.injEq] at h; exact h.symm
 
 /-- A call's result type, with positions of list arguments substituted, keeps its closures. -/
 theorem resultTy_cloTy {pg : Program} {sub : List (String × String)} {t : Ty} {v : Val} (h : CloTy pg t v) :
@@ -261,7 +261,7 @@ theorem instTy_hasFn {sub : List (String × String)} : ∀ {t t' : Ty}, instTy s
   | .range .., _, h | .integral, _, h | .decimal .., _, h | .float .., _, h
   | .boolean, _, h | .enum .., _, h | .record .., _, h | .union .., _, h
   | .list _, _, h | .set _, _, h | .map .., _, h | .fn .., _, h | .iter _, _, h
-  | .handle _, _, h | .opaque .., _, h | .named .., _, h => by simp only [instTy, Option.some.injEq] at h; rw [h]
+  | .handle _, _, h | .opaque .., _, h | .enumSub .., _, h | .named .., _, h => by simp only [instTy, Option.some.injEq] at h; rw [h]
 
 /-- A value with the closures of a parameter's substituted type has those of its declared one. -/
 theorem instTy_cloTy_back {pg : Program} {sub : List (String × String)} {t t' : Ty} {v : Val}
@@ -353,7 +353,7 @@ theorem instTy_none_noFn {sub : List (String × String)} : ∀ {t : Ty}, instTy 
   | .range .., h | .integral, h | .decimal .., h | .float .., h
   | .boolean, h | .enum .., h | .record .., h | .union .., h
   | .list _, h | .set _, h | .map .., h | .fn .., h | .iter _, h
-  | .handle _, h | .opaque .., h | .named .., h => by simp [instTy] at h
+  | .handle _, h | .opaque .., h | .enumSub .., h | .named .., h => by simp [instTy] at h
 
 /-- The converse of `resultTy_cloTy`. -/
 theorem resultTy_cloTy_back {pg : Program} {sub : List (String × String)} {t : Ty} {v : Val}

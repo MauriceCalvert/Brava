@@ -15,7 +15,7 @@ import (
 // `is external` declarations) are emitted as `declare` externs.
 func (l *lowerer) lowerFunction(fd *parse.FunctionDecl, pkg string) {
 	l.lowerFunctionNamed(fd, pkg, "")
-	if e, ok := l.funcByDecl[fd]; ok && (l.sretEligible(fd) || l.tupEligible(fd)) {
+	if e, ok := l.funcByDecl[fd]; ok && (l.sretEligible(fd) || l.vretEligible(fd) || l.tupEligible(fd)) {
 		l.lowerSretVariant(fd, pkg, e.mangled) // finding #839
 	}
 	if e, ok := l.funcByDecl[fd]; ok && fd.Body != nil && l.reuseEligibleDecl(fd) {

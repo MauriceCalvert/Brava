@@ -22,7 +22,7 @@ func (l *lowerer) versionLoops(bl *oir.Builder, fn *oir.Func) {
 	if l.noLoops {
 		return
 	}
-	notes := bl.VersionLoops(fn, oir.LoopOptions{Tasks: l.usesTasks, Debug: l.debugMode, Runtime: l.runtime, Instance: l.instSubst != nil})
+	notes := bl.VersionLoops(fn, oir.LoopOptions{Tasks: l.usesTasks, Debug: l.debugMode, Runtime: l.runtime, Instance: l.instSubst != nil, Core: l.oirAuto != nil && l.oirAuto.core, NoIntervals: l.noIntervals})
 	if l.loopReport == "" {
 		return
 	}
@@ -76,6 +76,44 @@ func (e *oirEmitter) loopPrim(in *oir.Instr) bool {
 	}
 	var r string
 	switch in.What {
+	case "lr-sym":
+		// LR8: v <= count(xs) + c (in.Limit), the precondition that a position
+		// or an index reaching v + k is an element
+		v := i64(in.Args[0].V)
+		xs := e.load(in.Args[1].V)
+		if xs.ty != "ptr" {
+			e.refuse("loop-test-list")
+		}
+		n := l.seqWord(xs.reg, 0, "i64")
+		m, ok := e.reg(), e.reg()
+		e.emit("%s = add i64 %s, %d", m, n, in.Limit)
+		e.emit("%s = icmp sle i64 %s, %s", ok, v, m)
+		r = ok
+	case "lr-abs":
+		// LR8: |v| <= 2^j (in.Aux): an integer by its two bounds, a Real by its
+		// magnitude
+		x, xt := e.plain(in.Args[0].V)
+		switch {
+		case x.ty == "double":
+			l.ensureExtern("@llvm.fabs.f64")
+			mag, ok := e.reg(), e.reg()
+			e.emit("%s = call double @llvm.fabs.f64(double %s)", mag, x.reg)
+			e.emit("%s = fcmp ole double %s, 0x%016X", ok, mag, math.Float64bits(math.Ldexp(1, int(in.Aux))))
+			r = ok
+		case isIntType(x.ty) && x.ty != "i128" && xt != nil:
+			b := int64(0)
+			if in.Aux >= 0 {
+				b = int64(1) << uint(min(in.Aux, 62))
+			}
+			v := i64(in.Args[0].V)
+			ge, le, ok := e.reg(), e.reg(), e.reg()
+			e.emit("%s = icmp sge i64 %s, %d", ge, v, -b)
+			e.emit("%s = icmp sle i64 %s, %d", le, v, b)
+			e.emit("%s = and i1 %s, %s", ok, ge, le)
+			r = ok
+		default:
+			e.refuse("loop-test-abs-%s", x.ty)
+		}
 	case "lr-index":
 		// lo..hi is empty, or lies inside 1..count(xs): every position the
 		// loop reads is an element

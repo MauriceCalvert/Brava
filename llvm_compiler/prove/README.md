@@ -22,6 +22,8 @@ Package prove is the proof layer of bravac: the path-sensitive interval analysis
 | [`ir.go`](ir.go) |  |
 | [`itv.go`](itv.go) |  |
 | [`keys.go`](keys.go) |  |
+| [`modular.go`](modular.go) |  |
+| [`modular_test.go`](modular_test.go) |  |
 | [`pred.go`](pred.go) |  |
 | [`prove.go`](prove.go) |  |
 | [`prove_test.go`](prove_test.go) |  |

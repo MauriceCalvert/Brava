@@ -641,9 +641,7 @@ func narrowExact(rav *AVal, same bool, cur *AVal) (*AVal, bool) {
 		var base []int
 		switch {
 		case cur.K == AOfTy && cur.Ty != nil && cur.Ty.K == TEnum && cur.Ty.Name == nm:
-			for k := range cur.Ty.Lits {
-				base = append(base, k)
-			}
+			base = append(base, cur.Ty.enumOrds()...)
 		case cur.K == ALits && cur.Tag == nm:
 			base = cur.Ords
 		default:

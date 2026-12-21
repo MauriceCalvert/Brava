@@ -427,9 +427,16 @@ func (l *lowerer) inlineCopyTyped(dst, sd, src, n string, tag int) {
 // assigned to an inline local allocates nothing. Every other call keeps
 // the plain function and its heap result.
 
-// sretEligible reports whether fd has a result-slot variant. The
-// predicate depends on fd alone, so every module agrees on it.
-func (l *lowerer) sretEligible(fd *parse.FunctionDecl) bool {
+// sretEligible reports whether fd has a result-slot variant for a bounded
+// result. The predicate depends on fd alone, so every module agrees on it.
+func (l *lowerer) sretEligible(fd *parse.FunctionDecl) bool { return l.sretDecl(fd, false) }
+
+// vretEligible reports whether fd has a result-slot variant, under the same
+// name, for a group result held by value (sub-step 7.4, knob
+// -test-inline-values; with the knob off, never).
+func (l *lowerer) vretEligible(fd *parse.FunctionDecl) bool { return l.sretDecl(fd, true) }
+
+func (l *lowerer) sretDecl(fd *parse.FunctionDecl, byValue bool) bool {
 	if fd == nil || fd.Body == nil || fd.IntrinsicName != "" || fd.IsExternal ||
 		fd.IsSeparate || functionYields(fd) || len(fd.Returns) != 1 || fd.Name.Name == "main" || ownsEndReturn(fd) {
 		return false
@@ -444,7 +451,14 @@ func (l *lowerer) sretEligible(fd *parse.FunctionDecl) bool {
 		}
 	}
 	rt := sym.Type.Returns[0]
-	if !check.IsBounded(rt) || rt.Kind != check.TkSequence || rt.BoundedCap > maxInlineCap || l.collPartsHold(rt) {
+	if byValue {
+		// a result held by value: the variant writes the layout bytes into
+		// the caller's block. A generic function's instances have names of
+		// their own and no variant.
+		if !l.vretByValue(rt) || mentionsTypeParamFn(sym.Type) || len(genericParamNamesIn(l.cr, fd, l.instOrigParam)) > 0 {
+			return false
+		}
+	} else if !check.IsBounded(rt) || !isCollKind(rt.Kind) || inlineWords(rt) <= 0 || inlineWords(rt) > maxInlineCap || l.collPartsHold(rt) {
 		return false
 	}
 	ok := true
@@ -555,6 +569,21 @@ func (l *lowerer) paramReadOnly(fd *parse.FunctionDecl, i int) bool {
 				if inlineReadCalls[calleeIdent(x)] && len(x.Args) > 0 && isParam(x.Args[0].Value) {
 					allowed[x.Args[0].Value] = true
 				}
+				if len(x.Args) > 0 && isParam(x.Args[0].Value) && l.collUpdateCall(x) {
+					// `grown = append(xs, v)`: the Core update builds a new
+					// value from the parameter and keeps nothing of it
+					// (frameFromUpdate writes it into a frame block; a
+					// persistent update copies; an in-place one needs a
+					// sole holder, which a caller's block never is)
+					allowed[x.Args[0].Value] = true
+				}
+			case *parse.ConcatExpr:
+				// `grown = xs & ys`: a new value, each operand only read
+				for _, side := range []parse.Expr{x.Left, x.Right} {
+					if isParam(side) {
+						allowed[side] = true
+					}
+				}
 			case *parse.IndexExpr:
 				if x.Via == "" && isParam(x.Array) {
 					allowed[x.Array] = true
@@ -579,6 +608,28 @@ func (l *lowerer) paramReadOnly(fd *parse.FunctionDecl, i int) bool {
 		})
 	}
 	return ok
+}
+
+// collUpdateOps are the Core updates of a collection that return a new
+// value of it: `t = op(xs, ...)` builds t from xs and keeps nothing of xs.
+var collUpdateOps = map[string]bool{"append": true, "insert": true, "prepend": true, "remove": true,
+	"add": true, "put": true, "clear": true}
+
+// collUpdateCall reports a call of one of collUpdateOps resolved to the
+// Core operation (no user function of that name).
+func (l *lowerer) collUpdateCall(x *parse.CallExpr) bool {
+	id, ok := x.Func.(*parse.IdentExpr)
+	if !ok || !collUpdateOps[id.Name.Name] {
+		return false
+	}
+	sym := l.calleeSymOf(x)
+	if sym == nil {
+		return true
+	}
+	if fd, isFd := sym.Decl.(*parse.FunctionDecl); isFd {
+		return universeStub(fd)
+	}
+	return sym.Decl == nil && check.BuiltinFunctionNames()[id.Name.Name]
 }
 
 // Finding #855 (R-17-BOUNDED-1/-2): a BoundedSet(T, C) and a

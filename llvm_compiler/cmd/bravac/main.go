@@ -128,12 +128,10 @@ type flags struct {
 	// `target_triple` field wins — the flag is a default, not a
 	// post-load override.
 	target string
-	// warnLowering, when set, prints the lowerer's accumulated
-	// diagnostics (l.errors) as W_LOWER warnings on stderr. Off by
-	// default: finding #265 phase 1 keeps the surfacing opt-in so the
-	// existing fixture suite (which treats any stderr as failure) stays
-	// green while the exposed folds are fixed one by one. The eventual
-	// flip to a hard E_LOWER is tracked as a follow-up finding.
+	// warnLowering, when set, downgrades the lowerer's accumulated
+	// diagnostics (l.errors) from the default hard E_LOWER to W_LOWER
+	// warnings on stderr (an opt-out, finding #289; a refusal stays an
+	// error). Off by default.
 	warnLowering bool
 	// debugHeap, when set, links the guarded debug runtime
 	// (runtime_debug.obj) instead of runtime.obj — the -debug-heap
@@ -358,7 +356,7 @@ func run(args []string) error {
 	fs.StringVar(&f.coreCache, "core-cache", "", "a directory shared by every build where each Core unit is compiled and proven once, keyed by the build configuration, and reused by every program (R-00-VERIFY-9)")
 	fs.BoolVar(&f.keepChecks, "keep-checks", false, "keep the run-time check of every binding a proof discharged (the proof soundness sweep): a logic panic of a proven program is a missing obligation")
 	fs.Var(reportFlag{&f.loopReport}, "loop-report", "report on stderr each `for` loop kept as specified by the loop pass, with the reason (`file:line: loop kept as specified: <code>`); \"all\" lists the versioned loops too")
-	fs.StringVar(&f.loops, "loops", "on", "\"on\" versions the counted loops (oir/loops.go: a fast copy whose checks are decided before and after the loop, the loop as specified as its replay); \"off\" keeps every loop as built")
+	fs.StringVar(&f.loops, "loops", "on", "\"on\" versions the counted loops (oir/loops.go: a fast copy whose checks are decided before and after the loop, the loop as specified as its replay); \"shapes\" is \"on\" without the interval analysis (LR8); \"off\" keeps every loop as built")
 	fs.StringVar(&f.debugExpression, "debug-expression", "", "check a read-only Brava expression and emit its JSON evaluation plan")
 	fs.StringVar(&f.debugAssignment, "debug-check-assignment", "", "check one Brava assignment at a source location and emit a dry-run plan")
 	fs.StringVar(&f.debugValues, "debug-values", "", "evaluate --debug-expression over the JSON frame values in this file (- reads standard input)")
@@ -571,6 +569,13 @@ type compileContext struct {
 	// source, not its interface (R-12-CONST-13, unitConstantsMayCall)
 	forceSource int
 	inProgress  map[string]bool // cycle detection during stdlib load
+	// loadFailed: the package directories whose load failed. A unit that
+	// failed is not compiled again by each package that uses it, and its
+	// diagnostics are reported once, under its first use: in a layered
+	// package tree (the runtime's 128 units) the retries, and the
+	// diagnostics each repeats, multiply along every path to the failing
+	// unit, and the build never ended (finding #2770).
+	loadFailed map[string]bool
 	// Manifest is the resolved build manifest for this invocation —
 	// either loaded from `--manifest <path>` / `./manifest.brava`, or
 	// synthesised in-memory per R-14-MANIFEST-5 when neither is
@@ -1265,8 +1270,10 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	case "", "on":
 	case "off":
 		lopts.NoLoops = true
+	case "shapes":
+		lopts.NoIntervals = true
 	default:
-		return nil, fmt.Errorf("bravac: -loops=%q (want on or off)", f.loops)
+		return nil, fmt.Errorf("bravac: -loops=%q (want on, shapes or off)", f.loops)
 	}
 	lopts.InstructionSet = f.targetRecord().Set
 	if lopts.Runtime {
@@ -2637,6 +2644,13 @@ func (l *driverLoader) loadPackageDir(dirPath string, path []string, strict bool
 		}
 		return cf.publicSymbols, nil
 	}
+	if l.ctx.loadFailed[absDir] {
+		return nil, &check.LoadError{
+			Code: "E_USE_FAILED",
+			Message: fmt.Sprintf("package %q (directory %s) failed to compile; its diagnostics are reported once, under the first `use` of it",
+				dotted, absDir),
+		}
+	}
 	if l.ctx.inProgress[absDir] {
 		return nil, l.ctx.cycleError(absDir, dotted)
 	}
@@ -2652,10 +2666,19 @@ func (l *driverLoader) loadPackageDir(dirPath string, path []string, strict bool
 			return nil, ce
 		}
 		_ = strict // both strict and lenient roots surface E_USE_FAILED (brief 19 stage 7)
-		return nil, &check.LoadError{
+		failed := &check.LoadError{
 			Code:    "E_USE_FAILED",
 			Message: fmt.Sprintf("package %q (directory %s) found but failed to compile: %v", dotted, absDir, err),
 		}
+		// remembered, so no other package that uses it compiles it again
+		// (an import cycle is not: it names the load stack it was met on)
+		if l.ctx.importCycle == "" {
+			if l.ctx.loadFailed == nil {
+				l.ctx.loadFailed = map[string]bool{}
+			}
+			l.ctx.loadFailed[absDir] = true
+		}
+		return nil, failed
 	}
 	// A cycle recorded and swallowed inside a load that succeeded
 	// must not leak into a later failure (#517).
@@ -2980,6 +3003,9 @@ func writeObjectConfig(hash io.Writer, ctx *compileContext) {
 	// path reads it (compileParsed, reuseCachedObject, tryCacheHitSkip)
 	if f.loops == "off" {
 		fmt.Fprint(hash, "\x00loops-off")
+	}
+	if f.loops == "shapes" {
+		fmt.Fprint(hash, "\x00loops-shapes")
 	}
 	if f.promises != "" && f.promises != "normal" {
 		fmt.Fprintf(hash, "\x00promises:%s", f.promises)

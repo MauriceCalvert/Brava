@@ -8,8 +8,11 @@ Conformance fixtures for rule `R-02-MOD-5`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
-| [`lower_pending.brava`](lower_pending.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_min.brava`](neg_min.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_order.brava`](neg_order.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_range.brava`](neg_range.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_sort.brava`](neg_sort.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_within_unguarded.brava`](neg_within_unguarded.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_within_wrong_arc.brava`](neg_within_wrong_arc.brava) | Is rejected (checks R-02-MOD-5). |
+| [`prove_within.brava`](prove_within.brava) | Compiles (checks R-02-MOD-5). |
+| [`run_within.brava`](run_within.brava) | Compiles and runs to the expected output (checks R-02-MOD-5). |

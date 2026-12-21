@@ -8,6 +8,6 @@ Conformance fixtures for rule `R-02-MOD-6`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
-| [`lower_pending.brava`](lower_pending.brava) | Is rejected (checks R-02-MOD-6). |
 | [`neg_line.brava`](neg_line.brava) | Is rejected (checks R-02-MOD-6). |
 | [`neg_line_to_circle.brava`](neg_line_to_circle.brava) | Is rejected (checks R-02-MOD-6). |
+| [`run_convert.brava`](run_convert.brava) | Compiles and runs to the expected output (checks R-02-MOD-6). |

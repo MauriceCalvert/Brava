@@ -185,7 +185,7 @@ func (c *checker) ruleGenericCallContract(call *parse.CallExpr) {
 		// but the built-in numeric contracts it names are checked like any
 		// other (Discrete.image of a delta value, FX14; R-07-PARAM-3).
 		for ph, ct := range contracts {
-			if !numericContracts[ct] {
+			if !numericContracts[ct] && ct != "Cyclic" && ct != "Modular" { // R-02-MOD-8: `advance` of a bodyless declaration
 				delete(contracts, ph)
 			}
 		}
@@ -194,14 +194,23 @@ func (c *checker) ruleGenericCallContract(call *parse.CallExpr) {
 		return
 	}
 	bound := map[string]*TypeInfo{}
+	fixed := map[string]bool{}              // a placeholder some argument has a type for
+	firstLiteral := map[string]parse.Expr{} // the first literal argument typed by a placeholder
 	for i, a := range call.Args {
 		if a.Name.Name != "" || i >= len(fd.Params) {
 			continue // named arguments: positional mapping only
 		}
 		ph := directPlaceholder(fd.Params[i].Typ)
-		if ph == "" || isLiteralArg(a.Value) {
+		if ph != "" && isLiteralArg(a.Value) {
+			if firstLiteral[ph] == nil {
+				firstLiteral[ph] = a.Value
+			}
 			continue
 		}
+		if ph == "" {
+			continue
+		}
+		fixed[ph] = true
 		ti := c.cr.TypeOf[a.Value]
 		holds, ok := c.contractHolds(ti, contracts[ph])
 		if !ok {
@@ -224,6 +233,18 @@ func (c *checker) ruleGenericCallContract(call *parse.CallExpr) {
 			return
 		}
 		bound[ph] = ti
+	}
+	// A point written `n * S` is a number of its circle with no type of its own,
+	// so a placeholder of the contract Modular or Cyclic that only such points
+	// are given for has no type for the instance to count steps on (R-02-MOD-8,
+	// finding #2892): the point is bound to a type on its scale first.
+	for ph, lit := range firstLiteral {
+		if ct := contracts[ph]; (ct == "Modular" || ct == "Cyclic") && !fixed[ph] {
+			c.errorf(parse.NodeSpan(lit), "E_CONTRACT_MISSING",
+				"every argument typed by placeholder %s of %q is a number literal, which has no type on a circle to satisfy contract %s: bind the point to a type on its scale first (`zero: Sequence = 0 * Serial`), then pass the name (R-02-MOD-8)",
+				ph, fd.Name.Name, ct)
+			return
+		}
 	}
 }
 

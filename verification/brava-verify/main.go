@@ -410,7 +410,10 @@ func ensureBravacFresh(repo, bravac, backend string) (string, error) {
 		return bravac, nil
 	}
 	fmt.Fprintln(os.Stderr, "verify: bravac is stale; rebuilding...")
-	cmd := exec.Command("go", "build", "-o", expected, "./cmd/bravac")
+	// -buildvcs=false -trimpath: identical source gives an identical
+	// binary (the Core and proof cache keys hash bravac.exe); the same
+	// flags as llvm_compiler\ensure_bravac.ps1.
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-o", expected, "./cmd/bravac")
 	cmd.Dir = filepath.Join(repo, compilerDir)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

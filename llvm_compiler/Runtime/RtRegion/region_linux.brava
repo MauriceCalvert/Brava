@@ -13,6 +13,12 @@
 -- (IsShimFile) is the one place a memory system call may be made, and this
 -- is the shim's request for the arenas.
 --
+-- The fixed mode's region is also made resident (R-16-REGION-9): mlock
+-- locks its pages into RAM, which faults every page in, after prlimit64
+-- has raised the soft RLIMIT_MEMLOCK to the region's size when the hard
+-- limit allows it (a process with CAP_IPC_LOCK is bound by neither limit).
+-- region_os_resident is the one function that calls either.
+--
 -- The default ceiling is the control group's limit (cgroup v2
 -- /sys/fs/cgroup/memory.max, else v1
 -- /sys/fs/cgroup/memory/memory.limit_in_bytes) when the file is there and
@@ -40,6 +46,14 @@ public
 
     REGION_SYS_MUNMAP: Count = 11
 
+    REGION_SYS_MLOCK:  Count = 149
+
+    REGION_SYS_PRLIMIT: Count = 302
+
+    -- RLIMIT_MEMLOCK, the resource whose limit bounds the bytes a process
+    -- may lock.
+    REGION_RLIMIT_MEMLOCK: Count = 8
+
     -- PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
     REGION_PROT:   Count = 3
 
@@ -59,6 +73,30 @@ public
         end if
         return int_to_ptr(r)
     end region_os_take
+
+    -- region_os_resident(base, bytes): the `bytes` bytes at `base` (taken
+    -- by region_os_take) are locked into RAM, every page of them resident,
+    -- or FALSE when the kernel refuses: the lock limit (RLIMIT_MEMLOCK) is
+    -- below the region and cannot be raised to it, or the machine or the
+    -- control group has not that much memory to give (R-16-REGION-9). The
+    -- limit's pair of words (soft, hard) is read and written in the static
+    -- text buffer, beyond the 128 bytes the start-up message uses.
+    function region_os_resident(base: @Byte, bytes: Count) return Boolean is
+        lim: @Byte = ptr_add(ptr_add(static_block(), STATIC_TEXT), 256)
+        got: Count = region_syscall6(REGION_SYS_PRLIMIT, 0, REGION_RLIMIT_MEMLOCK, 0, ptr_to_int(lim), 0, 0)
+        if got == 0
+            need: Count = raw_add(bytes, ARENA_PAGE)
+            if raw_ult(load_i64(lim), need)
+                hard: Count = load_i64(ptr_add(lim, 8))
+                if raw_ult(hard, need)
+                    need = hard
+                end if
+                store_i64(lim, need)
+                _ = region_syscall6(REGION_SYS_PRLIMIT, 0, REGION_RLIMIT_MEMLOCK, ptr_to_int(lim), 0, 0, 0)
+            end if
+        end if
+        return region_syscall6(REGION_SYS_MLOCK, ptr_to_int(base), bytes, 0, 0, 0, 0) == 0
+    end region_os_resident
 
     -- region_os_give(base, bytes): the arena `region_os_take` returned goes
     -- back whole.

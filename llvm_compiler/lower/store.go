@@ -275,13 +275,29 @@ func (l *lowerer) emitAcquireAligned(reg, desc, size string, align int) {
 // platform's 16 bytes, which the 16-byte header keeps (D-RC-1).
 const storeHeaderAlign = 16
 
+// descriptorName is the name the debug heap's exit report gives the values
+// of the class, group or union ti (docs/debug_heap.md, `#@alloc-count`). An
+// instance of a generic one (`PriorityQueue(Score)`) has a TypeInfo without
+// a Symbol, so DisplayName answers the kind word ("class"); it is named by
+// its generic alone (`PriorityQueue`), and the records of one generic's
+// instances merge by name.
+func (l *lowerer) descriptorName(ti *check.TypeInfo) string {
+	name := check.DisplayName(l.cr, ti)
+	if name == "class" || name == "group" || name == "union" {
+		if bn, ok := l.declaredGenericBase(ti); ok {
+			return bn
+		}
+	}
+	return name
+}
+
 // objectDescriptor is storeDescriptor for the class or group layout gl:
 // its children are the release walk of its fields.
 func (l *lowerer) objectDescriptor(gl groupLayout) string {
 	ti := l.layoutOwner[gl.typeName]
 	name := gl.typeName
 	if ti != nil {
-		name = check.DisplayName(l.cr, ti)
+		name = l.descriptorName(ti)
 	}
 	return l.storeDescriptor(gl.typeName, storeKindObject, name, l.holdsChanEnd(ti), func() string {
 		// (a Releasable class is not counted, but its storage is given

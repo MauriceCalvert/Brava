@@ -475,7 +475,7 @@ theorem instTy_free (sub : List (String × String)) : ∀ t : Ty, t.hasPosition 
       simp [instTy, this]
   | .range .., _ | .integral, _ | .decimal .., _ | .float .., _ | .boolean, _ | .enum .., _
   | .record .., _ | .union .., _ | .list _, _ | .set _, _ | .map .., _
-  | .fn .., _ | .iter _, _ | .handle _, _ | .opaque .., _ | .named .., _ => by simp [instTy]
+  | .fn .., _ | .iter _, _ | .handle _, _ | .opaque .., _ | .enumSub .., _ | .named .., _ => by simp [instTy]
 
 theorem argSubst_lookup_aux {q y : String} : ∀ (ps : List Param) (args : List Expr),
     ((ps.zip args).filterMap fun (p, a) => match p.ty, a with

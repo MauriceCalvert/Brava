@@ -866,7 +866,149 @@ public
         return apply_offset(d, t, reading.shift)
     end from_utc
 
+    # ===================================================================
+    # 12. Recurring time of day (R-17-CLOCK-23, R-17-CLOCK-24)
+    # ===================================================================
+
+    # "Every day at 07:00" is a point on a circle of one nominal day
+    # (86_400 s of one microsecond each) and has no date. UTC time of day
+    # is not that circle: a leap second makes 23:59:60 a reading, so
+    # TimeOfDay stays a plain record. A DailyTime holds only readings
+    # 00:00:00 to 23:59:59.999999 and so names no leap second; it moves
+    # with the arithmetic of a modular scale (R-02-MOD-3 .. R-02-MOD-5).
+    # Its amounts are quantities in microseconds: a Duration crosses as
+    # `total_microseconds(d) * Microsecond`.
+    scale DayCircle as "µs" unit Microsecond modulo 86_400 * Second
+
+    type DailyTime is 0..86_399_999_999 scale DayCircle
+
+    # The recurring time of a time of day. Second 60 is a leap second,
+    # which occurs on a few particular dates and recurs on none, so a
+    # time of day that names it has no recurring time (R-17-CLOCK-23).
+    function daily(t: TimeOfDay) return DailyTime require t.second < 60 ensure none is
+        whole: ClockInt = ClockInt(t.hour) * 3_600 + ClockInt(t.minute) * 60 + ClockInt(t.second)
+        return (whole * 1_000_000 + ClockInt(t.microsecond)) * DayCircle
+    end daily
+
+    # The time of day a recurring time reads: exact, and never second 60.
+    function time_of_day(r: DailyTime) return TimeOfDay require none ensure time_of_day'result.second < 60 is
+        reading: ClockInt = ClockInt(r / DayCircle)
+        whole: ClockInt = Math.quotient(reading, 1_000_000)
+        return TimeOfDay(hour:        HourOfDay(Math.quotient(whole, 3_600)),
+                         minute:      MinuteOfHour(Math.remainder(Math.quotient(whole, 60), 60)),
+                         second:      SecondOfMinute(Math.remainder(whole, 60)),
+                         microsecond: MicrosecondOfSecond(Math.remainder(reading, 1_000_000)))
+    end time_of_day
+
+    # ISO 8601 text of a recurring time, "07:00:00", with six fractional
+    # digits when the microsecond part is not zero.
+    function format_daily(r: DailyTime) return String require none ensure none is
+        value_t: TimeOfDay = time_of_day(r)
+        text: String = f"{pad_number(PadValue(value_t.hour), 2)}:{pad_number(PadValue(value_t.minute), 2)}:{pad_number(PadValue(value_t.second), 2)}"
+        if value_t.microsecond > 0
+            text = text & "." & pad_number(PadValue(value_t.microsecond), 6)
+        end if
+        return text
+    end format_daily
+
+    # The first instant after `after` at which the recurring time `r`
+    # reads on the wall clock of `z`, or NONE when none lies before the
+    # end of the civil range (R-17-CLOCK-24).
+    function next_occurrence(r: DailyTime, after: Timestamp, z: Zone) return @Timestamp
+        require none ensure none
+    is
+        best: @Timestamp = NONE
+        if not in_civil_range(after)
+            return best
+        end if
+        centre: ClockInt = local_day(after, z)
+        for day in centre - 2 .. centre + 2
+            if day >= -1 and day <= LAST_CIVIL_DAY + 1
+                found: @Timestamp = occurrence_on(day, r, z)
+                if found?
+                    candidate: Timestamp = found
+                    if candidate > after
+                        if best?
+                            earliest: Timestamp = best
+                            if candidate < earliest
+                                best = candidate
+                            end if
+                        else
+                            best = candidate
+                        end if
+                    end if
+                end if
+            end if
+        end for
+        return best
+    end next_occurrence
+
+    # The last instant before `before` at which the recurring time `r`
+    # reads on the wall clock of `z`, or NONE when none lies after the
+    # start of the civil range (R-17-CLOCK-24). A `before` past the civil
+    # range has the last occurrence of the range.
+    function previous_occurrence(r: DailyTime, before: Timestamp, z: Zone) return @Timestamp
+        require none ensure none
+    is
+        best: @Timestamp = NONE
+        centre: ClockInt = LAST_CIVIL_DAY
+        if in_civil_range(before)
+            centre = local_day(before, z)
+        end if
+        for day in centre - 2 .. centre + 2
+            if day >= -1 and day <= LAST_CIVIL_DAY + 1
+                found: @Timestamp = occurrence_on(day, r, z)
+                if found?
+                    candidate: Timestamp = found
+                    if candidate < before
+                        if best?
+                            latest: Timestamp = best
+                            if candidate > latest
+                                best = candidate
+                            end if
+                        else
+                            best = candidate
+                        end if
+                    end if
+                end if
+            end if
+        end for
+        return best
+    end previous_occurrence
+
 private
+
+    # The last civil day, 9999-12-31, as days since 0001-01-01. A zone's
+    # offset is at most a day (ZoneShift), so the local days -1 and
+    # LAST_CIVIL_DAY + 1 can hold an occurrence inside the civil range and
+    # no day beyond them can.
+    LAST_CIVIL_DAY = 3_652_058
+
+    # The local civil day of the instant t in z, as days since 0001-01-01
+    # (-1 for a local date before 0001-01-01). t is in the civil range.
+    function local_day(t: Timestamp, z: Zone) return ClockInt require in_civil_range(t) ensure none is
+        utc: ClockInt, leap: Boolean = utc_seconds(t)
+        reading: ZoneRule = rule_at(z, ZoneSecond(utc - 719_162 * 86_400), TRUE)
+        return Math.quotient(utc + ClockInt(reading.shift), 86_400)
+    end local_day
+
+    # The instant at which local civil day `day` (days since 0001-01-01,
+    # -1 .. LAST_CIVIL_DAY + 1) reads `r` in z, resolved as to_utc resolves a
+    # local time (R-17-CLOCK-8): a time in a gap takes the offset before
+    # it, a repeated time its first occurrence. NONE when the instant lies
+    # outside the civil range.
+    function occurrence_on(day: ClockInt, r: DailyTime, z: Zone) return @Timestamp require none ensure none is
+        reading: ClockInt = ClockInt(r / DayCircle)
+        whole: ClockInt = Math.quotient(reading, 1_000_000)
+        micros: ClockInt = Math.remainder(reading, 1_000_000)
+        local: ClockInt = (day - 719_162) * 86_400 + whole
+        found: ZoneRule = rule_at(z, ZoneSecond(local), FALSE)
+        utc: ClockInt = day * 86_400 + whole - ClockInt(found.shift)
+        if utc < 0 or utc >= UTC_SECONDS_SPAN
+            return NONE
+        end if
+        return from_utc_microseconds(utc * 1_000_000 + micros)
+    end occurrence_on
 
     function zone_second(d: Date, t: TimeOfDay) return ZoneSecond require none ensure none is
         second: SecondOfMinute = t.second

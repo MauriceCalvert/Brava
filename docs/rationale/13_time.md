@@ -220,6 +220,56 @@ conversions once a `Zone` is in hand (`to_utc`, `from_utc`,
 a separate decision, which will keep the zone explicit.
 
 
+## 9. A recurring time of day
+
+"Every day at 07:00" is a different kind of value from "07:00 on 19
+December". The second is a position on the time line and a `TimeOfDay`
+with a `Date` names it; the first has no date and recurs, a point on a
+circle of one day. `DailyTime` is that point, on the modular scale
+`DayCircle` (rationale 38), so that moving it, measuring the wait between
+two of them and asking whether one lies in a window that crosses midnight
+need no hand-written wrap: `+`, `ahead`, `nearest` and `within` come with
+the scale.
+
+**Why the circle is nominal.** A quantity is modular only where its period
+is exact. A UTC day is 86 400 s except on a day with a leap second, and a
+local day is 23, 24 or 25 hours at a daylight-saving transition, so
+neither is a period. The circle is the wall clock's own: one day of
+86 400 nominal seconds, in which 02:30 is a reading whether or not it
+happened that night. The irregularity is kept where it can be handled, at
+the crossing to the time line. `next_occurrence` and `previous_occurrence`
+go back through the zone and the leap-second table, and what they do in a
+gap and in a fold is what `to_utc` already does there (R-17-CLOCK-8), so
+there is one rule for a local time that is skipped or repeated and not two.
+
+**Why `TimeOfDay` is unchanged and `daily` refuses second 60.** `TimeOfDay`
+is a UTC reading and has second 60. A leap second recurs on no day, so it
+has no point on the circle, and the choices left are to read it as another
+time (23:59:59 or 00:00:00), which loses a fact the caller gave, or to
+refuse. `daily` refuses, as a precondition the prover discharges for a
+program that tested the second: a time of day from `parse_time` is
+checked, one built from literals is proven.
+
+**Why microseconds.** Every quantity in `Time` is a count of microseconds
+(R-17-CLOCK-10) and the circle keeps that unit, so a `TimeOfDay` and a
+`DailyTime` convert without rounding in either direction.
+
+**Why `@Timestamp`, and why `Timestamp`.** An occurrence may lie beyond the
+civil range, which ends in 9999: the honest result is "none", and a
+saturated value would make a loop that waits for it spin. An `Instant` has
+no epoch, no date and no zone (R-17-CLOCK-12), so it cannot say when a
+time of day next occurs; the argument is a `Timestamp`, which a program
+reads from `now()`.
+
+**What stays awkward.** The amount of a `DailyTime` is a quantity in
+microseconds, not a `Duration`, so a program that mixes them writes
+`total_microseconds(d) * Microsecond`, and `ahead` is the nominal wait: on
+the night the clocks change the wait on the time line is an hour shorter
+or longer, and a program that cares takes the difference of two
+occurrences. A repeated reading occurs once, so a program that wants the
+second 02:30 of the autumn night asks for it as an instant.
+
+
 ## Summary
 
 | Concept | Mechanism | Spec |
@@ -235,3 +285,4 @@ a separate decision, which will keep the zone explicit.
 | Platform binding | Five provider slots; `ClockMocked` with auto-advance | §17.14.6, §12.14 |
 | Two packages | `Time` (pure) computes; `Clock` reads the machine | §17.14, R-00-PURITY-1 |
 | Civil calendar | `Date`/`TimeOfDay` groups; whole-day arithmetic; zones explicit | §17.14.3, §17.14.7 |
+| Recurring time of day | `DailyTime`, a point on the nominal day's circle; `next_occurrence` / `previous_occurrence` back to the time line | §17.14.8 |

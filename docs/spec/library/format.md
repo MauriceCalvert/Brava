@@ -110,6 +110,15 @@ when there are several; an integer exponent other than one is written
 in superscript digits and a fractional one as `^(p/q)`. The symbol is a
 string the compiler supplies at the call (R-02-UNIT-11).
 
+A point of a modular scale (R-02-MOD-1) prints its residue, which is the
+reading it holds: in `[0, P)`, or in `(-P/2, P/2]` on a `centred` scale,
+whatever sum or `n * S` produced it (R-02-MOD-3). A cyclic enumeration
+(R-02-CYCLIC-1) prints its member's name (R-17-FORMAT-4), and the amount
+`ahead` or `nearest` returns prints in the unit of the scale. `fixed`
+rounds the residue as R-17-FORMAT-1 states, and a rounding that reaches the
+period prints the period (`359.96` at one place is `360.0°`): the text is
+a rounded reading and not a value of the type, and it is never reduced.
+
 To print the bare number, divide by the unit (R-02-UNIT-5); to print in
 another unit, convert (R-02-UNIT-9).
 
@@ -122,6 +131,9 @@ f"{torque}"                           # "35.0 N·m/rad"  a type prints the way i
 f"{force * arm}"                      # "35.0 N·m"      an intermediate prints what it was made of
 f"{noon}"                             # "21.5 °C"       a point, with its scale's symbol
 f"{heading}"                          # "270.0°"        no space before a degree sign
+f"{350.0 * Compass + 30.0 * Degree}"  # "20.0°"         a point of a circle prints its residue
+f"{west}"                             # "-90 °E"        a centred scale: the signed residue
+f"{fixed(bearing, 1, HalfEven)}"      # "360.0°"        bearing is 359.96: a rounded reading, not reduced
 ```
 
 *Non-normative status note.* Implemented for `to_string`, `fixed` and

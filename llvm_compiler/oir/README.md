@@ -13,12 +13,15 @@ A typed A-normal form of each Brava function over numbered variables and basic b
 | [`export.go`](export.go) |  |
 | [`export_test.go`](export_test.go) |  |
 | [`insert.go`](insert.go) |  |
+| [`intervals.go`](intervals.go) |  |
+| [`intervals_test.go`](intervals_test.go) |  |
 | [`ir.go`](ir.go) |  |
 | [`lazy.go`](lazy.go) |  |
 | [`loops.go`](loops.go) |  |
 | [`loops_apply.go`](loops_apply.go) |  |
 | [`loops_shapes.go`](loops_shapes.go) |  |
 | [`loops_test.go`](loops_test.go) |  |
+| [`modular.go`](modular.go) |  |
 | [`oir_test.go`](oir_test.go) |  |
 | [`rep.go`](rep.go) |  |
 | [`rule_l_test.go`](rule_l_test.go) |  |

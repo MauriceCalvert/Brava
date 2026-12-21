@@ -23,7 +23,10 @@ cd /d ..\llvm_compiler
 if not exist bin mkdir bin
 set /p BRAVA_VERSION=<..\VERSION
 if "%BRAVA_VERSION%"=="" ( echo ERROR: VERSION is missing or empty & exit /b 1 )
-go build -ldflags "-X main.languageVersion=%BRAVA_VERSION%" -o bin\bravac.exe .\cmd\bravac\|| exit /b 1
+rem -buildvcs=false -trimpath: identical source gives an identical binary
+rem whichever commit or worktree builds it (the Core and proof cache keys
+rem hash bravac.exe); see llvm_compiler\ensure_bravac.ps1.
+go build -buildvcs=false -trimpath -ldflags "-X main.languageVersion=%BRAVA_VERSION%" -o bin\bravac.exe .\cmd\bravac\|| exit /b 1
 rem rt.bat rebuilds runtime\runtime.obj when it is older than any
 rem runtime\*.brava source or rt.bat itself. The freshness gate
 rem inside rt.bat keeps this call near-free when the cache is hot.

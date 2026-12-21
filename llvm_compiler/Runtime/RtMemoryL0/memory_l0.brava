@@ -47,6 +47,26 @@ public
 
     STORE_TC_MAX:    Count = 64
 
+    -- The thread's cache of recently freed medium blocks (finding #2824,
+    -- stage C of #2700): a block of the region of 1 KiB up to (not
+    -- including) 512 KiB, in nine classes of power-of-two sizes (class k
+    -- holds blocks of at least 1 KiB << k, region header included), is
+    -- kept on a list in the thread's Store words, after the pool's eight
+    -- classes: per class a head and a count, at most store_mc_cap blocks.
+    -- A request of the class takes one without the region's lock, which
+    -- every thread's medium request otherwise waits for. The cache is for
+    -- the elastic mode only: the fixed region (R-16-REGION-1) keeps every
+    -- free block in the allocator, and a secret block is never kept.
+    -- A block served from the cache is zeroed on request as a fresh one is;
+    -- a request the region refuses flushes the thread's cache and asks again,
+    -- so the cache never turns a request the region could serve into an
+    -- AllocationFailure of the thread that holds it.
+    STORE_MC_BASE:    Count = 160
+
+    STORE_MC_CLASSES: Count = 9
+
+    STORE_MC_MIN:     Count = 1024
+
     -- The size class of a block of `total` bytes (header included,
     -- total <= STORE_SMALL_MAX).
     function store_class(total: Count) return Count is
@@ -208,7 +228,7 @@ public
         if not budget_reserve(STORE_SLAB)
             return NONE
         end if
-        slab: @Byte = region_alloc(STORE_SLAB, FALSE)
+        slab: @Byte = store_region_alloc(STORE_SLAB, FALSE)
         if not slab?
             budget_refund(STORE_SLAB)
             return NONE
@@ -238,15 +258,34 @@ public
                 return NONE
             end if
         end if
-        big: @Byte = region_alloc(raw_add(total, prefix), zeroed)
+        want: Count = raw_add(total, prefix)
+        big: @Byte = NONE
+        cls: Count = STORE_MC_CLASSES
+        if (not secret) and (not region_is_fixed())
+            cls = store_mc_class_for(want)
+        end if
+        if cls < STORE_MC_CLASSES
+            -- a medium block: the thread's own free block of the class, else
+            -- a block of the class's size from the region
+            big = store_mc_pop(cls)
+            if big?
+                if zeroed
+                    region_zero(big, raw_add(ptr_to_int(big), raw_bit_and(raw_add(want, 7), raw_sub(0, 8))))
+                end if
+            else
+                big = store_region_alloc(raw_sub(raw_shift_left(STORE_MC_MIN, cls), REGION_HEADER), zeroed)
+            end if
+        else
+            big = store_region_alloc(want, zeroed)
+        end if
         if not big?
             if prefix <> 0
-                budget_refund(raw_add(total, prefix))
+                budget_refund(want)
             end if
             return NONE
         end if
         if prefix <> 0
-            store_i64(big, raw_add(total, prefix))
+            store_i64(big, want)
             big = ptr_add(big, prefix)
         end if
         descriptor: Count = kind
@@ -257,6 +296,142 @@ public
         store_i64(ptr_add(big, 8), 1)
         return ptr_add(big, STORE_HEADER)
     end store_big_acquire
+
+public
+
+    -- region_alloc, and when the region has no room the thread's cached
+    -- medium blocks go back to it and the request is made again.
+    function store_region_alloc(bytes: Count, zeroed: Boolean) return @Byte is
+        p: @Byte = region_alloc(bytes, zeroed)
+        if p?
+            return p
+        end if
+        if store_mc_flush() == 0
+            return NONE
+        end if
+        return region_alloc(bytes, zeroed)
+    end store_region_alloc
+
+public
+
+    -- The class of a medium request of `want` bytes of block payload (the
+    -- smallest class whose block holds it), or STORE_MC_CLASSES when the
+    -- request is not medium: at most 256 KiB less the region's header.
+    function store_mc_class_for(want: Count) return Count is
+        cls: Count = 0
+        while cls < STORE_MC_CLASSES
+            if not raw_ult(raw_sub(raw_shift_left(STORE_MC_MIN, cls), REGION_HEADER), want)
+                return cls
+            end if
+            cls = raw_add(cls, 1)
+        end while
+        return STORE_MC_CLASSES
+    end store_mc_class_for
+
+public
+
+    -- How many blocks of a class the thread keeps: 256 KiB of them, at
+    -- least 2 and at most 64.
+    function store_mc_cap(cls: Count) return Count is
+        cap: Count = raw_shift_right(262144, raw_add(10, cls))
+        if cap < 2
+            return 2
+        end if
+        if cap > 64
+            return 64
+        end if
+        return cap
+    end store_mc_cap
+
+public
+
+    -- The cell (head, count) of a class in the thread's Store words.
+    function store_mc_cell(cls: Count) return @Byte is
+        return ptr_add(store_thread(), raw_add(STORE_MC_BASE, raw_shift_left(cls, 4)))
+    end store_mc_cell
+
+public
+
+    -- The payload of a cached block of the class, NONE when the thread has
+    -- none.
+    function store_mc_pop(cls: Count) return @Byte is
+        cell: @Byte = store_mc_cell(cls)
+        p: @Byte = load_ptr(cell)
+        if not p?
+            return NONE
+        end if
+        store_ptr(cell, load_ptr(p))
+        store_i64(ptr_add(cell, 8), raw_sub(load_i64(ptr_add(cell, 8)), 1))
+        return p
+    end store_mc_pop
+
+public
+
+    -- The block `whole` of the region is kept by the thread: TRUE, or FALSE
+    -- when the block is not a medium one or the class holds its share.
+    function store_mc_push(whole: @Byte) return Boolean is
+        word: Count = load_i64(ptr_add(whole, raw_sub(0, REGION_HEADER)))
+        if raw_bit_and(word, REGION_OWN) <> 0
+            return FALSE
+        end if
+        size: Count = raw_bit_and(word, raw_sub(0, 16))
+        cls: Count = 0
+        if raw_ult(size, STORE_MC_MIN)
+            return FALSE
+        end if
+        while cls < raw_sub(STORE_MC_CLASSES, 1) and not raw_ult(size, raw_shift_left(STORE_MC_MIN, raw_add(cls, 1)))
+            cls = raw_add(cls, 1)
+        end while
+        if not raw_ult(size, raw_shift_left(STORE_MC_MIN, STORE_MC_CLASSES))
+            return FALSE
+        end if
+        cell: @Byte = store_mc_cell(cls)
+        n: Count = load_i64(ptr_add(cell, 8))
+        if not raw_ult(n, store_mc_cap(cls))
+            return FALSE
+        end if
+        store_ptr(whole, load_ptr(cell))
+        store_ptr(cell, whole)
+        store_i64(ptr_add(cell, 8), raw_add(n, 1))
+        return TRUE
+    end store_mc_push
+
+public
+
+    -- Every block the thread keeps goes back to the region; how many.
+    function store_mc_flush() return Count is
+        freed: Count = 0
+        cls: Count = 0
+        while cls < STORE_MC_CLASSES
+            p: @Byte = store_mc_pop(cls)
+            while p?
+                region_free(p)
+                freed = raw_add(freed, 1)
+                p = store_mc_pop(cls)
+            end while
+            cls = raw_add(cls, 1)
+        end while
+        return freed
+    end store_mc_flush
+
+public
+
+    -- Whether a released task stack may be kept for the next task instead of
+    -- going back (sched_reap): in the elastic mode only, with no memory
+    -- budget to give back to; the fixed region keeps every free block in the
+    -- allocator (R-16-REGION-1).
+    function store_stacks_keepable() return Boolean is
+        return (not region_is_fixed()) and store_budget_limit() == 0
+    end store_stacks_keepable
+
+public
+
+    -- store_cache_flush(): a thread that goes idle gives its cached medium
+    -- blocks back to the region, so an idle program holds none of them
+    -- (R-16-REGION-5).
+    function store_cache_flush() is
+        _ = store_mc_flush()
+    end store_cache_flush
 
 public
 
@@ -273,6 +448,11 @@ public
                 wipe_secret_bytes(ptr_add(base, STORE_HEADER), raw_sub(raw_sub(extent, STORE_HEADER), STORE_HEADER))
             end if
             budget_refund(extent)
+        end if
+        if (not secret) and (not region_is_fixed())
+            if store_mc_push(whole)
+                return
+            end if
         end if
         region_free(whole)
     end store_big_free

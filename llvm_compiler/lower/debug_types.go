@@ -206,6 +206,15 @@ func (e *oirEmitter) debugTypeAtDepth(ti *check.TypeInfo, llvm string, depth int
 	case ti.Kind == check.TkDecimal && llvm == "i128":
 		storageName = fmt.Sprintf("__BravaDelta %d", ti.DecScale)
 	}
+	// A quantity or a point carries its symbol in the marker (a unit has
+	// no run-time representation, R-02-UNIT-11, so the debugger cannot
+	// read it from the value): "<marker> | <symbol>", the symbol as
+	// R-17-FORMAT-6 prints it.
+	if storageName != llvm {
+		if sym := debugUnitSymbol(ti); sym != "" {
+			storageName += debugUnitSep + sym
+		}
+	}
 	storage := d.unique(fmt.Sprintf("!DIBasicType(name: %s, size: %d, encoding: %s)", debugQuote(llvm), bits, encoding))
 	if storageName != llvm {
 		// LLDB replaces a base type's name with its own builtin's; a
@@ -213,6 +222,26 @@ func (e *oirEmitter) debugTypeAtDepth(ti *check.TypeInfo, llvm string, depth int
 		storage = d.unique(fmt.Sprintf("!DIDerivedType(tag: DW_TAG_typedef, name: %s, baseType: %s)", debugQuote(storageName), storage))
 	}
 	return d.unique(fmt.Sprintf("!DIDerivedType(tag: DW_TAG_typedef, name: %s, baseType: %s)", name, storage))
+}
+
+// debugUnitSep separates a formatter marker from the unit symbol that
+// follows it (brava_lldb splits on it).
+const debugUnitSep = " | "
+
+// debugUnitSymbol is the symbol R-17-FORMAT-6 prints after a value of ti:
+// that of its scale for a point, of its unit for a quantity, "" for a
+// plain number.
+func debugUnitSymbol(ti *check.TypeInfo) string {
+	if ti == nil {
+		return ""
+	}
+	if ti.Scale != nil {
+		return ti.Scale.Text()
+	}
+	if u := check.UnitOfType(ti); !u.IsOne() {
+		return u.Text()
+	}
+	return ""
 }
 
 func (e *oirEmitter) debugTypeName(ti *check.TypeInfo, depth int) string {

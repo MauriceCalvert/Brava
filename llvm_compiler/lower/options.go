@@ -95,6 +95,9 @@ type Options struct {
 	LoopReport string
 	// NoLoops: do not version loops (-loops=off), for comparing builds.
 	NoLoops bool
+	// NoIntervals: the loop pass without the interval analysis, LR8
+	// (-loops=shapes), for comparing builds.
+	NoIntervals bool
 }
 
 // testRuntimeFacts is the record a unit is lowered against when Options

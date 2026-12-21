@@ -2,12 +2,76 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+// deadPid is the id of a process that has already exited: this test binary
+// run on no test.
+func deadPid(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "BRAVAC_TOOLRUN_HELPER=")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the helper process: %v", err)
+	}
+	if processAlive(cmd.Process.Pid) {
+		t.Skipf("process %d is running again (its id was reused)", cmd.Process.Pid)
+	}
+	return cmd.Process.Pid
+}
+
+// lockResult is what a coreCacheLock call running in its own goroutine
+// returned.
+type lockResult struct {
+	unlock func()
+	err    error
+}
+
+// startLock calls coreCacheLock in a goroutine; the result arrives on the
+// channel once the lock is taken.
+func startLock(dir, stem string) <-chan lockResult {
+	ch := make(chan lockResult, 1)
+	go func() {
+		u, err := coreCacheLock(dir, stem)
+		ch <- lockResult{u, err}
+	}()
+	return ch
+}
+
+// expectLock fails the test unless the lock is taken within d.
+func expectLock(t *testing.T, ch <-chan lockResult, d time.Duration, what string) func() {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("%s: %v", what, r.err)
+		}
+		return r.unlock
+	case <-time.After(d):
+		t.Fatalf("%s: the lock was not taken within %v", what, d)
+		return nil
+	}
+}
+
+// expectWaiting fails the test if the lock is taken within d; a lock that
+// is taken then is released again so the goroutine ends.
+func expectWaiting(t *testing.T, ch <-chan lockResult, d time.Duration, what string) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if r.unlock != nil {
+			r.unlock()
+		}
+		t.Fatalf("%s: the lock was taken at once, it should have been waited for", what)
+	case <-time.After(d):
+	}
+}
 
 func cacheCompile(root, src, out, cache string) error {
 	fake := &fakeRunner{succeed: map[string]bool{"opt": true, "llc": true}, produceOutput: true}
@@ -106,4 +170,82 @@ func TestCoreCacheLockSerialises(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
+}
+
+// TestCoreCacheLockDeadHolder — a compile that is killed holds its locks to
+// the end. A lock that names a process that is gone is taken over at once,
+// not after coreCacheStale, and the lock then names the new holder.
+func TestCoreCacheLockDeadHolder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unit.lock")
+	if err := os.WriteFile(path, []byte(strconv.Itoa(deadPid(t))+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unlock := expectLock(t, startLock(dir, "unit"), 5*time.Second, "lock of a dead holder")
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(got)) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("the taken lock names %q, want this process (%d)", got, os.Getpid())
+	}
+	unlock()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the lock was not released (stat err = %v)", err)
+	}
+}
+
+// TestCoreCacheLockLiveHolderWaits — a lock that names a running process is
+// waited for, however it came about, and is taken once it is released.
+func TestCoreCacheLockLiveHolderWaits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unit.lock")
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getppid())+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !processAlive(os.Getppid()) {
+		t.Skip("the parent process is not running")
+	}
+	ch := startLock(dir, "unit")
+	expectWaiting(t, ch, 700*time.Millisecond, "lock of a running holder")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	expectLock(t, ch, 5*time.Second, "lock after its holder released it")()
+}
+
+// TestCoreCacheLockUnnamedHolderWaits — a lock that names no process (the
+// holder has created it and not yet written its id, or the text is not an
+// id) is not taken early: only the age rule applies to it.
+func TestCoreCacheLockUnnamedHolderWaits(t *testing.T) {
+	for _, text := range []string{"", "\n", "not a pid\n", "0\n", "-5\n"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "unit.lock")
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ch := startLock(dir, "unit")
+		expectWaiting(t, ch, 500*time.Millisecond, "lock that names no process: "+strconv.Quote(text))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		expectLock(t, ch, 5*time.Second, "lock after it was released")()
+	}
+}
+
+// TestCoreCacheLockOldLiveHolderTaken — the age rule stays as the fallback:
+// a lock older than coreCacheStale is taken over even when the process it
+// names is still running (an id reused by another process, or a holder
+// that hangs).
+func TestCoreCacheLockOldLiveHolderTaken(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unit.lock")
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getppid())+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * coreCacheStale)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	expectLock(t, startLock(dir, "unit"), 5*time.Second, "old lock of a running holder")()
 }

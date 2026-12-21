@@ -104,6 +104,7 @@ func (p *loopPlan) apply() {
 		x.Limit = p.tripLimit()
 		tests = append(tests, x)
 	}
+	tests = append(tests, p.extra...) // LR8: the preconditions S
 	head := lp.Head
 	// FPre
 	fpre := nb("lr.fast.pre", pre)
@@ -254,4 +255,24 @@ func (p *loopPlan) apply() {
 		dst.Term = nt
 	}
 	fpb.Term = Term{Tag: TGoto, To: []int{clone[lp.Head]}}
+}
+
+// applyInPlace is the loop whose checks the intervals decide with no test
+// (LR8, S empty): the marks go on the loop's own instructions and a decided
+// presence test becomes a jump. Nothing is copied.
+func (p *loopPlan) applyInPlace() {
+	fn := p.fn
+	for bi := range p.in {
+		b := fn.Blocks[bi]
+		for _, x := range b.Instrs {
+			if p.noCheck[x] {
+				x.NoCheck = true
+				x.Raise = false
+			}
+		}
+		if tgt, ok := p.foldCbr[bi]; ok {
+			t := b.Term
+			b.Term = Term{Tag: TGoto, To: []int{tgt}, Src: t.Src, Inline: t.Inline, ScopeCopy: t.ScopeCopy}
+		}
+	}
 }

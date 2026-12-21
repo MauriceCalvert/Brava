@@ -466,6 +466,9 @@ func (c *checker) scanAllocSites(fd *parse.FunctionDecl) []allocSite {
 		s.span = parse.NodeSpan(n)
 		sites = append(sites, s)
 	}
+	if s, ok := c.boundedResultSite(fd); ok {
+		sites = append(sites, s)
+	}
 	promote := func(n parse.Node, target *TypeInfo, v parse.Expr) {
 		if c.promotesToRef(target, v) {
 			add(n, allocSite{op: "the promotion of a " + DisplayName(c.cr, c.cr.TypeOf[v]) + " value to an @ reference"})

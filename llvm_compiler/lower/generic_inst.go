@@ -598,25 +598,35 @@ func (l *lowerer) declaredTypeName(ti *check.TypeInfo) bool {
 	return sym != nil && sym.Kind == check.SymType && sym.Name != "" && sym.Type == ti
 }
 
+// declaredGenericBase is the declared name of the generic group, class or
+// union ti was instantiated from (`Vector` for `Vector(DfsNumber)`); ok is
+// false when no declared name is found.
+func (l *lowerer) declaredGenericBase(ti *check.TypeInfo) (string, bool) {
+	isName := func(s string) bool { return s != "" && s != "group" && s != "class" && s != "union" }
+	if ti.ClassName != "" {
+		return ti.ClassName, true
+	}
+	if base := l.cr.GenericBase(ti); base != nil && base != ti {
+		if bn := l.baseTypeName(base); isName(bn) {
+			return bn, true
+		}
+		if base.ClassName != "" {
+			return base.ClassName, true
+		}
+	}
+	if bn := l.baseTypeName(ti); isName(bn) {
+		return bn, true
+	}
+	return "", false
+}
+
 // genericBaseName is the declared name of the generic group, class or
 // union a type-argument instance ti was instantiated from (`Vector` for
 // `Vector(DfsNumber)`). When no name is found it answers the kind word
 // with ti's field and case names, so two different generic bases over
 // the same arguments still name different instances.
 func (l *lowerer) genericBaseName(ti *check.TypeInfo) string {
-	isName := func(s string) bool { return s != "" && s != "group" && s != "class" && s != "union" }
-	if ti.ClassName != "" {
-		return ti.ClassName
-	}
-	if base := l.cr.GenericBase(ti); base != nil && base != ti {
-		if bn := l.baseTypeName(base); isName(bn) {
-			return bn
-		}
-		if base.ClassName != "" {
-			return base.ClassName
-		}
-	}
-	if bn := l.baseTypeName(ti); isName(bn) {
+	if bn, ok := l.declaredGenericBase(ti); ok {
 		return bn
 	}
 	name := check.DisplayName(l.cr, ti)

@@ -21,7 +21,10 @@ cd /d "%ROOT%llvm_compiler"
 if not exist bin mkdir bin
 set /p BRAVA_VERSION=<"%ROOT%VERSION"
 if "%BRAVA_VERSION%"=="" ( echo ERROR: VERSION is missing or empty & exit /b 1 )
-go build -ldflags "-X main.languageVersion=%BRAVA_VERSION%" -o bin\bravac.exe .\cmd\bravac\|| exit /b 1
+rem -buildvcs=false -trimpath: identical source gives an identical binary
+rem whichever commit or worktree builds it (the Core and proof cache keys
+rem hash bravac.exe); see ensure_bravac.ps1.
+go build -buildvcs=false -trimpath -ldflags "-X main.languageVersion=%BRAVA_VERSION%" -o bin\bravac.exe .\cmd\bravac\|| exit /b 1
 if not exist bin\brava_lldb mkdir bin\brava_lldb
 copy /Y debug\brava_lldb\*.py bin\brava_lldb\ >nul || exit /b 1
 rem rt.bat brings the default runtime (Runtime\runtime.units, its units'

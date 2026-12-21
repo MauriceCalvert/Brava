@@ -846,6 +846,28 @@ public
         return w
     end seq_wide_buf
 
+    -- seq_insertion_slots(s, kind): the stable insertion sort of the narrow
+    -- slots of s on the slots themselves (the debug runtime checks each
+    -- slot against the buffer of s).
+    function seq_insertion_slots(s: @Byte, kind: Count) is
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        tag: Count = seq_tag(s)
+        n: Count = load_i64(s)
+        i: Count = 1
+        while i < n
+            v: Count = slot_load(data, i, tag)
+            j: Count = i
+            while j > 0
+                prev: Count = slot_load(data, raw_sub(j, 1), tag)
+                exit when not seq_less(v, prev, kind)
+                slot_store(data, j, tag, prev)
+                j = raw_sub(j, 1)
+            end while
+            slot_store(data, j, tag, v)
+            i = raw_add(i, 1)
+        end while
+    end seq_insertion_slots
+
     -- Stable insertion sort of [lo, hi): shift elements strictly greater
     -- than v up, so equal elements keep source order.
     function seq_insertion(buf: @Byte, lo: Count, hi: Count, kind: Count) is
@@ -863,6 +885,178 @@ public
             i = raw_add(i, 1)
         end while
     end seq_insertion
+
+    -- The sort of a value in frame or interior storage (an inline bounded
+    -- List or Set, immortal count) works on its own slots, whatever their
+    -- width, and takes nothing from the Store: a bounded value sorts without
+    -- an allocation in the steady state (R-14-NOALLOC-3, R-14-NOALLOC-10).
+    -- The runs are built by the stable insertion sort and joined by SymMerge
+    -- (Dudzinski and Dydek, as the Go library's stable sort): a stable merge
+    -- of two adjacent runs in place, by rotations, O(n log n) comparisons and
+    -- O(n log^2 n) moves, recursion depth at most log2 n. An unbounded List
+    -- keeps the scratch-buffer merge of seq_sort_minrun, which moves less.
+
+    -- seq_swap_slots(s, data, tag, i, j): exchange two slots
+    function seq_swap_slots(s: @Byte, data: @Byte, tag: Count, i: Count, j: Count) is
+        x: Count = slot_load(data, i, tag)
+        slot_store(data, i, tag, slot_load(data, j, tag))
+        slot_store(data, j, tag, x)
+    end seq_swap_slots
+
+    -- seq_reverse_slots(s, data, tag, lo, hi): reverse the slots [lo, hi)
+    function seq_reverse_slots(s: @Byte, data: @Byte, tag: Count, lo: Count, hi: Count) is
+        i: Count = lo
+        j: Count = hi
+        while raw_add(i, 1) < j
+            j = raw_sub(j, 1)
+            seq_swap_slots(s, data, tag, i, j)
+            i = raw_add(i, 1)
+        end while
+    end seq_reverse_slots
+
+    -- seq_rotate_slots(s, data, tag, lo, mid, hi): [lo, mid) and [mid, hi)
+    -- exchange places, each run's order kept
+    function seq_rotate_slots(s: @Byte, data: @Byte, tag: Count, lo: Count, mid: Count, hi: Count) is
+        seq_reverse_slots(s, data, tag, lo, mid)
+        seq_reverse_slots(s, data, tag, mid, hi)
+        seq_reverse_slots(s, data, tag, lo, hi)
+    end seq_rotate_slots
+
+    -- seq_insertion_range(s, data, tag, lo, hi, kind): the stable insertion sort
+    -- of the slots [lo, hi)
+    function seq_insertion_range(s: @Byte, data: @Byte, tag: Count, lo: Count, hi: Count, kind: Count) is
+        i: Count = raw_add(lo, 1)
+        while i < hi
+            v: Count = slot_load(data, i, tag)
+            j: Count = i
+            while j > lo
+                prev: Count = slot_load(data, raw_sub(j, 1), tag)
+                exit when not seq_less(v, prev, kind)
+                slot_store(data, j, tag, prev)
+                j = raw_sub(j, 1)
+            end while
+            slot_store(data, j, tag, v)
+            i = raw_add(i, 1)
+        end while
+    end seq_insertion_range
+
+    -- seq_sym_merge(s, data, tag, kind, lo, mid, hi): merge the ordered runs
+    -- [lo, mid) and [mid, hi) in place, stably (an element of the right run
+    -- goes before one of the left run only when strictly less)
+    function seq_sym_merge(s: @Byte, data: @Byte, tag: Count, kind: Count,
+                           lo: Count, mid: Count, hi: Count) is
+        if raw_sub(mid, lo) == 1
+            -- one element on the left: it goes before the first element of the
+            -- right run that is not less than it
+            first: Count = mid
+            last: Count = hi
+            while first < last
+                half: Count = raw_shift_right(raw_add(first, last), 1)
+                at_half: Count = slot_load(data, half, tag)
+                at_lo: Count = slot_load(data, lo, tag)
+                if seq_less(at_half, at_lo, kind)
+                    first = raw_add(half, 1)
+                else
+                    last = half
+                end if
+            end while
+            k: Count = lo
+            while raw_add(k, 1) < first
+                seq_swap_slots(s, data, tag, k, raw_add(k, 1))
+                k = raw_add(k, 1)
+            end while
+            return
+        end if
+        if raw_sub(hi, mid) == 1
+            -- one element on the right: it goes after the last element of the
+            -- left run that is not greater than it
+            front: Count = lo
+            back: Count = mid
+            while front < back
+                middle: Count = raw_shift_right(raw_add(front, back), 1)
+                at_mid: Count = slot_load(data, mid, tag)
+                at_middle: Count = slot_load(data, middle, tag)
+                if not seq_less(at_mid, at_middle, kind)
+                    front = raw_add(middle, 1)
+                else
+                    back = middle
+                end if
+            end while
+            at: Count = mid
+            while at > front
+                seq_swap_slots(s, data, tag, at, raw_sub(at, 1))
+                at = raw_sub(at, 1)
+            end while
+            return
+        end if
+        centre: Count = raw_shift_right(raw_add(lo, hi), 1)
+        total: Count = raw_add(centre, mid)
+        start: Count = lo
+        stop: Count = mid
+        if mid > centre
+            start = raw_sub(total, hi)
+            stop = centre
+        end if
+        pivot: Count = raw_sub(total, 1)
+        while start < stop
+            c: Count = raw_shift_right(raw_add(start, stop), 1)
+            at_mirror: Count = slot_load(data, raw_sub(pivot, c), tag)
+            at_c: Count = slot_load(data, c, tag)
+            if not seq_less(at_mirror, at_c, kind)
+                start = raw_add(c, 1)
+            else
+                stop = c
+            end if
+        end while
+        cut: Count = raw_sub(total, start)
+        if start < mid and mid < cut
+            seq_rotate_slots(s, data, tag, start, mid, cut)
+        end if
+        if lo < start and start < centre
+            seq_sym_merge(s, data, tag, kind, lo, start, centre)
+        end if
+        if centre < cut and cut < hi
+            seq_sym_merge(s, data, tag, kind, centre, cut, hi)
+        end if
+    end seq_sym_merge
+
+    -- seq_sort_inline(s, kind, minrun): the stable sort of the seq s on its
+    -- own slots: insertion-sorted blocks of minrun, then runs of doubling
+    -- width merged in place; two runs already in order are left alone
+    function seq_sort_inline(s: @Byte, kind: Count, minrun: Count) is
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        tag: Count = seq_tag(s)
+        length: Count = load_i64(s)
+        lo: Count = 0
+        while lo < length
+            hi: Count = raw_add(lo, minrun)
+            if hi > length
+                hi = length
+            end if
+            seq_insertion_range(s, data, tag, lo, hi, kind)
+            lo = hi
+        end while
+        width: Count = minrun
+        while width < length
+            start: Count = 0
+            while start < length
+                mid: Count = raw_add(start, width)
+                if mid < length
+                    rhi: Count = raw_add(mid, width)
+                    if rhi > length
+                        rhi = length
+                    end if
+                    at_first: Count = slot_load(data, mid, tag)
+                    at_last: Count = slot_load(data, raw_sub(mid, 1), tag)
+                    if seq_less(at_first, at_last, kind)
+                        seq_sym_merge(s, data, tag, kind, start, mid, rhi)
+                    end if
+                end if
+                start = raw_add(start, raw_shift_left(width, 1))
+            end while
+            width = raw_shift_left(width, 1)
+        end while
+    end seq_sort_inline
 
     -- key_kind (lowerer → kernel): 0 integer scalar, 1 String,
     -- 2 List-scalar, 3 List-of-String, 4 List-of-List, 5 Real64,
@@ -882,6 +1076,25 @@ public
         minrun: Count = minrun_in
         if minrun < 1
             minrun = 1
+        end if
+
+        -- a list with narrow slots that one minrun block covers is sorted by
+        -- the insertion sort on its own slots: no word copy of it is made, so
+        -- the sort of a small bounded Set or List takes no memory from the
+        -- Store (R-14-NOALLOC-3, R-14-NOALLOC-10)
+        tag: Count = seq_tag(s)
+        if minrun >= length and tag <> 0
+            seq_insertion_slots(s, key_kind)
+            return
+        end if
+
+        -- a value in frame or interior storage (an inline bounded List or
+        -- Set) longer than one minrun is sorted on its own slots by the merge
+        -- in place: the widened copy and the merge scratch are blocks taken
+        -- from the Store, which the steady state has no memory for
+        if minrun < length and seq_data_inline(s) and immortal(s)
+            seq_sort_inline(s, key_kind, minrun)
+            return
         end if
         buf:     @Byte = seq_wide_buf(s)
 

@@ -33,6 +33,8 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`cte_format.go`](cte_format.go) |  |
 | [`cte_interpreter.go`](cte_interpreter.go) |  |
 | [`cte_interpreter_test.go`](cte_interpreter_test.go) |  |
+| [`cte_modular.go`](cte_modular.go) |  |
+| [`cte_modular_test.go`](cte_modular_test.go) |  |
 | [`cte_parse.go`](cte_parse.go) |  |
 | [`cte_platform.go`](cte_platform.go) |  |
 | [`cte_range_test.go`](cte_range_test.go) |  |
@@ -79,6 +81,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`layout_test.go`](layout_test.go) |  |
 | [`literal_colls.go`](literal_colls.go) |  |
 | [`materialise_result.go`](materialise_result.go) |  |
+| [`modular_period.go`](modular_period.go) |  |
 | [`multi_yield.go`](multi_yield.go) |  |
 | [`mutable_group_loan_test.go`](mutable_group_loan_test.go) |  |
 | [`named_args.go`](named_args.go) |  |
@@ -142,6 +145,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_function_effects.go`](rule_function_effects.go) |  |
 | [`rule_gateway.go`](rule_gateway.go) |  |
 | [`rule_generic_contract.go`](rule_generic_contract.go) |  |
+| [`rule_generic_contract_modular_test.go`](rule_generic_contract_modular_test.go) |  |
 | [`rule_group_ctor.go`](rule_group_ctor.go) |  |
 | [`rule_group_derives.go`](rule_group_derives.go) |  |
 | [`rule_group_releasable.go`](rule_group_releasable.go) |  |

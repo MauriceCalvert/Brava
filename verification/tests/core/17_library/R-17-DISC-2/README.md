@@ -8,8 +8,10 @@ Conformance fixtures for rule `R-17-DISC-2`, defined in [its specification chapt
 
 | Name | Description |
 |---|---|
+| [`neg_cyclic_subset_succ.brava`](neg_cyclic_subset_succ.brava) | Is rejected (checks R-17-DISC-2). |
 | [`neg_val_enum_ordinals.brava`](neg_val_enum_ordinals.brava) | Is rejected (checks R-17-DISC-2). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-17-DISC-2). |
+| [`run_cyclic_wrap.brava`](run_cyclic_wrap.brava) | Compiles and runs to the expected output (checks R-17-DISC-2). |
 | [`run_enum_try_parse_text.brava`](run_enum_try_parse_text.brava) | Compiles and runs to the expected output (checks R-17-DISC-2). |
 | [`run_integer_parse_endpoints.brava`](run_integer_parse_endpoints.brava) | Compiles and runs to the expected output (checks R-17-DISC-2). |
 | [`run_parse_enum_not_image.brava`](run_parse_enum_not_image.brava) | Is rejected (checks R-17-DISC-2). |

@@ -15,7 +15,9 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`conformance_contract.go`](conformance_contract.go) |  |
 | [`const_source.go`](const_source.go) |  |
 | [`corecache.go`](corecache.go) |  |
+| [`corecache_other.go`](corecache_other.go) |  |
 | [`corecache_test.go`](corecache_test.go) |  |
+| [`corecache_windows.go`](corecache_windows.go) |  |
 | [`debug_expr.go`](debug_expr.go) |  |
 | [`debug_test.go`](debug_test.go) |  |
 | [`driver_test.go`](driver_test.go) |  |
@@ -62,6 +64,7 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`rtbuild.go`](rtbuild.go) |  |
 | [`runtime_facts.go`](runtime_facts.go) |  |
 | [`runtime_facts_test.go`](runtime_facts_test.go) |  |
+| [`runtime_unit_failure_test.go`](runtime_unit_failure_test.go) |  |
 | [`runtime_units.go`](runtime_units.go) |  |
 | [`runtime_units_test.go`](runtime_units_test.go) |  |
 | [`say_test.go`](say_test.go) |  |

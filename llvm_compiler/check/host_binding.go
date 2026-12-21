@@ -128,6 +128,7 @@ var windowsHostEntries = map[string][]string{
 		"SetHandleInformation",
 		"SetInformationJobObject",
 		"SetLastError",
+		"SetProcessWorkingSetSize",
 		"SetStdHandle",
 		"SetThreadStackGuarantee",
 		"SetThreadpoolWait",
@@ -141,11 +142,13 @@ var windowsHostEntries = map[string][]string{
 		"TlsSetValue",
 		"TrySubmitThreadpoolCallback",
 		"UpdateProcThreadAttribute",
-		// the runtime's two memory calls, an arena taken and given back
-		// (RtRegion, R-16-REGION-1); a program's own binding of either is
+		// the runtime's memory calls, an arena taken and given back and
+		// the fixed region locked into physical memory (RtRegion,
+		// R-16-REGION-1, R-16-REGION-9); a program's own binding of any is
 		// refused first (E_FOREIGN_MEMORY_API, R-16-EXT-4)
 		"VirtualAlloc",
 		"VirtualFree",
+		"VirtualLock",
 		"WaitForSingleObject",
 		"WaitForSingleObjectEx",
 		"WaitForThreadpoolWaitCallbacks",

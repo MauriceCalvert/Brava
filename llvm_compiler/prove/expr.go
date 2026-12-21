@@ -901,6 +901,9 @@ func aexpr(fc *pcx, st AState, e *Expr) (*AVal, *Unproven) {
 		}
 		return nil, unproven("no gateway %s", e.X)
 	case EOpaque:
+		if e.Why == modReduceWhy {
+			return modReduceA(fc, st, e)
+		}
 		if e.Why == libPowWhy {
 			return libPowA(fc, st, e.Args)
 		}

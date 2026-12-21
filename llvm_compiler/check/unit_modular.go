@@ -74,7 +74,10 @@ func (k ModularOpKind) String() string {
 type ModularOp struct {
 	Kind  ModularOpKind
 	Scale *Scale
-	Span  parse.Span // the operation as written
+	// Enum is the cyclic enumeration the operation counts steps on (the
+	// period is its member count); nil on a scale and in a generic body.
+	Enum *TypeInfo
+	Span parse.Span // the operation as written
 }
 
 // noteModular records the operation n of kind k on sc.
@@ -253,10 +256,52 @@ func isModularType(ti *TypeInfo) bool { return modularOf(ti) != nil || isCyclicE
 // integer type on a modular scale or a cyclic enumeration (R-02-MOD-8).
 func isCyclicType(ti *TypeInfo) bool {
 	if isCyclicEnum(ti) {
-		return true
+		// A subset of a cyclic enumeration is Modular but not Cyclic: it is an
+		// arc of the parent circle, not a circle, and a step past its last
+		// member leaves it (design section 16, decision 13).
+		return !unwrapRef(ti).EnumSubset
 	}
 	ti = unwrapRef(ti)
 	return modularOf(ti) != nil && (ti.Kind == TkRange || ti.Kind == TkIntegral)
+}
+
+// WrapsAtEnds reports whether Discrete.succ, pred and advance of a value of
+// ti wrap past the ends of the type, without a requirement (R-02-CYCLIC-1,
+// R-17-DISC-2): an enumeration declared `Cyclic`, and an integer type on a
+// modular scale. A subset of a cyclic enumeration is not one: its values
+// are values of the parent circle, and a step past the subset's own last
+// member is a step out of the subset, a RangeOverflow as for any subset
+// (#2635 item 5, design section 16, decision 13).
+func WrapsAtEnds(ti *TypeInfo) bool {
+	ti = unwrapRef(ti)
+	if ti == nil {
+		return false
+	}
+	if ti.Kind == TkEnum {
+		return ti.EnumCyclic && !ti.EnumSubset
+	}
+	return isCyclicType(ti)
+}
+
+// ruleCyclicRangeValue rejects a range value `a..b` whose bounds are members
+// of a cyclic enumeration (R-02-CYCLIC-1, design section 12 decision 16): on
+// every other enumeration `Saturday..Tuesday` is empty by declaration
+// order, on a circle the reader expects the four days, and the one reading
+// would silently be the other. The walk is `arc(a, to = b)`, the test
+// `within(d, a, to = b)`. A subset type declaration `type X is a..b` is not
+// a range value and stays legal.
+func (c *checker) ruleCyclicRangeValue(x *parse.RangeExpr) {
+	for _, b := range []parse.Expr{x.Low, x.High} {
+		t := c.cr.TypeOf[b]
+		if t == nil || !isCyclicEnum(t) {
+			continue
+		}
+		c.errorf(parse.NodeSpan(x), "E_MODULAR_ORDER",
+			"a range value `a..b` of %s, a cyclic enumeration, is not offered: by declaration order `Saturday..Tuesday` is empty, and on a circle the reader expects the arc. "+
+				"The walk is `arc(a, to = b)` and the test `within(d, a, to = b)` (R-02-CYCLIC-1)",
+			DisplayName(c.cr, t))
+		return
+	}
 }
 
 // ---------------------------------------------------------------------
@@ -486,6 +531,7 @@ func (c *checker) unitOfModularCall(x *parse.CallExpr) (unitInfo, bool) {
 		return unitKnown(sc.Unit), true
 	case enum != nil:
 		c.noteModular(x, kind, nil, span)
+		c.cr.ModularOps[x].Enum = enum
 		return unitKnown(nil), true
 	case param != nil:
 		c.noteModular(x, kind, nil, span)
@@ -506,6 +552,85 @@ func (c *checker) paramIsModular(name string) bool {
 	switch placeholderContracts(c.currentFn)[name] {
 	case "Modular", "Cyclic":
 		return true
+	}
+	return false
+}
+
+// ModularPeriod is the period of the circle sc in the unit of the scale
+// (the steps of an integer type on it), an exact rational; ok is false
+// where the period is irrational in that unit (R-02-MOD-1).
+func ModularPeriod(sc *Scale) (*big.Rat, bool) {
+	if !sc.Modular() {
+		return nil, false
+	}
+	return periodIn(sc).Rat()
+}
+
+// ModularPeriodReal is the period of the circle sc as the value a `digits`
+// type computes with: the period in the unit of the scale rounded once to
+// the format (R-02-UNIT-10), binary32 where single.
+func ModularPeriodReal(sc *Scale, single bool) float64 {
+	p, _ := offsetBigFloat(periodIn(sc), 256).Float64()
+	if single {
+		p = float64(float32(p))
+	}
+	return p
+}
+
+// ModularScaleOf is the circle the points of type ti are on, nil for any
+// other type (the lowerer's reading of modularOf).
+func ModularScaleOf(ti *TypeInfo) *Scale { return modularOf(ti) }
+
+// ModularHolds reports whether a value of type ti is every residue of the
+// circle sc and no other: the type is on a circle equal to sc and its
+// range is the residues (not an arc, R-02-MOD-2). A reduction into sc is
+// then a value of ti, and binding it to ti has no range to check.
+func ModularHolds(ti *TypeInfo, sc *Scale) bool {
+	ti = unwrapRef(ti)
+	tsc := modularOf(ti)
+	if tsc == nil || sc == nil || !sameScale(tsc, sc) {
+		return false
+	}
+	p := periodIn(tsc)
+	pq, rational := p.Rat()
+	switch ti.Kind {
+	case TkRange:
+		if !ti.BoundsExact || !rational || !pq.IsInt() {
+			return false
+		}
+		lo, hi := residueSteps(pq.Num(), tsc.Centred)
+		return lo.IsInt64() && hi.IsInt64() && ti.Low == lo.Int64() && ti.High == hi.Int64()
+	case TkDecimal:
+		if !rational || ti.ExactLow == nil || ti.ExactHigh == nil {
+			return false
+		}
+		steps := new(big.Rat).Mul(pq, new(big.Rat).SetInt(pow10(ti.DecScale)))
+		if !steps.IsInt() {
+			return false
+		}
+		lo, hi := residueSteps(steps.Num(), tsc.Centred)
+		unit := new(big.Rat).SetFrac(big.NewInt(1), pow10(ti.DecScale))
+		return ti.ExactLow.Cmp(new(big.Rat).Mul(new(big.Rat).SetInt(lo), unit)) == 0 &&
+			ti.ExactHigh.Cmp(new(big.Rat).Mul(new(big.Rat).SetInt(hi), unit)) == 0
+	case TkReal:
+		if !ti.HasRealBounds {
+			return false
+		}
+		single := ti.FloatDigits >= 1 && ti.FloatDigits <= 6
+		period := ModularPeriodReal(tsc, single)
+		var lo, hi float64
+		if tsc.Centred {
+			hi = period / 2
+			lo = nextAbove(-hi, single)
+		} else {
+			lo = 0
+			if single {
+				hi = float64(math.Nextafter32(float32(period), float32(math.Inf(-1))))
+			} else {
+				hi = math.Nextafter(period, math.Inf(-1))
+			}
+		}
+		return ti.RealLow == lo && ti.RealHigh == hi
 	}
 	return false
 }

@@ -47,6 +47,10 @@ func pureE(P map[string]bool, e *Expr) bool {
 		if e.Why == libPowWhy && pureA(P, e.Args) {
 			return true
 		}
+		// the operations on a circle are as pure as their operands (R-02-MOD-3)
+		if isModularWhy(e.Why) && pureA(P, e.Args) {
+			return true
+		}
 		// an opaque conversion is impure: the binding form of a conversion
 		// is the core's `decl x T e` (core bindingConversion), which Lean
 		// `pureS` admits

@@ -41,6 +41,9 @@ theorem atomAlts_shape {t : Ty} {a : Expr} {st : AState} :
   · simp only [List.mem_flatMap, Option.mem_toList] at hs
     obtain ⟨k, _, h⟩ := hs
     exact refineBoolEq_shape h
+  · simp only [List.mem_flatMap, Option.mem_toList] at hs
+    obtain ⟨k, _, h⟩ := hs
+    exact refineBoolEq_shape h
   · simp at hs; subst hs; rfl
 
 theorem atomAlts_sound (ho : OracleFits cx) {t : Ty} {a : Expr} {w : Val} {st : AState}
@@ -64,6 +67,8 @@ theorem atomAlts_sound (ho : OracleFits cx) {t : Ty} {a : Expr} {w : Val} {st : 
       refine ⟨st', ?_, hc'⟩
       simp only [List.mem_flatMap, Option.mem_toList, List.mem_range]
       exact ⟨o, ho', h⟩
+  · -- a subset of an enumeration (finding #2780): no value has the type
+    cases ht
   · exact ⟨st, by simp, hc⟩
 
 theorem recFold_shape {sh : List (String × Ty)} :
@@ -115,6 +120,12 @@ theorem conform_boolean_ok {v v' : Val} {s0 s1 : St}
   | _ =>
     simp only [conform, stuck, throw, throwThe, MonadExceptOf.throw] at h
     all_goals (exfalso; have h2 := congrArg Prod.fst h; exact absurd h2 (by intro hh; cases hh))
+
+/-- No value is bound to the proof-mode type of an enumeration subset (`Ty.enumSub`). -/
+theorem conform_enumSub_absurd {nm : String} {lits : List String} {w : Nat × Nat} {v v' : Val} {s0 s1 : St}
+    (h : (ExceptT.run (conform (.enumSub nm lits w) v)).run s0 = (.ok v', s1)) : False := by
+  cases v <;> simp only [conform, stuck, throw, throwThe, MonadExceptOf.throw] at h <;>
+    (have h2 := congrArg Prod.fst h; exact absurd h2 (by intro hh; cases hh))
 
 theorem conform_enum_ok {nm : String} {lits : List String} {v v' : Val} {s0 s1 : St}
     (h : (ExceptT.run (conform (.enum nm lits) v)).run s0 = (.ok v', s1)) : HasTy (.enum nm lits) v := by
@@ -187,6 +198,7 @@ theorem copyAtoms_good {n : Nat} {t : Ty} {e : Expr} {s s1 : St} {v v' : Val} {s
       | .record .., hca, _ | .union .., hca, _ | .opt .., hca, _ | .list .., hca, _ | .set .., hca, _
       | .map .., hca, _ | .position .., hca, _ | .fn .., hca, _ | .iter .., hca, _ | .handle .., hca, _
       | .named .., hca, _ | .opaque .., hca, _ => simp at hca
+      | .enumSub .., _, hconf => exact (conform_enumSub_absurd hconf).elim
     · cases hc
   · simp at hca
 

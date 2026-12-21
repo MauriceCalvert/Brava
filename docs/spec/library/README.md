@@ -14,6 +14,7 @@ The reference for each package of Core.
 | [`bits.md`](bits.md) | Bit-level operations on integer types. |
 | [`buildmanifest.md`](buildmanifest.md) | The BuildManifest package defines the types that describe a Brava build manifest — the static declarative description of the build's target, floor sink, providers, library roots, compile-time limits and memory … |
 | [`clock.md`](clock.md) | (R-00-PURITY-1). |
+| [`codata2022.md`](codata2022.md) | Standard_source/Codata2022/codata2022.brava, generated from the NIST listing of the 2022 CODATA adjustment (<https://physics.nist.gov/cuu/Constants/Table/allascii.txt>); the generator's --check compares every literal … |
 | [`collections.md`](collections.md) | Parameterised collection classes. |
 | [`concurrency.md`](concurrency.md) | Three packages cover concurrency, all of the gateway tier (§13.0): Core is single-task. |
 | [`crypto.md`](crypto.md) | The first release of the Crypto package provides constant-time, pure-software cryptographic primitives. |
@@ -36,11 +37,13 @@ The reference for each package of Core.
 | [`json.md`](json.md) | JSON parser (RFC 8259). |
 | [`kernel.md`](kernel.md) | Kernel runs a pure Brava function once per pixel, on a GPU when the host has one and on the CPU otherwise, with the same result to the bit. |
 | [`layout.md`](layout.md) | Layouts (§16.11) over bytes, for ordinary code: a pure package, usable outside gateways, that decodes a List (Byte) already in hand into a domain value and encodes one back (R-16-LAYOUT-11). |
+| [`level.md`](level.md) | Standard_source/Level/level.brava, written by hand (it has functions, so the units generator does not make it). |
 | [`locale.md`](locale.md) | The Locale package describes the conventions used for presentation. |
 | [`logging.md`](logging.md) | Logging defines Level with Debug, Info, Warning, and Error, and a LogRecord with level and message fields. |
 | [`math.md`](math.md) | Pure mathematical functions, written in Brava (R-00-NOC-1). |
 | [`memory.md`](memory.md) | The reference vocabulary: the @T type constructor, the ? |
 | [`net.md`](net.md) | Net reaches other machines. |
+| [`number.md`](number.md) | Standard_source/Number/number.brava, pure Brava, in Core. |
 | [`panic.md`](panic.md) | The Panic package collects every standard runtime-induced panic type and the API for managing the per-task sink stack. |
 | [`parse.md`](parse.md) | 17.22.9 are non-normative guidance. |
 | [`platform.md`](platform.md) | The Platform package describes the build target. |

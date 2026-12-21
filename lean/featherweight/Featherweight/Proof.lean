@@ -249,6 +249,15 @@ state settles. -/
 def ordsJoin (os ps : List Nat) : List Nat :=
   ps.foldl (fun acc x => if acc.contains x then acc else x :: acc) os
 
+/-- Position `o` of an enumeration subset with literals `ls` and window `w` (`Ty.enumSub`, finding
+#2780): one of the literals, and inside the window. -/
+def subHas (ls : List String) (w : Nat × Nat) (o : Nat) : Bool :=
+  decide (o < ls.length) && decide (w.1 ≤ o ∧ o ≤ w.2)
+
+/-- The first of the positions `os` that is no position of the subset (finding #2780). -/
+def subOut (ls : List String) (w : Nat × Nat) (os : List Nat) : Option Nat :=
+  os.find? fun o => !subHas ls w o
+
 /-- The keys two maps both certainly hold. -/
 def keysMeet (a b : List Val) : List Val := a.filter (b.contains ·)
 
@@ -294,7 +303,10 @@ def AVal.join : AVal → AVal → AVal
   | .bool a, .bool b => if a == b then .bool a else .top
   -- enumeration values (finding #1357): the literals of either side (a value of the enumeration's
   -- own type joined with literals of it is of the type), so a value known to be one of them keeps
-  -- its enumeration when it is later compared unequal
+  -- its enumeration when it is later compared unequal. A subset of an enumeration (`Ty.enumSub`)
+  -- joined with literals is nothing known (the last arm): no value has its type (`HasTy`), so
+  -- `Conc` could not admit the literals. Go's `join` keeps the subset only for literals tagged with
+  -- its own name, which the translation never writes (a literal carries its parent enumeration)
   | .lit e a, .lit f b => if e == f then (if a == b then .lit e a else .lits e (ordsJoin [a] [b])) else .top
   | .lits e os, .lit f b => if e == f then .lits e (ordsJoin os [b]) else .top
   | .lit e a, .lits f os => if e == f then .lits e (ordsJoin [a] os) else .top
@@ -400,6 +412,8 @@ def _root_.Core.Ty.checked : Ty → Bool
   | .opaque _ c _ => c
   -- a member of a recursive group (#897): taken to hold one (its definitions are not inspected)
   | .named .. => true
+  -- a subset of an enumeration: a binding is proven to stay in the window (finding #2780)
+  | .enumSub .. => true
   | _ => false
 
 def fieldsChecked : List (String × Ty) → Bool
@@ -415,6 +429,9 @@ def fmtFlt (b : UInt64) : String := toString (Float.ofBits b)
 /-- A key, printed as the value of its bits. -/
 def fmtKey (k : Int) : String :=
   fmtFlt (if 0 ≤ k then UInt64.ofNat k.toNat else UInt64.ofNat (-k).toNat + signBit)
+
+/-- The name of the literal at position `o` of an enumeration, or the position itself (finding #2780). -/
+def enumLitName (ls : List String) (o : Nat) : String := (ls[o]?).getD (toString o)
 
 abbrev P := Except String
 
@@ -486,6 +503,14 @@ def bindTo (what : String) : Ty → AVal → P AVal
       if Fmt.ofDigits d' = Fmt.ofDigits d ∧ fltKey lo ≤ fltKey lo' ∧ fltKey hi' ≤ fltKey hi then
         pure (.ofTy (.float n d lo hi sup))
       else unproven s!"RangeOverflow at {what}: a float in {fmtFlt lo'}..{fmtFlt hi'} against {fmtFlt lo}..{fmtFlt hi}"
+  -- literals of an enumeration bound to a subset of it: each lies in its window (finding #2780)
+  | .enumSub nm ls w, .lit e o =>
+      if subHas ls w o then pure (.lit e o)
+      else unproven s!"{what}: {enumLitName ls o} is not in the subset {nm}"
+  | .enumSub nm ls w, .lits e os =>
+      match subOut ls w os with
+      | none => pure (.lits e os)
+      | some o => unproven s!"{what}: {enumLitName ls o} is not in the subset {nm}"
   | t, .ofTy t' =>
       if t == t' || !t.checked then pure (.ofTy t)
       else unproven s!"{what}: a value of {repr t'} is not known to fit {repr t}"
@@ -1540,6 +1565,10 @@ def narrowExact (rv : Val) (rav : AVal) (same : Bool) (cur : AVal) : Option AVal
   | false, .lit nm c => match cur with
       | .ofTy (.enum e lits) =>
           if e == nm then mkLits nm ((List.range lits.length).filter (· != c)) else some cur
+      -- a subset of an enumeration keeps the positions of its window (finding #2780)
+      | .ofTy (.enumSub e lits w) =>
+          if e == nm then mkLits nm ((List.range lits.length).filter fun k => subHas lits w k && k != c)
+          else some cur
       | .lits e os => if e == nm then mkLits nm (os.filter (· != c)) else some cur
       | _ => some cur
   | true, _ => some rav
@@ -3176,6 +3205,62 @@ def libFmaOf (avs : List AVal) : P AVal :=
       else throw s!"E_FLOAT_CEILING: fma on floats may reach ±∞ (worst case {fmtKey l}..{fmtKey h})"
   | _ => throw "E_FLOAT_CEILING: fma on floats of unknown magnitude"
 
+/-! ## Reductions on a circle (R-02-MOD-3, finding #2635 item 3)
+
+`+` on a point of a circle (the point type of a modular scale) is not monotone: `d > 0` does not make
+`p + d` larger than `p`, and the range of the sum is not the sum of the ranges. Bravac's proof
+translation (`core/modular.go`) therefore hides the plain sum inside the proof-mode term
+`.opaque (some residues) [exact] modReduceWhy …` (`scale` = 1 when the operand is in the units of the
+type), whose one operand is the exact value (an integer or `delta` quantity) and whose type is the
+circle's residues `lo..hi`; no linear form is read through it (`opaqueSees`). The reduction is read
+as follows (bounded analysis, not omniscient): an operand known by an interval inside the residues
+is its own reduction (the identity, so `m: Morning = h + 1 * Hour` is proven from `h` in `6..10`);
+an interval inside one period of the cut (every value shifted by the same number of periods) is
+that interval shifted back; any other operand reduces to the residues, whole. What the analysis
+does not know is how the reduced value relates to its operands; the run-time outcome is the
+reduction, so the result is always a residue and a binding to a narrower arc is proven or reported
+as `E_UNPROVEN`. The differences `modAheadWhy` / `modNearestWhy` and the arc test `modWithinWhy`
+are typed opaque terms (`topOf` their declared type) like any other. Like every opaque term none is
+a core term: T1–T7 say nothing of them. -/
+
+/-- The least and the greatest value of a range or decimal type: the residues of a circle. -/
+def _root_.Core.Ty.residues : Ty → Option (Int × Int)
+  | .range _ lo hi _ _ => some (lo, hi)
+  | .decimal _ _ lo hi _ => some (lo, hi)
+  | _ => none
+
+/-- The interval of the reduction of a value in `a` into the residues `lo..hi`
+(`prove/modular.go`'s `reduceItv`): `a` itself inside the residues, `a` shifted back by whole periods
+when both its ends lie in one period (`⌊(x - lo) / n⌋`, `n` the number of residues), else the
+residues whole; a value of no known bound reduces to the residues. -/
+def reduceItv (a : Itv) (lo hi : Int) : Itv :=
+  match a.lo, a.hi with
+  | some l, some h =>
+      if a.subset (Itv.range lo hi) then a
+      else
+        let n := hi - lo + 1
+        let kl := Int.ediv (l - lo) n
+        let kh := Int.ediv (h - lo) n
+        if kl == kh then Itv.range (l - kl * n) (h - kl * n) else Itv.range lo hi
+  | _, _ => Itv.range lo hi
+
+/-- The value of a `modReduceWhy` term of type `ty` and `scale` whose operand is known as `vs`: an
+operand known by an interval (or by its declared range or decimal type) is reduced (`reduceItv`),
+anything else is a residue of no known value (`topOf` the circle's type). -/
+def modReduceOf (ty : Option Ty) (scale : Int) (vs : List AVal) : AVal :=
+  let fallback : AVal := match ty with | some t => topOf t | none => .top
+  match ty.bind (·.residues), vs with
+  | some (lo, hi), [v] =>
+      if scale == 1 then
+        match v with
+        | .num i => .num (reduceItv i lo hi)
+        | .ofTy t' => match t'.residues with
+            | some (l', h') => .num (reduceItv (Itv.range l' h') lo hi)
+            | none => fallback
+        | _ => fallback
+      else fallback
+  | _, _ => fallback
+
 /-! ## The float ceiling (R-02-FLOAT-CEILING)
 
 A float `+`, `-`, `*`, `/` is rejected with `E_FLOAT_CEILING` unless its result is
@@ -3312,6 +3397,7 @@ def aexpr (fc : PCx) (st : AState) : Expr → P AVal
   | .opaque ty args why typed ob conv scale inl _ => do
       if why == libPowWhy then libPowA fc st args else
       if why == libFmaWhy then do libFmaOf (← aargs fc st args) else
+      if why == modReduceWhy then do pure (modReduceOf ty scale (← aargs fc st args)) else
       let rest : P AVal := do
         let _ ← aargs fc st args
         match ob with
@@ -4245,13 +4331,13 @@ def isPathE : Expr → Bool
 
 /-- The atoms `return T(f = x, …)` copies into `Boolean` or enumeration fields of its record type
 (finding #1329): for each field of the type, in order, whose type (the first of that name) is
-`Boolean` or an enumeration and whose expression (the first of that name) is a path (`isPathE`),
+`Boolean`, an enumeration or a subset of one and whose expression (the first of that name) is a path (`isPathE`),
 that type and path. -/
 def copyAtoms : Ty → Expr → List (Ty × Expr)
   | .record _ fts, .record _ fes => fts.filterMap fun ft =>
       match fts.lookup ft.1, fes.lookup ft.1 with
       | some tf, some a => match tf with
-          | .boolean | .enum .. => if isPathE a then some (tf, a) else none
+          | .boolean | .enum .. | .enumSub .. => if isPathE a then some (tf, a) else none
           | _ => none
       | _, _ => none
   | _, _ => []
@@ -4264,6 +4350,9 @@ def atomAlts (t : Ty) (a : Expr) (st : AState) : List AState :=
   match t with
   | .boolean => (refine st a true).toList ++ (refine st a false).toList
   | .enum nm lits => (List.range lits.length).flatMap fun k =>
+      (refineBoolEq st a (.val (.lit nm k)) true).toList
+  -- a subset of an enumeration: each position of its window (finding #2780)
+  | .enumSub nm lits w => ((List.range lits.length).filter (subHas lits w)).flatMap fun k =>
       (refineBoolEq st a (.val (.lit nm k)) true).toList
   | _ => [st]
 

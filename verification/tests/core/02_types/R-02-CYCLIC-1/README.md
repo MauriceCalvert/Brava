@@ -10,4 +10,7 @@ Conformance fixtures for rule `R-02-CYCLIC-1`, defined in [its specification cha
 |---|---|
 | [`neg_conflict.brava`](neg_conflict.brava) | Is rejected (checks R-02-CYCLIC-1). |
 | [`neg_order.brava`](neg_order.brava) | Is rejected (checks R-02-CYCLIC-1). |
+| [`neg_range_value.brava`](neg_range_value.brava) | Is rejected (checks R-02-CYCLIC-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-CYCLIC-1). |
+| [`run_advance_integer.brava`](run_advance_integer.brava) | Compiles and runs to the expected output (checks R-02-CYCLIC-1). |
+| [`run_steps.brava`](run_steps.brava) | Compiles and runs to the expected output (checks R-02-CYCLIC-1). |

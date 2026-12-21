@@ -183,6 +183,9 @@ func newTranslator(file *parse.File, cr *check.CheckResult) *translator {
 }
 
 type translator struct {
+	modDefs   map[string]*modDef // names bound to a difference of two points (modular.go)
+	modOff    bool               // a closure or a task may assign any name: no definition is kept
+	convFinal map[parse.Node]bool // the nodes that hold a reading `p to S` between circles (modular.go)
 	// Active user-payload type while translating a named catch arm.
 	catchTypes     map[*check.Symbol]*check.TypeInfo
 	panicViews     map[*parse.TryStmt]string
@@ -434,7 +437,9 @@ var bad T = "<unsupported>"
 func (t *translator) function(fd *parse.FunctionDecl) T {
 	savedSite := t.panicSiteFn
 	t.panicSiteFn = fd
-	defer func() { t.panicSiteFn = savedSite }()
+	savedDefs, savedOff := t.modDefs, t.modOff
+	t.modDefs, t.modOff = nil, false
+	defer func() { t.panicSiteFn = savedSite; t.modDefs, t.modOff = savedDefs, savedOff }()
 	if ct := t.relFn[fd]; ct != nil {
 		return t.relFunction(fd, ct)
 	}
@@ -4464,7 +4469,7 @@ func (t *translator) exprAs(e parse.Expr, ti *check.TypeInfo) T {
 		return promoted(t.operandIn(e, ti))
 	}
 	if isNumLit(e) && kindOf(ti) != nkNone {
-		return t.numOperand(e, ti)
+		return t.modularBound(e, ti, t.modularWrap(e, t.numOperand(e, ti))) // `n * S` on a circle is the residue of n (modular.go)
 	}
 	if !t.proof && ti != nil && (ti.Kind == check.TkSequence || ti.Kind == check.TkSet) {
 		// the library's own `List()` / `Set()` (inside package Collections) where a List or Set is
@@ -4525,6 +4530,9 @@ func (t *translator) exprAs(e parse.Expr, ti *check.TypeInfo) T {
 		}
 	}
 	r := t.expr(e)
+	if t.proof {
+		r = t.modularBound(e, ti, r)
+	}
 	if t.proof && textShaped(ti, 0) {
 		r = t.typedByTarget(r, ti, e)
 	}
@@ -5206,7 +5214,7 @@ func (t *translator) stmt1(s parse.Stmt) []T {
 			}
 			return []T{sAssign(local(id.Name.Name), p)}
 		}
-		return []T{sAssign(local(id.Name.Name), ePrim(op, cur, rhs))}
+		return []T{sAssign(local(id.Name.Name), t.compoundModular(x, ePrim(op, cur, rhs)))}
 	case *parse.ExprStmt:
 		if c, ok := x.Expr.(*parse.CallExpr); ok {
 			return t.stmtCall(c)
@@ -8940,6 +8948,11 @@ func (t *translator) discreteStep(c *parse.CallExpr, op string) (T, bool) {
 					arms = append(arms, []T{sRet(eVal(valLit(enum, k+1)))})
 				case op == "pred" && k > 0:
 					arms = append(arms, []T{sRet(eVal(valLit(enum, k-1)))})
+				case at.EnumCyclic && op == "succ":
+					// a cyclic enumeration has no last value: the first follows it (R-02-CYCLIC-1)
+					arms = append(arms, []T{sRet(eVal(valLit(enum, 0)))})
+				case at.EnumCyclic && op == "pred":
+					arms = append(arms, []T{sRet(eVal(valLit(enum, n-1)))})
 				default:
 					zero, one := eVal(valInt(big.NewInt(0))), eVal(valInt(big.NewInt(1)))
 					overflow := sDecl("edge", tyRange("", big.NewInt(0), big.NewInt(0)), ePrim("add", zero, one))
@@ -8963,7 +8976,7 @@ func (t *translator) discreteStep(c *parse.CallExpr, op string) (T, bool) {
 					t.px.instNames = map[string]bool{}
 				}
 				t.px.instNames[name] = true
-				if n > 1 {
+				if n > 1 && !at.EnumCyclic {
 					excluded := n - 1
 					if op == "succ" {
 						excluded = 0
@@ -8991,8 +9004,15 @@ func (t *translator) discreteStep(c *parse.CallExpr, op string) (T, bool) {
 				body = []T{sRet(ePrim("add", ePrim("sub", eVar("x"), eVal(valInt(lo))), one))}
 			case "succ":
 				body = []T{sDecl("y", ty, ePrim("add", eVar("x"), one)), sRet(eVar("y"))}
+				if check.WrapsAtEnds(at) {
+					// an integer type on a modular scale: the last residue is followed by the first
+					body = append([]T{sCond(ePrim("eq", eVar("x"), eVal(valInt(hi))), []T{sRet(eVal(valInt(lo)))}, nil)}, body...)
+				}
 			default:
 				body = []T{sDecl("y", ty, ePrim("sub", eVar("x"), one)), sRet(eVar("y"))}
+				if check.WrapsAtEnds(at) {
+					body = append([]T{sCond(ePrim("eq", eVar("x"), eVal(valInt(lo))), []T{sRet(eVal(valInt(hi)))}, nil)}, body...)
+				}
 			}
 			var res T = ty
 			if op == "ordinal" {
@@ -9000,7 +9020,6 @@ func (t *translator) discreteStep(c *parse.CallExpr, op string) (T, bool) {
 			}
 			t.gen = append(t.gen, fn(name, []T{param("x", ty, false)}, res, nil, nil, body))
 		}
-		_ = hi
 		return eCall(name, arg), true
 	}
 	return nil, false

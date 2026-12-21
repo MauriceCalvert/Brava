@@ -89,8 +89,8 @@ where wrapping is the meaning.
 
 **Why UTC time of day is not modular.** A UTC day is not always 86 400 s: a
 leap second makes 23:59:60 a real reading. A quantity is modular only where its
-period is exact. A recurring time ("every day at 07:00") is, and Clock gains a
-type for it.
+period is exact. A recurring time ("every day at 07:00") is, and `Time` has a
+type for it, `DailyTime` (§17.14.8, rationale 13 §9).
 
 ## What stays awkward
 

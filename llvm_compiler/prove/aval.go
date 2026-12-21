@@ -132,7 +132,7 @@ func (a *AVal) join(b *AVal) *AVal {
 		if a.Ty.Name == b.Tag {
 			ok := true
 			for _, o := range litOrds(b) {
-				if o < 0 || o >= len(a.Ty.Lits) {
+				if o < 0 || o >= len(a.Ty.Lits) || a.Ty.Win != nil && (o < a.Ty.Win[0] || o > a.Ty.Win[1]) {
 					ok = false
 				}
 			}
@@ -399,6 +399,9 @@ func checked(t *Ty) bool {
 	case TNamed:
 		// a member of a recursive group (#897): taken to hold one (Lean `Ty.checked`)
 		return true
+	case TEnum:
+		// a subset of an enumeration: a binding is proven to stay in the window (#2780)
+		return t.Win != nil
 	}
 	return false
 }
@@ -569,6 +572,14 @@ func bindTo(what string, t *Ty, v *AVal) (*AVal, *Unproven) {
 			return aofTy(t), nil
 		}
 		return nil, unproven("RangeOverflow at %s: a float in %s..%s against %s..%s", what, fmtFlt(v.Ty.FLo), fmtFlt(v.Ty.FHi), fmtFlt(t.FLo), fmtFlt(t.FHi))
+	case t.K == TEnum && t.Win != nil && (v.K == ALit || v.K == ALits):
+		// literals of the enumeration bound to a subset: each lies in its window (#2780)
+		for _, o := range litOrds(v) {
+			if o < t.Win[0] || o > t.Win[1] {
+				return nil, unproven("%s: %s is not in the subset %s", what, enumLitName(t, o), t.Name)
+			}
+		}
+		return v, nil
 	case v.K == AOfTy:
 		if t.Eq(v.Ty) || !checked(t) {
 			return aofTy(t), nil
@@ -582,6 +593,13 @@ func bindTo(what string, t *Ty, v *AVal) (*AVal, *Unproven) {
 		return topOf(t), nil
 	}
 	return v, nil
+}
+
+func enumLitName(t *Ty, o int) string {
+	if o >= 0 && o < len(t.Lits) {
+		return t.Lits[o]
+	}
+	return fmt.Sprint(o)
 }
 
 func (a *AVal) String() string {

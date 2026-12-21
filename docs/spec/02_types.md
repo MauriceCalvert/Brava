@@ -993,7 +993,9 @@ enumeration is ordered or circular. A cyclic enumeration is `Modular` and
   declaration order: they say where the list starts, not that Monday is
   less than Sunday.
 - `<`, `<=`, `>`, `>=`, `min` and `max`, and a range value `a..b`, are
-  rejected with `E_MODULAR_ORDER`. A subset type declaration
+  rejected with `E_MODULAR_ORDER`. A subset of a cyclic enumeration is
+  `Modular` and not `Cyclic`: it is an arc of the circle, and a step past its
+  last member leaves it (R-17-DISC-2, R-17-DISC-5). A subset type declaration
   `type Weekday is Monday..Friday` (R-02-SUBSET-1) is legal: its bounds
   are static and ascend in declaration order, so it is an arc of the
   declaration, and `Weekday'range` iterates it.
@@ -1006,7 +1008,7 @@ type Pitch is Cyclic (C, CSharp, D, DSharp, E, F, FSharp, G, GSharp, A, ASharp, 
 
 tomorrow: Day   = succ(Sunday)                  # Monday
 fifth:    Pitch = Discrete.advance(C, 7)        # G
-wait:     Integral = ahead(Friday, to = Monday) # 3 steps, forward only
+wait:     Steps    = ahead(Friday, to = Monday) # 3 steps, forward only (type Steps is 0..6)
 if within(today, Saturday, to = Sunday)         # the weekend
 earlier = Monday < Sunday                       # compile error: E_MODULAR_ORDER
 for d in Saturday..Tuesday                      # compile error: E_MODULAR_ORDER (arc(...) walks it)
@@ -2213,12 +2215,31 @@ point crosses between them through its reading.
 
 <!-- R-02-MOD-7, normal -->
 `T(x)` and `T'try(x)` on a type `T` on a modular scale take a point of
-that scale and leave the scale as it is (R-02-CONV-1). A reading that
-enters the program as data, through `Discrete.parse` or a decode, is a
-value of `T` where it is one of the residues of `T` and is rejected
-otherwise, as an out-of-range value of any bounded type is; it is not
-reduced. Reduction belongs to the arithmetic the program writes
-(`p ± d`, `n * S`), where wrapping is the meaning.
+that scale and leave the scale as it is (R-02-CONV-1); a plain number is
+no point and is rejected as for any scale (`E_UNIT_MISSING`,
+R-02-UNIT-8). A reading that enters the program as data, through
+`Discrete.parse`, `Discrete.try_parse`, `Json.decode_as` or
+`Layout.decode`, is a value of `T` where it is one of the residues of `T`
+and is rejected otherwise, as an out-of-range value of any bounded type
+is (`parse`: `AssertError`, `try_parse`: `Err`, `decode_as`:
+`OutsideType`, `decode`: `OutOfRange`); it is not reduced, and a reading
+that is a residue keeps its value, `359` on `0..359` and `-90` on a
+centred circle alike. A rounding to a coarser type on the scale,
+`round(x, to = T, mode = m)`, that reaches the period is out of range in
+the same way (`RangeOverflow`). Reduction belongs to the arithmetic the
+program writes (`p ± d`, `n * S`), where wrapping is the meaning. A point
+prints as its residue and the symbol of its scale (R-17-FORMAT-6).
+
+```brava
+use Discrete
+
+type Bearing is 0..359 scale Compass
+
+fine:  Result(Bearing, String) = try_parse(Bearing, "359")   # Ok: 359
+north: Result(Bearing, String) = try_parse(Bearing, "360")   # Err: not a residue, and not 0
+wrap:  Bearing                 = 360 * Compass               # 0: the program says so
+bad:   @Bearing                = Bearing'try(360)            # compile error: E_UNIT_MISSING (360 of what?)
+```
 
 <!-- R-02-MOD-8, normal -->
 Two built-in contracts are satisfied by definition and never declared.

@@ -585,7 +585,7 @@ theorem relTyG_noRel {p : Program} (h : NoRelease p) (g : List (String × Ty)) :
   | .map k v => by simp only [relTyG, relTyG_noRel h g k, relTyG_noRel h g v, Bool.and_self]
   | .fn .. => by simp only [relTyG]; exact List.all_eq_true.mpr fun fn hf => by simp [h fn hf]
   | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum .. | .handle _
-  | .position _ | .opaque .. => by simp [relTyG]
+  | .position _ | .opaque .. | .enumSub .. => by simp [relTyG]
 theorem relFieldsG_noRel {p : Program} (h : NoRelease p) (g : List (String × Ty)) :
     ∀ fs : List (String × Ty), relFieldsG p g fs = true
   | [] => rfl
@@ -605,7 +605,7 @@ theorem relTyOk_noRel {p : Program} (h : NoRelease p) : ∀ t : Ty, relTyOk p t 
   | .named _ g => by simp only [relTyOk]; exact relFieldsG_noRel h g g
   | .fn .. => by simp only [relTyOk]; exact List.all_eq_true.mpr fun fn hf => by simp [h fn hf]
   | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum .. | .handle _
-  | .position _ | .opaque .. => by simp [relTyOk]
+  | .position _ | .opaque .. | .enumSub .. => by simp [relTyOk]
 theorem relTyFields_noRel {p : Program} (h : NoRelease p) : ∀ fs : List (String × Ty), relTyFields p fs = true
   | [] => rfl
   | (_, t) :: fs => by simp only [relTyFields, relTyOk_noRel h t, relTyFields_noRel h fs, Bool.and_self]

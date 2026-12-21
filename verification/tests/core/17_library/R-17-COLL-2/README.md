@@ -29,6 +29,7 @@ Conformance fixtures for rule `R-17-COLL-2`, defined in [its specification chapt
 | [`run_list_update_adjacent_proof.brava`](run_list_update_adjacent_proof.brava) | Compiles and runs to the expected output (checks R-17-COLL-2). |
 | [`run_loop_store_shared_once.brava`](run_loop_store_shared_once.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-18). |
 | [`run_plain_binding_shared_copies.brava`](run_plain_binding_shared_copies.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-18). |
+| [`run_plain_binding_unique_class.brava`](run_plain_binding_unique_class.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_plain_binding_unique_list.brava`](run_plain_binding_unique_list.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-18). |
 | [`run_plain_binding_unique_map.brava`](run_plain_binding_unique_map.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-18). |
 | [`run_subscript_store_alias.brava`](run_subscript_store_alias.brava) | Compiles and runs to the expected output (checks R-17-COLL-2, R-00-MUTABLE-16). |

@@ -30,7 +30,7 @@ func TestStaticBlockInStep(t *testing.T) {
 	ends := map[string]int{"STATIC_STORE_CELLS": 8 * 32, "STATIC_HEAP_LIVE": 8, "STATIC_HEAP_DESCS": 8,
 		"STATIC_HEAP_LIVE_KIND": storeKinds * 8, "STATIC_HEAP_CELLS": 4 * 8, "STATIC_PANIC_ROOT": 5976,
 		"STATIC_FILE_QUEUE": 5 * 8, "STATIC_PROCESS_PIPE": 8, "STATIC_PROCESS_CLOCK": 3 * 8,
-		"STATIC_NET_REACTOR": 67 * 8, "STATIC_W_MAIN": 6272}
+		"STATIC_NET_REACTOR": 67 * 8, "STATIC_W_MAIN": 6280}
 	for name, n := range ends {
 		off, ok := got[name]
 		if !ok {

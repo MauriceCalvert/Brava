@@ -122,7 +122,9 @@ func TestStoreFunctionsClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, m := range reBravaFunction.FindAllStringSubmatch(string(src), -1) {
-			if m[1] == "virtual_alloc" || m[1] == "virtual_free" || m[1] == "win32_virtual_free" {
+			switch m[1] {
+			case "virtual_alloc", "virtual_free", "win32_virtual_free",
+				"virtual_lock", "win32_virtual_lock", "set_working_set", "win32_set_working_set":
 				continue // the region's gateway bindings (region_windows.brava), not functions of the Store
 			}
 			want["brava_rt_"+m[1]] = true

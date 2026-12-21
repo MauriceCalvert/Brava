@@ -14,7 +14,7 @@
 - The **Html/Xml/Json** packages are specified in both §17.23–§17.25 and chapter 20 (`20_structured_text.md`); they are indexed at their §17 home.
 - Appendix A (`18_summary.md`) is a non-normative recap and is not a definition site.
 
-**Totals:** 908 language items (45 operators, 82 keywords, 270 data types, 509 functions, 1 named number, 1 former built-in) + 1787 rules. 153 items are defined in more than one section; 15 are flagged not-formally-defined.
+**Totals:** 908 language items (45 operators, 82 keywords, 270 data types, 509 functions, 1 named number, 1 former built-in) + 1813 rules. 153 items are defined in more than one section; 15 are flagged not-formally-defined.
 
 ## 1. Operators, functions, data types, and keywords
 
@@ -903,7 +903,7 @@ Items used or named in the spec with no formal definition site.
 
 ## 3. Rules
 
-Generated from 1787 rule markers by `python tools/crossref_gen.py`.
+Generated from 1813 rule markers by `python tools/crossref_gen.py`.
 Each rule links to its defining section.
 
 | Rule | Defined at |
@@ -959,6 +959,7 @@ Each rule links to its defining section.
 | `R-00-REALPOW-1` | [00_general.md §0.6](00_general.md#06-decimal-and-approximate-arithmetic) |
 | `R-00-REALPOW-2` | [00_general.md §0.6](00_general.md#06-decimal-and-approximate-arithmetic) |
 | `R-00-REPR-1` | [00_general.md §0.5.3](00_general.md#053-representation-correctness) |
+| `R-00-REPR-2` | [00_general.md §0.5.3](00_general.md#053-representation-correctness) |
 | `R-00-SEM_ARITH-1` | [00_general.md §0.5.2](00_general.md#052-operator-denotation) |
 | `R-00-SEM_BOOL-1` | [00_general.md §0.5.2](00_general.md#052-operator-denotation) |
 | `R-00-SEM_COMPOSE-1` | [00_general.md §0.5.2](00_general.md#052-operator-denotation) |
@@ -2051,6 +2052,7 @@ Each rule links to its defining section.
 | `R-16-REGION-6` | [16_gateways.md §16.4.8](16_gateways.md#1648-the-programs-memory) |
 | `R-16-REGION-7` | [16_gateways.md §16.4.8](16_gateways.md#1648-the-programs-memory) |
 | `R-16-REGION-8` | [16_gateways.md §16.4.8](16_gateways.md#1648-the-programs-memory) |
+| `R-16-REGION-9` | [16_gateways.md §16.4.8](16_gateways.md#1648-the-programs-memory) |
 | `R-16-STR-1` | [16_gateways.md §16.3.2](16_gateways.md#1632-type-marshalling) |
 | `R-16-SVC-1` | [16_gateways.md §16.12](16_gateways.md#1612-out-of-process-service-adapters) |
 | `R-16-SVC-10` | [16_gateways.md §16.12](16_gateways.md#1612-out-of-process-service-adapters) |
@@ -2113,9 +2115,17 @@ Each rule links to its defining section.
 | `R-17-CLOCK-20` | [library/clock.md §17.14.6](library/clock.md#17146-providers-and-mock-time) |
 | `R-17-CLOCK-21` | [library/clock.md §17.14.6](library/clock.md#17146-providers-and-mock-time) |
 | `R-17-CLOCK-22` | [library/clock.md §17.14.6](library/clock.md#17146-providers-and-mock-time) |
+| `R-17-CLOCK-23` | [library/clock.md §17.14.8](library/clock.md#17148-recurring-time-of-day) |
+| `R-17-CLOCK-24` | [library/clock.md §17.14.8](library/clock.md#17148-recurring-time-of-day) |
 | `R-17-CLOCK-6` | [library/clock.md §17.14.7](library/clock.md#17147-time-zones) |
 | `R-17-CLOCK-7` | [library/clock.md §17.14.7](library/clock.md#17147-time-zones) |
 | `R-17-CLOCK-8` | [library/clock.md §17.14.7](library/clock.md#17147-time-zones) |
+| `R-17-CODATA2022-1` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
+| `R-17-CODATA2022-2` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
+| `R-17-CODATA2022-3` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
+| `R-17-CODATA2022-4` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
+| `R-17-CODATA2022-5` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
+| `R-17-CODATA2022-6` | [library/codata2022.md §17.55](library/codata2022.md#1755-codata2022) |
 | `R-17-CODEC-1` | [library/imagecodec.md §17.45](library/imagecodec.md#1745-imagecodec) |
 | `R-17-CODEC-2` | [library/imagecodec.md §17.45.2](library/imagecodec.md#17452-rules-for-every-decoder) |
 | `R-17-CODEC-3` | [library/imagecodec.md §17.45.2](library/imagecodec.md#17452-rules-for-every-decoder) |
@@ -2339,6 +2349,11 @@ Each rule links to its defining section.
 | `R-17-KERNEL-9` | [library/kernel.md §17.48.3](library/kernel.md#17483-input-words) |
 | `R-17-LAYOUT-1` | [library/layout.md §17.32](library/layout.md#1732-layout) |
 | `R-17-LAYOUT-2` | [library/layout.md §17.32](library/layout.md#1732-layout) |
+| `R-17-LEVEL-1` | [library/level.md §17.54](library/level.md#1754-level) |
+| `R-17-LEVEL-2` | [library/level.md §17.54](library/level.md#1754-level) |
+| `R-17-LEVEL-3` | [library/level.md §17.54](library/level.md#1754-level) |
+| `R-17-LEVEL-4` | [library/level.md §17.54](library/level.md#1754-level) |
+| `R-17-LEVEL-5` | [library/level.md §17.54](library/level.md#1754-level) |
 | `R-17-LINK-1` | [library/concurrency.md §17.8.3](library/concurrency.md#1783-remote-links) |
 | `R-17-LINK-2` | [library/concurrency.md §17.8.3](library/concurrency.md#1783-remote-links) |
 | `R-17-LINK-3` | [library/concurrency.md §17.8.3](library/concurrency.md#1783-remote-links) |
@@ -2367,6 +2382,7 @@ Each rule links to its defining section.
 | `R-17-MAP-1` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
 | `R-17-MAP-10` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
 | `R-17-MAP-11` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
+| `R-17-MAP-12` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
 | `R-17-MAP-2` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
 | `R-17-MAP-3` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
 | `R-17-MAP-4` | [library/collections.md §17.1.3](library/collections.md#1713-map) |
@@ -2415,6 +2431,14 @@ Each rule links to its defining section.
 | `R-17-NET-7` | [library/net.md §17.12](library/net.md#1712-net) |
 | `R-17-NET-8` | [library/net.md §17.12](library/net.md#1712-net) |
 | `R-17-NET-9` | [library/net.md §17.12](library/net.md#1712-net) |
+| `R-17-NUMBER-1` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-2` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-3` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-4` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-5` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-6` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-7` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-8` | [library/number.md §17.56](library/number.md#1756-number) |
 | `R-17-PANIC-1` | [library/panic.md §17.26](library/panic.md#1726-panic) |
 | `R-17-PANIC-2` | [library/panic.md §17.26](library/panic.md#1726-panic) |
 | `R-17-PANIC-3` | [library/panic.md §17.26](library/panic.md#1726-panic) |

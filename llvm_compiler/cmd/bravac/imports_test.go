@@ -101,18 +101,20 @@ func TestVerifyImportsRefusesWhatBravaDoesNotCompile(t *testing.T) {
 	}
 }
 
-// TestVerifyImportsMemoryRegion (R-16-REGION-1): the arenas' two calls,
-// VirtualAlloc and VirtualFree, are the only memory APIs an image may
-// import; the heap and mapping calls are refused even when a module
+// TestVerifyImportsMemoryRegion (R-16-REGION-1, R-16-REGION-9): the
+// region's four calls (the arenas' VirtualAlloc and VirtualFree, and the
+// residency of the fixed region, VirtualLock and SetProcessWorkingSetSize)
+// are the only memory APIs an image may import; the heap and mapping calls,
+// the other residency and release calls are refused even when a module
 // declares them.
 func TestVerifyImportsMemoryRegion(t *testing.T) {
-	for _, n := range []string{"VirtualAlloc", "VirtualFree"} {
+	for _, n := range []string{"VirtualAlloc", "VirtualFree", "VirtualLock", "SetProcessWorkingSetSize"} {
 		region := importRef{"kernel32.dll", n}
 		if err := verifyImports([]importRef{region}, declare(region)); err != nil {
 			t.Errorf("the arenas' %s was refused: %v", n, err)
 		}
 	}
-	for _, n := range []string{"HeapAlloc", "HeapFree", "GetProcessHeap", "VirtualAllocEx", "VirtualFreeEx", "MapViewOfFile"} {
+	for _, n := range []string{"HeapAlloc", "HeapFree", "GetProcessHeap", "VirtualAllocEx", "VirtualFreeEx", "MapViewOfFile", "VirtualUnlock", "SetProcessWorkingSetSizeEx", "mlockall"} {
 		r := importRef{"kernel32.dll", n}
 		if err := verifyImports([]importRef{r}, declare(r)); err == nil || !strings.Contains(err.Error(), "platform memory API") {
 			t.Errorf("%s declared but not refused as a memory API: %v", n, err)

@@ -30,7 +30,7 @@ The example has six sections, arranged from low-level hardware upward. A package
 | 1 | `ArincBusMocked` | `ArincBusMocked/arinc_bus_mocked.brava` | No (provider) | Simulated channel bound by `manifest.brava` |
 | 2 | `A429` | `A429/a429.brava` | Yes (package) | Decodes 32-bit words into label, SDI, data, SSM, parity (and encodes them back) |
 | 3 | `FlightTypes` | `FlightTypes/flight_types.brava` | Yes (package) | Range types for physical quantities; decoder functions |
-| 4 | `FlightMonitor` | `FlightMonitor/flight_monitor.brava` | Yes (package) | State machine: `advance()` and `next_phase_for()` |
+| 4 | `FlightMonitor` | `FlightMonitor/flight_monitor.brava` | Yes (package) | State machine: `step_state()` and `next_phase_for()` |
 | 5 | `FlightRecorder` | `FlightRecorder/flight_recorder.brava` | No (package) | Glue: reads bus, decodes, updates parameter snapshot |
 | 6 | `main` | `flight.brava` | No (function) | Opens channel 1, runs the loop, prints transitions |
 
@@ -89,7 +89,7 @@ ARINC 429 packs fields at odd bit widths. The decoder extracts each field from t
 
 ### Rebinding, not mutation
 
-Values in brava are immutable; a local that changes — a loop accumulator, the running state in `main` — is rebound to a new value (`state = advance(state, params)`). Nothing is shared, so every change is local and auditable.
+Values in brava are immutable; a local that changes — a loop accumulator, the running state in `main` — is rebound to a new value (`state = step_state(state, params)`). Nothing is shared, so every change is local and auditable.
 
 
 ## ARINC 429 in brief

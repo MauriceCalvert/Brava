@@ -1499,6 +1499,7 @@ func (c *checker) typeExpr0(e parse.Expr) *TypeInfo {
 	case *parse.RangeExpr:
 		c.checkExpr(x.Low)
 		c.checkExpr(x.High)
+		c.ruleCyclicRangeValue(x)
 		return c.rangeExprType(x) // R-09-RANGE-1: a Range(T) value
 	case *parse.CallExpr:
 		c.checkExpr(x.Func)
@@ -1713,8 +1714,9 @@ func (c *checker) typeExpr0(e parse.Expr) *TypeInfo {
 		// (§17.6). The stdlib declarations are generic over T, so the call
 		// typed BadType and `Discrete.code(Discrete.succ(m))` on a code
 		// enumeration had no type to lower by.
-		if mem, ok := x.Func.(*parse.MemberExpr); ok && len(x.Args) == 1 &&
-			(mem.Member.Name == "succ" || mem.Member.Name == "pred") {
+		if mem, ok := x.Func.(*parse.MemberExpr); ok &&
+			((len(x.Args) == 1 && (mem.Member.Name == "succ" || mem.Member.Name == "pred")) ||
+				(len(x.Args) == 2 && mem.Member.Name == "advance")) {
 			if obj, ok := mem.Object.(*parse.IdentExpr); ok && obj.Name.Name == "Discrete" {
 				if sym := c.cr.Refs[obj]; sym != nil && sym.Kind == SymPackage {
 					if at := c.cr.TypeOf[x.Args[0].Value]; at != nil &&

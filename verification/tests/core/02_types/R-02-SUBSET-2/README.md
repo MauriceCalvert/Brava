@@ -8,6 +8,8 @@ Conformance fixtures for rule `R-02-SUBSET-2`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`neg_literal_outside.brava`](neg_literal_outside.brava) | Is rejected (checks R-02-SUBSET-2). |
 | [`neg_try_other_enum.brava`](neg_try_other_enum.brava) | Is rejected (checks R-02-SUBSET-2). |
+| [`pos_literal_member.brava`](pos_literal_member.brava) | Compiles (checks R-02-SUBSET-2). |
 | [`run_enum_subset.brava`](run_enum_subset.brava) | Compiles and runs to the expected output (checks R-02-SUBSET-2). |
 | [`run_try.brava`](run_try.brava) | Compiles and runs to the expected output (checks R-02-SUBSET-2). |

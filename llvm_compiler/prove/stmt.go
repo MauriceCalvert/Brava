@@ -1234,7 +1234,7 @@ func atomAlts(t *Ty, a *Expr, st AState) []AState {
 		}
 		return out
 	case TEnum:
-		for k := range t.Lits {
+		for _, k := range t.enumOrds() {
 			lit := &Expr{K: EVal, V: &Val{K: VLit, Enum: t.Name, Ord: k}}
 			if s, ok := refineBoolEq(st, a, lit, true); ok {
 				out = append(out, s)

@@ -53,6 +53,11 @@ type LoopOptions struct {
 	// Instance: a generic instance, whose types the pass reads from the
 	// generic body (it keeps its loops).
 	Instance bool
+	// Core: the unit is a library of the language (the interval analysis,
+	// LR8, runs on user units only until it has been measured on Core).
+	Core bool
+	// NoIntervals: no interval analysis (-loops=shapes).
+	NoIntervals bool
 }
 
 // ChunkedPreempt would version loops of a unit that starts tasks, charging
@@ -101,10 +106,14 @@ func (bl *Builder) VersionLoops(fn *Func, o LoopOptions) []LoopNote {
 		code := global
 		var plan *loopPlan
 		if code == "" {
-			plan, code = bl.analyzeLoop(fn, lp)
+			plan, code = bl.analyzeLoop(fn, lp, o)
 		}
 		if plan != nil {
-			plan.apply()
+			if plan.interval && len(plan.extra) == 0 {
+				plan.applyInPlace()
+			} else {
+				plan.apply()
+			}
 			notes = append(notes, LoopNote{Src: lp.Src, Versioned: true})
 			continue
 		}
@@ -156,6 +165,10 @@ type loopPlan struct {
 	accs []*accumulator
 	// stores: the loop writes a list (its decisions are all pre-tests)
 	stores bool
+	// LR8 (intervals.go): the tests of S, the preconditions the intervals need
+	// (none: the checks are dropped in place)
+	extra    []*Instr
+	interval bool
 	// the fast copy's marks, by the original instruction
 	noCheck    map[*Instr]bool
 	widthKnown map[*Instr]bool
@@ -239,6 +252,7 @@ type loopAnalysis struct {
 	lp   *Loop
 	st   *parse.ForStmt
 	plan *loopPlan
+	lr8  bool // the interval analysis (intervals.go), not the shapes of loops_shapes.go
 
 	preds   [][]int
 	uses    map[int]int // uses of each variable in the function
@@ -254,13 +268,21 @@ type loopAnalysis struct {
 	interm  map[parse.Expr]bool
 }
 
-func (bl *Builder) analyzeLoop(fn *Func, lp *Loop) (*loopPlan, string) {
+func (bl *Builder) analyzeLoop(fn *Func, lp *Loop, o LoopOptions) (*loopPlan, string) {
 	a := &loopAnalysis{bl: bl, fn: fn, lp: lp}
 	code := a.run()
-	if code != "" {
-		return nil, code
+	if code == "" {
+		return a.plan, ""
 	}
-	return a.plan, ""
+	// the shapes of the loop did not decide its checks: the intervals may
+	// (LR8). The first reason is the one reported when they do not either.
+	if !o.Core && !o.NoIntervals {
+		b := &loopAnalysis{bl: bl, fn: fn, lp: lp, lr8: true}
+		if c2 := b.run(); c2 == "" {
+			return b.plan, ""
+		}
+	}
+	return nil, code
 }
 
 func (a *loopAnalysis) run() string {
@@ -376,6 +398,9 @@ func (a *loopAnalysis) run() string {
 				a.uses[x]++
 			}
 		}
+	}
+	if a.lr8 {
+		return a.intervals()
 	}
 	if code := a.body(); code != "" {
 		return code

@@ -8,4 +8,15 @@ Conformance fixtures for rule `R-02-MOD-7`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
+| [`neg_parse_literal.brava`](neg_parse_literal.brava) | Is rejected (checks R-02-MOD-7, R-17-DISC-2). |
+| [`neg_plain_number.brava`](neg_plain_number.brava) | Is rejected (checks R-02-MOD-7, R-02-UNIT-8). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-MOD-7). |
+| [`run_convert.brava`](run_convert.brava) | Compiles and runs to the expected output (checks R-02-MOD-7, R-02-CONV-1). |
+| [`run_format.brava`](run_format.brava) | Compiles and runs to the expected output (checks R-02-MOD-7, R-17-FORMAT-6). |
+| [`run_json.brava`](run_json.brava) | Compiles and runs to the expected output (checks R-02-MOD-7, R-17-JSON-8). |
+| [`run_layout.brava`](run_layout.brava) | Compiles and runs to the expected output (checks R-02-MOD-7, R-17-LAYOUT-2). |
+| [`run_parse.brava`](run_parse.brava) | Compiles and runs to the expected output (checks R-02-MOD-7, R-17-DISC-2). |
+| [`run_parse_centred_not_reduced.brava`](run_parse_centred_not_reduced.brava) | Compiles and panics at run time (checks R-02-MOD-7, R-17-DISC-2). |
+| [`run_parse_cyclic_unknown.brava`](run_parse_cyclic_unknown.brava) | Compiles and panics at run time (checks R-02-MOD-7, R-17-DISC-2). |
+| [`run_parse_hour_not_reduced.brava`](run_parse_hour_not_reduced.brava) | Compiles and panics at run time (checks R-02-MOD-7, R-17-DISC-2). |
+| [`run_round_period.brava`](run_round_period.brava) | Compiles and panics at run time (checks R-02-MOD-7, R-02-CONV-8). |

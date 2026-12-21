@@ -84,6 +84,15 @@ internal
     -- to the region. Bounded, so a long run that frees what it acquires
     -- stays bounded (docs/implement/rc_migration_plan.md 3.2).
     DBG_QUARANTINE: Count = 67108864             -- 64 MB
+    -- The guard header's flag word (DBG_SECRET): 1 for a block of secret
+    -- bytes (wiped and checked at its free), DBG_STACK for the stack of a
+    -- fiber. A fiber's stack is the runtime's own memory, written before it
+    -- is read and never reachable from a value, so it is neither poison-
+    -- filled at its acquire nor filled and checked as a freed block; its
+    -- red-zones are checked as every block's. (A 1 MB stack filled and
+    -- scanned byte by byte at every task start would make a program that
+    -- starts many tasks run for hours.)
+    DBG_STACK: Count = 2
 
     -- Raw (unguarded) allocation straight from the program's memory region
     -- (region.brava). Used by the reporter for its scratch buffer (so
@@ -421,14 +430,23 @@ internal
         -- worker block is acquired here by a function that raises
         -- nothing, sched.brava sched_w)
         total: Count = raw_add(raw_add(raw_add(raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER), size), DBG_REDZONE), raw_sub(a, 16))
-        if not budget_reserve(total)
-            return NONE
-        end if
+        -- A request the budget or the region cannot meet first takes back
+        -- quarantined blocks (dbg_quarantine_yield): a freed block is free
+        -- memory as the production Store's, so a program that fits there
+        -- fits here (R-16-REGION-5); the quarantine yields only to demand.
+        while not budget_reserve(total)
+            if not dbg_quarantine_yield(total)
+                return NONE
+            end if
+        end while
         whole: @Byte = region_alloc(total, FALSE)
-        if not whole?
-            budget_refund(total)
-            return NONE
-        end if
+        while not whole?
+            if not dbg_quarantine_yield(total)
+                budget_refund(total)
+                return NONE
+            end if
+            whole = region_alloc(total, FALSE)
+        end while
         base: @Byte = ptr_add(whole, raw_bit_and(raw_sub(0, ptr_to_int(whole)), raw_sub(a, 1)))
         store_i64(ptr_add(base, DBG_PLATFORM), raw_bit_or(ptr_to_int(whole), code))
         store_i64(base, DBG_MAGIC)
@@ -436,6 +454,8 @@ internal
         store_i64(ptr_add(base, DBG_SECRET), 0)
         if secret_allocating()
             store_i64(ptr_add(base, DBG_SECRET), 1)
+        elsif kind == STORE_WORKER and size >= FIBER_BYTES
+            store_i64(ptr_add(base, DBG_SECRET), DBG_STACK)
         end if
         dbg_fill(ptr_add(base, DBG_HEADER), DBG_REDZONE, DBG_GUARD)
         user: @Byte = ptr_add(base, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER))
@@ -450,7 +470,7 @@ internal
         store_i64(ptr_add(user, raw_sub(0, 8)), 1)
         if zeroed
             dbg_fill(user, size, DBG_ZERO)
-        else
+        elsif load_i64(ptr_add(base, DBG_SECRET)) <> DBG_STACK
             dbg_fill(user, size, DBG_POISON)
         end if
         dbg_fill(ptr_add(user, size), DBG_REDZONE, DBG_GUARD)
@@ -529,10 +549,13 @@ public
         user: @Byte = ptr_add(base, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER))
         size: Count = load_i64(ptr_add(base, 8))
         expected: Byte = DBG_FREED
-        if load_i64(ptr_add(base, DBG_SECRET)) <> 0
+        if load_i64(ptr_add(base, DBG_SECRET)) == 1
             expected = DBG_ZERO
         end if
         i: Count = 0
+        if load_i64(ptr_add(base, DBG_SECRET)) == DBG_STACK
+            i = size
+        end if
         while i < size
             if load_byte(ptr_add(user, i)) <> expected
                 dbg_report("write-after-free", user, size, i, 1)
@@ -577,6 +600,35 @@ public
         Kernel32.release_srw_lock_exclusive(lock)
     end dbg_quarantine
 
+    -- The quarantine gives way to demand: releases its oldest blocks, at
+    -- least `need` bytes of them (every one checked as dbg_release does),
+    -- and says whether it held any. A request the budget or the region
+    -- cannot meet calls it and tries again, so the quarantine's 64 MB never
+    -- makes a program fail that the production Store runs (R-16-REGION-5).
+    function dbg_quarantine_yield(need: Count) return Boolean is
+        cells: @Byte = heap_cells()
+        lock: @Byte = ptr_add(cells, 24)
+        released: Count = 0
+        Kernel32.acquire_srw_lock_exclusive(lock)
+        bytes: Count = load_i64(ptr_add(cells, 16))
+        while released < need
+            head: @Byte = load_ptr(cells)
+            exit when not head?
+            next: @Byte = load_ptr(ptr_add(head, 16))
+            store_ptr(cells, next)
+            if not next?
+                store_ptr(ptr_add(cells, 8), NONE)
+            end if
+            size: Count = dbg_total(ptr_add(head, raw_add(raw_add(DBG_HEADER, DBG_REDZONE), STORE_HEADER)))
+            bytes = raw_sub(bytes, size)
+            released = raw_add(released, size)
+            dbg_release(head)
+        end while
+        store_i64(ptr_add(cells, 16), bytes)
+        Kernel32.release_srw_lock_exclusive(lock)
+        return released > 0
+    end dbg_quarantine_yield
+
     function free(p: @Byte) is
         if not p?
             return
@@ -593,7 +645,10 @@ public
         dbg_verify_block(p)
         kind: Count = load_i64(ptr_add(p, raw_sub(0, 16)))
         size: Count = dbg_user_size(p)
-        if load_i64(ptr_add(dbg_base(p), DBG_SECRET)) <> 0
+        if load_i64(ptr_add(dbg_base(p), DBG_SECRET)) == DBG_STACK
+            -- a fiber's stack: not filled (see DBG_STACK)
+            size = 0
+        elsif load_i64(ptr_add(dbg_base(p), DBG_SECRET)) <> 0
             wipe_secret_bytes(p, size)
             _ = atomic_add(sched_s().debug_secret_wipes, 1)
             i: Count = 0
@@ -757,6 +812,11 @@ public
     -- ends), to stderr. The harness's `#@heap-live-max:` reads the last
     -- line (W7 of docs/spec/design/rc_reliability.md).
     function heap_exit_report() is
+        -- the task stacks the scheduler keeps for the next task (sched_reap)
+        -- go back first: they are not live values of the program
+        Kernel32.acquire_srw_lock_exclusive(sched_s().lock)
+        sched_stacks_flush()
+        Kernel32.release_srw_lock_exclusive(sched_s().lock)
         dbg_report_types()
         buf: @Byte = dbg_raw_alloc(1024)
         c: Count = 0
@@ -792,6 +852,17 @@ public
     function with_release(p: @Byte) is
         free(p)
     end with_release
+
+    -- The production Store's idle worker gives its cached medium blocks
+    -- back; the guarded allocator caches none (a kept task stack is the
+    -- scheduler's, sched_reap, and goes back when every worker is idle or
+    -- the program ends, heap_exit_report).
+    function store_cache_flush() is
+    end store_cache_flush
+
+    function store_stacks_keepable() return Boolean is
+        return (not region_is_fixed()) and store_budget_limit() == 0
+    end store_stacks_keepable
 
     -- Deliberate-fault probe (brief "Prove the instrument before trusting
     -- it"). Allocates an 8-byte (one-slot) guarded buffer and performs a

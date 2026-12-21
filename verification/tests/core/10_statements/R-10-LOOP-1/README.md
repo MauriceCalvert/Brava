@@ -9,6 +9,7 @@ Conformance fixtures for rule `R-10-LOOP-1`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`ir_counted_flags.brava`](ir_counted_flags.brava) | Compiles (checks R-10-LOOP-1, R-10-STEP-2). |
+| [`ir_interval_sieve.brava`](ir_interval_sieve.brava) | Compiles (checks R-10-LOOP-1). |
 | [`ir_keeps_unguarded_while.brava`](ir_keeps_unguarded_while.brava) | Compiles (checks R-10-LOOP-1). |
 | [`ir_task_unit_keeps_loops.brava`](ir_task_unit_keeps_loops.brava) | Compiles (checks R-10-LOOP-1, R-13-SCHED-3). |
 | [`ir_versioned_fast_copy.brava`](ir_versioned_fast_copy.brava) | Compiles (checks R-10-LOOP-1). |
@@ -20,7 +21,10 @@ Conformance fixtures for rule `R-10-LOOP-1`, defined in [its specification chapt
 | [`run_for_over_collection_call.brava`](run_for_over_collection_call.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-17-LIST-13). |
 | [`run_for_over_narrowed_ref.brava`](run_for_over_narrowed_ref.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-08-DEF-1). |
 | [`run_for_over_set_algebra_call.brava`](run_for_over_set_algebra_call.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-17-SET-4). |
+| [`run_interval_sieve.brava`](run_interval_sieve.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1). |
 | [`run_range_to_word_max.brava`](run_range_to_word_max.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-10-STEP-2). |
+| [`run_select_range_check_kept.brava`](run_select_range_check_kept.brava) | Compiles and panics at run time (checks R-10-LOOP-1). |
+| [`run_select_results.brava`](run_select_results.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1). |
 | [`run_versioned_dot_budget.brava`](run_versioned_dot_budget.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-02-FLOAT-CEILING). |
 | [`run_versioned_dot_overbudget.brava`](run_versioned_dot_overbudget.brava) | Compiles and panics at run time (checks R-10-LOOP-1, R-02-FLOAT-CEILING). |
 | [`run_versioned_index_fails.brava`](run_versioned_index_fails.brava) | Compiles and panics at run time (checks R-10-LOOP-1, R-10-LOOP-5, R-02-ARITH-4). |

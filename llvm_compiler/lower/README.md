@@ -45,6 +45,8 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`const_init.go`](const_init.go) |  |
 | [`coverage2_test.go`](coverage2_test.go) |  |
 | [`coverage_test.go`](coverage_test.go) |  |
+| [`cyclic_enum.go`](cyclic_enum.go) |  |
+| [`cyclic_enum_test.go`](cyclic_enum_test.go) |  |
 | [`debug_bounded_keyed.go`](debug_bounded_keyed.go) |  |
 | [`debug_bounded_list.go`](debug_bounded_list.go) |  |
 | [`debug_constants.go`](debug_constants.go) |  |
@@ -83,6 +85,8 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`held.go`](held.go) |  |
 | [`index_store.go`](index_store.go) |  |
 | [`inline_value.go`](inline_value.go) |  |
+| [`inline_value_k1_test.go`](inline_value_k1_test.go) |  |
+| [`inline_value_ret_test.go`](inline_value_ret_test.go) |  |
 | [`inline_value_test.go`](inline_value_test.go) |  |
 | [`inst_layout.go`](inst_layout.go) |  |
 | [`intermediates.go`](intermediates.go) |  |
@@ -90,6 +94,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`iterable_bind.go`](iterable_bind.go) |  |
 | [`iterator.go`](iterator.go) |  |
 | [`json_codec.go`](json_codec.go) |  |
+| [`json_codec_test.go`](json_codec_test.go) |  |
 | [`kernel_codec.go`](kernel_codec.go) |  |
 | [`layout.go`](layout.go) |  |
 | [`layout_codec.go`](layout_codec.go) |  |
@@ -100,6 +105,8 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`main_test.go`](main_test.go) |  |
 | [`map_release.go`](map_release.go) |  |
 | [`memory_door_test.go`](memory_door_test.go) |  |
+| [`modular.go`](modular.go) |  |
+| [`modular_test.go`](modular_test.go) |  |
 | [`narrowing_test.go`](narrowing_test.go) |  |
 | [`nested_eq.go`](nested_eq.go) |  |
 | [`oir_auto.go`](oir_auto.go) |  |
@@ -128,6 +135,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`oir_refusal_test.go`](oir_refusal_test.go) |  |
 | [`oir_releasable.go`](oir_releasable.go) |  |
 | [`oir_select.go`](oir_select.go) |  |
+| [`oir_selectpeep.go`](oir_selectpeep.go) |  |
 | [`oir_seqof.go`](oir_seqof.go) |  |
 | [`oir_shadow.go`](oir_shadow.go) |  |
 | [`oir_sink.go`](oir_sink.go) |  |

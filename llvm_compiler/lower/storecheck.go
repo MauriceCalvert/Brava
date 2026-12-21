@@ -23,6 +23,9 @@ import (
 //     in Runtime/RtRegion, Store functions, call VirtualAlloc and
 //     VirtualFree (Windows) or mmap and munmap (Linux); every block comes
 //     from the region's allocator over those arenas, which is Brava. The
+//     fixed mode's region is made resident by region_os_resident, a Store
+//     function too, which calls SetProcessWorkingSetSize and VirtualLock
+//     (Windows) or prlimit64 and mlock (Linux; R-16-REGION-9). The
 //     same door covers every other way memory enters the process, on every platform: a worker thread's stack (CreateThread,
 //     clone), the system's fibers (CreateFiberEx: a task's stack is a
 //     Store block, R-13-FIBER-1, so the runtime calls none), the Linux
@@ -73,6 +76,15 @@ var storeFunctions = map[string]bool{
 	"brava_rt_store_refill":            true,
 	"brava_rt_store_big_acquire":       true,
 	"brava_rt_store_big_free":          true,
+	"brava_rt_store_stacks_keepable":   true,
+	"brava_rt_store_region_alloc":      true,
+	"brava_rt_store_mc_class_for":      true,
+	"brava_rt_store_mc_cap":            true,
+	"brava_rt_store_mc_cell":           true,
+	"brava_rt_store_mc_pop":            true,
+	"brava_rt_store_mc_push":           true,
+	"brava_rt_store_mc_flush":          true,
+	"brava_rt_store_cache_flush":       true,
 	// Runtime/RtRegion: the program's memory region and its allocator
 	// (R-16-REGION-1..7); they touch block headers at negative offsets and
 	// make the image's one memory request
@@ -108,6 +120,8 @@ var storeFunctions = map[string]bool{
 	"brava_rt_region_syscall6":        true,
 	"brava_rt_region_os_take":         true,
 	"brava_rt_region_os_give":         true,
+	"brava_rt_region_os_resident":     true,
+	"brava_rt_region_touch":           true,
 	"brava_rt_region_cgroup_read":     true,
 	"brava_rt_region_default_ceiling": true,
 	"brava_rt_heap_new":               true,
@@ -140,9 +154,10 @@ var storeFunctions = map[string]bool{
 	"brava_rt_release_pending":          true,
 	"brava_rt_release_allocating":       true,
 	// Runtime/store_count.brava
-	"brava_rt_dup":    true,
-	"brava_rt_drop":   true,
-	"brava_rt_unique": true,
+	"brava_rt_dup":      true,
+	"brava_rt_drop":     true,
+	"brava_rt_unique":   true,
+	"brava_rt_immortal": true,
 	// the link word choosing plain or atomic counts (rule A1)
 	"brava_rt_multitask_word": true,
 	// runtime_debug_src/memory_debug.brava only
@@ -165,6 +180,7 @@ var storeFunctions = map[string]bool{
 	"brava_rt_dbg_total":            true,
 	"brava_rt_dbg_release":          true,
 	"brava_rt_dbg_quarantine":       true,
+	"brava_rt_dbg_quarantine_yield": true,
 	"brava_rt_dbg_verify_block":     true,
 	"brava_rt_dbg_check_descriptor": true,
 	"brava_rt_dbg_live_named":       true,
@@ -294,7 +310,8 @@ var memoryDoor = map[string]bool{
 // page and device mappings (mmap), the program break (brk), unmapping and
 // remapping (munmap, mremap, remap_file_pages), System V shared memory
 // (shmget, shmat, shmdt, shmctl), in-memory files that are then mapped
-// (memfd_create, memfd_secret), user-space fault handling over mapped
+// (memfd_create, memfd_secret), locking pages into RAM (mlock, mlock2,
+// mlockall: the fixed region's residency, R-16-REGION-9), user-space fault handling over mapped
 // regions (userfaultfd), and the calls that create a stack or an address
 // space (clone, clone3; fork and vfork start a child that execs and keep none of the program's memory). POSIX shared memory (shm_open) is an
 // open of a file followed by an mmap, so mmap covers it. brava.syscall with
@@ -305,6 +322,8 @@ var MemorySyscalls = map[int64]string{
 	30: "shmat", 31: "shmctl", 56: "clone",
 	67: "shmdt", 216: "remap_file_pages", 319: "memfd_create",
 	323: "userfaultfd", 435: "clone3", 447: "memfd_secret",
+	// locking pages into RAM (R-16-REGION-9): the runtime's region file alone
+	149: "mlock", 151: "mlockall", 325: "mlock2",
 }
 
 // ShimFile is the Linux platform shim, the counterpart of kernel32 on

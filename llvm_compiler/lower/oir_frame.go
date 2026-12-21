@@ -76,8 +76,131 @@ func (e *oirEmitter) frameCandidate(name parse.Ident, sym *check.Symbol) string 
 
 // frames maps the OIR variables of the frame locals (by name: one
 // declaration each) to their blocks, and refuses the uses the frame does
-// not carry.
+// not carry; then the call results that are blocks of their own
+// (frameTemps).
 func (e *oirEmitter) frames() {
+	e.framesNamed()
+	e.frameTemps()
+}
+
+// sretCallOK reports that the call of a function with a result-slot
+// variant writes its result into a block of c words: the result fits, the
+// callee is not generic, and every argument is a plain one (sretCallTo's
+// conditions).
+func (e *oirEmitter) sretCallOK(call *parse.CallExpr, sym *check.Symbol, c int64) bool {
+	if sym == nil || sym.Type == nil || len(sym.Type.Returns) != 1 ||
+		sym.Type.Returns[0].BoundedCap > c || mentionsTypeParamFn(sym.Type) {
+		return false
+	}
+	for _, a := range call.Args {
+		if a.Mutable || a.From || a.Name.Name != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// frameTemps gives the result of a call of a function with a result-slot
+// variant (sretEligible) a block in the frame when it is neither bound to
+// a frame local nor returned by a result-slot variant, which write it
+// themselves: `count(f(xs))`, `g(f(xs))`, a field of a group built from
+// it. The call writes into the block (`.sret`), so the result is no heap
+// value taken from the Store (R-14-NOALLOC-3); a use that keeps the value
+// takes a heap copy of the block (frameEscapes), as for a frame local.
+func (e *oirEmitter) frameTemps() {
+	l := e.l
+	for bi, b := range e.f.Blocks {
+		if !e.reach[bi] {
+			continue
+		}
+		for ii, in := range b.Instrs {
+			if in.Op != oir.IOp || len(in.T) != 1 || (in.Class != oir.CCall && !(in.Class == oir.CPrim && in.What == "concat" && len(in.Args) == 2)) {
+				continue
+			}
+			t := in.T[0]
+			if e.f.Vars[t].Name != "" || !e.used[t] || e.frame[t] != nil || e.ti[t] == nil || e.ll[t] != "ptr" {
+				continue
+			}
+			if _, isParam := e.params[t]; isParam {
+				continue
+			}
+			if in.Class == oir.CPrim {
+				// `count(name & "cd")`, `last(xs & ys)`: a concatenation that
+				// only a read takes is built in a block of its own
+				// (frameInstr), not as a heap value
+				ft := check.AsList(e.ti[t])
+				if ft != nil && ft.Kind == check.TkSequence && check.IsBounded(ft) && !l.collPartsHold(ft) &&
+					inlineWords(ft) > 0 && inlineWords(ft) <= maxInlineCap && e.tempReadUse(t) {
+					if e.frame == nil {
+						e.frame = map[int]*oirFrame{}
+					}
+					if e.frameTemp == nil {
+						e.frameTemp = map[int]bool{}
+					}
+					e.frame[t] = &oirFrame{ti: ft, c: inlineWords(ft)}
+					e.frameTemp[t] = true
+				}
+				continue
+			}
+			call, ok := in.Src.(*parse.CallExpr)
+			if !ok {
+				continue
+			}
+			if n := calleeNameOf(call); frameUpdates[n] && e.collBuiltin(call) {
+				// `Holder(from held, ring = append(held.ring, x))`: an
+				// update whose result only a group takes into an inline
+				// field, or a read (`count(append(xs, x))`) takes, is built
+				// in a block of its own (frameFromUpdate)
+				ft := check.AsList(e.ti[t])
+				if ft != nil && check.IsBounded(ft) && isCollKind(ft.Kind) && !l.collPartsHold(ft) &&
+					inlineWords(ft) > 0 && inlineWords(ft) <= maxInlineCap && (e.groupFieldUse(t) || e.tempReadUse(t)) {
+					if e.frame == nil {
+						e.frame = map[int]*oirFrame{}
+					}
+					if e.frameTemp == nil {
+						e.frameTemp = map[int]bool{}
+					}
+					e.frame[t] = &oirFrame{ti: ft, c: inlineWords(ft)}
+					e.frameTemp[t] = true
+				}
+				continue
+			}
+			if _, plain := call.Func.(*parse.IdentExpr); !plain {
+				continue
+			}
+			fd := l.calleeDecl(call)
+			sym := l.calleeSymOf(call)
+			if fd == nil || sym == nil || sym.Kind != check.SymFunction || !l.sretEligible(fd) || !l.oirAuto.unit[fd] ||
+				l.oirBuilder().Enclosing(fd) != nil {
+				continue
+			}
+			if _, has := l.funcByDecl[fd]; !has {
+				continue
+			}
+			ft := check.AsList(e.ti[t])
+			if ft == nil || !check.IsBounded(ft) || !isCollKind(ft.Kind) || l.collPartsHold(ft) ||
+				inlineWords(ft) <= 0 || inlineWords(ft) > maxInlineCap || !e.sretCallOK(call, sym, inlineWords(ft)) {
+				continue
+			}
+			if fr, _, _ := e.frameDestPeek(b, ii, t); fr != nil {
+				continue // bound to a frame local: written there
+			}
+			if fr, _ := e.sretDestPeek(b, ii, t); fr != nil {
+				continue // returned: written into the caller's block
+			}
+			if e.frame == nil {
+				e.frame = map[int]*oirFrame{}
+			}
+			if e.frameTemp == nil {
+				e.frameTemp = map[int]bool{}
+			}
+			e.frame[t] = &oirFrame{ti: ft, c: inlineWords(ft)}
+			e.frameTemp[t] = true
+		}
+	}
+}
+
+func (e *oirEmitter) framesNamed() {
 	if len(e.frameSyms) == 0 {
 		return
 	}
@@ -142,6 +265,9 @@ func (e *oirEmitter) frameBlocks() {
 		delete(e.counted, e.slot[v]) // the block owns no reference (W3)
 		if l.debugMode && (check.DebugBoundedListElement(fr.ti) != nil || check.DebugBoundedKeyed(fr.ti)) {
 			sym := e.frameSyms[e.f.Vars[v].Name]
+			if sym == nil {
+				continue // (a call's temporary)
+			}
 			if _, local := sym.Decl.(*parse.TypedVarDecl); local {
 				name := check.DebugLocalEditKey(sym.Decl)
 				if check.DebugBoundedKeyed(fr.ti) {
@@ -163,7 +289,7 @@ func (e *oirEmitter) frameBlocks() {
 // frameInstr emits in when it defines or drops a frame local, or reads
 // one in a way the frame carries specially; true when it did.
 func (e *oirEmitter) frameInstr(b *oir.Block, ii int, in *oir.Instr) bool {
-	if e.frame == nil {
+	if e.frame == nil && e.l.curSret == "" {
 		return false
 	}
 	l := e.l
@@ -175,6 +301,16 @@ func (e *oirEmitter) frameInstr(b *oir.Block, ii int, in *oir.Instr) bool {
 		fr := e.frame[t]
 		if fr == nil {
 			if src := e.frame[a]; src != nil {
+				if e.frameLendable(t) {
+					// the copy is taken by a call whose callee only reads
+					// it or builds a new value from it (paramReadOnly): the
+					// callee is lent the block itself, one reference to an
+					// immortal value (R-14-NOALLOC-3: no copy from the Store)
+					v := value{reg: src.block, ty: "ptr"}
+					e.dup(v, e.ti[a])
+					e.store(t, v)
+					return true
+				}
 				// a copy out of the frame: a heap copy of its own
 				e.store(t, src.clone(l))
 				return true
@@ -198,20 +334,70 @@ func (e *oirEmitter) frameInstr(b *oir.Block, ii int, in *oir.Instr) bool {
 		if in.Class == oir.CPrim && in.What == "concat" && len(in.T) == 1 && len(in.Args) == 2 {
 			// `xs = xs & ys` of a BoundedList frame local: ys's elements
 			// appended in the block within its capacity (inlineConcat)
-			if fr, mv := e.frameDest(b, ii, in.T[0]); fr != nil && fr.ti.Kind == check.TkSequence && e.frame[in.Args[0].V] == fr {
-				var src string
-				known := -1 // the source's tag when its static type fixes it (a frame block)
-				if rf := e.frame[in.Args[1].V]; rf != nil {
-					src = rf.block
-					known = rf.slotTag()
-				} else if x := e.load(in.Args[1].V); x.ty == "ptr" && check.AsList(e.ti[in.Args[1].V]) != nil && check.AsList(e.ti[in.Args[1].V]).Kind == check.TkSequence {
-					src = x.reg
-				} else {
-					return false
+			fr, mv, checks := e.frameDestPeek(b, ii, in.T[0])
+			toSret, temp := false, false
+			if fr == nil && e.frameTemp[in.T[0]] {
+				// the concatenation read by one operation is the block of
+				// its own (frameTemps)
+				fr, temp = e.frame[in.T[0]], true
+				checks, _ = e.groupFieldUseChecks(in.T[0])
+			}
+			if fr == nil {
+				// `return xs & ys` of a result-slot variant: the caller's
+				// block is the destination; ys is read after xs is copied
+				// into it, so it is not a collection the caller may lend
+				// as that very block
+				if sfr, sc := e.sretDestPeek(b, ii, in.T[0]); sfr != nil && len(in.Args) == 2 {
+					second := in.Args[1].V
+					if at := check.AsList(e.ti[second]); e.frame[second] != nil || (at != nil && !check.IsBounded(at)) {
+						fr, checks, toSret = sfr, sc, true
+					}
 				}
-				e.frameConcat(fr, src, known)
-				e.skip[mv] = true
-				return true
+			}
+			if fr != nil && fr.ti.Kind == check.TkSequence {
+				first, second := in.Args[0].V, in.Args[1].V
+				self := e.frame[first] == fr
+				// `ys = xs & zs` of another bounded value of ys's own type:
+				// xs is copied into the block, zs appended to it, nothing
+				// taken from the Store (R-14-NOALLOC-3); the copy checks xs
+				// against the capacity, the append the total
+				other := false
+				if at := check.AsList(e.ti[first]); !self && e.frame[second] != fr && at != nil && check.IsBounded(at) &&
+					at.Kind == fr.ti.Kind && at.BoundedCap == fr.ti.BoundedCap && e.ll[first] == "ptr" {
+					other = true
+				}
+				if self || other {
+					var src string
+					known := -1 // the source's tag when its static type fixes it (a frame block)
+					if rf := e.frame[second]; rf != nil {
+						src = rf.block
+						known = rf.slotTag()
+					} else if x := e.load(second); x.ty == "ptr" && check.AsList(e.ti[second]) != nil && check.AsList(e.ti[second]).Kind == check.TkSequence {
+						src = x.reg
+					} else {
+						return false
+					}
+					for _, c := range checks {
+						e.skip[c] = true
+					}
+					if other {
+						if rf := e.frame[first]; rf != nil {
+							fr.copyFrom(l, rf.block)
+						} else {
+							fr.copyFrom(l, e.load(first).reg)
+						}
+					}
+					e.frameConcat(fr, src, known)
+					if toSret {
+						if e.sretMade == nil {
+							e.sretMade = map[int]bool{}
+						}
+						e.sretMade[in.T[0]] = true
+					} else if !temp {
+						e.skip[mv] = true
+					}
+					return true
+				}
 			}
 		}
 		if in.Class == oir.CNew && in.What == "construct" && len(in.T) == 1 {
@@ -224,6 +410,111 @@ func (e *oirEmitter) frameInstr(b *oir.Block, ii int, in *oir.Instr) bool {
 		}
 	}
 	return false
+}
+
+// frameLendable reports a copy t of a frame local whose only use is an
+// owned argument of a call to a user function that only reads that
+// parameter or builds a new value from it (paramReadOnly), so the callee
+// may be lent the block instead of a heap copy of it: nothing of the
+// callee's parameter outlives the call.
+func (e *oirEmitter) frameLendable(t int) bool {
+	if e.uses(t) != 1 {
+		return false
+	}
+	for bi, b := range e.f.Blocks {
+		if !e.reach[bi] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in.Op == oir.IDrop {
+				continue
+			}
+			for _, a := range in.Args {
+				if a.V == t {
+					return e.frameLends(in, t)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// frameLends reports an instruction in that calls a user function with
+// the operand v as an owned argument, at a parameter the callee only reads
+// or builds a new value from (paramReadOnly): the callee may be lent the
+// block of the frame local v in place of a heap copy; the reference the
+// call takes is one to an immortal value, which the callee's release leaves
+// alone (R-14-NOALLOC-3: a call passes a bounded value without taking
+// memory from the Store).
+func (e *oirEmitter) frameLends(in *oir.Instr, v int) bool {
+	if e.groupInlineArg(in, v) {
+		return true // copied into the group's own block by the construction
+	}
+	if in.Op != oir.IOp || in.Class != oir.CCall {
+		return false
+	}
+	call, ok := in.Src.(*parse.CallExpr)
+	if !ok {
+		return false
+	}
+	if _, plain := call.Func.(*parse.IdentExpr); !plain || len(in.Pos) != len(call.Args) {
+		return false // (a method call's receiver shifts the positions)
+	}
+	for _, ca := range call.Args {
+		if ca.Name.Name != "" || ca.Mutable || ca.From {
+			return false
+		}
+	}
+	consumed := false
+	for _, a := range in.Args {
+		if a.V == v {
+			consumed = a.M == oir.Consume
+		}
+	}
+	fd := e.l.calleeDecl(call)
+	if !consumed || fd == nil || fd.Body == nil || fd.IsExternal || fd.IsSeparate || fd.IntrinsicName != "" {
+		return false
+	}
+	// (Pos names the source's variable: the copy that was made of it for
+	// the call, which the operand is, has that variable as its source)
+	src := e.copySource(v)
+	found := false
+	for i, p := range in.Pos {
+		if p != v && p != src {
+			continue
+		}
+		if !e.l.paramReadOnly(fd, i) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// copySource is the variable v is a copy (or the move) of, v itself when
+// one instruction does not define it so.
+func (e *oirEmitter) copySource(v int) int {
+	src := -1
+	for bi, b := range e.f.Blocks {
+		if !e.reach[bi] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			for _, t := range in.T {
+				if t != v {
+					continue
+				}
+				if (in.Op != oir.ICopy && in.Op != oir.IMove) || len(in.Args) != 1 || src >= 0 {
+					return v
+				}
+				src = in.Args[0].V
+			}
+		}
+	}
+	if src < 0 {
+		return v
+	}
+	return src
 }
 
 // frameConcat appends the elements of the seq src (borrowed) to the
@@ -283,9 +574,47 @@ func (e *oirEmitter) frameConcat(fr *oirFrame, src string, known int) {
 	e.emit("store i64 %s, ptr %s", tot, fr.block)
 }
 
+// sretDestPeek is the destination of the result t of instruction ii in a
+// result-slot variant (sretEligible): the caller's block, when t is
+// returned right after (past drops and the result's capacity check,
+// returned in the checks), as a block of the function's result type.
+func (e *oirEmitter) sretDestPeek(b *oir.Block, ii, t int) (*oirFrame, []*oir.Instr) {
+	if e.l.curSret == "" || e.retTI == nil || b.Term.Tag != oir.TRet || len(b.Term.Xs) != 1 || b.Term.Xs[0] != t {
+		return nil, nil
+	}
+	var checks []*oir.Instr
+	for _, x := range b.Instrs[ii+1:] {
+		if x.Op == oir.IDrop && len(x.Args) == 1 && x.Args[0].V != t {
+			continue
+		}
+		if x.Op == oir.IOp && x.Class == oir.CCheck && x.What == "bounded" && len(x.Args) == 1 && x.Args[0].V == t {
+			checks = append(checks, x)
+			continue
+		}
+		return nil, nil
+	}
+	rt := check.AsList(e.retTI)
+	if rt == nil || !check.IsBounded(rt) || e.uses(t) != 1+len(checks) || inlineWords(rt) <= 0 {
+		return nil, nil
+	}
+	return &oirFrame{ti: rt, c: inlineWords(rt), block: e.l.curSret}, checks
+}
+
 // frameDest is the frame local the result t of instruction ii moves into
 // right after it (its only use), and that move.
 func (e *oirEmitter) frameDest(b *oir.Block, ii, t int) (*oirFrame, *oir.Instr) {
+	fr, mv, checks := e.frameDestPeek(b, ii, t)
+	for _, c := range checks {
+		e.skip[c] = true
+	}
+	return fr, mv
+}
+
+// frameDestPeek is frameDest without marking the result's capacity
+// checks emitted: the checks it found are returned for the caller that
+// takes the destination to skip (the caller makes the capacity check
+// itself).
+func (e *oirEmitter) frameDestPeek(b *oir.Block, ii, t int) (*oirFrame, *oir.Instr, []*oir.Instr) {
 	// (past the drops between: of the destination's old value, which the
 	// block keeps, or of other variables; and the capacity check of the
 	// result, R-17-BOUNDED-3, which the copy into the block makes)
@@ -305,19 +634,16 @@ func (e *oirEmitter) frameDest(b *oir.Block, ii, t int) (*oirFrame, *oir.Instr) 
 		break
 	}
 	if j >= len(b.Instrs) || e.uses(t) != 1+len(checks) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	mv := b.Instrs[j]
 	if mv.Op != oir.IMove || len(mv.Args) != 1 || mv.Args[0].V != t {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if fr := e.frame[mv.T[0]]; fr != nil {
-		for _, c := range checks {
-			e.skip[c] = true
-		}
-		return fr, mv
+		return fr, mv, checks
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 // frameLiteralFits reports whether the literal in can be written
@@ -432,6 +758,10 @@ func (e *oirEmitter) frameInPlace(in *oir.Instr, k int) bool {
 		if n := calleeNameOf(call); e.collBuiltin(call) && frameUpdates[n] && len(in.Pos) > 0 && in.Pos[0] == in.Args[k].V {
 			return true // a rebind update reads the block (frameUpdate), else copies it (op on the block)
 		}
+		if n := calleeNameOf(call); e.collBuiltin(call) && (n == "merge" || n == "intersect" || n == "difference") &&
+			len(in.Pos) > 1 && in.Pos[1] == in.Args[k].V {
+			return true // the other operand of a combiner only read
+		}
 		sym := e.l.calleeSymOf(call)
 		if sym == nil {
 			return false
@@ -465,7 +795,15 @@ func (e *oirEmitter) frameEscapes(in *oir.Instr) (after func()) {
 		if e.escape == nil {
 			e.escape = map[int]value{}
 		}
-		c := fr.clone(e.l)
+		var c value
+		if a.M == oir.Consume && e.frameLends(in, a.V) {
+			// lent to the callee: the block itself, one reference to an
+			// immortal value taken for the call (frameLends)
+			c = value{reg: fr.block, ty: "ptr"}
+			e.dup(c, fr.ti)
+		} else {
+			c = fr.clone(e.l)
+		}
 		e.escape[a.V] = c
 		if a.M == oir.Val {
 			if e.escapeDrop == nil {
@@ -524,21 +862,95 @@ func (e *oirEmitter) frameUpdateIn(fr *oirFrame, in *oir.Instr, op func(cur valu
 		name = calleeNameOf(call)
 	}
 	switch {
-	case name == "append" && fr.ti.Kind == check.TkSequence:
+	case (name == "append" || name == "insert" || name == "prepend") && fr.ti.Kind == check.TkSequence:
+		// a List update that grows by one: RangeOverflow at a full block
+		// before the element is written (R-17-BOUNDED-3)
 		n := e.reg()
 		e.l.b.EmitLoad(ir.Load{Dst: n, Ty: "i64", Addr: fr.block})
 		e.l.emitInlineFull(n, "sge", fr.c)
 	case name == "clear":
 	default:
-		// any other update (a Set's add, a Map's put): the operation's
-		// new value copied into the block, as the old path's general
-		// copy (inlineAssign); the capacity checked by the copy
-		r := op(value{reg: fr.block, ty: "ptr"}, false)
-		fr.copyFrom(e.l, r.reg)
-		e.drop(r, fr.ti)
+		// any other update (a Set's add, a Map's put, a remove, a merge, a
+		// sort): done in the block itself, as the in-place variant of the
+		// operation, which takes nothing from the Store (R-17-BOUNDED-2:
+		// a bounded value grows inside its own storage); the capacity
+		// checked after it, since an add or a put of a present element or
+		// key does not grow (R-17-BOUNDED-3)
+		op(value{reg: fr.block, ty: "ptr"}, true)
+		n := e.reg()
+		e.l.b.EmitLoad(ir.Load{Dst: n, Ty: "i64", Addr: fr.block})
+		e.l.emitInlineFull(n, "sgt", fr.c)
 		return
 	}
 	op(value{reg: fr.block, ty: "ptr"}, true)
+}
+
+// frameFromUpdate emits `t = op(xs, ...)` whose result moves straight into
+// a frame local other than xs (`grown: Ring = append(ring, x)`): xs is
+// copied into the block of the destination, which takes the in-place
+// update, so the new value is built in the frame and nothing is taken
+// from the Store (R-14-NOALLOC-3, R-17-BOUNDED-2: copying and growing a
+// bounded value never allocates). The copy makes the result's capacity
+// check and the update checks the growth. False, with nothing emitted,
+// unless xs is a bounded collection of the destination's own type, and
+// no other operand is the destination (its block is overwritten first).
+func (e *oirEmitter) frameFromUpdate(b *oir.Block, ii int, in *oir.Instr, xs int, ct *check.TypeInfo, op func(cur value, inPlace bool) value) bool {
+	if (e.frame == nil && e.l.curSret == "") || len(in.T) != 1 {
+		return false
+	}
+	fr, mv, checks := e.frameDestPeek(b, ii, in.T[0])
+	toSret := false
+	if fr == nil {
+		// `return op(xs, ...)` of a result-slot variant: the caller's block
+		// is the destination; another collection operand may be that very
+		// block (the caller lends it), so it is the one operand allowed
+		fr, checks = e.sretDestPeek(b, ii, in.T[0])
+		toSret = fr != nil
+	}
+	temp := false
+	if fr == nil && e.frameTemp[in.T[0]] {
+		// the result is the block of its own (frameTemps)
+		fr, temp = e.frame[in.T[0]], true
+		checks, _ = e.groupFieldUseChecks(in.T[0])
+	}
+	if fr == nil || e.frame[xs] == fr || ct == nil || !check.IsBounded(ct) || e.ll[xs] != "ptr" {
+		return false
+	}
+	if st := check.AsList(ct); st == nil || st.Kind != fr.ti.Kind || st.BoundedCap != fr.ti.BoundedCap || inlineWords(st) != fr.c {
+		return false
+	}
+	for _, a := range in.Args {
+		if a.V == xs {
+			continue
+		}
+		if e.frame[a.V] == fr {
+			return false
+		}
+		if at := e.ti[a.V]; toSret && at != nil && isCollKind(check.AsList(at).Kind) {
+			return false
+		}
+	}
+	for _, c := range checks {
+		e.skip[c] = true
+	}
+	if toSret {
+		if e.sretMade == nil {
+			e.sretMade = map[int]bool{}
+		}
+		e.sretMade[in.T[0]] = true
+	} else if !temp {
+		e.skip[mv] = true
+	}
+	call, _ := in.Src.(*parse.CallExpr)
+	if call == nil || calleeNameOf(call) != "clear" {
+		if src := e.frame[xs]; src != nil {
+			fr.copyFrom(e.l, src.block) // block to block
+		} else {
+			fr.copyFrom(e.l, e.load(xs).reg)
+		}
+	}
+	e.frameUpdateIn(fr, in, op)
+	return true
 }
 
 // loanBlock reports a `mutable` parameter of a bounded collection type
@@ -970,7 +1382,8 @@ func (e *oirEmitter) frameStore(b *oir.Block, ii int, in *oir.Instr) bool {
 // frameUpdates are the rebind updates `xs = op(xs, ...)` whose operation
 // reads its collection operand without keeping it (frameUpdate; a copy
 // made from the block when the result goes elsewhere).
-var frameUpdates = map[string]bool{"append": true, "clear": true, "add": true, "put": true}
+var frameUpdates = map[string]bool{"append": true, "clear": true, "add": true, "put": true,
+	"remove": true, "insert": true, "prepend": true, "sort": true, "merge": true, "intersect": true, "difference": true}
 
 // inlineFieldLits finds the List, Set and Map literals whose only use is
 // the value of an inline field (finding #839 / #847 / #861) of the group
@@ -1164,4 +1577,179 @@ func (e *oirEmitter) loanCheck(r value, bt, ti *check.TypeInfo) {
 	e.p6Own(func() { e.drop(r, ti) })
 	e.l.emitBoundedCheck(r, bt)
 	e.p6OwnEnd()
+}
+
+// groupInlineArg reports that the construction or template update `in` of a
+// group takes the operand v only as the value of fields the group holds
+// inline: each is copied into the field's block (inlineFieldStoreValue) and
+// the operand given back, so the construction may be lent the block of a
+// frame local instead of a heap copy of it (R-14-NOALLOC-3).
+func (e *oirEmitter) groupInlineArg(in *oir.Instr, v int) bool {
+	if in.Op != oir.IOp || len(in.T) != 1 {
+		return false
+	}
+	call, ok := in.Src.(*parse.CallExpr)
+	if !ok || len(in.Args) != len(call.Args) {
+		return false
+	}
+	copyForm := in.Class == oir.CUpdate && in.What == "copy-with-changes"
+	if !copyForm && !(in.Class == oir.CNew && in.What == "construct" && !call.CtorTemplate) {
+		return false
+	}
+	ti := e.ti[in.T[0]]
+	if ti == nil || ti.Kind != check.TkGroup || len(ti.Params) > 0 {
+		return false
+	}
+	gl, ok := e.l.layoutForTypeInfo(ti)
+	if !ok || !gl.counted || gl.inlineCaps == nil {
+		return false
+	}
+	found := false
+	for i, a := range in.Args {
+		if a.V != v {
+			continue
+		}
+		ca := call.Args[i]
+		if (copyForm && i == 0) || ca.From || ca.KeyExpr != nil || ca.Mutable || ca.Name.Name == "" || a.M != oir.Consume || e.fieldLit[v] != nil {
+			return false
+		}
+		j, ok := gl.fieldIndex(ca.Name.Name)
+		if !ok || gl.inlineCap(j) == 0 {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// fieldTakenAtOnce reports a read t of an inline field of the object o
+// whose only use comes before anything changes or gives back o and either
+// copies t into a frame local or lends it to a call or a construction that
+// only reads or copies it (frameLends): the read may take the field's own
+// block in place of a heap copy of it (inlineFieldInPlace), since the
+// object is alive when the value is copied. (R-14-NOALLOC-3: copying a
+// bounded value out of a group takes nothing from the Store.)
+func (e *oirEmitter) fieldTakenAtOnce(in *oir.Instr) bool {
+	b := e.curBlock
+	if b == nil || len(in.T) != 1 || len(in.Args) == 0 {
+		return false
+	}
+	ii := e.instrIndex(in)
+	if ii < 0 {
+		return false
+	}
+	t, o := in.T[0], in.Args[0].V
+	if e.linear[o] || e.ll[o] != "ptr" || e.uses(t) != 1 {
+		return false
+	}
+	for _, y := range b.Instrs[ii+1:] {
+		if e.skip[y] {
+			continue
+		}
+		if y.Op == oir.IDrop {
+			if y.Args[0].V == o || y.Args[0].V == t {
+				return false
+			}
+			continue
+		}
+		used := false
+		for _, a := range y.Args {
+			if a.V == t {
+				used = true
+			} else if a.V == o && a.M != oir.Val {
+				return false
+			}
+		}
+		for _, d := range y.T {
+			if d == o || d == t {
+				return false
+			}
+		}
+		if !used {
+			continue
+		}
+		switch y.Op {
+		case oir.ICopy, oir.IMove:
+			return len(y.Args) == 1 && len(y.T) == 1 && e.frame[y.T[0]] != nil
+		case oir.IOp:
+			return e.frameLends(y, t)
+		}
+		return false
+	}
+	return false
+}
+
+// groupFieldUse reports that the uses of t are the construction or
+// template update of a group that takes it as an inline field's value
+// (groupInlineArg), and the capacity checks of the result (R-17-BOUNDED-3),
+// which the update in the block makes itself.
+func (e *oirEmitter) groupFieldUse(t int) bool {
+	_, ok := e.groupFieldUseChecks(t)
+	return ok
+}
+
+// groupFieldUseChecks is groupFieldUse with the capacity checks of t.
+func (e *oirEmitter) groupFieldUseChecks(t int) ([]*oir.Instr, bool) {
+	var user *oir.Instr
+	var checks []*oir.Instr
+	for bi, b := range e.f.Blocks {
+		if !e.reach[bi] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in.Op == oir.IDrop {
+				continue
+			}
+			for _, a := range in.Args {
+				if a.V != t {
+					continue
+				}
+				if in.Op == oir.IOp && in.Class == oir.CCheck && in.What == "bounded" && len(in.Args) == 1 {
+					checks = append(checks, in)
+				} else if user != nil {
+					return nil, false
+				} else {
+					user = in
+				}
+			}
+		}
+	}
+	return checks, user != nil && e.groupInlineArg(user, t)
+}
+
+// tempReadUse reports that the one use of the unnamed result t (past its
+// capacity checks and drops) reads it in place, or lends it to a callee that
+// only reads or copies it (frameInPlace, frameLends): `count(append(xs, x))`,
+// `last(put(table, k, v))`, `size(xs & ys)`. The update that makes t may
+// then build it in a block of the frame (frameTemps), and a bounded value
+// updated for one read takes nothing from the Store (R-14-NOALLOC-3).
+func (e *oirEmitter) tempReadUse(t int) bool {
+	var user *oir.Instr
+	at := -1
+	for bi, b := range e.f.Blocks {
+		if !e.reach[bi] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in.Op == oir.IDrop {
+				continue
+			}
+			for k, a := range in.Args {
+				if a.V != t {
+					continue
+				}
+				if in.Op == oir.IOp && in.Class == oir.CCheck && in.What == "bounded" && len(in.Args) == 1 {
+					continue
+				}
+				if user != nil {
+					return false
+				}
+				user, at = in, k
+			}
+		}
+	}
+	if user == nil || user.Op != oir.IOp {
+		return false
+	}
+	return e.frameInPlace(user, at) || (user.Args[at].M == oir.Consume && e.frameLends(user, t))
 }

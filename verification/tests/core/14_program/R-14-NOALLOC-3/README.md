@@ -17,6 +17,8 @@ Conformance fixtures for rule `R-14-NOALLOC-3`, defined in [its specification ch
 | [`neg_bounded_pq_local/`](neg_bounded_pq_local/README.md) |  |
 | [`neg_bounded_pq_passed/`](neg_bounded_pq_passed/README.md) |  |
 | [`neg_bounded_pq_text_element/`](neg_bounded_pq_text_element/README.md) |  |
+| [`neg_bounded_return_of_nested_function/`](neg_bounded_return_of_nested_function/README.md) |  |
+| [`neg_bounded_return_with_nested_function/`](neg_bounded_return_with_nested_function/README.md) |  |
 | [`neg_fnvalue/`](neg_fnvalue/README.md) |  |
 | [`neg_generic_member/`](neg_generic_member/README.md) |  |
 | [`neg_handler_keeps_info/`](neg_handler_keeps_info/README.md) |  |
@@ -35,12 +37,21 @@ Conformance fixtures for rule `R-14-NOALLOC-3`, defined in [its specification ch
 | [`neg_task_start_in_steady/`](neg_task_start_in_steady/README.md) |  |
 | [`neg_universe_member/`](neg_universe_member/README.md) |  |
 | [`pos/`](pos/README.md) |  |
+| [`pos_bounded_call_results/`](pos_bounded_call_results/README.md) |  |
+| [`pos_bounded_group_field_update/`](pos_bounded_group_field_update/README.md) |  |
+| [`pos_bounded_list_update/`](pos_bounded_list_update/README.md) |  |
+| [`pos_bounded_map_update/`](pos_bounded_map_update/README.md) |  |
+| [`pos_bounded_operand_updates/`](pos_bounded_operand_updates/README.md) |  |
+| [`pos_bounded_pass_by_value/`](pos_bounded_pass_by_value/README.md) |  |
 | [`pos_bounded_pq_frame/`](pos_bounded_pq_frame/README.md) |  |
 | [`pos_bounded_pq_frame_limit/`](pos_bounded_pq_frame_limit/README.md) |  |
 | [`pos_bounded_queue/`](pos_bounded_queue/README.md) |  |
 | [`pos_bounded_queue_is_empty/`](pos_bounded_queue_is_empty/README.md) |  |
+| [`pos_bounded_set_update/`](pos_bounded_set_update/README.md) |  |
 | [`pos_bounded_small_locals/`](pos_bounded_small_locals/README.md) |  |
+| [`pos_bounded_sort_wide/`](pos_bounded_sort_wide/README.md) |  |
 | [`pos_bounded_startup_param/`](pos_bounded_startup_param/README.md) |  |
+| [`pos_bounded_string_update/`](pos_bounded_string_update/README.md) |  |
 | [`pos_class_const/`](pos_class_const/README.md) | §14.5 R-14-NOALLOC-3: a package constant of a class type is built by its constructor at compile time and is one immutable immortal object in the image (a class value has no identity to preserve), so the steady state … |
 | [`pos_collections_is_empty/`](pos_collections_is_empty/README.md) |  |
 | [`pos_computed_const/`](pos_computed_const/README.md) | §12.9 R-12-CONST-1: a package constant whose initialiser computes its value (a call, a reference to another constant, a group default, a Map built from computed values) is evaluated at compile time and lies in the image … |
@@ -51,6 +62,7 @@ Conformance fixtures for rule `R-14-NOALLOC-3`, defined in [its specification ch
 | [`pos_static_const/`](pos_static_const/README.md) | §12.9 R-12-CONST-1: a package constant whose value is literal data is evaluated at compile time and lies in the image as immortal static data; reading it allocates nothing, so the steady state reads it freely, a million … |
 | [`pos_task_started_at_startup/`](pos_task_started_at_startup/README.md) |  |
 | [`pos_whole/`](pos_whole/README.md) |  |
+| [`run_bounded_operand_update_overflow/`](run_bounded_operand_update_overflow/README.md) |  |
 | [`run_generic_loop/`](run_generic_loop/README.md) | §14 R-14-NOALLOC-3: an instance of a generic group or a generic class is counted like its non-generic counterpart, so a million iterations of each escape kind run in a small memory cap (R-00-PERF-3). |
 | [`run_generic_union_loop/`](run_generic_union_loop/README.md) | §14 R-14-NOALLOC-3: a value of the generic union Result (T, E) carries a holder count; the last holder's drop releases its payload per tag as the instance's argument type, so a million constructions per loop run in a … |
 | [`run_group_escape_loop/`](run_group_escape_loop/README.md) | Â§14 R-14-NOALLOC-3: a group value that escapes its declaration -- a returned value, a field of another group, a collection element, a copy into another local, a capture by a nested function, a message sent on a channel … |

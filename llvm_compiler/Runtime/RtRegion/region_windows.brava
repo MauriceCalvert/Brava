@@ -10,10 +10,16 @@
 -- only where the program touches them. MEM_RELEASE (32768) with a size of 0
 -- gives the whole arena back.
 --
--- VirtualAlloc and VirtualFree are memory APIs that user programs may not
--- bind (E_FOREIGN_MEMORY_API, R-16-EXT-4); the runtime unit binds them
--- here, in the two functions that call them, and no other runtime function
--- calls either.
+-- The fixed mode's region is also made resident (R-16-REGION-9):
+-- SetProcessWorkingSetSize raises the process's working-set quota to hold
+-- the region, then VirtualLock locks its pages into physical memory, which
+-- faults every page in; region_os_resident is the one function that calls
+-- either.
+--
+-- VirtualAlloc, VirtualFree, VirtualLock and SetProcessWorkingSetSize are
+-- memory APIs that user programs may not bind (E_FOREIGN_MEMORY_API,
+-- R-16-EXT-4); the runtime unit binds them here, in the functions that call
+-- them, and no other runtime function calls any of them.
 
 package Runtime.RtRegion is
     use Runtime.RtIntrinsics
@@ -28,6 +34,14 @@ public
 
     REGION_RELEASE: Count = 32768
 
+    -- The pseudo-handle of the current process (what GetCurrentProcess
+    -- returns), and the working-set room the quota keeps beyond the region
+    -- (the image, the thread stacks and the lock's own bookkeeping): the
+    -- minimum is the region plus one headroom, the maximum two.
+    REGION_SELF: Count = -1
+
+    REGION_RESIDENT_HEADROOM: Count = 16777216
+
     gateway RegionOs is
         use Hardware
 
@@ -41,6 +55,20 @@ public
             return win32_virtual_free(addr, size, kind) <> 0
         end virtual_free
 
+        function win32_virtual_lock(addr: @Byte, size: Count) return Hardware.Int32
+            is external "kernel32.dll" "VirtualLock"
+
+        function virtual_lock(addr: @Byte, size: Count) return Boolean is
+            return win32_virtual_lock(addr, size) <> 0
+        end virtual_lock
+
+        function win32_set_working_set(process: Count, least: Count, most: Count) return Hardware.Int32
+            is external "kernel32.dll" "SetProcessWorkingSetSize"
+
+        function set_working_set(process: Count, least: Count, most: Count) return Boolean is
+            return win32_set_working_set(process, least, most) <> 0
+        end set_working_set
+
     end RegionOs
 
     -- region_os_take(bytes): `bytes` bytes (a multiple of the page size) of
@@ -48,6 +76,20 @@ public
     function region_os_take(bytes: Count) return @Byte is
         return RegionOs.virtual_alloc(NONE, bytes, REGION_COMMIT_RESERVE, REGION_READ_WRITE)
     end region_os_take
+
+    -- region_os_resident(base, bytes): the `bytes` bytes at `base` (taken by
+    -- region_os_take) are locked into physical memory, every page of them
+    -- resident, or FALSE when the system refuses: the working-set quota
+    -- cannot be raised to hold them, or the machine has not that much
+    -- physical memory to give (R-16-REGION-9).
+    function region_os_resident(base: @Byte, bytes: Count) return Boolean is
+        least: Count = raw_add(bytes, REGION_RESIDENT_HEADROOM)
+        most: Count = raw_add(least, REGION_RESIDENT_HEADROOM)
+        if not RegionOs.set_working_set(REGION_SELF, least, most)
+            return FALSE
+        end if
+        return RegionOs.virtual_lock(base, bytes)
+    end region_os_resident
 
     -- region_os_give(base, bytes): the arena `region_os_take` returned
     -- goes back whole.

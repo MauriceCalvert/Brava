@@ -2,8 +2,8 @@ package check
 
 import "strings"
 
-// MemoryAPIs is every platform call that hands out, maps, shares or takes
-// back memory, by its Windows or C name: the Win32 heap and virtual-memory
+// MemoryAPIs is every platform call that hands out, maps, shares, takes
+// back or locks memory, by its Windows or C name: the Win32 heap and virtual-memory
 // APIs (and the Nt and Rtl layers under them), file-mapping sections and
 // views, Address Windowing Extensions, enclaves, the COM task allocator, the
 // legacy Global and Local memory, and the C library's allocators and
@@ -18,6 +18,11 @@ var MemoryAPIs = []string{
 	// virtual address space
 	"VirtualAlloc", "VirtualAllocEx", "VirtualAllocExNuma", "VirtualAlloc2",
 	"VirtualFree", "VirtualFreeEx", "NtAllocateVirtualMemory", "NtFreeVirtualMemory",
+	// residency: locking pages into physical memory and the working-set
+	// quota that bounds the lock. The runtime's region code makes the fixed
+	// region resident with these (R-16-REGION-9); user code binds none.
+	"VirtualLock", "VirtualUnlock", "SetProcessWorkingSetSize", "SetProcessWorkingSetSizeEx",
+	"mlock", "mlock2", "mlockall", "munlock", "munlockall",
 	// sections and views (anonymous, paging-file or file backed)
 	"CreateFileMapping", "OpenFileMapping", "CreateFileMappingA", "CreateFileMappingW", "CreateFileMappingNumaW",
 	"CreateFileMappingFromApp", "OpenFileMappingA", "OpenFileMappingW",

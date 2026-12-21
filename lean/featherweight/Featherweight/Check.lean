@@ -222,7 +222,7 @@ theorem Ty.hasPosition_closeRefs {g : List (String × Ty)} (hg : fieldsHavePosit
   | .fn ps r _ _ => by
       simp only [Ty.closeRefs, Ty.hasPosition, Ty.hasPosition_closeRefs hg r, tysHavePosition_closeTys hg ps]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem tysHavePosition_closeTys {g : List (String × Ty)} (hg : fieldsHavePosition g = false) :
     ∀ ts : List Ty, tysHavePosition (Ty.closeTys g ts) = tysHavePosition ts
   | [] => by simp [Ty.closeTys]
@@ -248,7 +248,7 @@ theorem Ty.hasFloat_closeRefs {g : List (String × Ty)} (hg : fieldsHaveFloat g 
       simp only [Ty.closeRefs, Ty.hasFloat, Ty.hasFloat_closeRefs hg k, Ty.hasFloat_closeRefs hg v]
   | .fn .. => by simp [Ty.closeRefs, Ty.hasFloat]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem fieldsHaveFloat_closeFields {g : List (String × Ty)} (hg : fieldsHaveFloat g = false) :
     ∀ fs : List (String × Ty), fieldsHaveFloat (Ty.closeFields g fs) = fieldsHaveFloat fs
   | [] => by simp [Ty.closeFields]
@@ -269,7 +269,7 @@ theorem Ty.hasFn_closeRefs {g : List (String × Ty)} (hg : fieldsHaveFn g = fals
       simp only [Ty.closeRefs, Ty.hasFn, Ty.hasFn_closeRefs hg k, Ty.hasFn_closeRefs hg v]
   | .fn .. => by simp [Ty.closeRefs, Ty.hasFn]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem fieldsHaveFn_closeFields {g : List (String × Ty)} (hg : fieldsHaveFn g = false) :
     ∀ fs : List (String × Ty), fieldsHaveFn (Ty.closeFields g fs) = fieldsHaveFn fs
   | [] => by simp [Ty.closeFields]
@@ -289,7 +289,7 @@ theorem Ty.hasHandle_closeRefs {g : List (String × Ty)} (hg : fieldsHaveHandle 
       simp only [Ty.closeRefs, Ty.hasHandle, Ty.hasHandle_closeRefs hg k, Ty.hasHandle_closeRefs hg v]
   | .fn .. => by simp [Ty.closeRefs, Ty.hasHandle]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem fieldsHaveHandle_closeFields {g : List (String × Ty)} (hg : fieldsHaveHandle g = false) :
     ∀ fs : List (String × Ty), fieldsHaveHandle (Ty.closeFields g fs) = fieldsHaveHandle fs
   | [] => by simp [Ty.closeFields]
@@ -1456,7 +1456,7 @@ theorem Ty.relFree_closeRefs {p : Program} {g : List (String × Ty)} (hg : field
       simp only [Ty.closeRefs, Ty.relFree, Ty.relFree_closeRefs hg k, Ty.relFree_closeRefs hg v]
   | .fn .. => by simp [Ty.closeRefs, Ty.relFree]
   | .named _ (_ :: _) | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs]
 theorem fieldsRelFree_closeFields {p : Program} {g : List (String × Ty)} (hg : fieldsRelFree p g = true) :
     ∀ fs : List (String × Ty), fieldsRelFree p (Ty.closeFields g fs) = fieldsRelFree p fs
   | [] => by simp [Ty.closeFields]
@@ -1535,7 +1535,7 @@ theorem relTyOk_closeRefs {p : Program} {g : List (String × Ty)} (hg : relField
   | .named _ (m :: g') => by simp [Ty.closeRefs, relTyOk, relTyG]
   | .fn .. => by simp [Ty.closeRefs, relTyOk, relTyG]
   | .range .. | .integral | .decimal .. | .float .. | .boolean | .enum ..
-  | .handle _ | .position _ | .opaque .. => by simp [Ty.closeRefs, relTyOk, relTyG]
+  | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.closeRefs, relTyOk, relTyG]
 theorem relTyFields_closeFields {p : Program} {g : List (String × Ty)} (hg : relFieldsG p g g = true) :
     ∀ fs : List (String × Ty), relTyFields p (Ty.closeFields g fs) = relFieldsG p g fs
   | [] => by simp [Ty.closeFields, relTyFields, relFieldsG]

@@ -12,3 +12,4 @@ Conformance fixtures for rule `R-17-RESULT-1`, defined in [its specification cha
 | [`neg_value_binds_result.brava`](neg_value_binds_result.brava) | Is rejected (checks R-17-RESULT-1, R-05-INLINE-1, R-02-VAR-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-17-RESULT-1). |
 | [`pos_accessor.brava`](pos_accessor.brava) | Compiles and runs to the expected output (checks R-17-RESULT-1). |
+| [`run_wide_payloads.brava`](run_wide_payloads.brava) | Compiles and runs to the expected output (checks R-17-RESULT-1). |

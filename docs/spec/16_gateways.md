@@ -160,7 +160,9 @@ nothing else: each import is an `is external` binding that a linked module
 declares, on the closed host-interface list of R-16-CIF-1, or the
 platform's unwinding entry `__C_specific_handler`. The memory imports
 are `VirtualAlloc` and `VirtualFree`, which the runtime's allocator calls to
-take an arena and give it back (R-16-REGION-1); every other memory API is
+take an arena and give it back (R-16-REGION-1), and `VirtualLock` and
+`SetProcessWorkingSetSize`, which the runtime's region code calls to make the
+fixed mode's region resident (R-16-REGION-9); every other memory API is
 refused. The build reads the
 table of every image it links, and refuses with `E_IMAGE_IMPORT` an image
 that holds any other name: a C library or C-runtime routine (`memcpy`,
@@ -658,7 +660,7 @@ holds memory:
 | `memory_discipline` | Mode | Declaration | Memory behaviour |
 |---|---|---|---|
 | `Unrestricted` (the default) | elastic | none required | The runtime's allocator takes arenas from the operating system when no arena has room and gives idle ones back. A refusal is `AllocationFailure` (R-15-CAT-6). |
-| `Static(...)` | fixed | `memory_region` (R-16-REGION-2) | One region, requested at start-up, never grown or released. |
+| `Static(...)` | fixed | `memory_region` (R-16-REGION-2) | One region, requested at start-up, resident in physical memory from then on (R-16-REGION-9), never grown or released. |
 
 The allocator is Brava code in the runtime's region package; it carves every
 block the program holds from the arenas: values and collections (the Store),
@@ -666,8 +668,9 @@ the records and stacks of tasks and threads, timer and event records, the
 alternate stack of the fault handler. The only memory calls the image makes
 are an arena's take and give-back: `VirtualAlloc` with commit and reserve and
 `VirtualFree` with release on Windows, an anonymous private `mmap` and
-`munmap` on Linux (R-16-EXT-5; every other memory API stays refused, and
-user code may bind none, R-16-EXT-4). The arenas' pages are zero when the
+`munmap` on Linux, and, for the fixed region alone, the calls that make it
+resident (R-16-REGION-9; R-16-EXT-5; every other memory API stays refused,
+and user code may bind none, R-16-EXT-4). The arenas' pages are zero when the
 program receives them, the allocator hands out blocks aligned to 16 bytes,
 and it is safe to call from every thread the program runs: its state sits
 under one lock. The program never learns where its memory comes from: a
@@ -706,9 +709,11 @@ the size and ends with exit code 134, the code of an unhandled
 `AllocationFailure` (R-15-EXIT-1), before `main` runs. No program code has
 run that could handle the failure, so there is no panic to raise. A Linux
 program maps its memory without reserving swap (`MAP_NORESERVE`) and the
-kernel's overcommit policy decides, so a request that Windows refuses may
-succeed there and fail at the first touch of a page the machine cannot back,
-as it does for any Linux program.
+kernel's overcommit policy decides, so an elastic request that Windows
+refuses may succeed there and fail at the first touch of a page the machine
+cannot back, as it does for any Linux program; the fixed region is backed
+before `main` runs, because making it resident (R-16-REGION-9) touches every
+page of it, and a machine that cannot back it ends the program there.
 
 <!-- R-16-REGION-4, runtime, AllocationFailure -->
 **A request the program's memory cannot satisfy is an `AllocationFailure`.**
@@ -732,7 +737,11 @@ a free block that fits; a block the program asked to be zeroed reads as zero
 whether it is fresh or reused. An elastic program returns the arenas
 R-16-REGION-1 names to the operating system, so a program that allocates a
 large block and frees it holds none of it afterwards; the fixed region is
-never returned.
+never returned. An elastic program with no memory budget may keep a bounded
+number of recently freed blocks aside for its next requests, in a cache per
+thread for blocks of 1 KiB to 256 KiB and in one list of sixteen task stacks;
+a thread that goes idle gives its blocks back, and the last worker to go
+idle gives the stacks back, so an idle program holds none of them.
 
 <!-- R-16-REGION-6, normal -->
 **The ceiling and the memory budget bound the arenas, and the smaller
@@ -761,6 +770,50 @@ number in it, when it is below 2**50, as its ceiling, so the program raises
 that is absent, holds `max` or holds a larger number gives no ceiling. A
 Windows program has no default ceiling: the commit charge the operating
 system allows is its limit.
+
+<!-- R-16-REGION-9, runtime, AllocationFailure -->
+**A fixed region is resident in physical memory from start-up, and a system
+that cannot make it so ends the program at start-up.** A program of the
+fixed mode (R-16-REGION-1) pays for every page of its region before `main`
+runs, in three steps in this order: the region is committed by the request
+(R-16-REGION-3); the pages are locked into physical memory, which makes each
+resident (`VirtualLock` on Windows, after `SetProcessWorkingSetSize` has
+raised the working-set quota to the region's size plus 16 MiB of room for
+the image and the threads; `mlock` on Linux, after `prlimit64` has raised
+the soft `RLIMIT_MEMLOCK` to the region's size when the hard limit allows
+it); and the program's start-up code writes a zero word on every 4096-byte
+page, which changes no value of the fresh zero pages. The steady state of
+a fixed program therefore takes no page fault on the region, and no memory
+pressure of the machine takes a page from it or fails to give one. If the
+system refuses the quota, the lock or the backing of any page (a hard
+limit lower than the region and no privilege to exceed it, a machine or
+control group with less memory than the region, a policy that forbids
+locking), the program writes one line to standard error that names the size
+and this rule, and ends with exit code 134 (R-15-EXIT-1), before `main`
+runs: no degraded mode exists, no manifest key selects one, and a build
+cannot make the check optional. The remedy is the operator's, outside the
+program: a larger lock limit (`ulimit -l`, `LimitMEMLOCK=`, the
+`CAP_IPC_LOCK` capability, the Windows privilege "Increase a process working
+set") or a smaller `memory_region`. The cost is start-up time proportional
+to the region's size, for the kernel to back, zero and lock each page; a
+program declares the size it needs (R-14-MANIFEST-25). An elastic program
+(`Unrestricted`) locks and touches nothing: its arenas are committed as
+taken (R-16-REGION-1) and the system may page them out like any other
+memory.
+
+The four residency calls (`VirtualLock`, `SetProcessWorkingSetSize`, `mlock`
+and the `prlimit64` that raises its limit) are the runtime's alone and
+belong to the one function that makes the region resident, `region_os_resident`
+in the runtime's region package. They are memory-residency calls: they decide
+which of the program's own pages the system keeps in physical memory and
+what quota bounds that, which is the same concern as taking the arena itself,
+and they take no memory from the system. For that reason the closed list of
+platform memory APIs (R-16-EXT-4) includes the lock and working-set calls, a
+program's foreign binding to one is refused with `E_FOREIGN_MEMORY_API`, and
+the import check (R-16-EXT-5) admits `VirtualLock` and
+`SetProcessWorkingSetSize` into an image next to `VirtualAlloc` and
+`VirtualFree` and no other memory API. `mlock` is a system call a Linux
+image makes from the region's own platform file alone, like `mmap`.
 
 ## 16.5 Purity tracking
 

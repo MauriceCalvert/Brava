@@ -163,6 +163,10 @@ func (e *oirEmitter) frameGroupBlocks() {
 		l.emitImmortalHeader(base, d)
 		fg.value = e.reg()
 		e.emit("%s = getelementptr "+pInb+" i8, ptr %s, i64 16", fg.value, base)
+		if fg.inl != nil {
+			// a by-value variable's reference word starts empty
+			l.storeNullRef(fg.inl, fg.value)
+		}
 	}
 }
 

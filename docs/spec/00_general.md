@@ -575,8 +575,7 @@ end route
    an argument of the call is the binding's own value, the compiler
    hands that value to `f` as its sole holder, so whatever `f` builds
    from it is built in place, and `open = enqueue(open, neighbour)`
-   costs what `enqueue(mutable open, neighbour)` costs (operator ruling
-   2026-12-18). A call that names the binding in two arguments shares
+   costs what `enqueue(mutable open, neighbour)` costs. A call that names the binding in two arguments shares
    it, and the first update of either copies once. If `f` panics, the
    binding is dead in the handler that catches the panic, as a lent one
    is (rule 10).

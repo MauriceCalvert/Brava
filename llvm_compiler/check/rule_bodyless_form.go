@@ -79,7 +79,7 @@ var compilerProvidedNames = func() map[string]bool {
 		"+", "-", "*", "/", "**", "==", "<>", "<", ">", "<=", ">=",
 		"&", "[]", "[]=",
 		// Discrete (§2) — succ/pred/ordinal/val/parse families
-		"succ", "pred", "ordinal", "val", "try_val", "parse", "try_parse",
+		"succ", "pred", "advance", "ordinal", "val", "try_val", "parse", "try_parse",
 		"image", "from_day_number", "code", "to_text", "from_text",
 		// Query pipeline (§9.5) — the lazy Iterable operations
 		"where", "select", "order_by", "order_by_descending", "then_by", "take", "skip",

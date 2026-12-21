@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-13-SCHED-1`, defined in [its specification chap
 
 | Name | Description |
 |---|---|
+| [`parallel/`](parallel/README.md) | Eight workers: the pool is as large as the number of tasks the fixture starts, so no task waits for a thread (R-14-MANIFEST-20). |
 | [`pos.brava`](pos.brava) | Compiles (checks R-13-SCHED-1). |
 | [`run_fan_in.brava`](run_fan_in.brava) | Compiles and runs to the expected output (checks R-13-SCHED-1, R-13-CHAN-1). |
 | [`run_parallel_cpu.brava`](run_parallel_cpu.brava) | Compiles and runs to the expected output (checks R-13-SCHED-1, R-13-JOIN-1). |

@@ -167,6 +167,14 @@ inductive Ty where
   interpreter is stuck on it, so T1–T7 never meet it; the proof layer knows a value of it by its
   type only (`AVal.ofTy`). -/
   | opaque (name : String) (checked : Bool) (generic : Bool)
+  /-- Proof mode only (finding #2780): a subset of an enumeration (`type Weekday is Monday..Friday`,
+  R-02-SUBSET-2), as bravac's proof translation writes it: the parent enumeration's `literals` and
+  the first and last position (`window`) its values may have. Binding a value to it is a range check
+  (`Ty.checked`): a literal inside the window binds, one outside it is reported (`bindTo`). Like
+  `opaque`, no value has it (`HasTy` has no case for it): `Check` rejects it and the interpreter is
+  stuck on it, so T1–T7 never meet it. On the wire it is the enumeration with a `window`
+  (`Program.ofJsonString`). -/
+  | enumSub (name : String) (literals : List String) (window : Nat × Nat)
   /-- A nominal reference to the member `name` of a recursive group of records and unions
   (finding #897): `group` lists the group's members, each with its definition, in which a
   reference to a member of the same group is written `named m []` (an open reference) and a
@@ -199,6 +207,7 @@ def Ty.beq : Ty → Ty → Bool
   | .handle n, .handle m => n == m
   | .position x, .position y => x == y
   | .opaque n c g, .opaque m d h => n == m && c == d && g == h
+  | .enumSub n ls w, .enumSub m ks v => n == m && ls == ks && w == v
   | .named n g, .named m h => n == m && Ty.beqFields g h
   | _, _ => false
 def Ty.beqFields : List (String × Ty) → List (String × Ty) → Bool
@@ -231,7 +240,7 @@ theorem Ty.eq_of_beq : ∀ {a b : Ty}, Ty.beq a b = true → a = b
       cases b <;> simp only [Ty.beq, Bool.and_eq_true, Bool.false_eq_true, beq_iff_eq] at h
       rw [Ty.eq_of_beqList h.1.1.1, Ty.eq_of_beq h.1.1.2, h.1.2, h.2]
   | .range .., b, h | .integral, b, h | .decimal .., b, h | .float .., b, h | .boolean, b, h
-  | .enum .., b, h | .handle _, b, h | .position _, b, h | .opaque .., b, h => by
+  | .enum .., b, h | .handle _, b, h | .position _, b, h | .opaque .., b, h | .enumSub .., b, h => by
       cases b <;> simp_all [Ty.beq, and_assoc]
 theorem Ty.eq_of_beqFields : ∀ {fs gs : List (String × Ty)}, Ty.beqFields fs gs = true → fs = gs
   | [], [], _ => rfl
@@ -254,7 +263,7 @@ theorem Ty.beq_refl : ∀ a : Ty, Ty.beq a a = true
   | .map a c => by simp [Ty.beq, Ty.beq_refl a, Ty.beq_refl c]
   | .fn ps r _ _ => by simp [Ty.beq, Ty.beqList_refl ps, Ty.beq_refl r]
   | .range .. | .integral | .decimal .. | .float .. | .boolean
-  | .enum .. | .handle _ | .position _ | .opaque .. => by simp [Ty.beq]
+  | .enum .. | .handle _ | .position _ | .opaque .. | .enumSub .. => by simp [Ty.beq]
 theorem Ty.beqFields_refl : ∀ fs : List (String × Ty), Ty.beqFields fs fs = true
   | [] => rfl
   | (_, a) :: fs => by simp [Ty.beqFields, Ty.beq_refl a, Ty.beqFields_refl fs]
@@ -745,6 +754,22 @@ inductive Expr where
 bounded by the proof layer from `Math.power`'s clause and the axioms of `MathAxioms`
 (`Proof.libPowA`); pure like `**` (`PureSet.pureE`). -/
 def libPowWhy : String := "libpow"
+
+/-- The construct names (`Expr.opaque`'s `why`) of the operations on a circle, the point type of a
+modular scale (R-02-MOD-3 to R-02-MOD-5, finding #2635): `modreduce` the exact value of `p + d`,
+`n * S`, `p to S` reduced into the circle's residues (`Proof.reduceItv`), `modahead` and
+`modnearest` the difference of two points (typed by the range of the difference), `modwithin` an
+arc test. Each is as pure as its operands (`PureSet.pureE`); like every opaque term none is a core
+term, so T1–T7 say nothing of them. -/
+def modReduceWhy : String := "modreduce"
+def modAheadWhy : String := "modahead"
+def modNearestWhy : String := "modnearest"
+def modWithinWhy : String := "modwithin"
+
+/-- The operation on a circle `why` names (`modReduceWhy`, `modAheadWhy`, `modNearestWhy`,
+`modWithinWhy`). -/
+def isModularWhy (why : String) : Bool :=
+  why == modReduceWhy || why == modAheadWhy || why == modNearestWhy || why == modWithinWhy
 
 /-- An argument of a statement-level call: an ordinary value, or a loan of a
 local (`mutable x`), copied in and copied back on normal return. -/

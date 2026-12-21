@@ -20,6 +20,7 @@ func TestMemoryDoorRejects(t *testing.T) {
 		// Windows: heap, virtual memory, sections, AWE, enclaves, COM, legacy
 		"HeapAlloc", "HeapCreate", "GetProcessHeap", "RtlAllocateHeap",
 		"VirtualAlloc", "VirtualAllocEx", "VirtualFree", "NtAllocateVirtualMemory",
+		"VirtualLock", "SetProcessWorkingSetSize", "mlock", "mlockall",
 		"CreateFileMappingW", "MapViewOfFile", "MapViewOfFileEx", "NtMapViewOfSection",
 		"AllocateUserPhysicalPages", "MapUserPhysicalPages",
 		"CreateEnclave", "LoadEnclaveData", "InitializeEnclave",
@@ -68,6 +69,8 @@ func TestMemoryDoorAccepts(t *testing.T) {
 	cases := []struct{ name, fn, sym string }{
 		{"an arena is taken", "brava_rt_region_os_take", "VirtualAlloc"},
 		{"an arena goes back", "brava_rt_region_os_give", "VirtualFree"},
+		{"the fixed region is locked", "brava_rt_region_os_resident", "VirtualLock"},
+		{"the working-set quota is raised", "brava_rt_region_os_resident", "SetProcessWorkingSetSize"},
 		{"the scheduler starts a worker", "brava_rt_sched_grow.nr", "CreateThread"},
 		{"Linux spawn clones a thread", "brava_rt_linux_spawn", "brava_clone_thread"},
 		{"Linux maps pages", "brava_rt_linux_start", "brava_rt_linux_map"},
@@ -102,6 +105,8 @@ func TestMemorySyscallDoor(t *testing.T) {
 	}{
 		{"mmap by constant outside the shim", "x.brava", "        return syscall3(SYS_BAD, 0, 1, 2)\n", true},
 		{"mmap by literal outside the shim", "x.brava", "        return syscall3(9, 0, 1, 2)\n", true},
+		{"mlock", "x.brava", "        return syscall3(149, 0, 1, 2)\n", true},
+		{"mlock in the region's file", "region_linux.brava", "        return syscall3(149, 0, 1, 2)\n", false},
 		{"munmap", "x.brava", "        return syscall3(11, 0, 1, 2)\n", true},
 		{"brk", "x.brava", "        return syscall3(12, 0, 1, 2)\n", true},
 		{"mremap", "x.brava", "        return syscall3(25, 0, 1, 2)\n", true},
@@ -168,7 +173,7 @@ func TestMemoryDoorChargesBudget(t *testing.T) {
 	reserve := []struct{ file, fn string }{
 		{runtimeFunctionFile(t, rt, "store_refill"), "store_refill"},           // the pool's slab (the cold half of store_take)
 		{runtimeFunctionFile(t, rt, "store_big_acquire"), "store_big_acquire"}, // a platform block (the cold half of acquire_or_none)
-		{debug, "acquire_or_none"},
+		{debug, "acquire_aligned_or_none"}, // acquire_or_none of the debug heap delegates to it
 		{runtimeFunctionFile(t, rt, "sched_grow"), "sched_grow"},
 	}
 	for _, c := range reserve {

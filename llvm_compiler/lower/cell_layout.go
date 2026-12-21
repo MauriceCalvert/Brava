@@ -190,6 +190,17 @@ func planCell(lay *check.Layout, names []string, tis []*check.TypeInfo, working 
 		}
 		seen[i] = true
 		slots[i] = first + pos
+		// a scalar field the layout widened (check.separateNarrowRuns)
+		// is stored at the width the layout gives it
+		if c.Storage != nil && c.Storage.Kind == check.SkInt && c.Storage.Bytes > 0 && store[i] != working[i] {
+			if n := intBits(working[i]); n > 0 {
+				if c.Storage.Bytes*8 < n {
+					store[i], signed[i] = "i"+strconv.Itoa(c.Storage.Bytes*8), c.Storage.Signed
+				} else {
+					store[i], signed[i] = working[i], false
+				}
+			}
+		}
 	}
 	return slots, store, signed, none
 }

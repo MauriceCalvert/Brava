@@ -157,6 +157,7 @@ theorem okB_sound (p : Program) : ∀ (t : Ty) (v : Val), okB t v = true → WT 
   | .handle _, v, h => by simp [okB] at h
   | .position _, v, h => by simp [okB] at h
   | .opaque .., v, h => by simp [okB] at h
+  | .enumSub .., v, h => by simp [okB] at h
   | .named .., v, h => by simp [okB] at h
 termination_by t => sizeOf t
 decreasing_by all_goals (simp_wf; try omega)

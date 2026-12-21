@@ -51,6 +51,8 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-CLOCK-2/`](R-17-CLOCK-2/README.md) | Fixtures for rule R-17-CLOCK-2. |
 | [`R-17-CLOCK-20/`](R-17-CLOCK-20/README.md) | Fixtures for rule R-17-CLOCK-20. |
 | [`R-17-CLOCK-21/`](R-17-CLOCK-21/README.md) | Fixtures for rule R-17-CLOCK-21. |
+| [`R-17-CLOCK-23/`](R-17-CLOCK-23/README.md) | Fixtures for rule R-17-CLOCK-23. |
+| [`R-17-CLOCK-24/`](R-17-CLOCK-24/README.md) | Fixtures for rule R-17-CLOCK-24. |
 | [`R-17-CLOCK-3/`](R-17-CLOCK-3/README.md) | Fixtures for rule R-17-CLOCK-3. |
 | [`R-17-CLOCK-4/`](R-17-CLOCK-4/README.md) | Fixtures for rule R-17-CLOCK-4. |
 | [`R-17-CLOCK-5/`](R-17-CLOCK-5/README.md) | Fixtures for rule R-17-CLOCK-5. |
@@ -59,6 +61,12 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-CLOCK-8/`](R-17-CLOCK-8/README.md) | Fixtures for rule R-17-CLOCK-8. |
 | [`R-17-CLOCK-9/`](R-17-CLOCK-9/README.md) | Fixtures for rule R-17-CLOCK-9. |
 | [`R-17-CLOCKPURE-MX-Integer-LIT/`](R-17-CLOCKPURE-MX-Integer-LIT/README.md) | Fixtures for rule R-17-CLOCKPURE-MX-Integer-LIT. |
+| [`R-17-CODATA2022-1/`](R-17-CODATA2022-1/README.md) | Fixtures for rule R-17-CODATA2022-1. |
+| [`R-17-CODATA2022-2/`](R-17-CODATA2022-2/README.md) | Fixtures for rule R-17-CODATA2022-2. |
+| [`R-17-CODATA2022-3/`](R-17-CODATA2022-3/README.md) | Fixtures for rule R-17-CODATA2022-3. |
+| [`R-17-CODATA2022-4/`](R-17-CODATA2022-4/README.md) | Fixtures for rule R-17-CODATA2022-4. |
+| [`R-17-CODATA2022-5/`](R-17-CODATA2022-5/README.md) | Fixtures for rule R-17-CODATA2022-5. |
+| [`R-17-CODATA2022-6/`](R-17-CODATA2022-6/README.md) | Fixtures for rule R-17-CODATA2022-6. |
 | [`R-17-CODEC-2/`](R-17-CODEC-2/README.md) | Fixtures for rule R-17-CODEC-2. |
 | [`R-17-CODEC-3/`](R-17-CODEC-3/README.md) | Fixtures for rule R-17-CODEC-3. |
 | [`R-17-CODEC-4/`](R-17-CODEC-4/README.md) | Fixtures for rule R-17-CODEC-4. |
@@ -298,6 +306,7 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-DISC-2/`](R-17-DISC-2/README.md) | Fixtures for rule R-17-DISC-2. |
 | [`R-17-DISC-3/`](R-17-DISC-3/README.md) | Fixtures for rule R-17-DISC-3. |
 | [`R-17-DISC-4/`](R-17-DISC-4/README.md) | Fixtures for rule R-17-DISC-4. |
+| [`R-17-DISC-5/`](R-17-DISC-5/README.md) | Fixtures for rule R-17-DISC-5. |
 | [`R-17-DISCSAFE-MX-Enum-LIT/`](R-17-DISCSAFE-MX-Enum-LIT/README.md) | Fixtures for rule R-17-DISCSAFE-MX-Enum-LIT. |
 | [`R-17-DISPLAY-11/`](R-17-DISPLAY-11/README.md) | Fixtures for rule R-17-DISPLAY-11. |
 | [`R-17-DISPLAY-13/`](R-17-DISPLAY-13/README.md) | Fixtures for rule R-17-DISPLAY-13. |
@@ -536,6 +545,11 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-LARGELIST-MX-Integer-LIT/`](R-17-LARGELIST-MX-Integer-LIT/README.md) | Fixtures for rule R-17-LARGELIST-MX-Integer-LIT. |
 | [`R-17-LARGEMAP-MX-Integer-LIT/`](R-17-LARGEMAP-MX-Integer-LIT/README.md) | Fixtures for rule R-17-LARGEMAP-MX-Integer-LIT. |
 | [`R-17-LAYOUT-2/`](R-17-LAYOUT-2/README.md) | Fixtures for rule R-17-LAYOUT-2. |
+| [`R-17-LEVEL-1/`](R-17-LEVEL-1/README.md) | Fixtures for rule R-17-LEVEL-1. |
+| [`R-17-LEVEL-2/`](R-17-LEVEL-2/README.md) | Fixtures for rule R-17-LEVEL-2. |
+| [`R-17-LEVEL-3/`](R-17-LEVEL-3/README.md) | Fixtures for rule R-17-LEVEL-3. |
+| [`R-17-LEVEL-4/`](R-17-LEVEL-4/README.md) | Fixtures for rule R-17-LEVEL-4. |
+| [`R-17-LEVEL-5/`](R-17-LEVEL-5/README.md) | Fixtures for rule R-17-LEVEL-5. |
 | [`R-17-LINK-1/`](R-17-LINK-1/README.md) | Fixtures for rule R-17-LINK-1. |
 | [`R-17-LIST-1/`](R-17-LIST-1/README.md) | Fixtures for rule R-17-LIST-1. |
 | [`R-17-LIST-10/`](R-17-LIST-10/README.md) | Fixtures for rule R-17-LIST-10. |
@@ -632,6 +646,14 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-NET-5/`](R-17-NET-5/README.md) | Fixtures for rule R-17-NET-5. |
 | [`R-17-NET-6/`](R-17-NET-6/README.md) | Fixtures for rule R-17-NET-6. |
 | [`R-17-NET-7/`](R-17-NET-7/README.md) | Fixtures for rule R-17-NET-7. |
+| [`R-17-NUMBER-1/`](R-17-NUMBER-1/README.md) | Fixtures for rule R-17-NUMBER-1. |
+| [`R-17-NUMBER-2/`](R-17-NUMBER-2/README.md) | Fixtures for rule R-17-NUMBER-2. |
+| [`R-17-NUMBER-3/`](R-17-NUMBER-3/README.md) | Fixtures for rule R-17-NUMBER-3. |
+| [`R-17-NUMBER-4/`](R-17-NUMBER-4/README.md) | Fixtures for rule R-17-NUMBER-4. |
+| [`R-17-NUMBER-5/`](R-17-NUMBER-5/README.md) | Fixtures for rule R-17-NUMBER-5. |
+| [`R-17-NUMBER-6/`](R-17-NUMBER-6/README.md) | Fixtures for rule R-17-NUMBER-6. |
+| [`R-17-NUMBER-7/`](R-17-NUMBER-7/README.md) | Fixtures for rule R-17-NUMBER-7. |
+| [`R-17-NUMBER-8/`](R-17-NUMBER-8/README.md) | Fixtures for rule R-17-NUMBER-8. |
 | [`R-17-PANIC-1/`](R-17-PANIC-1/README.md) | Fixtures for rule R-17-PANIC-1. |
 | [`R-17-PANIC-2/`](R-17-PANIC-2/README.md) | Fixtures for rule R-17-PANIC-2. |
 | [`R-17-PANIC-3/`](R-17-PANIC-3/README.md) | Fixtures for rule R-17-PANIC-3. |

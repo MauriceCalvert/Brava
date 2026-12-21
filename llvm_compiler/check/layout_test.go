@@ -169,12 +169,13 @@ func TestLayoutDesignExamples(t *testing.T) {
 		t.Errorf("one List niche %v, want xs@0=0", n)
 	}
 
-	// One List and four small ranges: 12 B, raised to 16 (design 3.2).
+	// One List and four small ranges: 12 B, raised to 16 (design 3.2); the
+	// spare bytes widen all but one pair of same-width fields (finding #2380).
 	packet := lgroup(lf("link", lrange(0, 10)), lf("id", lrange(0, 10)), lf("kind", lrange(0, 10)),
 		lf("a1", lrange(0, 10)), lf("data", llist(lCount)))
 	pl := LayoutOf(packet, T)
 	checkLayout(t, "Packet-like", pl, layoutWant{Inline, 16, 16, 1, 0, []string{"i64", "i64"}})
-	if got := offsets(pl); !reflect.DeepEqual(got, map[string]int{"data": 0, "link": 8, "id": 9, "kind": 10, "a1": 11}) {
+	if got := offsets(pl); !reflect.DeepEqual(got, map[string]int{"data": 0, "kind": 8, "id": 12, "link": 14, "a1": 15}) {
 		t.Errorf("Packet-like offsets %v", got)
 	}
 

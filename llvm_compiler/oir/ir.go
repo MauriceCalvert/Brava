@@ -200,6 +200,10 @@ type Instr struct {
 	Aux          int64
 	Strict       bool
 	FLo, FHi, FM float64
+	// Dbl: on a Real `binary` `(2.0 * a) * b` (LR11): the operands are a and
+	// b, and the emitter computes `a * (b + b)`, which rounds the same real
+	// product once (scaling by two is exact)
+	Dbl bool
 	// Fields names, for a take (`get:take-apart`, rule T, take.go), the field
 	// each result but the last (the token) holds, and for a rebuild
 	// (`new:reuse`) the field each operand after the first (the token)

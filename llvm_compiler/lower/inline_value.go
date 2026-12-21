@@ -168,6 +168,37 @@ func (l *lowerer) unboxBlock(info *inlineInfo, block, cell string) {
 	l.dupRef(info, block)
 }
 
+// boxBlockCopy is boxBlock for a block that keeps its value: the cell gets
+// a reference of its own (a retain), the block's stays the block's.
+func (l *lowerer) boxBlockCopy(info *inlineInfo, block string) string {
+	cell := l.boxBlock(info, block)
+	l.dupRef(info, cell)
+	return cell
+}
+
+// dropRefClear releases the reference the block holds and clears the word
+// (the variable's drop: the block is reused by the next definition, and a
+// release of it from a landing finds none).
+func (l *lowerer) dropRefClear(info *inlineInfo, block string) {
+	l.dropRef(info, block)
+	l.storeNullRef(info, block)
+}
+
+// storeNullRef clears the reference word of the value at block (nothing
+// for k = 0): the block's ownership of its reference ended, because it was
+// released, or moved into another block or a cell.
+func (l *lowerer) storeNullRef(info *inlineInfo, block string) {
+	if info.lay.Refs == 0 {
+		return
+	}
+	addr := block
+	if info.lay.RefOffset != 0 {
+		addr = l.b.FreshReg()
+		l.b.Emit("%s = getelementptr "+pInb+" i8, ptr %s, i64 %d", addr, block, info.lay.RefOffset)
+	}
+	l.b.Emit("store ptr null, ptr %s", addr)
+}
+
 // copyBlock copies the value of the block src into the block dst and
 // retains its reference: both own one.
 func (l *lowerer) copyBlock(info *inlineInfo, dst, src string) {
@@ -252,4 +283,50 @@ func (l *lowerer) emitRefPresent(block string, w *check.RefPresence) string {
 		return "false"
 	}
 	return acc
+}
+
+// heldAsEnd reports whether the reference of type ti is one whose release
+// is more than a count (a channel end, a task handle, a Releasable value, a
+// type that holds ends): such a value stays by reference, where the cell's
+// descriptor and the `with` and task walks own its release.
+func (l *lowerer) heldAsEnd(ti *check.TypeInfo) bool {
+	return l.chanEndSide(ti) >= 0 || l.taskHandle(ti) || l.implementsReleasable(ti) || l.holdsChanEnd(ti) || l.panicRecordTree(ti)
+}
+
+// byValueGroup is inlineHeld narrowed to what a variable or a result is
+// held as by value today: a group (a class keeps its identity), whose one
+// reference, if it has one, is not a union member and not an end (heldAsEnd).
+func (l *lowerer) byValueGroup(ti *check.TypeInfo) (*inlineInfo, bool) {
+	if ti == nil || ti.Kind != check.TkGroup {
+		return nil, false
+	}
+	info, ok := l.inlineHeld(ti)
+	if !ok || info.lay.RefWhen != nil || len(info.gl.fieldTypes) == 0 || (info.refTI != nil && l.heldAsEnd(info.refTI)) {
+		return nil, false
+	}
+	return info, true
+}
+
+// vretInfo is byValueGroup for a function's result type (sub-step 7.4):
+// the result of such a type has a result-slot variant, `<name>.sret`, that
+// writes the layout bytes into a block the caller provides, in place of a
+// cell (sretEligible).
+func (l *lowerer) vretInfo(rt *check.TypeInfo) (*inlineInfo, bool) {
+	return l.byValueGroup(rt)
+}
+
+// sameCellLayout reports whether two types are held in the same cell
+// struct (one layout), the condition for copying the bytes of one into a
+// block of the other.
+func (l *lowerer) sameCellLayout(a, b *check.TypeInfo) bool {
+	ga, ok1 := l.layoutForTypeInfo(a)
+	gb, ok2 := l.layoutForTypeInfo(b)
+	return ok1 && ok2 && ga.typeName == gb.typeName
+}
+
+// vretByValue reports whether a function result of type rt is written into
+// the caller's block.
+func (l *lowerer) vretByValue(rt *check.TypeInfo) bool {
+	_, ok := l.vretInfo(rt)
+	return ok
 }

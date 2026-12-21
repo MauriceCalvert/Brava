@@ -2,11 +2,13 @@ package oir
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"bravac/check"
@@ -274,6 +276,7 @@ type fbuild struct {
 	payloadNarrow map[*parse.IdentExpr]*check.TypeInfo
 	armFields     map[*parse.MemberExpr]*check.TypeInfo // payload field reads of narrowed case subjects (armFieldTypes)
 	inPayload     map[*parse.IdentExpr]bool             // an arm payload read being built (expr)
+	modActive     map[parse.Expr]bool                   // a circle's reduction whose operand is being built (modular)
 	bl            *Builder
 	cr            *check.CheckResult
 	fd            *parse.FunctionDecl
@@ -3047,6 +3050,9 @@ func (b *fbuild) selectStmt(st *parse.SelectStmt) {
 // expr evaluates e and returns the variable holding its value: a local or
 // parameter itself (a read), or a fresh temporary (owned when a reference).
 func (b *fbuild) expr(e parse.Expr) int {
+	if v, ok := b.modular(e); ok {
+		return b.converted(e, v)
+	}
 	if id, ok := e.(*parse.IdentExpr); ok {
 		b.armFieldTypes()
 		if m := b.bl.armPayload[id]; m != nil && !b.inPayload[id] {
@@ -3173,6 +3179,15 @@ func (b *fbuild) expr0(e parse.Expr) int {
 		}
 		if x.Op == scan.KW_AND || x.Op == scan.KW_OR {
 			return b.shortCircuit(x)
+		}
+		if a, bb, ok := b.doublingOperands(x); ok {
+			// LR11: `2.0 * a * b` is computed as `a * (b + b)`
+			l := b.expr(a)
+			r := b.expr(bb)
+			k := b.result(e)
+			v := b.op1(CPrim, "binary", e, true, k, Arg{l, Val}, Arg{r, Val})
+			b.lastInstr().Dbl = true
+			return v
 		}
 		l := b.expr(x.Left)
 		r := b.expr(x.Right)
@@ -5043,4 +5058,60 @@ func (b *fbuild) hasNestedFunc() bool {
 		})
 	}
 	return b.nestedFn == 2
+}
+
+// doublingOperands recognises LR11, the doubling rewrite: a Real product
+// `(2.0 * a) * b` or `(a * 2.0) * b` whose second factor b is a variable
+// bound to a float type that keeps b + b finite. Scaling by two is exact, so
+// `(2a) * b` and `a * (2b)` both round the real product 2ab once; the
+// source's intermediate `2.0 * a` is finite (R-02-FLOAT-CEILING), and
+// `b + b` is finite because b lies inside its declared range, which stays
+// below half the format's largest value. `2.0 * (a * b)` is not covered:
+// a * b may be subnormal, where 2 * round(ab) and round(2ab) differ. A
+// halving is never rewritten. A binary32 operation is left as written.
+func (b *fbuild) doublingOperands(x *parse.BinaryExpr) (a, bb parse.Expr, ok bool) {
+	if x.Op != scan.STAR {
+		return nil, nil, false
+	}
+	inner, isB := x.Left.(*parse.BinaryExpr)
+	if !isB || inner.Op != scan.STAR {
+		return nil, nil, false
+	}
+	switch {
+	case IsTwoLiteral(inner.Left):
+		a = inner.Right
+	case IsTwoLiteral(inner.Right):
+		a = inner.Left
+	default:
+		return nil, nil, false
+	}
+	id, isID := x.Right.(*parse.IdentExpr)
+	if !isID {
+		return nil, nil, false
+	}
+	for _, e := range []parse.Expr{x, inner, a, x.Right} {
+		ti := b.typeOf(e)
+		if ti == nil || ti.Kind != check.TkReal || check.IsSingle(ti) || ti.HardwareName != "" {
+			return nil, nil, false
+		}
+	}
+	ti := b.typeOf(id)
+	if !check.IsApproximate(ti) {
+		return nil, nil, false
+	}
+	const half = math.MaxFloat64 / 2
+	if !ti.HasRealBounds || math.IsNaN(ti.RealLow) || math.IsNaN(ti.RealHigh) || ti.RealLow < -half || ti.RealHigh > half {
+		return nil, nil, false
+	}
+	return a, x.Right, true
+}
+
+// IsTwoLiteral: the Real literal 2.0.
+func IsTwoLiteral(e parse.Expr) bool {
+	lit, ok := e.(*parse.RealLiteral)
+	if !ok {
+		return false
+	}
+	v, err := strconv.ParseFloat(strings.ReplaceAll(lit.Text, "_", ""), 64)
+	return err == nil && v == 2
 }

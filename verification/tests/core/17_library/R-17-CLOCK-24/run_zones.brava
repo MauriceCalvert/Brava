@@ -1,0 +1,190 @@
+#@test_id:           T-17-CLOCK-24-run_zones
+#@spec:              R-17-CLOCK-24, R-17-CLOCK-8
+#@kind:              rule
+#@category:          normal
+#@layer:             core
+#@mode:              compile-and-run
+#@expect:            run-pass
+#@expect-stdout:     winter 2025-01-16T06:00:00Z summer 2025-06-16T05:00:00Z
+#@expect-stdout:     gap 2025-03-30T01:30:00Z reads 03:30:00 next 2025-03-31T00:30:00Z
+#@expect-stdout:     fold 2025-10-26T00:30:00Z next 2025-10-27T01:30:00Z previous 2025-10-26T00:30:00Z before 2025-10-25T00:30:00Z
+#@expect-stdout:     short_day 82800000000 wait 43200000000 nominal 46800000000
+#@expect-stdout:     long_day 90000000000
+#@expect-stdout:     midnight_gap 2025-03-30T00:30:00Z 2025-03-30T23:30:00Z 82800000000
+#@expect-stdout:     midnight_fold 2025-10-25T22:30:00Z 2025-10-26T23:30:00Z 90000000000
+#@expect-stdout:     skipped_day 2011-12-29T22:00:00Z 2011-12-30T22:00:00Z 2011-12-31T22:00:00Z previous 2011-12-29T22:00:00Z
+#@expect-stdout:     agrees TRUE
+#@requires-backend:  llvm
+
+# R-17-CLOCK-24: on the wall clock of a zone a recurring time occurs once per local date, at the
+# instant to_utc gives that date's reading (R-17-CLOCK-8): a reading in a gap is the instant of the
+# offset before it and so reads later by the gap, the first of a repeated reading is the one found
+# and its repeat is not, and a transition that skips a local date leaves two dates one instant.
+# The zones are written out: a Berlin of 2025, a zone whose clocks change at midnight, and the
+# Samoa of 2011, which went from UTC-10 to UTC+14 and had no 30 December.
+use Io
+use Memory
+use Si
+use Time
+
+type Wait is 0..86_400_000_000 unit Microsecond
+
+function berlin() return Zone require none ensure none is
+    return Zone(name = "Test/Berlin", rules = List(
+        ZoneRule(at = ZoneSecond'first, shift = 3600, dst = FALSE),
+        ZoneRule(at = 1743296400, shift = 7200, dst = TRUE),
+        ZoneRule(at = 1761440400, shift = 3600, dst = FALSE)))
+end berlin
+
+# Clocks change at midnight: forward at 2025-03-30 00:00 (00:00 to 01:00 is skipped), back at
+# 2025-10-26 00:00 (23:00 to 24:00 of the 25th is read twice).
+function midnight_zone() return Zone require none ensure none is
+    return Zone(name = "Test/Midnight", rules = List(
+        ZoneRule(at = ZoneSecond'first, shift = 0, dst = FALSE),
+        ZoneRule(at = 1743292800, shift = 3600, dst = TRUE),
+        ZoneRule(at = 1761433200, shift = 0, dst = FALSE)))
+end midnight_zone
+
+function samoa() return Zone require none ensure none is
+    return Zone(name = "Test/Samoa", rules = List(
+        ZoneRule(at = ZoneSecond'first, shift = -36000, dst = FALSE),
+        ZoneRule(at = 1325239200, shift = 50400, dst = FALSE)))
+end samoa
+
+function stamp(value_s: String) return Timestamp require none ensure none is
+    parsed: Result(Timestamp, String) = parse_timestamp(value_s)
+    case parsed is
+        when Err
+            panic parsed.error
+        when Ok
+            return parsed.value
+    end case
+end stamp
+
+function at_time(hour: HourOfDay, minute: MinuteOfHour, second: SecondOfMinute, microsecond: MicrosecondOfSecond) return DailyTime
+    require second < 60 ensure none
+is
+    return daily(TimeOfDay(hour = hour, minute = minute, second = second, microsecond = microsecond))
+end at_time
+
+# The instant found, or NONE as text.
+function text(found: @Timestamp) return String require none ensure none is
+    if found?
+        value_t: Timestamp = found
+        return f"{value_t}"
+    end if
+    return "NONE"
+end text
+
+# The instant found, which the example knows exists.
+function must(found: @Timestamp) return Timestamp require none ensure none is
+    if found?
+        value_t: Timestamp = found
+        return value_t
+    end if
+    panic "an occurrence was expected"
+end must
+
+# The microseconds from one instant to the next.
+function between(first: Timestamp, second: Timestamp) return SignedDurationCount require none ensure none is
+    return signed_microseconds(second - first)
+end between
+
+# The wall-clock time of day of an instant in z.
+function reads(t: Timestamp, z: Zone) return String require none ensure none is
+    if not in_civil_range(t)
+        return "out of range"
+    end if
+    local_d: Date, local_t: TimeOfDay = from_utc(date(t), time(t), z)
+    return f"{pad_two(local_t.hour)}:{pad_two(local_t.minute)}:{pad_two(local_t.second)}"
+end reads
+
+function pad_two(n: Integral) return String require none ensure none is
+    if n < 10
+        return f"0{n}"
+    end if
+    return f"{n}"
+end pad_two
+
+# next_occurrence and previous_occurrence give the instant to_utc gives for a local date and time.
+function agree(d: Date, t: TimeOfDay, z: Zone) return Boolean require t.second < 60 ensure none is
+    if not is_valid_utc(d, t)
+        return FALSE
+    end if
+    utc_d: Date, utc_t: TimeOfDay = to_utc(d, t, z)
+    if not is_valid_utc(utc_d, utc_t)
+        return FALSE
+    end if
+    expected: Timestamp = timestamp(utc_d, utc_t)
+    count: TimestampCount = tai_microseconds(expected)
+    if count < 1 or count >= MICROSECOND_SPAN
+        return FALSE
+    end if
+    shortly_before: Timestamp = from_tai_microseconds(TimestampCount(count - 1))
+    shortly_after: Timestamp = from_tai_microseconds(TimestampCount(count + 1))
+    found_next: @Timestamp = next_occurrence(daily(t), shortly_before, z)
+    found_previous: @Timestamp = previous_occurrence(daily(t), shortly_after, z)
+    return text(found_next) == f"{expected}" and text(found_previous) == f"{expected}"
+end agree
+
+function main() require none ensure none is
+    zone_b: Zone = berlin()
+    seven: DailyTime = at_time(7, 0, 0, 0)
+    january_noon: Timestamp = stamp("2025-01-15T12:00:00Z")
+    june_noon: Timestamp = stamp("2025-06-15T12:00:00Z")
+    Io.print_line(f"winter {text(next_occurrence(seven, january_noon, zone_b))} summer {text(next_occurrence(seven, june_noon, zone_b))}")
+
+    # Clocks go forward at 02:00 to 03:00 on 30 March: 02:30 is read as 03:30.
+    half_two: DailyTime = at_time(2, 30, 0, 0)
+    spring: Timestamp = must(next_occurrence(half_two, stamp("2025-03-29T12:00:00Z"), zone_b))
+    Io.print_line(f"gap {spring} reads {reads(spring, zone_b)} next {text(next_occurrence(half_two, spring, zone_b))}")
+
+    # Clocks go back at 03:00 to 02:00 on 26 October: 02:30 is read twice, the first is found.
+    autumn: Timestamp = must(next_occurrence(half_two, stamp("2025-10-25T12:00:00Z"), zone_b))
+    repeat: Timestamp = stamp("2025-10-26T01:30:00Z")
+    Io.print_line(f"fold {autumn} next {text(next_occurrence(half_two, autumn, zone_b))} previous {text(previous_occurrence(half_two, repeat, zone_b))} before {text(previous_occurrence(half_two, autumn, zone_b))}")
+
+    # The local days of 23 and 25 hours: the circle's nominal wait is not the wait on the time line.
+    noon: DailyTime = at_time(12, 0, 0, 0)
+    eve_noon: Timestamp = must(next_occurrence(noon, stamp("2025-03-29T00:00:00Z"), zone_b))
+    short_noon: Timestamp = must(next_occurrence(noon, eve_noon, zone_b))
+    eight_pm: DailyTime = at_time(18, 0, 0, 0)
+    wait_from: Timestamp = stamp("2025-03-29T17:00:00Z")
+    wait_to: Timestamp = must(next_occurrence(seven, wait_from, zone_b))
+    nominal: Wait = ahead(eight_pm, to = seven)
+    Io.print_line(f"short_day {between(eve_noon, short_noon)} wait {between(wait_from, wait_to)} nominal {nominal / Microsecond}")
+    autumn_noon: Timestamp = must(next_occurrence(noon, stamp("2025-10-25T00:00:00Z"), zone_b))
+    long_noon: Timestamp = must(next_occurrence(noon, autumn_noon, zone_b))
+    Io.print_line(f"long_day {between(autumn_noon, long_noon)}")
+
+    # Clocks that change at midnight.
+    zone_m: Zone = midnight_zone()
+    half_past: DailyTime = at_time(0, 30, 0, 0)
+    skipped: Timestamp = must(next_occurrence(half_past, stamp("2025-03-29T12:00:00Z"), zone_m))
+    next_day: Timestamp = must(next_occurrence(half_past, skipped, zone_m))
+    Io.print_line(f"midnight_gap {skipped} {next_day} {between(skipped, next_day)}")
+    late: DailyTime = at_time(23, 30, 0, 0)
+    first_late: Timestamp = must(next_occurrence(late, stamp("2025-10-25T12:00:00Z"), zone_m))
+    second_late: Timestamp = must(next_occurrence(late, first_late, zone_m))
+    Io.print_line(f"midnight_fold {first_late} {second_late} {between(first_late, second_late)}")
+
+    # A transition that skips 30 December: its two dates read noon at one instant.
+    zone_s: Zone = samoa()
+    first_noon: Timestamp = must(next_occurrence(noon, stamp("2011-12-29T12:00:00Z"), zone_s))
+    second_noon: Timestamp = must(next_occurrence(noon, first_noon, zone_s))
+    third_noon: Timestamp = must(next_occurrence(noon, second_noon, zone_s))
+    Io.print_line(f"skipped_day {first_noon} {second_noon} {third_noon} previous {text(previous_occurrence(noon, second_noon, zone_s))}")
+
+    # The instants are those to_utc gives, on ordinary dates, in a gap and in a fold.
+    january: Date = Date(year = 2025, month = 1, day = 15)
+    march: Date = Date(year = 2025, month = 3, day = 30)
+    october: Date = Date(year = 2025, month = 10, day = 26)
+    agrees: Boolean = agree(january, TimeOfDay(hour = 7, minute = 0, second = 0, microsecond = 0), zone_b)
+    agrees = agrees and agree(march, TimeOfDay(hour = 2, minute = 30, second = 0, microsecond = 0), zone_b)
+    agrees = agrees and agree(march, TimeOfDay(hour = 3, minute = 30, second = 0, microsecond = 0), zone_b)
+    agrees = agrees and agree(october, TimeOfDay(hour = 2, minute = 30, second = 0, microsecond = 0), zone_b)
+    agrees = agrees and agree(october, TimeOfDay(hour = 3, minute = 0, second = 0, microsecond = 123_456), zone_b)
+    agrees = agrees and agree(march, TimeOfDay(hour = 0, minute = 15, second = 0, microsecond = 0), zone_m)
+    agrees = agrees and agree(Date(year = 2011, month = 12, day = 30), TimeOfDay(hour = 12, minute = 0, second = 0, microsecond = 0), zone_s)
+    Io.print_line(f"agrees {agrees}")
+end main

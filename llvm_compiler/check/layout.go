@@ -192,8 +192,9 @@ func (f Form) String() string {
 // or of the cells the lowerer lays out by it (2: plan step 5, each
 // instance of a generic group, class or union its own cell; 3: plan step
 // 7, a union tag at its narrow width; 4: plan step 7, an optional scalar
-// or a Range value field in its layout).
-const LayoutVersion = 4
+// or a Range value field in its layout; 5: adjacent same-width narrow
+// integer fields of a cell separated by widening one, separateNarrowRuns).
+const LayoutVersion = 5
 
 // Target is what the layout depends on in the target: the line size of its
 // data cache, L (design 3.1).
@@ -676,6 +677,9 @@ func (lz *Layouter) node(ti *TypeInfo, scc map[*TypeInfo]bool) *Layout {
 		// A group of Hardware fields is a C struct: declaration order
 		// (R-16-CIF-4). Every other aggregate orders by alignment.
 		lz.place(l, comps, kind == "hardware")
+		if kind != "hardware" {
+			separateNarrowRuns(l)
+		}
 		lz.finish(l)
 		return l
 	case TkUnion:
@@ -1145,7 +1149,77 @@ func CellLayoutOf(ti *TypeInfo, t Target) *Layout {
 		comps = append(comps, lz.held(f.Name, f.Type, nil))
 	}
 	lz.place(l, comps, kind == "hardware")
+	if kind != "hardware" {
+		separateNarrowRuns(l)
+	}
 	return l
+}
+
+// separateNarrowRuns widens, in the cell layout l, one field of each pair
+// of adjacent same-width sub-word integer fields to the next width when
+// that leaves the cell's size unchanged. LLVM's SLP vectoriser fuses such
+// a pair into one wide load; the stores that produce the fields (one per
+// field, in user code) cannot be fused to match, and x86 does not forward
+// two narrow stores into one wide load, so every read stalls on the
+// stores just made (finding #2380, AWFY Permute: two adjacent i16 fields).
+// Different widths are never fused. The widening is free: the cell is
+// padded to its alignment anyway. Deterministic: the second field of the
+// first pair is tried first, in layout order; a pair that cannot be
+// separated for free ends the pass.
+func separateNarrowRuns(l *Layout) {
+	before := narrowPairs(l.Components)
+	for before > 0 {
+		done := false
+	search:
+		for k := 1; k < len(l.Components); k++ {
+			a, b := &l.Components[k-1], &l.Components[k]
+			if !narrowIntStorage(a) || !narrowIntStorage(b) || a.Storage.Bytes != b.Storage.Bytes {
+				continue
+			}
+			for _, c := range []int{k, k - 1} {
+				for w := 2 * l.Components[c].Storage.Bytes; w <= 8; w *= 2 {
+					trial := append([]Component(nil), l.Components...)
+					st := *trial[c].Storage
+					st.Bytes = w
+					trial[c].Storage = &st
+					trial[c].Size, trial[c].Align = w, st.Align()
+					sort.SliceStable(trial, func(i, j int) bool { return trial[i].Align > trial[j].Align })
+					var tl Layout
+					placeInOrder(&tl, trial)
+					if tl.Size != l.Size || tl.Align != l.Align {
+						break // wider only grows
+					}
+					if n := narrowPairs(tl.Components); n < before {
+						l.Components, before, done = tl.Components, n, true
+						break search
+					}
+				}
+			}
+		}
+		if !done {
+			return
+		}
+	}
+}
+
+// narrowPairs counts the adjacent same-width narrow integer field pairs.
+func narrowPairs(comps []Component) int {
+	n := 0
+	for i := 1; i < len(comps); i++ {
+		a, b := &comps[i-1], &comps[i]
+		if narrowIntStorage(a) && narrowIntStorage(b) && a.Storage.Bytes == b.Storage.Bytes {
+			n++
+		}
+	}
+	return n
+}
+
+// narrowIntStorage reports whether c is a 1, 2 or 4 byte integer scalar
+// field (not a Boolean) that separateNarrowRuns may widen.
+func narrowIntStorage(c *Component) bool {
+	s := c.Storage
+	return s != nil && s.Kind == SkInt && (s.Bytes == 1 || s.Bytes == 2 || s.Bytes == 4) &&
+		c.Count <= 1 && c.Type != nil && c.Type.Kind != TkBoolean
 }
 
 // CellPayloadLayout is CellLayoutOf for the payload fields of one member

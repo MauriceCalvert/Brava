@@ -58,9 +58,26 @@ private partial def withSiteDefaults : Json → Json
         else (key, value))
   | value => value
 
+/-- A subset of an enumeration (finding #2780, R-02-SUBSET-2) is written by `bravac
+--emit-proof-core` as the enumeration with a `window` of the first and last position its values
+may have; it is read as the proof-mode type `Ty.enumSub`, which no value has. An enumeration with
+no window is the core's `Ty.enum`. -/
+private partial def withEnumSubs : Json → Json
+  | .arr xs => .arr (xs.map withEnumSubs)
+  | .obj fields =>
+      Json.mkObj (fields.toList.map fun (key, value) =>
+        let value := withEnumSubs value
+        match key, value with
+        | "enum", .obj _ =>
+            match value.getObjVal? "window" with
+            | .ok (.arr _) => ("enumSub", value)
+            | _ => (key, value)
+        | _, _ => (key, value))
+  | value => value
+
 /-- Parse a core program from JSON text. -/
 def Program.ofJsonString (s : String) : Except String Program := do
   let j ← Json.parse s
-  fromJson? (withSiteDefaults j)
+  fromJson? (withEnumSubs (withSiteDefaults j))
 
 end Core

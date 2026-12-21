@@ -469,6 +469,14 @@ func cteErr(kind cteErrorKind, format string, args ...any) *cteError {
 // parenthesised expressions. Any other AST node returns
 // cteUnsupported so the M4 wire-in can fall back to runtime-init.
 func cteInterpret(env *cteEnv, e parse.Expr) (cteValue, *cteError) {
+	v, err := cteInterpretNode(env, e)
+	if err != nil || env == nil || env.cr == nil || env.cr.ModularOps == nil {
+		return v, err
+	}
+	return env.cteModular(e, v) // a reduction on a circle (R-02-MOD-3)
+}
+
+func cteInterpretNode(env *cteEnv, e parse.Expr) (cteValue, *cteError) {
 	if err := env.tickStep(); err != nil {
 		return cteValue{}, err
 	}
@@ -1502,6 +1510,9 @@ func cteInterpretStmt(env *cteEnv, s parse.Stmt) (cteValue, cteControl, *cteErro
 		if err != nil {
 			return cteValue{}, cteNext, err
 		}
+		if newV, err = cteModularSlot(env.declType(id.Name.Name), op, newV); err != nil {
+			return cteValue{}, cteNext, err
+		}
 		newV, err = cteBindCheck(env.cteRoundSingle(st.LHS, newV), env.declType(id.Name.Name))
 		if err != nil {
 			return cteValue{}, cteNext, err
@@ -2292,6 +2303,11 @@ func cteAssignElement(env *cteEnv, lhs parse.Expr, v cteValue, compound bool, op
 		nv, err := cteArith(op, cur.items[idx.i-1], v)
 		if err != nil {
 			return err
+		}
+		if lt := unwrapRef(env.declType(id.Name.Name)); lt != nil && lt.Elem != nil {
+			if nv, err = cteModularSlot(lt.Elem, op, nv); err != nil { // `ring[i] += d` on a circle
+				return err
+			}
 		}
 		v = nv
 	}

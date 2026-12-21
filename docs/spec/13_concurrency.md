@@ -1251,6 +1251,11 @@ The compiler inserts automatic preemption points at:
 - Every function call.
 - Every loop back-edge (`loop`, `for`, `while`).
 
+The compiler may realise a preemption point by other means,
+provided the scheduler is entered, the budget is charged and a
+pending kill is delivered exactly as if a point stood on every
+such back-edge.
+
 <!-- R-13-SCHED-4, normal -->
 At a preemption point, the runtime may suspend the current
 task and switch to another. No task can monopolise a core

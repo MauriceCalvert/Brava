@@ -2782,6 +2782,34 @@ def half : Ty := .float "Half" 6 (fb 0.25) (fb 0.75) []
   (.prim .sub [.opaque (some pixel) [.var "x"] libAbsWhy false none false 0 false false,
                .opaque (some pixel) [.var "x"] libAbsWhy false none false 0 false false]))
 
+/-! The reduction of a point of a circle (finding #2635 item 3, `modReduceWhy`): the sum `h + d`
+of an `HourOfDay` (`0..23`) is the term `.opaque (some HourOfDay) [h + d] modReduceWhy …` whose
+operand is read by its interval. Inside the residues the reduction is the sum itself (`h` in `6..10`
+plus one fits `Morning`, `6..11`); an interval inside one period is shifted back (`23 + 1` is `0`,
+`0 - 1` is `23`); anything else, a sum across the cut with a range of starts, is the residues whole
+and fits no narrower arc. -/
+def hourTy : Ty := .range "HourOfDay" 0 23 [] []
+def modSum (src dst : Ty) (op : Prim) (d : Int) : Program where
+  fns := [{ name := "f", params := [⟨"h", src, false⟩], result := some dst,
+            body := [.ret (.opaque (some hourTy) [.prim op [.var "h", .val (.int d)]] modReduceWhy true none
+              false 1 false false)] }]
+  main := "f"
+def hoursOf (lo hi : Int) : Ty := .range s!"Hours{lo}to{hi}" lo hi [] []
+#guard provesOnly (modSum (hoursOf 6 10) (hoursOf 6 11) .add 1)
+#guard !provesOnly (modSum (hoursOf 6 10) (hoursOf 6 10) .add 1)
+#guard provesOnly (modSum hourTy hourTy .add 1)
+#guard !provesOnly (modSum hourTy (hoursOf 6 11) .add 1)
+#guard provesOnly (modSum (hoursOf 23 23) (hoursOf 0 0) .add 1)
+#guard !provesOnly (modSum (hoursOf 22 23) (hoursOf 0 0) .add 1)
+#guard provesOnly (modSum (hoursOf 0 0) (hoursOf 23 23) .sub 1)
+#guard provesOnly (modSum (hoursOf 20 22) (hoursOf 0 2) .add 28)
+#guard !provesOnly (modSum (hoursOf 20 22) (hoursOf 0 1) .add 28)
+-- an operation on a circle is as pure as its operands (`isModularWhy`, R-02-MOD-3)
+#guard PureCall.pureE [] (.opaque (some hourTy) [.var "x"] modReduceWhy true none false 1 false false)
+#guard PureCall.pureE [] (.opaque (some hourTy) [.var "x"] modAheadWhy true none false 0 false false)
+#guard !PureCall.pureE [] (.opaque (some hourTy) [.var "x"] "an f-string" true none false 0 false false)
+#guard !PureCall.pureE [] (.opaque (some hourTy) [.call "g" [.var "x"]] modReduceWhy true none false 1 false false)
+
 /-- `if lo <= x and x < hi then y: Unit = Unit(x)`: comparisons narrow a float variable (the
 conversion binds a float intermediate, `x + 0.0`: `Pixel` does not fit `Unit`, R-02-SUBTYPE_ASSIGN-5). -/
 def floatGuard (lo hi : Float) : Program where
@@ -3793,6 +3821,45 @@ def enumProg (t : Nat) : Program where
   main := "main"
 #guard provenProgram (enumProg 2)
 #guard !provenProgram (enumProg 0)
+
+/-! An enumeration subset (finding #2780, R-02-SUBSET-2): the parent's literals with the window of
+positions its values may have (`Weekday` is `Mon..Fri` of `Day`), the proof-mode type `Ty.enumSub`.
+A literal inside the window binds to the subset and one outside it does not (the diagnostic names
+it); a value of the whole enumeration is not known to be in the window; a value of the subset binds
+to the whole enumeration and to itself; the window is part of the type (`Ty.beq`), so another
+window is another type. -/
+def dayLits : List String := ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+def dayTy : Ty := .enum "Day" dayLits
+def weekdayTy : Ty := .enumSub "Weekday" dayLits (0, 4)
+def subsetLit (o : Nat) : Program where
+  fns := [{ name := "main", params := [], result := none,
+            body := [.decl "work" weekdayTy (.val (.lit "Day" o))] }]
+  main := "main"
+def subsetFrom (src dst : Ty) : Program where
+  fns := [{ name := "f", params := [⟨"d", src, false⟩], result := none, body := [.decl "work" dst (.var "d")] }]
+  main := "f"
+#guard provesOnly (subsetLit 0) && provesOnly (subsetLit 2) && provesOnly (subsetLit 4)
+#guard !provesOnly (subsetLit 5) && !provesOnly (subsetLit 6)
+#guard (proofReason (subsetLit 5)).endsWith "Sat is not in the subset Weekday"
+#guard !provesOnly (subsetFrom dayTy weekdayTy)
+#guard provesOnly (subsetFrom weekdayTy dayTy) && provesOnly (subsetFrom weekdayTy weekdayTy)
+#guard !provesOnly (subsetFrom (.enumSub "Weekday" dayLits (0, 5)) weekdayTy)
+-- a variable that is one of two literals binds to the subset only when both lie in the window
+def subsetJoin (a b : Nat) : Program where
+  fns := [{ name := "f", params := [⟨"c", .boolean, false⟩], result := none,
+            body := [.decl "d" dayTy (.val (.lit "Day" a)),
+                     .cond (.var "c") [.assign "d" (.val (.lit "Day" b))] [],
+                     .decl "work" weekdayTy (.var "d")] }]
+  main := "f"
+#guard provesOnly (subsetJoin 0 4) && !provesOnly (subsetJoin 0 5) && !provesOnly (subsetJoin 6 0)
+-- a record return copying a subset-typed field splits on the positions of the window
+-- (`copyAtoms`, `atomAlts`); the unsplit value is bound to the field's type first, so a value of
+-- the whole enumeration is still not proven to fit
+def subsetRec (src : Ty) : Program where
+  fns := [{ name := "f", params := [⟨"d", src, false⟩], result := some (.record "Appt" [("day", weekdayTy)]),
+            body := [.ret (.record "Appt" [("day", .var "d")])] }]
+  main := "f"
+#guard provesOnly (subsetRec weekdayTy) && !provesOnly (subsetRec dayTy)
 
 /-! Union values joined (finding #894): a variable holding `Dot` on one path and `Disc` on the
 other is a value of one of the two members, each payload bound to its member's type; a radius

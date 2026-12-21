@@ -8,4 +8,5 @@ Conformance fixtures for rule `R-16-REGION-7`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`stress/`](stress/README.md) | A pool of four workers over the elastic arenas (R-16-REGION-7). |
 | [`workers/`](workers/README.md) | A pool of four workers over the elastic arenas (R-16-REGION-7). |

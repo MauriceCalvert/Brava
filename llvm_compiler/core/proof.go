@@ -563,6 +563,9 @@ func (t *translator) expr(e parse.Expr) T {
 		return eVar(name)
 	}
 	if c, ok := e.(*parse.CallExpr); ok {
+		if r, ok := t.modularCall(c); ok {
+			return r
+		}
 		if r, ok := t.quantGroupInvariant(c); ok {
 			return r
 		}
@@ -603,7 +606,7 @@ func (t *translator) expr(e parse.Expr) T {
 		// would translate them again: twice per level, 2^depth for a nested
 		// polynomial. The retry's own first step, at once.
 		if r, ok := t.numBinary(x); ok {
-			return r
+			return t.modularWrap(e, r)
 		}
 	}
 	before, why := t.unsup, t.why
@@ -611,11 +614,11 @@ func (t *translator) expr(e parse.Expr) T {
 	r := t.expr0(e)
 	if t.unsup == before {
 		t.why = why
-		return t.countableResult(e, r)
+		return t.countableResult(e, t.modularWrap(e, r))
 	}
 	reason := t.why
 	t.unsup, t.why = before, why
-	return t.countableResult(e, t.hoistBoundedRead(e, t.proofExpr(e, reason)))
+	return t.countableResult(e, t.hoistBoundedRead(e, t.modularWrapOpaque(e, t.proofExpr(e, reason))))
 }
 
 // countableResult (proof mode): the result of `+`, `-` or `*` typed
@@ -1077,6 +1080,8 @@ func (t *translator) stmt(s parse.Stmt) []T {
 		t.uncond = t.uncondCalls(stmtExprs(s))
 	}
 	defer func() { t.atPre, t.uncond = savedPre, savedUn }()
+	t.modBefore(s)
+	defer t.modAfter(s)
 	if f, ok := s.(*parse.ForStmt); ok && f.Body != nil && hasOwnNext(f.Body.Stmts) {
 		// a `next` skips the increment and the rest of the body: the trip-count
 		// rule does not apply (R-10-INVARIANT-1), so the loop is not translated
@@ -1499,6 +1504,18 @@ func (t *translator) proofTy(ti *check.TypeInfo, at parse.Node) (T, bool) {
 		return nil, false
 	}
 	switch ti.Kind {
+	case check.TkEnum:
+		if ti.EnumSubset && len(ti.EnumNames) > 0 && ti.Low >= 0 && ti.High < int64(len(ti.EnumNames)) && ti.Low <= ti.High {
+			// an enumeration subset (R-02-SUBSET-2): the parent's literals and the
+			// window of positions the subset admits, so a binding of a literal of
+			// the window is proven (finding #2780)
+			ls := make([]T, len(ti.EnumNames))
+			for i, l := range ti.EnumNames {
+				ls[i] = l
+			}
+			return ctor("enum", map[string]T{"name": t.nameOf(ti), "literals": list(ls),
+				"window": list([]T{num64(ti.Low), num64(ti.High)})}), true
+		}
 	case check.TkRange:
 		if ti.Elem != nil {
 			// `Range(T)`, a range value (R-09-RANGE-1): no interval of its own;
@@ -4695,6 +4712,9 @@ func (t *translator) proofCall0(c *parse.CallExpr, ti *check.TypeInfo, why strin
 				}
 			}
 		}
+	}
+	if r, ok := t.cyclicEnumCall(c, short); ok {
+		return r
 	}
 	if !local && short == "val" && fd != nil && t.px.libPkg[fd] == "Discrete" && len(c.Args) == 2 {
 		if r, ok := t.discreteVal(c, short); ok {

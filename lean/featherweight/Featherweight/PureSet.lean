@@ -27,10 +27,12 @@ def pureE (P : List String) : Expr → Bool
   | .gateway .. => false
   -- proof mode (finding #910): the compile-time value of a constant (R-12-CONST-1) is a value,
   -- and a constant read is as pure as its initialiser (a read keeps both its value and its
-  -- purity, #814); the trusted-base power (`libPowWhy`, R-17-MATH-15) is as pure as `**`;
-  -- any other opaque term is not pure (a conversion's binding form is `decl`)
+  -- purity, #814); the trusted-base power (`libPowWhy`, R-17-MATH-15) is as pure as `**`, and an
+  -- operation on a circle (`isModularWhy`, R-02-MOD-3) as pure as its operands; any other opaque
+  -- term is not pure (a conversion's binding form is `decl`)
   | .opaque _ args why _ _ _ _ inl constval =>
-      (constval && args.isEmpty) || (inl && pureA P args) || (why == libPowWhy && pureA P args)
+      (constval && args.isEmpty) || (inl && pureA P args) || (why == libPowWhy && pureA P args) ||
+        (isModularWhy why && pureA P args)
 
 def pureA (P : List String) : List Expr → Bool
   | [] => true

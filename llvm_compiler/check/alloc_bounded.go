@@ -163,3 +163,41 @@ func (c *checker) boundedLocalSite(fd *parse.FunctionDecl, st parse.Node) (alloc
 		op: "the " + c.boundedTypeName(ti) + " local (" + reason +
 			", so it is held on the heap, R-17-BOUNDED-2)"}, true
 }
+
+// boundedResultSite is the allocation site of a function whose result is a
+// bounded value of frame size that the lowerer returns through the
+// caller's own storage (a result slot) for every function but two kinds:
+// a function that contains a nested function, and a generic one. Their
+// result is a heap value, which the steady state has no memory for
+// (R-17-BOUNDED-2, R-14-NOALLOC-3, finding #2830).
+func (c *checker) boundedResultSite(fd *parse.FunctionDecl) (allocSite, bool) {
+	if fd.Body == nil || len(fd.Returns) != 1 {
+		return allocSite{}, false
+	}
+	sym := c.cr.Symbols[fd]
+	if sym == nil || sym.Type == nil || len(sym.Type.Returns) != 1 {
+		return allocSite{}, false
+	}
+	rt := sym.Type.Returns[0]
+	if !IsBounded(rt) || IsBoundedPQ(rt) || c.heapBoundedReason(rt) != "" {
+		return allocSite{}, false
+	}
+	reason := ""
+	switch {
+	case c.isNestedDecl(fd):
+		reason = "it is a nested function"
+	case mentionsTypeParamFn(sym.Type):
+		reason = "it is generic"
+	default:
+		parse.Walk(fd.Body, func(n parse.Node) {
+			if _, ok := n.(*parse.NestedFuncStmt); ok && reason == "" {
+				reason = "it contains a nested function"
+			}
+		})
+	}
+	if reason == "" {
+		return allocSite{}, false
+	}
+	return allocSite{op: "the " + c.boundedTypeName(rt) + " result of " + fd.Name.Name + " (" + reason +
+		", so its result is built on the heap, R-17-BOUNDED-2)", span: fd.Span}, true
+}

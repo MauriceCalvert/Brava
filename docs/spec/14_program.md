@@ -377,10 +377,11 @@ from the operating system as it needs them; a `memory_region` it states is a
 ceiling on the bytes the arenas hold together, and a request past it is an
 `AllocationFailure` (R-16-REGION-6). The compiler's `-memory-region` option
 gives the number for a program without a manifest and, for one with a
-manifest, wins over it. The region of a `Static` program costs commit charge,
-not physical memory, until the program touches its pages, so it declares what
-it may need, not what it expects to use; the number is part of the build, so
-changing it changes the image's cache identity.
+manifest, wins over it. The region of a `Static` program is resident in
+physical memory from start-up, all of it (R-16-REGION-9), so it declares the
+memory the program needs and holds the machine's physical memory for that
+amount from the first instruction of `main`; the number is part of the build,
+so changing it changes the image's cache identity.
 
 <!-- R-14-MANIFEST-20, normal -->
 `workers` is the most OS threads the task scheduler runs on
@@ -584,7 +585,9 @@ the start and the return of each call `main` makes of the steady-state
 function (the compiler inserts the entering and the leaving call around it),
 and a task from the first instruction of its body (R-14-NOALLOC-2). Start-up,
 and everything `main` does outside those calls, is not frozen. The flag is
-per thread: a worker resumes a task with the task's own state.
+per thread: a worker resumes a task with the task's own state. The region is
+resident in physical memory from start-up (R-16-REGION-9), so a steady state
+that takes no memory from it also waits for no page of it.
 
 The freeze looks where the Store goes to the region, which is rare, and
 nowhere else: a block served from a slab the Store already holds, or from a

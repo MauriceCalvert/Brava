@@ -1191,6 +1191,10 @@ theorem narrowExact_ok {rv vl : Val} {rav cur : AVal} {same : Bool} (cr : Conc r
                 obtain ⟨a, ha, hca⟩ := mkLits_ok ho (nm := e) hm
                 exact ⟨a, by simp [narrowExact, ha], hca⟩
           · exact ⟨_, by simp [narrowExact, he], cc⟩
+        | enumSub e lits w =>
+          -- no value has the type of an enumeration subset (finding #2780)
+          cases cc with
+          | ofTy hty => cases hty
         | _ => exact ⟨_, by simp [narrowExact], cc⟩
       | lits e os =>
         by_cases he : e = nm
