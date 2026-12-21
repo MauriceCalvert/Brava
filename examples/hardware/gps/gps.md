@@ -120,12 +120,3 @@ With the `SerialMocked` provider bound by `manifest.brava`:
 46.21421,6.15975 alt 402m 12.5kn 1215m from reference
 46.21421,6.15975 alt 402m 12.5kn 1215m from reference
 ```
-
-## Expected output
-
-```
-46.21421,6.15975 alt 402m 12.5kn 1215m from reference
-46.21421,6.15975 alt 402m 12.5kn 1215m from reference
-46.21421,6.15975 alt 402m 12.5kn 1215m from reference
-46.21421,6.15975 alt 402m 12.5kn 1215m from reference
-```

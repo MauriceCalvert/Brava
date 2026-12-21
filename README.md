@@ -42,6 +42,7 @@ end add_bonus
 - **Rationale, specification and rules:** [why each feature is the way it is](docs/rationale/README.md); [the normative specification](docs/spec/00_general.md), chapter by chapter; [every rule id](docs/spec/crossref.md), with the conformance fixtures under [`verification/tests/core/`](verification/tests/core/README.md)
 - **The runtime, in Brava:** [`llvm_compiler/Runtime/`](llvm_compiler/Runtime/README.md), and Core, the built-in library, in [`standard_source/`](standard_source/README.md)
 - **Verification:** [claims](docs/claims.md), each with its assumptions and the command that checks it; [tightness ledger](docs/tightness.md), how tight each guarantee is today and what closes the gap; [Featherweight Brava](lean/featherweight/README.md), the core calculus and its Lean proofs
+- **How Brava's own code is written:** [the engineering laws](docs/engineering_laws.md), eight rules for the compiler, Core and runtime, each with the check that enforces it
 - **Platforms:** the compiler runs on, and targets, Windows and Linux on x86-64. Embedded targets are planned, not built: ARM Cortex-M microcontrollers (STM32 and the like), AArch64, and AVR. The specification already requires a program to be accepted or rejected identically on every target (R-00-VERIFY-7).
 
 ## What makes Brava different

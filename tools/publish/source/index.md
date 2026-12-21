@@ -32,3 +32,14 @@ _imported/rationale/index
 _imported/spec/index
 _imported/examples/index
 ```
+
+```{toctree}
+:caption: Verification and process
+:maxdepth: 1
+:hidden:
+
+_imported/claims
+_imported/tightness
+_imported/engineering_laws
+_imported/style
+```

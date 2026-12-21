@@ -39,7 +39,7 @@ autosectionlabel_maxdepth = 3
 # Generate stable HTML anchors for headings, so plain Markdown
 # cross-document links work too: [Strings](spec/03_strings.md#3-strings).
 # Anchors are slugified from the heading text up to this depth.
-myst_heading_anchors = 3
+myst_heading_anchors = 4
 
 source_suffix = {
     ".md": "markdown",
@@ -47,7 +47,9 @@ source_suffix = {
 }
 
 master_doc = "index"
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
+# README.md files here are folder notes (the public export writes one in
+# every folder), not pages of the site.
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "README.md", "_ext", "_static"]
 
 highlight_language = "brava"
 # pygments_style is left to Furo — it picks complementary light and

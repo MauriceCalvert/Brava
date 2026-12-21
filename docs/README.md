@@ -12,6 +12,7 @@ The specification, the rationale, the FAQ, the claims and the tightness ledger.
 | [`rationale/`](rationale/README.md) | Why the language looks the way it does. |
 | [`spec/`](spec/README.md) | The normative specification, one chapter per file, with the reference for each package of Core in library/. |
 | [`claims.md`](claims.md) | Claims document for an outside reader. |
+| [`engineering_laws.md`](engineering_laws.md) | Status: approved by the operator 2026-12-21. |
 | [`Logo128.png`](Logo128.png) |  |
 | [`style.md`](style.md) | How to write Brava that is safe, idiomatic, concise, readable, and maintainable. |
 | [`tightness.md`](tightness.md) | How tight Brava's guarantees are today, the tightest level that is materially achievable for each, and what is deliberately not pursued. |

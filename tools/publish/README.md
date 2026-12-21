@@ -17,19 +17,22 @@ Output lands in `tools/publish/build/html/`. Open
 
 ## What it publishes
 
-`build.py` copies the canonical Markdown out of the repo into
+`build.py` copies the canonical Markdown and Brava sources into
 `tools/publish/source/_imported/` immediately before each build, so the
 site stays in sync with the docs without anything checked into the
-publish tree. Sources copied:
+publish tree:
 
-- `docs/tldr.md`
-- `docs/rationale/*.md`
-- `docs/spec/*.md`
-- `lib/*.md` and `lib/*.brava`
-- `examples/**/*.md` and `examples/**/*.brava`
+- the single pages `docs/tldr.md`, `claims.md`, `tightness.md`,
+  `style.md` and `engineering_laws.md`;
+- `docs/rationale/*.md`, `docs/spec/*.md` and `docs/spec/library/*.md`;
+- every `.md` and `.brava` under `examples/`, package folders included.
 
-For `.brava` files without a sibling `.md`, `build.py` generates a
-small wrapper page that renders the source via Pygments.
+A `.brava` file without a sibling `.md` gets a small wrapper page that
+renders the source via Pygments, and a program's main page ends with
+links to its other sources (manifest and packages). A relative link to
+a file the site carries points at that page; any other relative link
+points at the file in the public repository on GitHub. Sphinx runs with
+`-W`, so a link the builder cannot resolve fails the build.
 
 ## Deploy
 

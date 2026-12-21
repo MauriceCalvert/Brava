@@ -677,10 +677,10 @@
 | `Result(T, E)` | data type | [15_panic.md §15.7](15_panic.md#157-result-type-and-the-panicresult-distinction) |
 | `return` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words); [06_contracts.md §6.2](06_contracts.md#62-default-implementations); [11_functions.md §11.10](11_functions.md#1110-return-and-panic-on-all-paths) |
 | `right` | function | [03_strings.md §3.7](03_strings.md#37-string-operations) |
-| `scale` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words) (contextual); [02_types.md §2.14.5](02_types.md#2145-points-and-scales) |
+| `scale` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words) (contextual); [02_types.md §2.15.1](02_types.md#2151-points-and-scales) |
 | `select` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words); [13_concurrency.md §13.3](13_concurrency.md#133-select) |
 | `send` | function | [13_concurrency.md §13.1](13_concurrency.md#131-channels); [13_concurrency.md §13.8.1](13_concurrency.md#1381-send-to-a-closed-channel) |
-| `Sendable` | data type | [13_concurrency.md §13.1.1](13_concurrency.md#1311-sendable-types) |
+| `Sendable` | data type | [13_concurrency.md §13.1.1](13_concurrency.md#1311-sendable-types-and-message-types) |
 | `Set` | data type | [07_classes.md §7.8](07_classes.md#78-collections); [library/collections.md §17.1.2](library/collections.md#1712-set) |
 | `Set.add` | function | [library/collections.md §17.1.2](library/collections.md#1712-set) |
 | `Set.clear` | function | [library/collections.md §17.1.2](library/collections.md#1712-set) |
