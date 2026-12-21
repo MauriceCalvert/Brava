@@ -491,7 +491,7 @@ R-11-REQUIRE-8 is: the predicate's disjunctive condition (R-11-RET-8, R-11-RET-9
 alternatives, and the rest of the block is proven once from each, with the facts of the clauses
 added to the state as those of a `require` are. The analysis tries the rest from the
 joined state first and splits only when that does not prove it, so a block that proves without the
-split is analysed as before. The clauses are used only when the result type of `f` and the type of
+split is analysed from the joined state alone. The clauses are used only when the result type of `f` and the type of
 `x` bind a value unchanged (every scalar but a float, and lists and records of such types), so `x`
 holds the value `f` returned. The alternatives are carried through the following statements and joined
 at the next call that adds clauses and at the end of the block, so the cost grows with the number of
@@ -1491,7 +1491,7 @@ produced so far, so each keeps its own position (R-06-ITER-5) while
 the producer runs only as far as the furthest copy has asked.
 
 A generator its consumer can fuse (a qualified direct consumer) is
-still inlined into the consumer's loop, with the same behaviour. An
+inlined into the consumer's loop, with the same behaviour. An
 operation that reads an Iterable as a whole (a query or List method,
 `count`, a Core function taking a List, a List or Set it is bound to)
 runs one complete iteration.
@@ -1499,7 +1499,7 @@ runs one complete iteration.
 element grows with the depth of delegation (R-11-YIELD-5 asks for
 constant time).
 
-Some generators still use an eager accumulator, where the body appends
+Some generators use an eager accumulator, where the body appends
 every element to a List before the consumer starts: a nested yield
 function, a generic one, one with an owned or function-typed
 parameter, one yielding more than eight values, and one whose argument
@@ -1571,9 +1571,7 @@ its result.
 <!-- R-11-NOLAMBDA-1, robust, E_LEX_RESERVED -->
 Brava does not have anonymous function syntax. `function`
 is reserved for top-level declarations and surfaces as
-`E_LEX_RESERVED` when written inline (matching the LLVM
-front-end's actual emission; the previously-proposed
-`E_FUNCTION_FORM` is not present in the emitter). For cases
+`E_LEX_RESERVED` when written inline. For cases
 requiring a function that captures local context, use a
 nested function and pass it as an argument (see section
 11.6).

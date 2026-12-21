@@ -75,22 +75,22 @@ starts a task names a gateway-tier package in its imports. In this chapter
 the phrase "the outside world" therefore means the operating system and the
 other tasks, not only foreign code.
 
-An earlier design drew the line inside concurrency, by one question: does
+An alternative draws the line inside concurrency, by one question: does
 the result depend on the schedule? A channel with one sender and one
 receiver, both single-holder, and blocking operations only, yields the
 same final state on every schedule, because an enabled operation stays
 enabled until its owner acts (R-13-DET-3); fork-join has the same
-property. That design kept `Task` and `Channel` in Core and sent only the
+property. That design keeps `Task` and `Channel` in Core and sends only the
 timing-dependent operations — `try_send`, `try_receive`, `select` and its
 timeout, shared ends, `kill`, `panic_to` and remote links — to
-`Concurrent`. It was withdrawn because the values being the same on every
-schedule is not enough: the schedule still reaches a program with tasks
+`Concurrent`. Brava does not adopt it, because the values being the same
+on every schedule is not enough: the schedule still reaches a program with tasks
 through its panics — where a cancellation lands, whether a child's sink
 walk runs before it, and which task meets an `AllocationFailure`. Those
 gaps could be closed rule by rule; a single-task Core closes them by
 construction ([chapter 30](30_purity_and_effects.md), section 6). The
-schedule argument survives as the reason the restricted channel forms are
-easy to reason about, not as a tier boundary.
+schedule argument is the reason the restricted channel forms are easy to
+reason about, not a tier boundary.
 
 A single-task channel is a stand-in for sharing a value and adds only the
 possibility of waiting for oneself; the one single-task channel end Brava
@@ -106,7 +106,7 @@ Clock and Random each hold two kinds of operation: value arithmetic
 arithmetic lives in a Core-tier package, and the slots live in a
 gateway-tier package that `use`s it (§12.14).
 
-The alternative considered was to let a Core package hold `is separate`
+The alternative is to let a Core package hold `is separate`
 slots and to reason per function. That keeps `use Clock` as one line in
 every build, which §12.14 prizes, but it makes "Core" a property of
 functions again and returns the reviewer to the call graph. The split
@@ -131,8 +131,7 @@ Core units bind runtime symbols by no name at all. Two cases cover every
 operation:
 
 - **A Brava body.** This is the canonical answer for any operation
-  expressible in the safe language, including every operation that once
-  bound a runtime helper. The body is the definition, it is proven like
+  expressible in the safe language. The body is the definition, it is proven like
   any other unit (R-00-VERIFY-9), and an implementation may lower a call to
   something faster only if the result, the panic and the release effects
   are the same.
@@ -155,11 +154,10 @@ improved later; they never decide the tier.
 
 ## 9. No library exemption
 
-Before this chapter the checker exempted the standard library from the
-gateway rules (R-16-EXT-1), because the library's own packages bound
-runtime entry points by the short form of `is external`. The exemption
-served the bootstrap. It also meant that the claim "Core is deterministic"
-rested on a convention. With R-00-TIER-3 the claim rests on the checker.
+Exempting the standard library from the gateway rules (R-16-EXT-1), so
+that its own packages bind runtime entry points by the short form of
+`is external`, would make the claim "Core is deterministic" rest on a
+convention. With R-00-TIER-3 the claim rests on the checker.
 
 The library does not conform yet. Task and Channel bind the scheduler
 through short-form externals (they are gateway tier, so this is a
@@ -167,8 +165,9 @@ question of form, not of tier); Args, Clock and
 RuntimeCollections declare externals; Clock and Random mix tiers; several
 `brava.*` intrinsics used by Math, Parse, Bits and RuntimeCollections are
 absent from the allowlist of R-16-INTR-PURE-1. The status note in §0.2.2
-lists them. The exemption shrinks as each unit migrates and `E_CORE_TIER`
-applies to a package from the day it migrates.
+lists them. A unit that does not conform yet keeps a transitional
+exemption, and `E_CORE_TIER` applies to a package from the day it
+conforms.
 
 
 ## 10. Alternatives considered
@@ -177,7 +176,7 @@ applies to a package from the day it migrates.
 |---|---|
 | A `core` keyword on the unit | A declaration needs a check that it matches the body; the computed tier is that check. |
 | Per-function tier inside one package | Returns the reader to the call graph; the import list stops being the audit. |
-| Core packages may hold `is separate` slots | Keeps `use Clock` stable, but "Core" no longer implies "deterministic" at the unit level. |
+| Core packages may hold `is separate` slots | Keeps `use Clock` stable, but "Core" would not imply "deterministic" at the unit level. |
 | Merge API packages into gateways | Application code would name gateways, which R-16-DISC-1 steers it away from. |
 | Keep short-form externals in Core | Core would reach the runtime by name, and the determinism claim would rest on the runtime's implementation instead of on Brava source. |
 | Channels as Core regardless of holders | Several senders interleave and several receivers divide the stream, so the result depends on the schedule. |

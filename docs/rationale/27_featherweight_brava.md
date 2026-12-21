@@ -21,11 +21,10 @@ Brava's claims — no undefined behaviour, every `Releasable` released
 exactly once, pure code reproducible without mocks, `mutable` an
 optimisation rather than a semantic — are stated across a dozen
 chapters, rule by rule. Rules stated separately can contradict each
-other without anyone noticing; the integration of the October 2026
-decisions found several such contradictions in the spec itself (the
-`mutable` parameter rules, the prelude, insertion order against
-substitutability). A claim like "deleting `mutable` changes only
-speed" cannot be checked rule by rule at all: it is a property of the
+other without anyone noticing (the `mutable` parameter rules, the
+prelude, and insertion order against substitutability are places where
+separately stated rules collide). A claim like "deleting `mutable`
+changes only speed" cannot be checked rule by rule at all: it is a property of the
 whole language.
 
 The established answer is a small core calculus with a stated
@@ -110,7 +109,7 @@ monomorphisation every type is concrete.
 
 Set and Map ascend by key rather than keeping insertion order: with
 insertion order two equal sets could be told apart (`s.first()`
-differed), which breaks substitution and therefore T3's usefulness for
+would differ), which breaks substitution and therefore T3's usefulness for
 memoisation and proof.
 
 
@@ -202,7 +201,7 @@ does two things with it:
   refuses a key whose list leaves out any field at all, which the checker's
   `Equatable(list)` form would otherwise allow.
 
-The alternative was collection primitives that take a comparison function.
+The alternative is collection primitives that take a comparison function.
 `insert` and `contains` would then call user code from inside a primitive.
 A primitive would no longer be one total step (§5), and fuel, panics and the
 owner table would have to pass through it. Every theorem's primitive case
@@ -211,11 +210,11 @@ primitives unchanged. The only proof change is that `cmpVal` is defined for
 two values of an ordered record type, by structural recursion on the fields
 (`cmpVal_isSome`).
 
-**Nested functions.** The original design lifted nested functions to
-top-level functions taking their captures as extra parameters, with
-function values carrying no data. That works only where every call site
-is known: a nested function passed to a generic callee (the `cost`
-argument of an `astar` search, R-11-NEST-2) is called by that callee
+**Nested functions.** Lifting nested functions to top-level functions
+taking their captures as extra parameters, with function values carrying
+no data, works only where every call site is known: a nested function
+passed to a generic callee (the `cost` argument of an `astar` search,
+R-11-NEST-2) is called by that callee
 with its declared arguments alone, and it cannot supply the captures.
 The core therefore uses closure conversion: a function value is a
 top-level function paired with an immutable record of what it captured.
@@ -762,7 +761,8 @@ facts and the facts in scope, as sums of two of them all (`selfEns`,
 over `x`); a Boolean or record result's body, a call on a non-variable argument (a literal), a
 call into another package (its body is not in the program, so it is not
 in `pureSet`), a product of two variables (interval multiplication) and a
-loop body (its invariants and condition) are bounded as before; a few
+loop body (its invariants and condition) are bounded without these
+facts; a few
 Core bodies need more and are open work.
 
 A record value is known field by field (`AVal.record`): a field read is
@@ -796,13 +796,11 @@ variable are read by their declared result alone (R-00-VERIFY-5). The call itsel
 analysed as a call, so its argument bindings stay obligations.
 
 **What the Lean core covers.** The theorems are proven for the core the
-Lean model implements. The three respects in which it was narrower than
-§2–§6 are closed: handle-valued maps (the map steps below
-and `mapClear`), loans of handle-carrying values and
-iterators over values; the paragraphs that follow describe each
-as it was staged and where it now stands. What is not yet covered is the
-Translation (§7): most of the corpus still stops at `E_CORE_UNSUPPORTED`
-(in a recent sample, 71% of the run-mode units) and a Brava construct the translator does not emit has no theorem.
+Lean model implements, which covers §2–§6, including handle-valued maps
+(the map steps below and `mapClear`), loans of handle-carrying values and
+iterators over values; the paragraphs that follow describe each. What is
+not yet covered is the Translation (§7): most of the corpus stops at
+`E_CORE_UNSUPPORTED` (71% of the run-mode units in a sample) and a Brava construct the translator does not emit has no theorem.
 
 - Handle-valued maps: in the core a construction (a record, `append`,
   or a `with` of another owner) moves the owners it names (R-15-WITH-3,
@@ -848,8 +846,8 @@ Translation (§7): most of the corpus still stops at `E_CORE_UNSUPPORTED`
   (`checkMapClear`) and T1–T7 cover it (`stmt1_mapClear` in
   `T1MapClear.lean`, the split of `T1Map` with the whole value as the
   removed one; `stmt_mapClear` in `MapT7.lean`; T5 in `T5Stmt.lean`).
-  The older form `Gen.clearThen` (`release m` then a fresh `with` owner
-  of an empty map) stays accepted for an owner of the same frame. The merge step `Stmt.mapMerge a b f` (`a = merge(a, b,
+  The form `Gen.clearThen` (`release m` then a fresh `with` owner
+  of an empty map) is also accepted for an owner of the same frame. The merge step `Stmt.mapMerge a b f` (`a = merge(a, b,
   resolve = f)` of handle-valued maps, R-17-MAP-4) merges `b`'s entries
   into `a` in ascending key order: a key only in `b` moves its value
   in; a shared key takes `f(key, value_in_a, value_in_b)`, the two values
@@ -907,8 +905,8 @@ Translation (§7): most of the corpus still stops at `E_CORE_UNSUPPORTED`
   FitsRun, NoExit and T3/T6; T5's `Clean` keeps such loans out
   (`CleanCheck.loanTyB`) unless `Deloan` returns the value with its
   handles. Translator: `with mutable` owners, the loans, and
-  `m = put(m, k, h)`, `m = remove(m, k)`, `m[k] = h` as the map steps. Status: the
-  `Eval` part is done and proven (stage 1): `callFn` runs its frame under
+  `m = put(m, k, h)`, `m = remove(m, k)`, `m[k] = h` as the map steps. The
+  `Eval` part is proven: `callFn` runs its frame under
   `unwindMut`, which on a panic releases the handles its `mutable`
   parameters still own (`lentUnits`, `releaseUnwind`): a bound
   parameter's current value, a parameter not bound yet (a panic while
@@ -918,14 +916,14 @@ Translation (§7): most of the corpus still stops at `E_CORE_UNSUPPORTED`
   WT, T3, T5NC and T6 cover the unwind; the typed proofs (CallProof,
   T1Call, T5) use `paramRole`/`LoanTy`, which still reject a lent handle,
   so there the unwind is the run itself (`unwindMut_of_none`). The
-  `Check` side is staged behind `lendHandles` (off): with it on,
+  `Check` side is behind the flag `lendHandles`: with it on,
   `paramRole` gives a lent handle-carrying `mutable` parameter the role
   `withOwner`, its entry copy `p'old` is dead, and `FnCx.lentParam` keeps
   `release`, `move` and `put(m, k, p)` off it (it is never released,
-  moved or rebound as a whole); the flag is turned on once T1Call
+  moved or rebound as a whole); T1Call
   (`callInner_okN` from `lentH ++ L`), `CallOK1`, `callOK1_succ` and
-  `stmt1_loanCall` use the `ParamsΓL` facts. `paramRole_okL` (T1Call) states `paramRole`'s role as `roleOfL` whatever the flag says, and `checkFn_specL` (`FnCheckedL`) states what `checkFn` establishes over `ParamsΓL` whatever the flag says (`paramsΓL_of_forIn`; `paramsΓL_lookup'`, `paramsΓL_nde`, `paramsΓL_mut`, `paramsΓL_owner`: the frame's owners are exactly its lent parameters). `checkFnAny` requires a lent parameter's type to release its records by their declared `release` (`relTyOk`, `GlobalOK1.relLent`), so the unwind units of the lent parameters are well formed (`lentUnitsOf_ok`). `ResIn.mutPlain` admits a lent `mutable` parameter as an owner with `FnCx.lentParam` (a moved owner is no lent parameter, `check_moveRet_lent`), and `ensure_transferL` states `ensure`'s view over `ParamsΓL`. `callInner_okLent` (T1Call) proves the inside of a call over `checkFn_specL` from `lentH ++ L ~ s.live`, the arguments not lent holding handles of `L`, whatever the flag says. `callInner_okLent` concludes `CPost1IL`: `CPost1I` and, on a panic at any exit (binding the parameters, `require`, the body, the result's range check, `ensure`), the lent units of the panic state fit for their release step (`UnitOK`) in a consistent owner table (`OwnInv`), exactly `callFn_wrap1`'s `hin`; it takes the lent arguments conformed (`hcA`). The lent parameters' values are typed and conformed at every point of the body by `lentUnits_okAt`: `Ext` keeps a lent parameter's role `withOwner`, and `BindOK` gives an owner's value its type and `Conformed`; `bp1` and `checks_ok1` state the same of their panics. `CallOK1` takes the caller's live set split as `lentH ++ L`, the arguments not lent holding handles of `L` and the lent ones conformed, and `callOK1_succ` proves it through `callFn_wrap1` (`hse` by `lentUnitsOf_ok` over the arguments, `ihR` the release step at the call's fuel, `hin` by `callInner_okLent`); `T1Loan` states the copy-back of several loans: `TInvR` is the owner invariant without `OwnInv` (the intermediate accountings of a copy-back have live sets no run has), `TInvR.loanBackL` keeps it over the copy-back of distinct `with mutable` lenders when `old ++ live' ~ finals ++ live` (`loanBackEnv`, `loanOldH`), and `Hoare.forInL` is the loop rule indexed by the elements still to come. `CPost1`/`CPost1I` state a lent final `Conformed` at its parameter's type (`finals_ok1`, from `BindOK.conf` of the `withOwner` parameter), so its copy-back cannot panic. `checkLoanCall` admits, behind `lendHandles`, a live `withOwner` lender nobody borrows from (`checkLoanRole`; `checkLoanRole_ok` states it as `LoanRole` whatever the flag says, `checkLoanCall_spec1` carries it in `ArgOK1`). A call that lends handles lends only handle carriers and takes handle-free value arguments: every `mutable` parameter of the callee carries a handle and no other parameter does. This is the strict reading taken unattended and is an operator-review item (a call mixing handle loans with plain loans or handle-borrowing value arguments is rejected while it stands). `TInvR.kill`/`TInvR.release` (T1Loan) state the kill of an owner over the relaxed invariant, the step of the panic arm of a loan of handles, which marks the lent owners dead at intermediate accountings. `checkLoanCall` gives a lender of handles exactly its parameter's type (`vi.ty = p.ty`, carried in `ArgOK1`): the copy-back conforms the final value at the lender's type, and a final conformed at a wider type that fits both ways could fail that range check after some lenders were copied back, with the handles of the rest in flight. `stmt1_loanCall` (T1Cases4) is proven over the general `CallOK1` whatever `lendHandles` says: without a handle-carrying `mutable` parameter it takes `CallOK1.n` as before; with one, every lender is a `with mutable` owner (`LoanRole`, `hsh`), the caller's live set splits as `lentH ++ L'` with `L'` the owner table once the lenders are killed (`ownedOf_killEnv`, `lentH_loans`), the copy-back is `TInvR.loanBackL` through `Hoare.forInL` (`conformed_hoare`: it never panics) and the panic arm is `TInvR.markDeadL` (`ownedOf_markDead`), each closed by `TInvR.toB` and `killPositions`. A lender counts as a touched owner (`ownersTouched` lists the lent names), so a loop or `try` body lends no owner of the outer environment (`ownersUntouched`). `CheckFacts.checkLoanRole_off`/`checkLoanCall_lent` state a lent binding as `plain`, or a `with` owner of handles with `lendHandles` on, whatever the flag says; `checkBlock_loaned_role` states a name a block lends as `plain` or an owner the block touches (`checkBlock_loaned_plain` takes the owner case away). `CallOK1.n` takes `fn.params.any (·.isMutable) = false`, which every expression call knows (R-00-MUTABLE-9); `CallOK1.nH` keeps the handle-free-loan form for `stmt1_loanCall`. `lendHandles` is on: `Check` admits a lent handle-carrying `mutable` parameter and a loan of a `with mutable` owner. `checkFn_spec` (`ParamsΓ`) states a checked function without a lent parameter; `callInner_okN` takes that as a hypothesis, and the call rule over lent parameters is `callInner_okLent`. T7's call rule covers lent parameters: `callInner_ok`/`endPhase_ok` (CallProof) take `FnCheckedL` (`checkFn_specL`), `bp_step`/`bp_all` bind a parameter over `pushQL` (a lent parameter an owner, its entry copy dead; only position lists must be no owner), and `callFn_wrap` runs `stackMut`/`unwindMut` with lent handles (`releaseUnwind_postG`, `relStep_quiet`: the released units keep the panic's class), so `proveFn` proves a function with a lent parameter like any other. StmtLoan's `LoanOK` takes a lender of a typed role (`plain` or `withOwner`). Gen's `lend_file` lends a `with` owner's handle (statistics line "lending a `with` owner's handle"), and Examples' `LendEx` guards accept and prove the loan and reject a callee releasing it, a loan in a loop and a call mixing handle and plain loans. The translator emits a `with mutable` owner as the core's `with` and its loans to `mutable` parameters, and the Go checker enforces the same strict loan rules (`rule_loan_handles.go`: exact lender type, only handle carriers lent with handle-free value arguments, no outer owner lent from a `try` body). The Go checker admits a loan of an outer owner from a loop body (the chapter 15 builder `open_all` is the language's own example, R-15-WITH-16); the core's `ownersUntouched` loop rule does not cover it yet, so the core's `LendEx` loop guard and the loop rule are owed that extension. T5 covers these loans as kept loans: `rwS` takes `keepNames p`, the names of the functions whose `mutable` parameters carry handles (`keeps`, decided on the function `findFn` finds), and leaves their `loanCall` a loan; `plainFn` keeps those parameters `mutable` and `muts` of such a function is empty (its loan copy is never called). A by-value form cannot carry such a loan: on a panic of the callee `unwindMut` releases the lent handles, so the rewritten run must release them too. `T5Keep` proves the kept call (`call_succK`): both runs pass the same parameters, `stackMut` and `unwindMut` release the same units (`lentUnitsOf_deloan`, `lentUnitsOf_rev`: the lent parameters carry names no copied-back loan lends, so both frames hold the same values; the release steps are related unit by unit by `sx_step`, now stated for every frame relation), and the result and finals are equal (`inner_keep`, `sx_endPhase_keep`); `ss_loanCallK` proves the kept loan (the same arguments, `cargsK_succ`, then the copy-back `cbBody` or the kill, alike in both runs). `loanedNames` lists only the variables of copied-back loans, so `Inv.lent`/`LoanTy` constrain only those; `Clean` admits a `mutable` parameter of a kept function that no copied-back loan lends (`OkFn`), asks that a kept loan lend no parameter a loan copy returns (`OkS`), and lets a kept function run the map put step on its parameters (`TypedName` types only the parameters of functions whose loans are copied back). T5 therefore states that the rewrite removes every loan of a handle-free value and every other `mutable` (`deloan_clean`); `CleanCheck` decides the relaxed premises (`paramOKB` takes the function). Gen's `lend_file` programs are clean and checked against the rewrite (statistics line "lending a `with` owner's handle … clean and checked against the T5 rewrite"). The translator emits the map steps on a lent map or a `with` owner (`m = put(m, k, h)`, `m[k] = h`, `m = remove(m, k)`, `m = clear(m)`, `take`, `merge`): the six fixtures of R-15-WITH-24 and -27 to -30 translate and agree in `core_sweep.py`. Stage 2
-  (lender side) is proven in `T1Loan`: `TInvB.loanBack`/`TInvN.loanBack`
+  `stmt1_loanCall` use the `ParamsΓL` facts. `paramRole_okL` (T1Call) states `paramRole`'s role as `roleOfL` whatever the flag says, and `checkFn_specL` (`FnCheckedL`) states what `checkFn` establishes over `ParamsΓL` whatever the flag says (`paramsΓL_of_forIn`; `paramsΓL_lookup'`, `paramsΓL_nde`, `paramsΓL_mut`, `paramsΓL_owner`: the frame's owners are exactly its lent parameters). `checkFnAny` requires a lent parameter's type to release its records by their declared `release` (`relTyOk`, `GlobalOK1.relLent`), so the unwind units of the lent parameters are well formed (`lentUnitsOf_ok`). `ResIn.mutPlain` admits a lent `mutable` parameter as an owner with `FnCx.lentParam` (a moved owner is no lent parameter, `check_moveRet_lent`), and `ensure_transferL` states `ensure`'s view over `ParamsΓL`. `callInner_okLent` (T1Call) proves the inside of a call over `checkFn_specL` from `lentH ++ L ~ s.live`, the arguments not lent holding handles of `L`, whatever the flag says. `callInner_okLent` concludes `CPost1IL`: `CPost1I` and, on a panic at any exit (binding the parameters, `require`, the body, the result's range check, `ensure`), the lent units of the panic state fit for their release step (`UnitOK`) in a consistent owner table (`OwnInv`), exactly `callFn_wrap1`'s `hin`; it takes the lent arguments conformed (`hcA`). The lent parameters' values are typed and conformed at every point of the body by `lentUnits_okAt`: `Ext` keeps a lent parameter's role `withOwner`, and `BindOK` gives an owner's value its type and `Conformed`; `bp1` and `checks_ok1` state the same of their panics. `CallOK1` takes the caller's live set split as `lentH ++ L`, the arguments not lent holding handles of `L` and the lent ones conformed, and `callOK1_succ` proves it through `callFn_wrap1` (`hse` by `lentUnitsOf_ok` over the arguments, `ihR` the release step at the call's fuel, `hin` by `callInner_okLent`); `T1Loan` states the copy-back of several loans: `TInvR` is the owner invariant without `OwnInv` (the intermediate accountings of a copy-back have live sets no run has), `TInvR.loanBackL` keeps it over the copy-back of distinct `with mutable` lenders when `old ++ live' ~ finals ++ live` (`loanBackEnv`, `loanOldH`), and `Hoare.forInL` is the loop rule indexed by the elements still to come. `CPost1`/`CPost1I` state a lent final `Conformed` at its parameter's type (`finals_ok1`, from `BindOK.conf` of the `withOwner` parameter), so its copy-back cannot panic. `checkLoanCall` admits, behind `lendHandles`, a live `withOwner` lender nobody borrows from (`checkLoanRole`; `checkLoanRole_ok` states it as `LoanRole` whatever the flag says, `checkLoanCall_spec1` carries it in `ArgOK1`). A call that lends handles lends only handle carriers and takes handle-free value arguments: every `mutable` parameter of the callee carries a handle and no other parameter does. This is the strict reading and is an operator-review item (a call mixing handle loans with plain loans or handle-borrowing value arguments is rejected). `TInvR.kill`/`TInvR.release` (T1Loan) state the kill of an owner over the relaxed invariant, the step of the panic arm of a loan of handles, which marks the lent owners dead at intermediate accountings. `checkLoanCall` gives a lender of handles exactly its parameter's type (`vi.ty = p.ty`, carried in `ArgOK1`): the copy-back conforms the final value at the lender's type, and a final conformed at a wider type that fits both ways could fail that range check after some lenders were copied back, with the handles of the rest in flight. `stmt1_loanCall` (T1Cases4) is proven over the general `CallOK1` whatever `lendHandles` says: without a handle-carrying `mutable` parameter it takes `CallOK1.n`; with one, every lender is a `with mutable` owner (`LoanRole`, `hsh`), the caller's live set splits as `lentH ++ L'` with `L'` the owner table once the lenders are killed (`ownedOf_killEnv`, `lentH_loans`), the copy-back is `TInvR.loanBackL` through `Hoare.forInL` (`conformed_hoare`: it never panics) and the panic arm is `TInvR.markDeadL` (`ownedOf_markDead`), each closed by `TInvR.toB` and `killPositions`. A lender counts as a touched owner (`ownersTouched` lists the lent names), so a loop or `try` body lends no owner of the outer environment (`ownersUntouched`). `CheckFacts.checkLoanRole_off`/`checkLoanCall_lent` state a lent binding as `plain`, or a `with` owner of handles with `lendHandles` on, whatever the flag says; `checkBlock_loaned_role` states a name a block lends as `plain` or an owner the block touches (`checkBlock_loaned_plain` takes the owner case away). `CallOK1.n` takes `fn.params.any (·.isMutable) = false`, which every expression call knows (R-00-MUTABLE-9); `CallOK1.nH` keeps the handle-free-loan form for `stmt1_loanCall`. `lendHandles` is on: `Check` admits a lent handle-carrying `mutable` parameter and a loan of a `with mutable` owner. `checkFn_spec` (`ParamsΓ`) states a checked function without a lent parameter; `callInner_okN` takes that as a hypothesis, and the call rule over lent parameters is `callInner_okLent`. T7's call rule covers lent parameters: `callInner_ok`/`endPhase_ok` (CallProof) take `FnCheckedL` (`checkFn_specL`), `bp_step`/`bp_all` bind a parameter over `pushQL` (a lent parameter an owner, its entry copy dead; only position lists must be no owner), and `callFn_wrap` runs `stackMut`/`unwindMut` with lent handles (`releaseUnwind_postG`, `relStep_quiet`: the released units keep the panic's class), so `proveFn` proves a function with a lent parameter like any other. StmtLoan's `LoanOK` takes a lender of a typed role (`plain` or `withOwner`). Gen's `lend_file` lends a `with` owner's handle (statistics line "lending a `with` owner's handle"), and Examples' `LendEx` guards accept and prove the loan and reject a callee releasing it, a loan in a loop and a call mixing handle and plain loans. The translator emits a `with mutable` owner as the core's `with` and its loans to `mutable` parameters, and the Go checker enforces the same strict loan rules (`rule_loan_handles.go`: exact lender type, only handle carriers lent with handle-free value arguments, no outer owner lent from a `try` body). The Go checker admits a loan of an outer owner from a loop body (the chapter 15 builder `open_all` is the language's own example, R-15-WITH-16); the core's `ownersUntouched` loop rule does not cover it yet, so the core's `LendEx` loop guard and the loop rule are owed that extension. T5 covers these loans as kept loans: `rwS` takes `keepNames p`, the names of the functions whose `mutable` parameters carry handles (`keeps`, decided on the function `findFn` finds), and leaves their `loanCall` a loan; `plainFn` keeps those parameters `mutable` and `muts` of such a function is empty (its loan copy is never called). A by-value form cannot carry such a loan: on a panic of the callee `unwindMut` releases the lent handles, so the rewritten run must release them too. `T5Keep` proves the kept call (`call_succK`): both runs pass the same parameters, `stackMut` and `unwindMut` release the same units (`lentUnitsOf_deloan`, `lentUnitsOf_rev`: the lent parameters carry names no copied-back loan lends, so both frames hold the same values; the release steps are related unit by unit by `sx_step`, stated for every frame relation), and the result and finals are equal (`inner_keep`, `sx_endPhase_keep`); `ss_loanCallK` proves the kept loan (the same arguments, `cargsK_succ`, then the copy-back `cbBody` or the kill, alike in both runs). `loanedNames` lists only the variables of copied-back loans, so `Inv.lent`/`LoanTy` constrain only those; `Clean` admits a `mutable` parameter of a kept function that no copied-back loan lends (`OkFn`), asks that a kept loan lend no parameter a loan copy returns (`OkS`), and lets a kept function run the map put step on its parameters (`TypedName` types only the parameters of functions whose loans are copied back). T5 therefore states that the rewrite removes every loan of a handle-free value and every other `mutable` (`deloan_clean`); `CleanCheck` decides the relaxed premises (`paramOKB` takes the function). Gen's `lend_file` programs are clean and checked against the rewrite (statistics line "lending a `with` owner's handle … clean and checked against the T5 rewrite"). The translator emits the map steps on a lent map or a `with` owner (`m = put(m, k, h)`, `m[k] = h`, `m = remove(m, k)`, `m = clear(m)`, `take`, `merge`): the six fixtures of R-15-WITH-24 and -27 to -30 translate and agree in `core_sweep.py`. The
+  lender side is proven in `T1Loan`: `TInvB.loanBack`/`TInvN.loanBack`
   show the copy-back into a live `with mutable` owner nobody borrows from
   keeps the invariant at the same `L` when the live set changed by exactly
   what the callee released and acquired
@@ -933,7 +931,7 @@ Translation (§7): most of the corpus still stops at `E_CORE_UNSUPPORTED`
   callee frame is proven in `T1Loan` too: `TInvB.pushLent` binds the lent
   `mutable` parameter as the owner (`withOwner`) of the lent handles and
   its entry copy `p'old` dead (the callee may release lent entries, so
-  `Check` is to keep `p'old` of a lent handle unreadable; the copy is no
+  `Check` keeps `p'old` of a lent handle unreadable; the copy is no
   holder), the frame's outside set shrinking by the lent handles.
   `T1Call.bp1` binds such parameters: over `ParamsΓL` (the parameter
   view with lent parameters, `roleOfL`/`pushQL`; `ParamsΓ.toL` without
@@ -1485,7 +1483,7 @@ grouped by reason:
   record by the same rule; a type with no such value (a handle, a function) is still a foreign fault.
   `guardOracle` refuses any answer outside the declared type or its `ensure`, so the default is one of
   the answers the theorems quantify over. A fixture whose stdout does not depend on a host answer (a task
-  started and joined, a channel opened and written) now matches under `run`. A fixture whose stdout is
+  started and joined, a channel opened and written) matches under `run`. A fixture whose stdout is
   fixed by host behaviour the program does not state (a deadlock between tasks, a task that panics and
   the join that re-raises it, a closed channel's `ChannelClosed`, the order two tasks print in, a refused
   `try_send`, a platform fault) is not reproduced: the oracle cannot run a task body, and a channel
@@ -1655,11 +1653,11 @@ by running both forms. It also disciplines the language: a proposed
 feature that cannot be translated into the core is a new core construct
 and must justify itself as one.
 
-**Why values only.** Every Brava decision of October 2026 that removed
-hidden state — exact integers, one zero, ordered keys, iterators
-advanced by loan, downward-only nested functions, no package-level
-variables, function values with no `method_address` — removed
-something the core would otherwise have had to model as a location.
+**Why values only.** Every Brava design choice that excludes hidden
+state — exact integers, one zero, ordered keys, iterators advanced by
+loan, downward-only nested functions, no package-level variables,
+function values with no `method_address` — excludes something the core
+would otherwise have to model as a location.
 What remains with identity is the `Releasable` handle alone, and it is
 tracked by an owner table rather than a heap. That is why T4 is a
 short induction instead of a separation-logic argument.

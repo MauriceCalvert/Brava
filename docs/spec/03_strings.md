@@ -68,9 +68,9 @@ bell: CodePoint = CodePoint'code(0x7)
 <!-- R-03-CONTROL-2, normal -->
 `StringOps` exports two line-ending strings: `CRLF`
 (`String(CarriageReturn, LineFeed)`) and `NEWLINE` (the target
-platform's line ending, a compile-time constant). The former `LF`,
-`CR` and `TAB` constants are the members `LineFeed`,
-`CarriageReturn` and `Tab`.
+platform's line ending, a compile-time constant). A single line feed,
+carriage return or tab is the member `LineFeed`, `CarriageReturn` or
+`Tab`; `StringOps` has no `LF`, `CR` or `TAB` constant.
 
 ## 3.3 Line continuation
 

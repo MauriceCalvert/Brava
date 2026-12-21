@@ -162,6 +162,11 @@ func (r *resolver) checkScaleDecl(d *parse.ScaleDecl) {
 	if d.Offset != nil {
 		r.checkUnitDefNames(d.Offset, fmt.Sprintf("the offset of scale %s", d.Name.Name))
 	}
+	if d.Modulo != nil {
+		// the period's names (R-02-MOD-1, finding #2897): an undefined name or a scale there
+		// left the scale with no `modulo` clause and no diagnostic, a circle silently straight
+		r.checkUnitDefNames(d.Modulo, fmt.Sprintf("the period of scale %s", d.Name.Name))
+	}
 	r.checkUnitCycle(d, d.Name)
 	r.reportUnitSlot(d, n0)
 }

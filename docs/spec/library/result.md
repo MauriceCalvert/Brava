@@ -68,5 +68,4 @@ call (§16.7). It is the catalogue's one *foreign*-class member
 (R-15-CAT-7): fatal and uncatchable — no `try` sees it, only the floor
 sink runs, and the process exits with the foreign-fault exit code
 (default 139, R-15-EXIT-3). Its definition is in
-§17.26. (It replaces the catchable `GatewayError` of earlier
-versions.)
+§17.26.

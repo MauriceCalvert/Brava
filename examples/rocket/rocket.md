@@ -29,12 +29,12 @@ own unit (`Okta`).
 - The manifest binds `ClockMocked`: the launch instant is 2025-06-15 12:00:00
   UTC, so the last line is deterministic.
 
-## How the output was checked
+## How the output is checked
 
-The numbers were checked against an independent model of the same flight,
-written in Python in exact arithmetic with a final rounding to binary64. All 16
-lines agree; only the program prints `touchdown`, which is rebuilt from the
-model's flight time of 197.4 s. The example checker in CI
+The numbers agree with an independent model of the same flight, written in
+Python in exact arithmetic with a final rounding to binary64, on all 16 lines;
+only the program prints `touchdown`, which follows from the model's flight
+time of 197.4 s. The example checker in CI
 compares the compiled program's stdout with the block below.
 
 ## Expected output

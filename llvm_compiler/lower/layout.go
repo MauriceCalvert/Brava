@@ -480,9 +480,12 @@ func (l *lowerer) implementsReleasable(ti *check.TypeInfo) bool {
 		return true
 	}
 	if l.releasableExt == nil {
-		l.releasableExt = map[*check.TypeInfo]bool{}
+		l.releasableExt = map[releasableKey]bool{}
 	}
-	if v, ok := l.releasableExt[ti]; ok {
+	// (keyed by the class's name as well: a generic instance overwrites a
+	// type-parameter node in place, so one pointer names several classes)
+	key := releasableKey{ti, ti.ClassName}
+	if v, ok := l.releasableExt[key]; ok {
 		return v
 	}
 	v := false
@@ -492,6 +495,12 @@ func (l *lowerer) implementsReleasable(ti *check.TypeInfo) bool {
 			break
 		}
 	}
-	l.releasableExt[ti] = v
+	l.releasableExt[key] = v
 	return v
+}
+
+// releasableKey keys implementsReleasable's cache.
+type releasableKey struct {
+	ti   *check.TypeInfo
+	name string
 }

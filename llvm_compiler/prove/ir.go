@@ -895,6 +895,15 @@ func decExprs(t any) []*Expr {
 	return out
 }
 
+// isUnitOneFloat: e is the float literal 1.0, the quantity one of a unit
+// erasure in a digits context (R-02-UNIT-5).
+func isUnitOneFloat(e *Expr) bool {
+	if e.K != EVal || e.V == nil || e.V.K != VFlt {
+		return false
+	}
+	return e.V.Bits == 0x3FF0000000000000 || (e.V.Single && e.V.Bits == 0x3F800000)
+}
+
 func decExpr(t any) *Expr {
 	k, a := ctorOf(t)
 	switch k {
@@ -903,7 +912,18 @@ func decExpr(t any) *Expr {
 	case "var":
 		return &Expr{K: EVar, X: str(a["x"])}
 	case "prim":
-		return &Expr{K: EPrim, Op: decPrim(a["op"]), Args: decExprs(a["args"])}
+		e := &Expr{K: EPrim, Op: decPrim(a["op"]), Args: decExprs(a["args"])}
+		// `n * 1` of the unit erasure (`level / DecibelWatt` reads the number
+		// `level * 1.0`) is n: a fact stated over the product must narrow n
+		if e.Op.Op == "mul" && len(e.Args) == 2 {
+			if isUnitOneFloat(e.Args[1]) {
+				return e.Args[0]
+			}
+			if isUnitOneFloat(e.Args[0]) {
+				return e.Args[1]
+			}
+		}
+		return e
 	case "record":
 		e := &Expr{K: ERecord, Name: str(a["name"])}
 		for _, f := range arr(a["fields"]) {

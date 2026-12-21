@@ -460,8 +460,8 @@ avoids the darkening of fine bright detail that `Box` shows.
 The table is normative as printed. Each entry is
 `round(65 535 · f(v / 255), HalfEven)` with `f(x) = x / 12.92` for
 `x <= 0.040 45` and `((x + 0.055) / 1.055) ** 2.4` otherwise (IEC
-61966-2-1), computed once in exact decimal arithmetic of 60 digits when
-this chapter was written (no entry lies near a tie); Brava code never
+61966-2-1), computed in exact decimal arithmetic of 60 digits (no
+entry lies near a tie); Brava code never
 evaluates the real power, so `Image` stays usable under
 `library_axioms = Refused` (R-14-NOAXIOM-1). `linear_to_srgb(y)` is the
 encoded value `v` whose table entry is nearest to `y`, the smaller `v`

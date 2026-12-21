@@ -8,4 +8,5 @@ Conformance fixtures for rule `R-09-RANGE-5`, defined in [its specification chap
 
 | Name | Description |
 |---|---|
+| [`neg_cyclic_range_for.brava`](neg_cyclic_range_for.brava) | Is rejected (checks R-09-RANGE-5, R-02-CYCLIC-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-09-RANGE-5). |

@@ -474,7 +474,7 @@ Brava body over the safe collection operations, or a compiler-provided
 operation. A correct Core function that is slower than a runtime kernel is
 not a reason to move it out of Core.
 
-*Non-normative status note (2026-12-10).* The tiers are specified ahead of
+*Non-normative status note.* The tiers are specified ahead of
 the library, which does not conform yet. Counting `is external`
 declarations in `standard_source/`: `Task` (6) and `Channel` (6) bind
 runtime entry points by the short form and are gateway tier beside
@@ -898,8 +898,8 @@ bounded (R-00-PERF-6). The queue is drained fully when a task ends, when
 a worker thread goes idle and when the program ends. No release walks a
 structure recursively: a chain or a nesting of any depth is released in
 queue steps and never exhausts the stack. Measured: the drop of a
-List of one million counted elements takes 1–2 µs (5.4–6.0 ms when it
-was released at once).
+List of one million counted elements takes 1–2 µs (releasing it all at
+once takes 5.4–6.0 ms).
 
 <!-- R-00-PERF-6, normal -->
 **Reclamation on every path.** The storage of a value is released when

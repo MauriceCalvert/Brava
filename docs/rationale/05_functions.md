@@ -154,17 +154,12 @@ taking its captured variables as extra parameters — lambda lifting
 frame is suspended for the whole call, so the core needs no closures;
 the rewrite is a translation step to test, not a theory to prove.
 
-Letting nested functions escape, capturing by copy, was considered and
-rejected: a stored function would carry hidden data — it would keep
-captured values alive invisibly, and its equality and formatting would
-be opaque. Brava prefers that the data a function carries be visible,
-as an explicit group passed alongside a top-level function. The one
-exception the spec once made, nested functions stored in Sill
-`Ui.Node(S)` values (former §11.6.1), was deleted rather than repaired:
-its example used an anonymous `function(...)`, it listed value types
-that no longer exist, and its reason for banning reference and
-collection captures — that they might outlive the frame — cannot occur,
-since captured values are immutable and reference-counted.
+Letting nested functions escape, capturing by copy, is not adopted: a
+stored function would carry hidden data — it would keep captured values
+alive invisibly, and its equality and formatting would be opaque. Brava
+prefers that the data a function carries be visible, as an explicit
+group passed alongside a top-level function. The rule has no
+exception.
 
 Top-level and package-level functions capture nothing and have no
 restrictions. They can be passed, returned, and stored freely (§11.7).
@@ -250,11 +245,10 @@ share the file position. Making such iterators `Releasable` lets the
 ownership rules of §15.4.1 forbid the copy, while a `for` loop, which
 owns the iterator, works unchanged.
 
-The same decision made a discarded pure result a compile error. Two
-rules disagreed: discarding a pure call's result was a warning, while
-discarding a collection operation's result was an error. A pure call
-written as a statement has no observable effect, so it is always a
-mistake; `_ = validate(input)` is the deliberate form.
+A discarded pure result is a compile error, as a discarded collection
+operation's result is. A pure call written as a statement has no
+observable effect, so it is always a mistake; `_ = validate(input)` is
+the deliberate form.
 
 
 ## 4. yield from for O(1) delegation
@@ -400,7 +394,7 @@ is
 end process_order
 ```
 
-Every function now has the same frame: `function name(params) return T is`
+Every function has the same frame: `function name(params) return T is`
 opens, `end name` closes, everything in between is the body.
 
 **Why.** Declaration at point of use puts the type annotation where the
@@ -414,7 +408,7 @@ value changes".
 This is a structural inversion of Pascal, Modula, Oberon, and Ada.
 Brava reverses it because Brava's priority is readability at
 maintenance time, not single-pass compilability (which modern
-compilers no longer need). Declarations and statements interleave
+compilers do not need). Declarations and statements interleave
 freely within the body; the function header line and the `end name`
 closer frame the body without an internal section marker. Chapter 15
 §3.1 records the `begin` keyword that was considered.
@@ -510,14 +504,13 @@ interact with overloading (no default parameters, §11.4). With copy with
 changes spelled `from` (§9), no positional element remains in group
 construction at all.
 
-**Rejected alternative: a `terse` modifier.** An earlier design gated
-positional construction behind an opt-in `terse` marker on the group
-(capped at four fields), making named construction the only default.
-It was rejected: the marker added a keyword and a per-type decision
-that the call site can make for itself, it split groups into two
-construction dialects, and it broke the uniformity between constructor
-calls and function calls. The word `terse` does not exist in the
-language.
+**Rejected alternative: a `terse` modifier.** An opt-in `terse` marker
+on the group (capped at four fields) could admit positional
+construction while keeping named construction the default. It is not
+adopted: the marker adds a keyword and a per-type decision that the
+call site can make for itself, it splits groups into two construction
+dialects, and it breaks the uniformity between constructor calls and
+function calls. The word `terse` does not exist in the language.
 
 
 ## 9. Copy with changes: `from`
@@ -562,15 +555,16 @@ This reads as "a `Hand` from `h`, with `cards` overridden". The
 annotation on the left-hand side can be elided by §4.7's existing rule
 when the result is bound directly.
 
-**Why this shape.** One keyword now means one thing everywhere: start
-from this instance and copy what is not stated. The earlier positional
-form, `Hand(h, cards = …)`, let a positional first argument silently mean
-"template", and once classes copied through `from`, it made two spellings
-for one idea ([chapter 15](15_what_was_rejected.md) §9.26). `from` was already
-reserved. Making a group a class with public fields, Ada's single-record
-model, was rejected: classes would have gained public fields, field
-defaults, contracts generated from fields and an implicit constructor,
-blurring the plain-data versus abstract-type split of §7.6.
+**Why this shape.** One keyword means one thing everywhere: start
+from this instance and copy what is not stated. A positional form,
+`Hand(h, cards = …)`, would let a positional first argument silently
+mean "template", and since classes copy through `from`, it would make
+two spellings for one idea ([chapter 15](15_what_was_rejected.md) §9.26).
+`from` is a reserved word in any case. Making a group a class with
+public fields, Ada's single-record model, is not adopted: classes would
+gain public fields, field defaults, contracts generated from fields and
+an implicit constructor, blurring the plain-data versus abstract-type
+split of §7.6.
 
 Classes copy only through a template constructor (§7.4.2, §9a above),
 so their preconditions always run.
@@ -578,12 +572,12 @@ so their preconditions always run.
 
 ## 9a. Class construction: constructors
 
-**The problem.** A class was built by an ordinary public function that
-happened to call the class's internal field-list form
-`Account(holder = h, balance = initial)`. Nothing in the declaration or
-the call marked it as construction, class functions in one package could
-collide with no qualified form to separate them, and the internal form
-skipped every precondition.
+**The problem.** A class built by an ordinary public function that
+calls the class's internal field-list form
+`Account(holder = h, balance = initial)` is built invisibly: nothing in
+the declaration or the call marks it as construction, class functions
+in one package can collide with no qualified form to separate them, and
+the internal form skips every precondition.
 
 **The chosen solution**. A class
 is built only by `constructor Name(...) require ... is ... end Name`,
@@ -616,16 +610,17 @@ interleaving of resource acquisition with field assignment).
 ## 9b. Class functions live in the package
 
 **The problem**. Class
-functions were called unqualified, but nothing said which scope they
-belonged to, so two classes in one package each declaring
-`reading(x: Celsius)` was undefined.
+functions are called unqualified, so the language must say which scope
+they belong to; otherwise two classes in one package each declaring
+`reading(x: Celsius)` would be undefined.
 
 **The chosen solution.** Public class functions are declared in the
 enclosing package's scope and join its ordinary overload set; private
 ones are scoped to the class body (spec §7.1 R-07-STRUCT-8/-9). Most
 class functions take their class as a parameter, so overloading by
-parameter types already separates them, and constructors removed the
-main source of identical signatures. This is Ada's model: operations
+parameter types already separates them, and with construction done by
+constructors (§9a) the main source of identical signatures does not
+arise. This is Ada's model: operations
 belong to the package and are overloaded by type.
 
 **Rejected: class scope with `Class.function`.** Unqualified calls would
@@ -641,8 +636,8 @@ the user cannot see would be baffling.
 
 **The problem**. Defaults
 and overloading both give a function several call shapes, and they
-interfered: the overload rules needed a clause on defaults creating
-overlap.
+interfere: with both, the overload rules need a clause on defaults
+creating overlap.
 
 **The chosen solution.** Parameters have no defaults (spec §11.4). A
 single trailing default costs one wrapper overload, and the default
@@ -694,8 +689,8 @@ The compiler generates `.bravai` interface files automatically — one
 per package (§12.11). Separate compilation works without the manual
 split.
 
-**Why.** The split served a specific problem (compilers that saw one
-file at a time) that no longer exists. Keeping it would impose an edit-
+**Why.** The split serves a specific problem (compilers that see one
+file at a time) that Brava's compiler does not have. Keeping it would impose an edit-
 doubling tax for a benefit Brava's order-free whole-package name
 resolution (§12.7) and generated interface files already provide.
 
@@ -712,8 +707,8 @@ breaking a clean rule:
 > its kind.
 
 The rejected separators (`then`, `=>`, `loop`, `do`, `begin`) are a
-different category. Those were transition markers made redundant
-by indentation. An introducer keyword is not a separator; it answers the
+different category. Those are transition markers that indentation
+makes redundant. An introducer keyword is not a separator; it answers the
 reader's first question ("what kind of thing is this?") at column 1,
 and keeping it costs nothing.
 
@@ -732,6 +727,6 @@ keyword, both active.
 | Multiple results | Destructured return; named components | §11.2.2 |
 | Local scope | Declarations at point of use | §11.3 |
 | Unique names per function | Distinct-names rule | §11.3.1 |
-| Group construction | Named arguments only (positional removed 2026-11-14) | §4.1 |
+| Group construction | Named arguments only | §4.1 |
 | Field revision | Copy with changes `Name(from base, field = value)` | §4.1.2, §7.4.2 |
 | Ada-style splits | Single definition per function | §12.1 |

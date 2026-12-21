@@ -11,8 +11,15 @@ Conformance fixtures for rule `R-02-MOD-3`, defined in [its specification chapte
 | [`ir_cost.brava`](ir_cost.brava) | Compiles (checks R-02-MOD-3). |
 | [`neg_arc.brava`](neg_arc.brava) | Is rejected (checks R-02-MOD-3). |
 | [`neg_arc_past_end.brava`](neg_arc_past_end.brava) | Is rejected (checks R-02-MOD-3). |
+| [`neg_point_negation.brava`](neg_point_negation.brava) | Is rejected (checks R-02-MOD-3). |
+| [`neg_point_product.brava`](neg_point_product.brava) | Is rejected (checks R-02-MOD-3). |
 | [`neg_two_points.brava`](neg_two_points.brava) | Is rejected (checks R-02-MOD-3). |
 | [`prove_residues.brava`](prove_residues.brava) | Compiles (checks R-02-MOD-3). |
+| [`run_commuted.brava`](run_commuted.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
+| [`run_computed_n.brava`](run_computed_n.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
 | [`run_constant.brava`](run_constant.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
 | [`run_digits.brava`](run_digits.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
+| [`run_digits_period.brava`](run_digits_period.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
+| [`run_period_2pow64.brava`](run_period_2pow64.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
+| [`run_pow2_widths.brava`](run_pow2_widths.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |
 | [`run_reduce.brava`](run_reduce.brava) | Compiles and runs to the expected output (checks R-02-MOD-3). |

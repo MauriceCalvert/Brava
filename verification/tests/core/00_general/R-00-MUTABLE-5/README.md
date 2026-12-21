@@ -14,6 +14,7 @@ Conformance fixtures for rule `R-00-MUTABLE-5`, defined in [its specification ch
 | [`run_loan_class_collection_field.brava`](run_loan_class_collection_field.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_loan_generic_instances.brava`](run_loan_generic_instances.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18, R-11-TYPEPARAM-3). |
 | [`run_loan_loops_in_recursion.brava`](run_loan_loops_in_recursion.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18). |
+| [`run_loan_moved_into_union.brava`](run_loan_moved_into_union.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5). |
 | [`run_loan_nested_and_in_loop.brava`](run_loan_nested_and_in_loop.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18). |
 | [`run_loan_recursive_permute.brava`](run_loan_recursive_permute.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18, R-00-MUTABLE-13). |
 | [`run_loan_string_in_loop.brava`](run_loan_string_in_loop.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-5, R-00-MUTABLE-18, R-03-STRING-4). |

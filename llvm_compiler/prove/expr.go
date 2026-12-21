@@ -2,6 +2,7 @@ package prove
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 )
 
@@ -341,9 +342,39 @@ func callResult(p *Program, f *Fn, frame AState) *AVal {
 		ens[i] = expandC(p, e)
 	}
 	if s, ok := assumeAll(st, ens); ok {
-		return s.get("result")
+		return narrowKernel(f, frame, s.get("result"))
 	}
 	return aBot
+}
+
+// narrowKernel: the result of the trusted kernel exp, narrowed by its
+// monotonicity over the argument's keys: exp(x) <= exp(Hi), taken three
+// ulps up (the kernel is correctly rounded at binary64; the margin covers
+// the host's own exp). The argument's interval is the call's; a result
+// the ensure already bounds more tightly is kept.
+func narrowKernel(f *Fn, frame AState, r *AVal) *AVal {
+	if f.LibKernel != "exp" || r == nil || r.K != AFlt || r.Single || len(f.Params) != 1 {
+		return r
+	}
+	x := frame.get(f.Params[0].Name)
+	if x == nil || x.K != AFlt || x.Single || !fltFin(x.Lo, x.Hi) {
+		return r
+	}
+	hi := math.Exp(math.Float64frombits(keyBits(x.Hi)))
+	if math.IsNaN(hi) || math.IsInf(hi, 0) {
+		return r
+	}
+	for i := 0; i < 3; i++ {
+		hi = math.Nextafter(hi, math.Inf(1))
+	}
+	if math.IsInf(hi, 0) {
+		return r
+	}
+	k := fltKey(math.Float64bits(hi))
+	if k.Cmp(r.Hi) >= 0 {
+		return r
+	}
+	return aflt(false, r.Lo, k)
 }
 
 // stInit: every parameter and its entry value anywhere in its declared type.

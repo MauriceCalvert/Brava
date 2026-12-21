@@ -1,12 +1,12 @@
 # Brava diagnostic codes
 
-Every diagnostic code the compiler reports, or has reported, with one
-`### E_CODE` heading each. An entry gives the rule or rules in
-`docs/spec/` that the code enforces, where it is defined or emitted, what
-it means, and the shape of the message. Codes that the current compiler no
-longer emits are marked as such and kept so that older fixtures and
-reports stay readable. `brava-verify` reads the headings of this file to
-check that every code a fixture expects is catalogued.
+Every Brava diagnostic code, with one `### E_CODE` heading each. An
+entry gives the rule or rules in `docs/spec/` that the code enforces,
+where it is defined or emitted, what it means, and the shape of the
+message. A code the compiler does not emit is marked as such and stays
+catalogued so that fixtures and reports that name it stay readable.
+`brava-verify` reads the headings of this file to check that every code
+a fixture expects is catalogued.
 
 ## Index
 
@@ -222,10 +222,9 @@ check that every code a fixture expects is catalogued.
 - **Meaning.** A storage slot (variable, parameter, field, function return) is declared with an anonymous range type expression (`0..N`). Storage positions require named bounded subtypes; structural equality on anonymous ranges would conflate distinct domains (Minute / Second, both 0..59). Declare `type Foo is A..B` and reference Foo.
 - **Expected emission shape.** `E_ANONYMOUS_RANGE at <line>:<col>`
 
-### E_ARGS_INDEX (superseded)
+### E_ARGS_INDEX (not emitted)
 
-- **Status.** Superseded by the `IndexOutOfRange` panic group (§15.6). `Args.arg(i)` with an out-of-range `i` panics with `IndexOutOfRange`, like every other indexed collection.
-- **Replacement.** See `IndexOutOfRange` (§15.6 panic catalogue).
+- **Status.** Not emitted. `Args.arg(i)` with an out-of-range `i` panics with `IndexOutOfRange` (§15.6 panic catalogue), like every other indexed collection.
 
 ### E_ATTR
 
@@ -338,18 +337,18 @@ check that every code a fixture expects is catalogued.
 
 ### E_COUNT_STORAGE
 
-- **Status.** Retired. `Integral` (formerly `Count`) is not nameable as a storage type in user code; `E_UNIVERSAL_INTEGER_NAME` covers that case. Not emitted by the current compiler.
+- **Status.** Not emitted. `Integral` is not nameable as a storage type in user code; `E_UNIVERSAL_INTEGER_NAME` covers that case.
 - **Originating requirement.** R-02-COUNT-4
-- **Meaning.** Formerly: a storage slot (variable, parameter, field, function return type) declared with type `Count` instead of a named bounded subtype.
+- **Meaning.** A storage slot (variable, parameter, field, function return type) declared with the universal integer type (`Count` in the code's name) instead of a named bounded subtype.
 - **Expected emission shape.** `E_COUNT_STORAGE at <line>:<col>`
 
 ### E_COUNT_ARITHMETIC
 
-- **Status.** Retired with R-02-COUNT-6: arithmetic on `Integral`
-  (formerly `Count`) is exact (R-02-COUNT-12). The compiler no longer emits it.
+- **Status.** Not emitted: arithmetic on `Integral` is exact
+  (R-02-COUNT-12).
 - **Originating requirement.** R-02-COUNT-6
 - **Originating file.** `docs/spec/02_types.md` §2.2
-- **Meaning.** Arithmetic on `Count` is forbidden; convert each operand to a named bounded subtype first. Replaces the older `E_TYPE` emission at this site.
+- **Meaning.** Arithmetic on the universal integer type (`Count` in the code's name) without converting each operand to a named bounded subtype first.
 - **Expected emission shape.** `E_COUNT_ARITHMETIC at <line>:<col>`
 
 ### E_DELTA_NOT_POWER_OF_10
@@ -361,8 +360,8 @@ check that every code a fixture expects is catalogued.
 
 ### E_DIV_ZERO
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: integer or exact-decimal division by zero at run time. Division by zero is now the `DivisionByZero` logic panic, which the prover must show cannot occur (`E_UNPROVEN` otherwise).
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** Integer or exact-decimal division by zero at run time. Division by zero is the `DivisionByZero` logic panic, which the prover must show cannot occur (`E_UNPROVEN` otherwise).
 - **Expected emission shape.** `E_DIV_ZERO at <line>:<col>`
 
 ### E_EXIT_OUTSIDE_LOOP
@@ -383,7 +382,7 @@ check that every code a fixture expects is catalogued.
 
 ### E_EMPTY
 
-- **Status.** Retired from the specification: `Io.read_char` returns `@CodePoint`, `NONE` at end of input (R-17-IO-4), and an access to an empty collection is a proof obligation (`E_UNPROVEN`). The runtime still raises `E_EMPTY` in one place.
+- **Status.** Not part of the specification: `Io.read_char` returns `@CodePoint`, `NONE` at end of input (R-17-IO-4), and an access to an empty collection is a proof obligation (`E_UNPROVEN`). The runtime raises `E_EMPTY` in one place.
 - **Originating requirement.** R-17-IO-4 / §17.10
 - **Originating file.** `docs/spec/library/io.md` §17.10.
 - **Meaning.** `read_char` was called at end of input, where no character is available.
@@ -393,28 +392,28 @@ check that every code a fixture expects is catalogued.
 
 - **Originating requirement.** R-02-FLOAT-3
 - **Originating file.** `docs/spec/02_types.md` §2.4.2; emission in `llvm_compiler/check/rule_approx_map_key.go`.
-- **Meaning.** An IEEE-float real type (`digits N`) cannot be used as a `Map` key or `Set` element — float values have no canonical equality. Replaces the older `E_TYPE` emission at this site. (Renamed from `E_APPROX_AS_KEY` at the decimal/i128 M0 close.)
+- **Meaning.** An IEEE-float real type (`digits N`) cannot be used as a `Map` key or `Set` element — float values have no canonical equality.
 - **Expected emission shape.** `E_FLOAT_AS_KEY at <line>:<col>`
 
 ### E_FLOAT_EQUALITY
 
 - **Originating requirement.** R-02-FLOAT-2, R-01-OP_FLOAT_EQ-1
 - **Originating file.** `docs/spec/02_types.md` §2.4.2 and `docs/spec/01_lexical.md` §1.5.4; emission in `llvm_compiler/check/rule_approx.go`.
-- **Meaning.** `==` and `<>` on an IEEE-float real type are compile errors; compare via an explicit tolerance. (Renamed from `E_APPROX_EQUALITY` at the decimal/i128 M0 close.)
+- **Meaning.** `==` and `<>` on an IEEE-float real type are compile errors; compare via an explicit tolerance.
 - **Expected emission shape.** `E_FLOAT_EQUALITY at <line>:<col>`
 
 ### E_FLOAT_NO_RANGE
 
 - **Originating requirement.** R-02-FLOAT-RANGE
 - **Originating file.** `docs/spec/02_types.md` §2.4.2; emission in `llvm_compiler/parse/parse_decl.go` (`parseFloatBody`).
-- **Meaning.** The range clause is mandatory on every IEEE-float type; a bare `digits N` without `LOW..HIGH` bounds is a compile error. Float types are real-valued — a type that admits ±∞ as a value is not a useful refinement of the IEEE bit pattern and defeats the language's guarantee that every stored value sits within a declared domain. (Renamed from `E_APPROX_NO_RANGE` at the decimal/i128 M0 close.)
+- **Meaning.** The range clause is mandatory on every IEEE-float type; a bare `digits N` without `LOW..HIGH` bounds is a compile error. Float types are real-valued — a type that admits ±∞ as a value is not a useful refinement of the IEEE bit pattern and defeats the language's guarantee that every stored value sits within a declared domain.
 - **Expected emission shape.** `E_FLOAT_NO_RANGE at <line>:<col>`
 
 ### E_FOR_NOT_ITERABLE
 
 - **Originating requirement.** R-10-LOOP-2
 - **Originating file.** `docs/spec/10_statements.md` §10.3
-- **Meaning.** The right-hand side of `for` is not iterable; only ranges and `Iterable` values may drive a `for` loop. Replaces the older `E_TYPE` emission at this site.
+- **Meaning.** The right-hand side of `for` is not iterable; only ranges and `Iterable` values may drive a `for` loop.
 - **Expected emission shape.** `E_FOR_NOT_ITERABLE at <line>:<col>`
 
 ### E_FSTR_GRAMMAR
@@ -465,8 +464,8 @@ check that every code a fixture expects is catalogued.
 
 ### E_IF_EXPR_MISSING_ELSE
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: an `if` in expression position without an `else`. `if` is now a statement only (R-10-IF-2), so an `if` in expression position is `E_TYPE`.
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** An `if` in expression position without an `else`. `if` is a statement only (R-10-IF-2), so an `if` in expression position is `E_TYPE`.
 - **Expected emission shape.** `E_IF_EXPR_MISSING_ELSE at <line>:<col>`
 
 ### E_INDEX
@@ -512,7 +511,7 @@ check that every code a fixture expects is catalogued.
 
 ### E_LEX_ENCODING
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
 - **Meaning.** A source file whose bytes are not valid UTF-8.
 - **Expected emission shape.** `E_LEX_ENCODING at <line>:<col>`
 
@@ -526,7 +525,7 @@ check that every code a fixture expects is catalogued.
 ### E_LEX_REMOVED_KEYWORD
 
 - **Originating file.** `llvm_compiler/scan/scanner.go` (scanIdent) and `llvm_compiler/scan/token.go` (`removedKeywords` table).
-- **Meaning.** An identifier matches a word that was a Brava keyword in a prior version and has been excised per F.b: `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`, `mod`, `div`, `rem`, `spawn`, `subtype`, `range`, `derives`, `implements`, `begin`, `loop`, `do`, `then`. The token is still produced (so the parser does not crash on legacy code) but the diagnostic surfaces the removal so the source can be migrated to the replacement form (Bits.bit_*, Math.quotient/remainder, Task.start, named subtypes, etc.).
+- **Meaning.** An identifier matches a word of the scanner's `removedKeywords` table, words that are not Brava keywords and name constructs Brava spells another way: `band`, `bor`, `bxor`, `bnot`, `shl`, `shr`, `mod`, `div`, `rem`, `spawn`, `subtype`, `range`, `derives`, `implements`, `begin`, `loop`, `do`, `then`. The scanner still produces the token, so the parser does not stop, and the diagnostic points the source to the Brava form (Bits.bit_*, Math.quotient/remainder, Task.start, named subtypes, etc.).
 - **Expected emission shape.** `E_LEX_REMOVED_KEYWORD at <line>:<col>`
 
 ### E_NEQ_OPERATOR
@@ -581,8 +580,8 @@ check that every code a fixture expects is catalogued.
 
 ### E_OOM
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: an allocation failed. Running out of memory is now the `AllocationFailure` panic (§15.6).
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** An allocation failure. Running out of memory is the `AllocationFailure` panic (§15.6).
 - **Expected emission shape.** `E_OOM at <line>:<col>`
 
 ### E_PACKAGE_AMBIGUOUS
@@ -593,7 +592,7 @@ check that every code a fixture expects is catalogued.
   (or, for sealing, any package under the same top-level segment)
   supplied by two roots of the build, naming both roots; or a root
   lying inside another root. (Two sibling packages differing only in
-  case are now `E_NAME_SKELETON`, R-01-SKELETON-3.)
+  case are `E_NAME_SKELETON`, R-01-SKELETON-3.)
 - **Expected emission shape.** `E_PACKAGE_AMBIGUOUS at <line>:<col>`
 
 ### E_PACKAGE_DIRECTORY_MISMATCH
@@ -635,8 +634,8 @@ check that every code a fixture expects is catalogued.
 
 ### E_PARAM_TYPE
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: a parameter declared without a type annotation.
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** A parameter declared without a type annotation.
 - **Expected emission shape.** `E_PARAM_TYPE at <line>:<col>`
 
 ### E_PACKAGE_VARIABLE
@@ -650,9 +649,10 @@ check that every code a fixture expects is catalogued.
 
 ### E_PUBLIC_VARIABLE
 
-- **Status.** Superseded by `E_PACKAGE_VARIABLE`; the compiler still emits this name.
-- **Meaning.** Former name of `E_PACKAGE_VARIABLE`, emitted only for the
-  `public` and `internal` zones.
+- **Status.** Emitted in place of `E_PACKAGE_VARIABLE` for the `public` and
+  `internal` zones.
+- **Meaning.** A package-level variable in the `public` or `internal` zone
+  (R-12-PUBCONT-2); see `E_PACKAGE_VARIABLE`.
 - **Expected emission shape.** `E_PUBLIC_VARIABLE at <line>:<col>`
 
 ### E_RANGE
@@ -721,8 +721,8 @@ check that every code a fixture expects is catalogued.
 
 ### E_REQUIRE
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: a precondition that failed at run time. A precondition is now a proof obligation at each call site (`E_UNPROVEN` when it cannot be proven).
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** A precondition that fails at run time. A precondition is a proof obligation at each call site (`E_UNPROVEN` when it cannot be proven).
 - **Expected emission shape.** `E_REQUIRE at <line>:<col>`
 
 ### E_SEPARATE_IMPORT
@@ -763,14 +763,14 @@ check that every code a fixture expects is catalogued.
 
 - **Originating requirement.** R-10-STEP-5
 - **Originating file.** `docs/spec/10_statements.md` §10.3.1
-- **Meaning.** The `step` clause is valid only on discrete ranges; using it on a collection iter is a type error. Replaces the older `E_TYPE` emission at this site.
+- **Meaning.** The `step` clause is valid only on discrete ranges; using it on a collection iter is a type error.
 - **Expected emission shape.** `E_STEP_ON_COLLECTION at <line>:<col>`
 
 ### E_STMT_LEADING_OP
 
 - **Originating requirement.** R-01-STMT_BOUND-4
 - **Originating file.** `docs/spec/01_lexical.md` §1.8
-- **Meaning.** A continuation operator must end the previous line, not start the next one. Replaces the older `E_TYPE` emission at this site.
+- **Meaning.** A continuation operator must end the previous line, not start the next one.
 - **Expected emission shape.** `E_STMT_LEADING_OP at <line>:<col>`
 
 ### E_TYPE
@@ -790,18 +790,18 @@ check that every code a fixture expects is catalogued.
 
 - **Originating requirement.** R-05-NARROW-1
 - **Originating file.** `docs/spec/05_union_types.md` §5.3.1
-- **Meaning.** An operator on a union value requires every variant to support it; the offending variant blocks the operation. Replaces the older `E_TYPE` emission at this site.
+- **Meaning.** An operator on a union value requires every variant to support it; the offending variant blocks the operation.
 - **Expected emission shape.** `E_UNION_OP_INCOMPLETE at <line>:<col>`
 
 ### E_V21_CLASS
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a user-defined `class` declaration.
 - **Expected emission shape.** `E_V21_CLASS at <line>:<col>`
 
 ### E_V21_CONTRACT
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a user-declared `contract`.
 - **Expected emission shape.** `E_V21_CONTRACT at <line>:<col>`
 
@@ -809,84 +809,84 @@ check that every code a fixture expects is catalogued.
 
 - **Originating requirement.** R-16-EXT-1, R-16-DISC-1
 - **Originating file.** `docs/spec/16_gateways.md`
-- **Meaning.** `is external`, `callback` or an export outside a gateway. Gateways are the only construct where these are permitted, in the standard library as in a program. The name comes from the version 2.1 subset profile and is kept for compatibility.
+- **Meaning.** `is external`, `callback` or an export outside a gateway. Gateways are the only construct where these are permitted, in the standard library as in a program. The name comes from the version 2.1 subset profile.
 - **Expected emission shape.** `E_V21_GATEWAY at <line>:<col>`
 
 ### E_V21_GRAPH
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a declaration or use of `Graph`.
 - **Expected emission shape.** `E_V21_GRAPH at <line>:<col>`
 
 ### E_V21_INLINE_ASM
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: inline assembly.
 - **Expected emission shape.** `E_V21_INLINE_ASM at <line>:<col>`
 
 ### E_V21_MAP
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a use of `Map`.
 - **Expected emission shape.** `E_V21_MAP at <line>:<col>`
 
 ### E_V21_MULTI_PACKAGE
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a program of more than one package.
 - **Expected emission shape.** `E_V21_MULTI_PACKAGE at <line>:<col>`
 
 ### E_V21_PARSE
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a use of the `Parse` package.
 - **Expected emission shape.** `E_V21_PARSE at <line>:<col>`
 
 ### E_V21_RANDOM
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a use of the `Random` package.
 - **Expected emission shape.** `E_V21_RANDOM at <line>:<col>`
 
 ### E_V21_RECURSION
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a recursive call cycle.
 - **Expected emission shape.** `E_V21_RECURSION at <line>:<col>`
 
 ### E_V21_RELEASABLE
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a `Releasable` value.
 - **Expected emission shape.** `E_V21_RELEASABLE at <line>:<col>`
 
 ### E_V21_SET
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a use of `Set(T)`.
 - **Expected emission shape.** `E_V21_SET at <line>:<col>`
 
 ### E_V21_TASK
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a task, `start` or `join`.
 - **Expected emission shape.** `E_V21_TASK at <line>:<col>`
 
 ### E_V21_TIME
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a use of the `Time`, `Duration` or `Clock` packages.
 - **Expected emission shape.** `E_V21_TIME at <line>:<col>`
 
 ### E_V21_TRY
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a `try` / `when panic` block.
 - **Expected emission shape.** `E_V21_TRY at <line>:<col>`
 
 ### E_V21_YIELD
 
-- **Status.** Belongs to the subset profile of language version 2.1, which the current compiler no longer enforces. Not emitted.
+- **Status.** Belongs to the subset profile of language version 2.1, which the compiler does not enforce. Not emitted.
 - **Meaning.** Under that profile: a yield function or `yield` statement.
 - **Expected emission shape.** `E_V21_YIELD at <line>:<col>`
 
@@ -928,7 +928,7 @@ check that every code a fixture expects is catalogued.
 
 ### E_INSTANTIATION_UNBOUNDED
 
-- **Originating requirement.** R-04-PARAM-4 (value representation design §7, 2026-12-19).
+- **Originating requirement.** R-04-PARAM-4 (value representation design §7).
 - **Originating file.** `docs/spec/04_groups.md` §4.4; `llvm_compiler/check/rule_param_unbounded.go`
   (the type part before resolution, the call part after the bodies are typed).
 - **Meaning.** A parameterised group, class or function needs an instantiation of itself
@@ -950,7 +950,7 @@ check that every code a fixture expects is catalogued.
 ### E_UNRESOLVED_QUALIFIED_NAME
 
 - **Originating file.** `llvm_compiler/check/resolve.go` (MemberExpr member-not-found arm) and `llvm_compiler/check/intrinsic_predicate.go` (whitelist).
-- **Meaning.** A qualified reference `P.x` names a package (or member-bearing type) `P` whose Members scope holds no entry for `x`, and the lowerer's intrinsic-handled predicate (`isIntrinsicallyResolved`) does not recognise the qualified pair. Hard error: prior silent fall-through masked typos and missing public-surface declarations.
+- **Meaning.** A qualified reference `P.x` names a package (or member-bearing type) `P` whose Members scope holds no entry for `x`, and the lowerer's intrinsic-handled predicate (`isIntrinsicallyResolved`) does not recognise the qualified pair. Hard error, so a typo or a missing public-surface declaration cannot pass silently.
 - **Expected emission shape.** `E_UNRESOLVED_QUALIFIED_NAME at <line>:<col>`
 
 ### E_USE_REDUNDANT
@@ -993,9 +993,6 @@ check that every code a fixture expects is catalogued.
 - **Originating file.** `docs/spec/12_packages.md` §12.11.4
 - **Meaning.** A sibling file in the same multi-file package references a `private` declaration of another file. `private` is scoped to the declaring source file; cross-file uses must live in `internal` or `public`.
 - **Expected emission shape.** `E_VISIBILITY_PRIVATE_CROSS_FILE at <line>:<col>`
-
-The former warnings `W_USE_FAILED` and `W_USE_NOT_FOUND` are now the hard
-errors `E_USE_FAILED` and `E_USE_NOT_FOUND` above.
 
 ## Further codes
 
@@ -1601,9 +1598,9 @@ errors `E_USE_FAILED` and `E_USE_NOT_FOUND` above.
   `--manifest` and for a non-script root).
 - **Meaning.** The file named by `--manifest <path>` does not exist; or the
   program's source root (the entry-point file's directory) holds no
-  `manifest.brava` and the program is not a single-file script. Widened
-  from the `--manifest` case alone: a project without a manifest no longer
-  falls back to the working directory or a synthesised default.
+  `manifest.brava` and the program is not a single-file script. A project
+  without a manifest has no fallback to the working directory or a
+  synthesised default.
 - **Expected emission shape.** `E_MANIFEST_NOT_FOUND: <path>`
 
 ### E_LAYOUT
@@ -1857,7 +1854,7 @@ errors `E_USE_FAILED` and `E_USE_NOT_FOUND` above.
 
 - **Originating requirement.** R-15-FLOOR-4 / §15.8
 - **Originating file.** `docs/spec/15_panic.md`; emission in `llvm_compiler/cmd/bravac/main.go`
-  (link step). The compiler still also accepts the older `User(class_name)` form naming a `Panic_sink` class.
+  (link step). The compiler also accepts a `User(class_name)` form naming a `Panic_sink` class.
 - **Meaning.** The manifest's `User(function_name)` floor sink does not name, by its dotted
   package-qualified name, a top-level function of type
   `function(PanicRecord) return SinkResult` in the program's package graph.
@@ -1899,8 +1896,8 @@ errors `E_USE_FAILED` and `E_USE_NOT_FOUND` above.
 
 ### E_COMPOUND_TARGET
 
-- **Status.** Not emitted by the current compiler; kept so that older fixtures and reports remain readable.
-- **Meaning.** Formerly: the left-hand side of a compound assignment was not a bare local identifier (`xs[i] += v`). A compound assignment `x op= e` is now shorthand for `x = x op (e)` (R-01-OP_COMPOUND-6).
+- **Status.** Not emitted; catalogued so that fixtures and reports that name it stay readable.
+- **Meaning.** The left-hand side of a compound assignment is not a bare local identifier (`xs[i] += v`). A compound assignment `x op= e` is shorthand for `x = x op (e)` (R-01-OP_COMPOUND-6).
 - **Expected emission shape.** `E_COMPOUND_TARGET at <line>:<col>`
 
 ### E_PARSER_CYCLIC_RULE

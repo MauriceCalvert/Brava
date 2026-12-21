@@ -738,7 +738,7 @@ function, with the non-public declarations it names, from which a
 consumer proves the instances it creates.
 
 *Non-normative status note.* The current compiler records all of these
-(`.bravai` format version 3, which adds the unit's public units and
+(`.bravai` format version 3, which carries the unit's public units and
 scales (§2.14) as their declarations; a file of another version is never
 read, its unit is compiled from source). It also records the expression of
 every body that is the single statement `return e`, and whether the
@@ -763,7 +763,7 @@ on a callback also has one `retains_if parameter callback argument` line
 per dependency. All positions are one-based. The parameter is retained if
 any listed callback retains its listed argument (R-00-MUTABLE-22).
 A `retention_checked` line identifies the current analysis. A consumer
-without source treats older records without that line conservatively.
+without source treats a record without that line conservatively.
 A function that takes a parameter by move
 (its body gives the whole value to a holder) also states
 `owns` and those parameters, after `retains`; a consumer then passes the

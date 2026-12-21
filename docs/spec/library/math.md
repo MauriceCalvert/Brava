@@ -5,7 +5,7 @@ Pure mathematical functions, written in Brava (R-00-NOC-1). The
 elementary functions are correctly rounded over their whole domain
 (R-02-FLOAT-REPRO-2). Integer / range operands are
 handled by `quotient` and `remainder` (the `/` and `mod`
-operators were removed for these types — §1.5.2, §9.7). All
+operators do not apply to these types — §1.5.2, §9.7). All
 other functions are generic over the caller's type through the
 built-in contracts `Numeric`, `Approximate` and `Exact` (R-06-STD-3,
 R-07-PARAM-5), so each result keeps its argument's precision and
@@ -136,16 +136,16 @@ public
     # FDLIBM's threshold (R-17-MATH-11).
     function exp(x: T: Approximate) return T
         require x <= 709.782712893384
-        ensure  none
+        ensure  exp'result >= 0.0
     function ln(x: T: Approximate) return T
         require x > 0.0
         ensure  none
     function log10(x: T: Approximate) return T
         require x > 0.0
-        ensure  none
+        ensure  log10'result >= -324.0 and log10'result <= 309.0
     function log2(x: T: Approximate) return T
         require x > 0.0
-        ensure  none
+        ensure  log2'result >= -1075.0 and log2'result <= 1025.0
 
     # Rounding (real types: delta and digits). Every rounding names
     # its mode; there is no default (R-17-MATH-9).
@@ -248,8 +248,8 @@ admitted exact power rounds to a finite value (task S4k). The
 (R-02-FLOAT-CEILING, task S4i): `ln` lies in `-750.0..712.0`, so the
 product is formed only for `|y| <= 1.0e305`; past it the condition is
 `ln(base) <= 709.78271289338 / y` (`>=` for a negative `y`), a quotient
-of at most `7.1e-303` in magnitude. On every finite argument it is the
-ruled condition: a nonzero `ln(base)` is at least `1.1e-16` in
+of at most `7.1e-303` in magnitude. On every finite argument it is
+equivalent to the product condition: a nonzero `ln(base)` is at least `1.1e-16` in
 magnitude, so past `1.0e305` both forms hold exactly when the product's
 sign is not positive.
 
@@ -369,7 +369,7 @@ its 2^32 arguments, for a binary64 one by the kernel's proven error bound
 against the published worst-case searches for the function (and `cbrt`'s
 exact last-bit decision); a two-argument function has no exhaustive
 search, so `atan2` and `power` state the bound of their last evaluation
-(their results were correctly rounded on every argument tested).
+(their results are correctly rounded on every argument tested).
 
 The proof layer trusts exactly these statements: they are the named
 axioms of the trusted base, one per function for both formats, in the

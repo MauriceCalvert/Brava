@@ -9,8 +9,12 @@ Conformance fixtures for rule `R-02-MOD-1`, defined in [its specification chapte
 | Name | Description |
 |---|---|
 | [`neg_centred_alone.brava`](neg_centred_alone.brava) | Is rejected (checks R-02-MOD-1). |
+| [`neg_circle_from_line.brava`](neg_circle_from_line.brava) | Is rejected (checks R-02-MOD-1). |
 | [`neg_circle_line.brava`](neg_circle_line.brava) | Is rejected (checks R-02-MOD-1). |
 | [`neg_different_periods.brava`](neg_different_periods.brava) | Is rejected (checks R-02-MOD-1). |
+| [`neg_period_scale.brava`](neg_period_scale.brava) | Is rejected (checks R-02-MOD-1). |
+| [`neg_period_undefined.brava`](neg_period_undefined.brava) | Is rejected (checks R-02-MOD-1). |
 | [`neg_period_unit.brava`](neg_period_unit.brava) | Is rejected (checks R-02-MOD-1). |
 | [`neg_period_zero.brava`](neg_period_zero.brava) | Is rejected (checks R-02-MOD-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-MOD-1). |
+| [`run_from_offsets.brava`](run_from_offsets.brava) | Compiles and runs to the expected output (checks R-02-MOD-1). |

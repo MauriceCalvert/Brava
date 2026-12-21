@@ -5,8 +5,8 @@ Brava handle documentation of public APIs? The conventional answer
 across modern languages is "doc comments" — a structured comment
 form (Java's `/** */`, Rust's `///`, Python's docstrings,
 TypeScript's TSDoc) attached to each public declaration, ideally
-mandatory for libraries. Brava rejects this answer and instead adds
-`ensure` clauses to the language. This chapter explains why.
+mandatory for libraries. Brava rejects this answer and has `ensure`
+clauses instead. This chapter explains why.
 
 
 ## 1. The problem
@@ -123,14 +123,14 @@ information.
 |---|---|
 | What to pass in | Parameter names + types (incl. range types) |
 | What comes back | Return type(s); `f'result(n)` in `ensure` |
-| Preconditions | `require` clauses (existing) |
-| Postconditions | `ensure` clauses (new in v2.2) |
+| Preconditions | `require` clauses |
+| Postconditions | `ensure` clauses |
 | What can fail | Inferred panic union + `Result(T, E)` returns |
 | What it looks like in use | `example` form (deferred) |
 
 Every row is machine-checked. The compiler enforces parameter
 types. Range types restrict input domains. `require` is proven at
-every call site and `ensure` (this chapter's contribution) from the
+every call site and `ensure` (§6) from the
 body and its `require`s; a program where either could fail is
 rejected (spec R-11-ENSURE-5). Inferred panic unions are computed from the call
 graph. `Result` returns are exhaustively dispatched in `case`.
@@ -177,20 +177,19 @@ documentation *is* part of the code the compiler runs.
 "every public function has an `ensure` clause or a contract that
 makes one trivially `true`" — a check the compiler can apply.
 Structural documentation gives the policy something real to
-require; chapter 15 §7.8 records the mandatory free-form
-doc-comment forms that were considered, each of which satisfied
-the policy with presence checks rather than content.
+require; chapter 15 §7.8 records the rejected mandatory free-form
+doc-comment forms, each of which satisfies the policy with presence
+checks rather than content.
 
-**Brava's existing rigour does the rest.** Naming conventions
+**Brava's rigour does the rest.** Naming conventions
 (Chapter 08) carry kind. Range types restrict inputs. Contracts
-express interfaces. `require` states preconditions. The remaining
-gap, before this chapter, was postconditions, which `ensure`
-closes with a verifiable claim.
+express interfaces. `require` states preconditions. `ensure`
+states postconditions as verifiable claims.
 
 
 ## 6. ensure clauses
 
-The new language feature in v2.2. `ensure` mirrors `require` and
+`ensure` mirrors `require` and
 appears in the same position, between the function signature and
 the `is` keyword.
 
@@ -225,8 +224,8 @@ its `require` and each `require` at its call sites, as SPARK does,
 or rejects the program. A check that is proven costs nothing; the
 entry value behind `p'old` is kept only where a check remains. There
 are no debug-only checks: what the contract says holds in every
-build. The superseded "debug builds check, release builds may
-elide" position, and the `result`/`result1` names, are in
+build. The rejected "debug builds check, release builds may
+elide" position, and the rejected `result`/`result1` names, are in
 [chapter 15](15_what_was_rejected.md) §9.13.
 
 **Slots and externals.** An `is separate` slot's `ensure` binds
@@ -259,8 +258,8 @@ the contract verifiably.
 
 **Compiler treatment.** Identical to `require`: a pure expression
 whose meaning is a check at the boundary, and which the compiler must
-discharge statically (a violation would be a logic panic). No new compiler infrastructure beyond
-`require`'s.
+discharge statically (a violation would be a logic panic). It needs no compiler infrastructure
+beyond `require`'s.
 
 
 ## 7. The example form (deferred)
@@ -329,7 +328,7 @@ prose belongs in one of these three places.
 
 | Concept | Mechanism | Spec |
 |---|---|---|
-| Preconditions | `require expr` (existing) | §11.1.1 |
+| Preconditions | `require expr` | §11.1.1 |
 | Postconditions | `ensure expr`; `f'result`, `p'old`; proven, never debug-only | §11.1.4 |
 | Inputs | Parameter names + types + ranges | §2 |
 | Outputs | Return types; `f'result(n)` in `ensure` | §11.1.4 |

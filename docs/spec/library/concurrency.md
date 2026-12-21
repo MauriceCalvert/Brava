@@ -71,7 +71,7 @@ current unit of work itself (flush a file, send a final message).
 
 The listing shows the surface of `Task` (gateway tier). `kill`,
 `is_complete` and
-`panic_to` are `Concurrent`'s (R-13-DET-5) and are removed from `Task`;
+`panic_to` are `Concurrent`'s (R-13-DET-5), not `Task`'s;
 the entries below that mention them describe the `Concurrent` forms.
 
 ```brava

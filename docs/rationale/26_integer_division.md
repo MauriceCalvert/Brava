@@ -7,11 +7,11 @@ on a zero divisor (§17.4). The `/` operator denotes real division
 only — on `digits` and `delta` operands — and applying it to integer
 or range operands is a compile error whose message names the
 replacement functions (§1.5.2). The spellings `div`, `mod`, and `rem`
-are removed keywords: tokenised, rejected, and diagnosed with a
+are not Brava words: they are tokenised, rejected, and diagnosed with a
 pointer to `Math.quotient` / `Math.remainder` (§1.6).
 
 This chapter explains why the most familiar arithmetic notation in
-programming was the one Brava declined to inherit.
+programming is the one Brava does not inherit.
 
 
 ## 1. The problem: one symbol, several functions
@@ -97,7 +97,7 @@ and each is a directed compile-time error:
 
 - `a / b` on integers — `E_TYPE`, naming `Math.quotient` and
   `Math.remainder` (§1.5.2).
-- `a mod b`, `a div b`, `a rem b` — removed-keyword rejection naming
+- `a mod b`, `a div b`, `a rem b` — `E_LEX_REMOVED_KEYWORD`, naming
   the replacements (§1.6).
 - `a % b` — `%` has no operator parse at all.
 
@@ -156,14 +156,14 @@ operations whose semantics the industry contests get names, and the
 name carries the contract.** `+`, `-`, `*`, the comparisons, and real
 `/` mean the same thing to every arriving programmer. Integer
 division does not — §1's table is the proof — so it gets a name. The
-same rule moved the bit operations into package `Bits` (§17.4a),
+same rule puts the bit operations in package `Bits` (§17.4a),
 whose shift and mask semantics are equally contested across
 languages.
 
 The specific arguments, in order of weight:
 
 **A symbol cannot carry a contract; a name can.** Even an operator
-*with* Euclidean semantics was rejected: the semantics would be
+*with* Euclidean semantics is rejected: the semantics would be
 right, but `a mod b` still reads as flooring to a Python programmer
 and as Ada's `mod` to an Ada programmer, and nothing at the call
 site corrects them. `Math.remainder` is a definition site with
@@ -241,7 +241,7 @@ this constantly, at no runtime cost thanks to pair fusion.
 
 The boundaries of the rule, for completeness:
 
-- `/` and `/=` remain fully available on real types — `digits`
+- `/` and `/=` are fully available on real types — `digits`
   (IEEE-754) and `delta` (exact decimal) — where division has a
   single uncontested meaning (§1.5.2, §1.5.3).
 - There is no integer `/=`: with no integer `/`, a compound form
@@ -251,21 +251,20 @@ The boundaries of the rule, for completeness:
   binding, like all integer arithmetic (R-02-ARITH-5).
 
 
-## 6. What was rejected
+## 6. Rejected alternatives
 
 **C-style integer `/` and `%`.** Both hazards of §1 wholesale: silent
 truncation, negative remainders, and a symbol (`%`) whose school
-meaning is percentage, not remainder. Rejecting `%` also freed `#`
-and `%` from the operator namespace entirely (`#` is the comment
+meaning is percentage, not remainder. Rejecting `%` also keeps `#`
+and `%` out of the operator namespace entirely (`#` is the comment
 introducer precisely because it has no arithmetic parse — §1.2).
 
 **`div` / `mod` keywords (Pascal, Ada lineage).** Two reserved words;
 still forces a choice of convention; and `mod` arrives pre-loaded
 with a different meaning for every reader community. Brava's Swiss
-lineage made this the sentimental favourite, which is why it is worth
-recording that sentiment lost: the keywords are in the
-removed-keyword list with directing diagnostics, the strongest form
-of rejection the lexer offers.
+lineage makes this the sentimental favourite, and sentiment loses:
+the words are in the list of R-01-REMOVED-1 with directing
+diagnostics, the strongest form of rejection the lexer offers.
 
 **Both conventions side by side (Ada `rem`+`mod`, Haskell
 `quot`/`rem` + `div`/`mod`).** Doubles the decision burden at every
@@ -292,7 +291,7 @@ the name is the mechanism that communicates them.
 | Definition | Euclidean: unique `Q`, `R` with `a = Q*b + R`, `R` in `0..|b|-1` | R-01-OP_ARITH-7, §17.4 |
 | Zero divisor | panic `DivisionByZero` | R-01-OP_ARITH-6 |
 | Integer `/` | compile error naming the replacements | R-01-OP_ARITH-3 |
-| `div`, `mod`, `rem` | removed keywords, directing diagnostic | §1.6 |
+| `div`, `mod`, `rem` | not Brava words, directing diagnostic | §1.6 |
 | `/=` | not an operator: the rejected inequality, never a divide-assign | R-01-NEQ-1 |
-| Real `/` | unchanged on `digits` / `delta` | §1.5.2 |
+| Real `/` | true division on `digits` / `delta` | §1.5.2 |
 | Quotient+remainder pair | fused to one machine division (QoI) | R-17-MATH-7 |

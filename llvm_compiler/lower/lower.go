@@ -547,8 +547,8 @@ type lowerer struct {
 	// lowered (`is intrinsic "name" "arg"`): the symbol of a runtime-only
 	// brava.code_address / brava.link_word (R-16-INTR-16)
 	intrinsicArgs     []string
-	releasableExt     map[*check.TypeInfo]bool // implementsReleasable, of consumed packages' classes
-	tryReceiveRefDone bool                     // tryReceiveRefFn emitted
+	releasableExt     map[releasableKey]bool // implementsReleasable, of consumed packages' classes
+	tryReceiveRefDone bool                   // tryReceiveRefFn emitted
 	// cbOwns: the program unit names a pull callback whose ring owns its
 	// values (programOwnsCallbacks, #1261); cbOwnsKnown once computed
 	cbOwns, cbOwnsKnown bool
@@ -1238,23 +1238,28 @@ func (l *lowerer) emitStackProbe() {
 }
 
 // ensureStoreThreadAddr defines, once, the helper that gives the address of
-// the running thread's Store words (brava.store_thread): a function of its
-// own that is never inlined and that LLVM cannot take for pure (the empty
-// asm with a memory clobber), so the call is not merged with an earlier one.
-// A task's fiber continues on another worker thread after any call that
-// blocks; an address LLVM kept across such a call would be the previous
-// thread's, and the Store's free lists of two threads would be updated by
-// one (finding #2824). linkonce_odr, as the naked helpers: every unit that
-// calls it has a copy, which the link merges.
+// the running thread's Store words (brava.store_thread). Every call of it
+// must compute the address afresh: a task's fiber continues on another worker
+// thread after any call that blocks, and an address LLVM kept across such a
+// call would be the previous thread's, so the Store's free lists of two
+// threads would be updated by one (finding #2824). llvm.threadlocal.address is
+// a pure value LLVM merges, so the call carries an operand bundle whose value
+// is the result of an empty asm with side effects: no two calls have the same
+// operands, the asm is ordered against every call that blocks, and nothing
+// can hoist the lookup out of the code between two such calls. The helper is
+// alwaysinline: since #2824 a noinline helper was a call of its own on every
+// acquire, free and release of the Store, 16 % of AWFY Storage (finding
+// #3011). linkonce_odr, as the naked helpers: every unit that calls it has a
+// copy, which the link merges.
 func (l *lowerer) ensureStoreThreadAddr() {
 	if l.storeThreadAddr {
 		return
 	}
 	l.storeThreadAddr = true
 	l.ensureLLVMDecl("@llvm.threadlocal.address.p0", "ptr @llvm.threadlocal.address.p0(ptr)")
-	l.b.Mod.AddGlobal("define linkonce_odr ptr @brava_store_thread_addr() noinline " + pNoUnwind + " {\n" +
-		"  %a = call ptr @llvm.threadlocal.address.p0(ptr @brava_store_thread)\n" +
-		"  call void asm sideeffect \"\", \"~{memory}\"()\n" +
+	l.b.Mod.AddGlobal("define linkonce_odr ptr @brava_store_thread_addr() alwaysinline " + pNoUnwind + " {\n" +
+		"  %k = call i64 asm sideeffect \"\", \"=r\"()\n" +
+		"  %a = call ptr @llvm.threadlocal.address.p0(ptr @brava_store_thread) [ \"brava.thread\"(i64 %k) ]\n" +
 		"  ret ptr %a\n}")
 }
 

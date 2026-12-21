@@ -565,8 +565,8 @@ headings in a `Set` grants no comparison of headings. The ordered
 operations of §7.8.2 hand the order to the program and ask for a
 `Comparable` key (R-07-BACKING-4).
 
-With insertion order, equal collections were distinguishable —
-`first(s)` differed for two equal sets — which broke purity,
+With insertion order, equal collections would be distinguishable —
+`first(s)` would differ for two equal sets — which breaks purity,
 substitution, memoisation and proof. Ascending order depends only on
 the contents.
 

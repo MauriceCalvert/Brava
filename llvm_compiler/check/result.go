@@ -211,6 +211,11 @@ type CheckResult struct {
 	// binary32 (R-02-NAMEDNUM-5).
 	SingleFolds map[parse.Expr]float64
 
+	// RoundFolds: `round(S, to = T, mode = m)` of a digits type T and a
+	// static S, rounded once from S's exact value (finding #2925): the
+	// float the call is, in the type's format.
+	RoundFolds map[*parse.CallExpr]float64
+
 	// WideBinds: an integer value bound to a slot whose storage differs
 	// from its own across the 128-bit boundary (finding #514) — a value
 	// stored in 64 bits bound to a wide range, or a wide value bound to a

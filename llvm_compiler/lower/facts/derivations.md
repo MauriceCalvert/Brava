@@ -116,8 +116,8 @@ of C6/C8 callees, `deriveNoReturn`), and its plain signature. bravac writes
 it as `runtime.facts` beside the object (`runtime_debug.facts` beside the
 debug-heap runtime); every other unit reads the record of the runtime it
 links (`--runtime-facts` overrides), and its digest keys the object cache.
-No name table remains: a runtime function absent from the record, or a
-unit without one, may raise and may return.
+The record is the only source of these facts: a runtime function absent
+from the record, or a unit without one, may raise and may return.
 
 *Bootstrap* (the runtime unit has no record while it lowers itself): the
 emitter marks each raise call (`; p6.raise`) and each edgeless call of one
@@ -173,8 +173,8 @@ dropped in mode `none`.
   `@brava.proven`. In modes `none` and `check` it prints as C7's does;
   mode `none` emits no ProofGuarded check at all.
 
-A raise call's `unreachable` (the old form) is consumed by p6Text and
-never printed. The lint now refuses an uncited `unreachable`.
+A raise call's `unreachable` is consumed by p6Text and never printed.
+The lint refuses an uncited `unreachable`.
 
 ## L1 / L2 — `!nonnull`, `!noundef` on a field load
 
@@ -305,10 +305,10 @@ through an `iN` element address of the same width, both resting on L6.
 Measured (probe: a loop reading one List and writing another, `opt -O2`
 on the IR as emitted and with the seq and slot tags stripped): the source
 List's three words are reloaded on every iteration without the tags, and
-hoisted before the loop with them (in-loop loads 8 → 5). It took two
-further changes: tagging the slot helpers, whose stores on the dynamic
-width path otherwise alias everything, and reading the words before the
-bounds test.
+hoisted before the loop with them (in-loop loads 8 → 5). The hoist also
+rests on two further properties: the slot helpers are tagged, since their
+stores on the dynamic width path would otherwise alias everything, and
+the words are read before the bounds test.
 
 ## C1 — `noalias` on a `mutable` parameter
 
@@ -370,10 +370,10 @@ here and kept small.
    closed program with no opaque form, so no multi-unit program.
 2. **The proof-mode translation** (`llvm_compiler/core`,
    `TranslateForProofUnit`): that the term the prover reads has the
-   obligations of the source. The known gaps (function-value
-   and method arguments, `yield`, destructuring, `insert`) are closed; the soundness
+   obligations of the source. The translation models function-value
+   and method arguments, `yield`, destructuring and `insert`; the soundness
    sweep (`bravac -keep-checks`: a proven program built with every check
-   kept raises no logic panic) is the standing test for new ones.
+   kept raises no logic panic) is the standing test for gaps.
 3. **Opaque forms.** A construct the translation does not model becomes
    `Expr.opaque` of its type (`core.eOpaque`, `typed: true`): the prover
    assumes the value lies in its declared type and raises no obligation

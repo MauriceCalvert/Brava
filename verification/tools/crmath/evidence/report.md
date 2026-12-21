@@ -6,9 +6,9 @@ Generated 2026-12-21 by `make_report.py`. Python 3.14.2, numpy 2.4.2, mpmath 1.3
 
 SHA-256 over LF-normalised sources (`kernel_version.py`; recorded in `kernel_versions.json`, checked by `kernel_version.py --check` in `ci.bat`):
 
-- `binary64` `d460bbc70318ad984432f8c9d0a956354e1ae3a5a79ddcdac2f15a8d5828e792` — `standard_source/Math/math.brava`, `standard_source/Math/wide_words.brava`, `standard_source/Math/trig_kernels.brava`, `standard_source/Math/atan_kernels.brava`, `standard_source/Math/exp_kernels.brava`, `standard_source/Math/log_kernels.brava`, `standard_source/Math/cbrt_kernel.brava`
+- `binary64` `aa2938ec9c8d918b99fa1b36ac0b6bf2b3d32fb92deeab50057933cadbdaad52` — `standard_source/Math/math.brava`, `standard_source/Math/wide_words.brava`, `standard_source/Math/trig_kernels.brava`, `standard_source/Math/atan_kernels.brava`, `standard_source/Math/exp_kernels.brava`, `standard_source/Math/log_kernels.brava`, `standard_source/Math/cbrt_kernel.brava`
 - `runtime` `de6a54a69728de7a46824d916f91e73ca5a1ea21cf6fe9b38f9fc13355283463` — `llvm_compiler/Runtime/RtRealmath32/realmath32.brava`, `llvm_compiler/Runtime/RtRealtrig32/realtrig32.brava`, `llvm_compiler/Runtime/RtRealpow/realpow.brava`, `llvm_compiler/Runtime/RtRealpowslow/realpowslow.brava`, `llvm_compiler/Runtime/RtRealpowL0/realpow_l0.brava`
-- `combined` `81456deedd5597fad1bf9d6f4a73939647e48332ce39e4b9f688bd479b77939c` — both groups
+- `combined` `bb64bc32f912c7e6e9528238825bdc3aca564802637531643d019370679a5adc` — both groups
 
 ## binary32, one argument: exhaustive
 
@@ -52,18 +52,18 @@ On the compiled executable (`sweep.brava`), against mpmath at 300 bits rounded t
 |---|---|---|---|---|---|
 | binary32 | `atan2` | 1,000,100 | 0 | 0 | 18.2 s |
 | binary32 | `power` | 1,005,257 | 0 | 198 | 19.4 s |
-| binary64 | `sin` | 103,008 | 0 | 0 | 1.8 s |
-| binary64 | `cos` | 103,008 | 0 | 0 | 1.7 s |
-| binary64 | `tan` | 100,008 | 0 | 0 | 1.7 s |
+| binary64 | `sin` | 103,008 | 0 | 0 | 4.1 s |
+| binary64 | `cos` | 103,008 | 0 | 0 | 3.5 s |
+| binary64 | `tan` | 100,008 | 0 | 0 | 3.2 s |
 | binary64 | `asin` | 100,052 | 0 | 0 | 4.3 s |
 | binary64 | `acos` | 100,052 | 0 | 0 | 4.3 s |
 | binary64 | `atan` | 100,048 | 0 | 0 | 4.2 s |
 | binary64 | `atan2` | 100,345 | 0 | 0 | 4.3 s |
-| binary64 | `exp` | 108,008 | 0 | 0 | 1.7 s |
-| binary64 | `ln` | 108,154 | 0 | 0 | 3.7 s |
-| binary64 | `log2` | 108,154 | 0 | 0 | 3.9 s |
-| binary64 | `log10` | 108,154 | 0 | 0 | 4.1 s |
-| binary64 | `cbrt` | 108,222 | 0 | 0 | 1.8 s |
+| binary64 | `exp` | 108,008 | 0 | 0 | 4.5 s |
+| binary64 | `ln` | 108,154 | 0 | 0 | 4.7 s |
+| binary64 | `log2` | 108,154 | 0 | 0 | 4.6 s |
+| binary64 | `log10` | 108,154 | 0 | 0 | 4.8 s |
+| binary64 | `cbrt` | 108,222 | 0 | 0 | 4.9 s |
 | binary64 | `power` | 121,703 | 0 | 12020 | 4.7 s |
 
 `f32-power` exact or tight cases: {'exact midpoint, ties to even': 198}
@@ -85,3 +85,11 @@ Revision: the binary64 `cbrt` runs three Newton steps in one word (a 384-entry s
 Revision: the binary64 `atan`, `atan2`, `asin` and `acos` first evaluate in double-double arithmetic on binary64 operations and fma (`inverse_trig_kernel_0`, model `atan_dd.py`, bit-identical to the compiled kernel on 400,000 arguments, high and low part; derived relative error at most 2^-66.3, measured at most 2^-67.1, Ziv bound 2^-65); the earlier 64-bit integer tier was removed, leaving three tiers. Their sweeps (about 1,000,050 inputs each, 0 mismatches, Lefevre's hard cases included) and `ziv_edge_atan.py` (100,214 / 84,060 / 87,705 / 97,409 random arguments for atan / atan2 / asin / acos whose result lies within the first tier's undecided window and its edge, 6,978 / 5,914 / 6,124 / 6,673 of them undecided and decided by the 128-bit tier; 0 mismatches) were re-run on this version; the sweeps of the other functions ran on previous versions of the group, whose sources for them are byte-identical.
 
 Revision: the binary64 `atan`, `atan2`, `asin` and `acos` kernels were restructured to meet the engineering law BL-8 (a function has at most 60 executable statements): the repeated multi-word steps (add, subtract, truncated multiply, normalise, shift) are helper functions of the generated package `wide_words`, and each kernel is a chain of stage functions. The truncated product is now accumulated one word of the multiplier at a time (a floor of the exact partial sum at every step, identical to the column form), so every result is bit-identical to the previous version; the sweeps of the four functions (0 mismatches) and the forced-tier comparisons against the previous kernels (20,000 arguments per function and tier, identical outputs) were re-run on this version; the sweeps of the other functions ran on previous versions of the group, whose sources for them are byte-identical.
+
+Revision: the binary64 `cbrt` kernel was restructured to meet the engineering law BL-8: one Newton step is a function (`cbrt_newton_step`) called three times. The arithmetic is unchanged and every result bit-identical; the sweep of `cbrt` (108,222 inputs, 0 mismatches) and a comparison of 28,222 arguments against the previous kernel (identical outputs) were re-run on this version.
+
+Revision: the binary64 `exp` kernels were restructured to meet the engineering law BL-8: the placement of |x|, the index N, the exact reduction, the series and the rounding are stage functions of the generated package, the multi-word steps are the helpers of `wide_words`. Every result is bit-identical to the previous version; the sweep of `exp` (108,008 inputs, 0 mismatches) and the comparison against the previous kernels with the 128-bit and the 256-bit tier forced first (28,008 arguments each, identical outputs) were re-run on this version.
+
+Revision: the binary64 `ln`, `log2` and `log10` kernels were restructured to meet the engineering law BL-8: the near-1 path and the far path are chains of stage functions of the generated package over the helpers of `wide_words`. Every result is bit-identical to the previous version; the sweeps of the three functions (108,154 inputs each, 0 mismatches) and the comparison against the previous kernels with the 128-bit and the 256-bit tier forced first (28,154 arguments each, identical outputs) were re-run on this version.
+
+Revision: the binary64 `sin`, `cos` and `tan` kernels were restructured to meet the engineering law BL-8: the reduction, the series, the Newton reciprocal of `tan` and the rounding are stage functions of the generated package over the helpers of `wide_words`. Every result is bit-identical to the previous version; the sweeps of the three functions (about 100,000 inputs each, 0 mismatches, Payne-Hanek arguments included) and the comparison against the previous kernels with the 128-bit and the 256-bit tier forced first (23,008, 23,008 and 20,008 arguments, identical outputs) were re-run on this version.

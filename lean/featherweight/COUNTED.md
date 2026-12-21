@@ -137,7 +137,7 @@ For an accepted program (`Validate`, the soundness half):
 | `Counted.validate_refs_live` | **T8b**: every reference a variable owns is to a live cell |
 | `Counted.validate_no_leak` | **T8c**: at the end of an accepted program's run only immortal cells are live |
 
-Not proven (narrowed, recorded for the next step): **T8a** (the counted run refines
+Not proven: **T8a** (the counted run refines
 Featherweight's value run: no translation between the two cores exists yet); **T8d** at the value
 level (the in-place update equals the copy as values; the counting half above is what makes it
 true); the queue's published bound of T8c (the model drains eagerly); `AllocationFailure` at

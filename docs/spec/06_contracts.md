@@ -233,8 +233,7 @@ ones (R-00-MUTABLE-13).
 `Iterable(T).iterator()` returns a freshly-allocated `Iterator(T)`
 positioned at the start of the sequence on every call. Multiple
 calls on the same source are legal and produce independent
-iterators. There is no single-pass restriction; the discipline of
-the previous specification has been retired.
+iterators: an `Iterable(T)` may be traversed any number of times.
 
 <!-- R-06-ITER-3, normal -->
 For lazy sources (yield-function results, query pipelines,
@@ -449,9 +448,7 @@ the `ColourBucket`, not the `Colour`. Equality and the ordering a `Set` uses agr
 construction.
 
 **No Hashable contract.** Hashing is not part of the language
-(R-06-HASH-1), so no contract is needed for it. The former obstacle — a
-`hash_fields` function with a polymorphic return type that no contract
-signature could express — is gone with `hash_fields` itself.
+(R-06-HASH-1), so no contract is needed for it.
 
 ### 6.4.3 Other standard contracts
 

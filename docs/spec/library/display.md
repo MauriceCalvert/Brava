@@ -604,7 +604,7 @@ Linux socket entries (`socket`, `connect`, `poll`, `write`, `read`,
 `close`) with `AF_UNIX` and `SOCK_STREAM`. It builds the address
 from the display number alone, so it connects only to
 `/tmp/.X11-unix/X<n>`. It never binds, listens or uses the abstract
-namespace, and `Net`'s public surface is unchanged (R-16-CIF-1). The
+namespace, and it adds nothing to `Net`'s public surface (R-16-CIF-1). The
 provider `DisplayX11UnixNone`, for targets without Unix-domain sockets,
 reports every socket absent. A socket that does not exist, refuses the
 connection (no server listens on it) or is not connected within 10

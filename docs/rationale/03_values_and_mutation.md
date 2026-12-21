@@ -139,27 +139,27 @@ binds it: no capture, because a nested function reads its captures when
 called and one passed alongside the loan would see the value mid-loan.
 Reassigning a local still needs no `mutable` for any type.
 
-**Why lending is uniform.** Originally `mutable` was illegal on
-value types, on the ground that a plain local already reassigns and a
-value has no storage to update in place. That argument covers locals
-only. On a parameter, `mutable` is not speed but intent: the callee may
-change the caller's variable. Banning it for values made "a function
-updates my variable" mean a loan for a list and a returned group for a
-scalar, and forced a function that updates two counters, or updates
-one and returns a result (as `dequeue` does for a queue), to bundle
-them into a group. One rule now holds for every type: an argument
+**Why lending is uniform.** The argument for forbidding `mutable` on
+value types — a plain local already reassigns and a value has no
+storage to update in place — covers locals only. On a parameter,
+`mutable` is not speed but intent: the callee may change the caller's
+variable. Banning it for values would make "a function updates my
+variable" mean a loan for a list and a returned group for a scalar, and
+would force a function that updates two counters, or updates one and
+returns a result (as `dequeue` does for a queue), to bundle them into a
+group. One rule holds for every type: an argument
 without `mutable` is never changed by the call, and one with `mutable`
 is lent and marked at all three sites.
 
 **Why.** There is one model of mutation, and `mutable` is not part of
 its meaning: deleting every `mutable` from a correct program (and
 writing each loan as a parameter returned and rebound) leaves its
-results unchanged, only slower. An earlier §0.3 carried two coexisting models — in-place side
-effects with paired persistent/mutating overloads, and rebinding — and
-contradicted itself: one rule forbade `mutable` parameters while two
-others defined the loan, one forbade assigning a `mutable` to another
-variable while another moved it by assignment, one forbade passing it to
-functions while another defined passing it. A persistent/mutating API
+results unchanged, only slower. Two coexisting models — in-place side
+effects with paired persistent/mutating overloads, and rebinding — pull
+the rules in opposite directions: forbidding `mutable` parameters while
+defining the loan, forbidding assignment of a `mutable` to another
+variable while moving it by assignment, forbidding passing it to
+functions while defining how it is passed. A persistent/mutating API
 split also makes the programmer pick a performance strategy at every
 call site and silently changes meaning when a `mutable` qualifier is
 added or removed. With one model the meaning of a program involves

@@ -193,6 +193,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`stmt_support.go`](stmt_support.go) |  |
 | [`store.go`](store.go) |  |
 | [`store_align_test.go`](store_align_test.go) |  |
+| [`store_thread_test.go`](store_thread_test.go) |  |
 | [`storecheck.go`](storecheck.go) |  |
 | [`storecheck_test.go`](storecheck_test.go) |  |
 | [`strings.go`](strings.go) |  |

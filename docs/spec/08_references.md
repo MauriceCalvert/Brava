@@ -172,11 +172,10 @@ if config.port?
 end if
 ```
 
-## 8.5 (removed)
+## 8.5 (unused)
 
-Default extraction (`value_or`) was removed with safe navigation
-(R-08-ONE-1); the section number is kept so later numbering is
-unchanged.
+This section number is unused. Brava has no default-extraction
+function `value_or` and no safe navigation (R-08-ONE-1).
 
 ## 8.6 Limitations
 

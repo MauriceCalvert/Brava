@@ -3,6 +3,7 @@ package lower
 import (
 	"bravac/lower/facts"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"strconv"
@@ -3716,6 +3717,18 @@ func (l *lowerer) calleeSymOf(call *parse.CallExpr) *check.Symbol {
 	return nil
 }
 
+// emitForeignMethod emits the method-form call `v.f(args)` of a used
+// package's function, the receiver first. The OIR builder resolves no
+// callee for this form (no Overload / MethodOverload record), so its operands
+// are borrowed and the call takes the callee's borrowing symbol, not the
+// owned-parameter one (the owned convention would need the consumed operands
+// the OIR does not have: emit:owned-call-operands, a Parser combinator on a
+// chain step, R-17-PARSE-24).
+func (e *oirEmitter) emitForeignMethod(in *oir.Instr, call *parse.CallExpr, fd *parse.FunctionDecl, ptypes []*check.TypeInfo, rt *check.TypeInfo, name string, fsym *check.Symbol) {
+	e.borrowedContractCall = true
+	e.emitCall(in, call, fd, ptypes, rt, name, fsym, append([]int{in.Args[0].V}, in.Pos...))
+}
+
 // gatewayExternCall is a call `Gw.f(...)` of a platform function of one of
 // the unit's gateways (§16.2, an `is external` binding): called by the
 // symbol its call sites use (gatewayCallee: the C symbol, its width shim
@@ -4866,7 +4879,7 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 				}
 			}
 			e.instCall = true
-			e.emitCall(in, call, fd, ptypes, rt, name, fsym, append([]int{in.Args[0].V}, in.Pos...))
+			e.emitForeignMethod(in, call, fd, ptypes, rt, name, fsym)
 			return
 		}
 		l.declareForeignFn(fd, ent)
@@ -4877,7 +4890,7 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 		} else if len(fsym.Type.Returns) == 1 {
 			rt = fsym.Type.Returns[0]
 		}
-		e.emitCall(in, call, fd, fsym.Type.Params, rt, ent.mangled, fsym, append([]int{in.Args[0].V}, in.Pos...))
+		e.emitForeignMethod(in, call, fd, fsym.Type.Params, rt, ent.mangled, fsym)
 		return
 	}
 	sym := l.calleeSymOf(call)
@@ -5745,6 +5758,16 @@ func (e *oirEmitter) roundTo(in *oir.Instr, call *parse.CallExpr) bool {
 	dst := l.cr.TypeOf[call]
 	if dst == nil || (dst.Kind != check.TkDecimal && dst.Kind != check.TkReal) {
 		e.refuse("round-to-type")
+	}
+	if f, ok := l.cr.RoundFolds[call]; ok && dst.Kind == check.TkReal {
+		// a static operand rounded once from its exact value (finding #2925)
+		r := value{reg: fmt.Sprintf("0x%016X", math.Float64bits(f)), ty: "double"}
+		l.emitFloatBoundCheckNamed(r.reg, dst, "RangeOverflow")
+		if r.ty != e.ll[in.T[0]] {
+			r = e.fit(r, dst, e.ti[in.T[0]], e.ll[in.T[0]])
+		}
+		e.store(in.T[0], r)
+		return true
 	}
 	if bin, ok := fusedRoundOperand(l, call.Args[vi].Value, dst); ok {
 		// one rounding of the exact product, quotient or power

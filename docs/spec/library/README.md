@@ -17,7 +17,7 @@ The reference for each package of Core.
 | [`codata2022.md`](codata2022.md) | Standard_source/Codata2022/codata2022.brava, generated from the NIST listing of the 2022 CODATA adjustment (<https://physics.nist.gov/cuu/Constants/Table/allascii.txt>); the generator's --check compares every literal … |
 | [`collections.md`](collections.md) | Parameterised collection classes. |
 | [`concurrency.md`](concurrency.md) | Three packages cover concurrency, all of the gateway tier (§13.0): Core is single-task. |
-| [`crypto.md`](crypto.md) | The first release of the Crypto package provides constant-time, pure-software cryptographic primitives. |
+| [`crypto.md`](crypto.md) | The Crypto package provides constant-time, pure-software cryptographic primitives. |
 | [`customary.md`](customary.md) | Standard_source/Customary/customary.brava, generated with Si by the units generator script. |
 | [`discrete.md`](discrete.md) | The Discrete package provides operations on discrete types (integer ranges and enumerations). |
 | [`display.md`](display.md) | Display shows images and returns user input. |

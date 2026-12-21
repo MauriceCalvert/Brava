@@ -5,9 +5,9 @@ The Formattable contract and format utilities.
 **Future work:** locale-aware formatting. Dates (`15.06.2025` vs
 `06/15/2025`), numbers (`1'234.56` vs `1,234.56`), and currency vary
 by locale. This requires a Locale type, locale-sensitive overloads, and
-access to the system locale — essentially an ICU integration. Not in
-scope for the initial spec, but needed for any user-facing international
-application.
+access to the system locale — essentially an ICU integration. Outside
+the scope of this specification, but needed for any user-facing
+international application.
 
 ```brava
 package Format is

@@ -4321,7 +4321,7 @@ func (t *translator) exprAs(e parse.Expr, ti *check.TypeInfo) T {
 		return v
 	}
 	if t.proof {
-		if v, ok := t.rangeBindObligation(e, ti); ok {
+		if v, ok := t.proofBind(e, ti); ok {
 			return v
 		}
 	}
@@ -9438,4 +9438,40 @@ func (t *translator) runtimeRawAddress(e parse.Expr, ti *check.TypeInfo) (T, boo
 		return eOpaque(t.ty(ti, e), nil, "the raw address of a runtime heap value (R-00-TIER-4)", "", true), true
 	}
 	return nil, false
+}
+
+// namedNumberAs: in proof mode a named number bound to a float or decimal
+// slot is its exact value in the slot's type, as the literal is
+// (R-02-NAMEDNUM-4, finding #2926).
+func (t *translator) namedNumberAs(e parse.Expr, ti *check.TypeInfo) (T, bool) {
+	id, ok := e.(*parse.IdentExpr)
+	if !t.proof || kindOf(ti) == nkNone || !ok {
+		return nil, false
+	}
+	sym := t.cr.Refs[id]
+	if sym == nil || sym.Kind != check.SymConstant {
+		return nil, false
+	}
+	if cd, ok := sym.Decl.(*parse.ConstDecl); !ok || cd.Typ != nil {
+		return nil, false
+	}
+	r, ok := t.inlineConstant(id, ti)
+	if !ok {
+		return nil, false
+	}
+	if m, isMap := r.(map[string]T); isMap {
+		if _, isVal := m["val"]; isVal {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
+// proofBind is what proof mode binds e to a slot of type ti by its value or
+// its range: the obligation of a range bind, or a named number's exact value.
+func (t *translator) proofBind(e parse.Expr, ti *check.TypeInfo) (T, bool) {
+	if v, ok := t.rangeBindObligation(e, ti); ok {
+		return v, true
+	}
+	return t.namedNumberAs(e, ti)
 }

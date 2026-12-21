@@ -113,7 +113,7 @@ One row per normative rule `R-11-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
@@ -121,12 +121,12 @@ These directories are named for a rule id that is not, or is no longer, a rule c
 | [R-11-COV-COLL-NAMEFALLTHRU](R-11-COV-COLL-NAMEFALLTHRU/README.md) | R-11-OVERLOAD-1 | `pos.brava` |
 | [R-11-FIX-INTRDECL](R-11-FIX-INTRDECL/README.md) | R-11-OVERLOAD-1 | `pos.brava` |
 | [R-11-FIX-YIELDGROUP](R-11-FIX-YIELDGROUP/README.md) | R-11-YIELD-1 | `pos.brava` |
-| [R-11-NEST_NODE-1](R-11-NEST_NODE-1/README.md) | R-11-NEST_NODE-1 (the directory's own id is retired) | `pos.brava` |
-| [R-11-NEST_NODE-2](R-11-NEST_NODE-2/README.md) | R-11-NEST_NODE-2 (the directory's own id is retired) | `pos.brava` |
-| [R-11-NEST_NODE-3](R-11-NEST_NODE-3/README.md) | R-11-NEST_NODE-3 (the directory's own id is retired) | `pos.brava` |
-| [R-11-NEST_NODE-4](R-11-NEST_NODE-4/README.md) | R-11-NEST_NODE-4 (the directory's own id is retired) | `pos.brava` |
-| [R-11-NEST_NODE-5](R-11-NEST_NODE-5/README.md) | R-11-NEST_NODE-5 (the directory's own id is retired) | `pos.brava` |
-| [R-11-YIELD_EAGER-1](R-11-YIELD_EAGER-1/README.md) | R-11-YIELD_EAGER-1 (the directory's own id is retired) | `pos.brava` |
-| [R-11-YIELD_EAGER-2](R-11-YIELD_EAGER-2/README.md) | R-11-YIELD_EAGER-2 (the directory's own id is retired) | `pos.brava` |
-| [R-11-YIELD_EAGER-3](R-11-YIELD_EAGER-3/README.md) | R-11-YIELD_EAGER-3 (the directory's own id is retired) | `pos.brava` |
-| [R-11-YIELD_EAGER-4](R-11-YIELD_EAGER-4/README.md) | R-11-YIELD_EAGER-4 (the directory's own id is retired) | `pos.brava` |
+| [R-11-NEST_NODE-1](R-11-NEST_NODE-1/README.md) | R-11-NEST_NODE-1 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-NEST_NODE-2](R-11-NEST_NODE-2/README.md) | R-11-NEST_NODE-2 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-NEST_NODE-3](R-11-NEST_NODE-3/README.md) | R-11-NEST_NODE-3 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-NEST_NODE-4](R-11-NEST_NODE-4/README.md) | R-11-NEST_NODE-4 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-NEST_NODE-5](R-11-NEST_NODE-5/README.md) | R-11-NEST_NODE-5 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-YIELD_EAGER-1](R-11-YIELD_EAGER-1/README.md) | R-11-YIELD_EAGER-1 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-YIELD_EAGER-2](R-11-YIELD_EAGER-2/README.md) | R-11-YIELD_EAGER-2 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-YIELD_EAGER-3](R-11-YIELD_EAGER-3/README.md) | R-11-YIELD_EAGER-3 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-11-YIELD_EAGER-4](R-11-YIELD_EAGER-4/README.md) | R-11-YIELD_EAGER-4 (the directory's own id is not a rule id) | `pos.brava` |

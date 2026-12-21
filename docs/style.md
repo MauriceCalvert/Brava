@@ -68,8 +68,8 @@ also the clearest — reach for them before writing the long form by hand.
   level. The operators that lower today (§9.5): `where`, `select`, `any`, `all`,
   `sum`, `average`, `min_by`, `max_by`, `order_by`(`_descending`), `take`,
   `single`, `to_list`, and `count()`. The rest of the Query library (`group_by`,
-  `reduce`, `distinct`, `first`, `flat_map`, `zip`, …) lands at v2.8 and is not
-  available yet — count *all* keys with a `Map(T, Count)`, not `group_by`. Count one
+  `reduce`, `distinct`, `first`, `flat_map`, `zip`, …) is not available yet —
+  count *all* keys with a `Map(T, Count)`, not `group_by`. Count one
   value's occurrences with `xs.where(…).count()`; sum or project a collection with
   `sum` / `select` — never a `for` that tallies or rebuilds the result by hand.
   Drop to an explicit loop only when no available operator fits.

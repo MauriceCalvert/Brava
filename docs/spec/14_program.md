@@ -491,8 +491,8 @@ the steady state the compiler also rejects `Task.start`,
 and sinks are created at start-up. Starting a task builds its record and
 its stack (R-14-NOALLOC-9), so the task's whole reservation is drawn at the
 `start` or `detach` call, which is why the call is a start-up operation;
-there is no other way to create one, `spawn` being a removed keyword
-(R-01-REMOVED-1).
+there is no other way to create one: the word `spawn` is rejected at scan
+time (R-01-REMOVED-1).
 
 <!-- R-14-NOALLOC-4, normal -->
 **Channels have capacity.** Every channel used in the steady state is

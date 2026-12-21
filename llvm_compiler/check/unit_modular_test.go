@@ -426,3 +426,17 @@ func TestWrapsAtEnds(t *testing.T) {
 		}
 	}
 }
+
+// R-02-MOD-1 (finding #2897): the names of a period are checked like every other
+// name of a scale declaration; an undefined name or a scale there was accepted and
+// left a straight scale.
+func TestModuloPeriodNames(t *testing.T) {
+	const decls = "unit Degree as \"°\"\nscale Ground unit Degree\n"
+	wantModSrc(t, decls+"scale Ring unit Degree modulo 360 * Ground\nfunction main() require none ensure none is\nend main\n",
+		"E_UNIT_DECL", "scale")
+	wantModSrc(t, decls+"scale Wheel unit Degree modulo 360 * Rotation\nfunction main() require none ensure none is\nend main\n",
+		"E_UNRESOLVED_IDENTIFIER", "Rotation", "the period of scale Wheel")
+	if errs, _, _ := modCheck(t, decls+"scale Fine unit Degree modulo 360 * Degree\nfunction main() require none ensure none is\nend main\n"); len(errs) != 0 {
+		t.Errorf("a period of the scale's own unit: %v", errs)
+	}
+}

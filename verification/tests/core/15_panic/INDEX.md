@@ -120,14 +120,14 @@ One row per normative rule `R-15-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
 | [R-15-COV-RES-PANIC-STMTS](R-15-COV-RES-PANIC-STMTS/README.md) | R-15-TRY-3 | `neg.brava` |
 | [R-15-COV-RES-WITH-PANIC-CASE](R-15-COV-RES-WITH-PANIC-CASE/README.md) | R-15-TRY-3 | `neg.brava` |
 | [R-15-FIX-TRYREBIND](R-15-FIX-TRYREBIND/README.md) | R-15-TRY-1 | `pos.brava` |
-| [R-15-WITH-5](R-15-WITH-5/README.md) | R-15-WITH-5, C-4-1 (the directory's own id is retired) | `pos.brava` |
+| [R-15-WITH-5](R-15-WITH-5/README.md) | R-15-WITH-5, C-4-1 (the directory's own id is not a rule id) | `pos.brava` |
 
 ## Generated type-matrix fixtures
 

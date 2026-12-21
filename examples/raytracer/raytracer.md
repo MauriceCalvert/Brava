@@ -156,9 +156,9 @@ around a lowering defect that range-checks such an intermediate against its
 first operand's type at run time. The same defect touches returns and
 `Math` calls; the conversions can go once it is fixed.
 
-**What it leaves out.** The original brief for this example also asked for
-a bounding-volume hierarchy, metal and glass, tiles rendered by parallel
-tasks, and a PPM file. The scene has eight objects, so a hierarchy would
+**What it leaves out.** The example has no bounding-volume hierarchy, no
+metal or glass, no tiles rendered by parallel tasks, and no PPM file. The
+scene has eight objects, so a hierarchy would
 cost more than it saves; the room has only matte paint; Core is
 single-task, so tasks belong to a gateway and not to this pure renderer;
 and the image goes to a window, not a file.

@@ -14,7 +14,7 @@ languages did, records what Brava chose, and explains why.
 | 04 | [References and cycles](04_references.md) | `@Element`, `NONE`, `?`, the ID pattern |
 | 05 | [Functions](05_functions.md) | Declarations, nested functions, yield, multi-return, group construction |
 | 06 | [Collections and iteration](06_collections_and_iteration.md) | `List`/`Set`/`Map`/`PriorityQueue`, fresh-iteration `Iterable`, query chains |
-| 07 | [Syntax and operators](07_syntax_and_operators.md) | Compound statements, keyword cleanup, 10-tier precedence, explicit conjunction |
+| 07 | [Syntax and operators](07_syntax_and_operators.md) | Compound statements, rejected keywords, 10-tier precedence, explicit conjunction |
 | 08 | [Naming and conventions](08_naming_and_conventions.md) | Casing rules, unique names within a function, declarations at point of use, structural contracts |
 | 09 | [Packages and modules](09_packages.md) | Zones, `use`, aliasing, `main`, acyclic import graph, the namespace as the source tree |
 | 10 | [Concurrency](10_concurrency.md) | Channel ends `Sender(Element)` / `Receiver(Element)`, the `Task` package, `panic_to` (cancellation in Chapter 20) |
@@ -22,7 +22,7 @@ languages did, records what Brava chose, and explains why.
 | 12 | [Gateways](12_gateways.md) | Pure/gateway boundary, callbacks as channels, C interop |
 | 13 | [Time and clocks](13_time.md) | `Instant` and `Timestamp`, one unsigned microsecond `Duration`, waits on monotonic time, leap-second table, mock time |
 | 14 | [Structured text](14_structured_text.md) | Parse, Utf8, Html/Xml/Json |
-| 15 | [What was rejected](15_what_was_rejected.md) | Catalogue of alternatives considered for each design decision |
+| 15 | [Rejected alternatives](15_what_was_rejected.md) | Catalogue of the alternatives to each design decision and why Brava does not adopt them |
 | 16 | [Safety by construction](16_safety_by_construction.md) | Class field immutability, sendable predicate, Releasable confinement |
 | 17 | [Task-current state](17_task_current_state.md) | Closed five-package family, `Task.start` snapshot, `panic_to` |
 | 18 | [Platform](18_platform.md) | Compile-time `Platform` vs runtime `Environment` |
@@ -36,7 +36,7 @@ languages did, records what Brava chose, and explains why.
 | 27 | [Featherweight Brava](27_featherweight_brava.md) | The formal core of sequential Brava: values, constructs, translation, theorems T1–T7, Lean-first proof plan |
 | 28 | [Ascii](28_ascii.md) | A byte-stored text type: representation shared with `String`, conversions, bounded form, layout |
 | 29 | [Core and gateway tiers](29_core_and_gateway_tiers.md) | Computed unit tiers, the determinism line, task and channel split, mixed-package split, how Core reaches the runtime |
-| 30 | [Purity and effects](30_purity_and_effects.md) | Two settled purity classes and the effect analysis |
+| 30 | [Purity and effects](30_purity_and_effects.md) | Two purity classes and the effect analysis |
 | 31 | [Incompleteness](31_incompleteness.md) | Rice's theorem accepted: sound by rule, incomplete by consequence, and the obligations that follow |
 | 32 | [Prover certificates](32_prover_certificates.md) | The Go prover is untrusted: the Lean analysis re-checks every unit, hash-bound verdicts, hints that only select |
 | 33 | [Translation validation](33_translation_validation.md) | Per-compile Lean check of the emitted LLVM IR against the core term through the OIR, certificates, op table, mutant gate |

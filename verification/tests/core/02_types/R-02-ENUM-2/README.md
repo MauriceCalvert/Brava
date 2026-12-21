@@ -9,3 +9,4 @@ Conformance fixtures for rule `R-02-ENUM-2`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-ENUM-2). |
+| [`run_cyclic_declaration_order.brava`](run_cyclic_declaration_order.brava) | Compiles and runs to the expected output (checks R-02-ENUM-2, R-02-CYCLIC-1). |

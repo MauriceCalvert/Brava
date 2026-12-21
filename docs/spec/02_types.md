@@ -84,9 +84,8 @@ intermediates (R-02-INT_RANGE-3), of the integer producers —
 `count()`, `'count`, `Discrete.ordinal` — and of integer
 named numbers (R-02-NAMEDNUM-1). It has no bounds and no storage of
 its own: there is one `Integral`, with no signed or unsigned flavour,
-and its behaviour is the same on every target. (`Integral` replaces
-the June `Count`, whose signed and unsigned flavours do not exist;
-`Count` is no longer a built-in name and is free for user types.)
+and its behaviour is the same on every target. `Count` is not a
+built-in name and is free for user types.
 
 <!-- R-02-COUNT-4, robust, E_INTEGRAL_STORAGE -->
 **Written only in parameter and return types.** Any code may write
@@ -205,7 +204,7 @@ type PoorScore      is Score 0..25               # subtype of Score
 Subtype-ness is conveyed by the presence of an explicit base type
 between `is` and the range literal. The `..` operator alone tells
 the parser this is a range; no `range` keyword. There is no
-`subtype` keyword either — both were removed.
+`subtype` keyword either.
 
 <!-- R-02-SUBTYPE-3, normal -->
 Parser one-token lookahead after `type X is Type_id`
@@ -969,8 +968,8 @@ representation where the two differ.
 
 ### 2.5.5 Cyclic enumerations
 
-*Non-normative status note.* Cyclic enumerations are specified and not
-yet implemented: `Cyclic` is not parsed. The reasoning is in
+*Non-normative status note.* Cyclic enumerations are implemented (finding
+#2635). The reasoning is in
 [`docs/rationale/38_modular_scales.md`](../rationale/38_modular_scales.md).
 
 Some labels wrap: after Sunday comes Monday, and after the pitch class B
@@ -1404,7 +1403,7 @@ The modes are those of `Math.Rounding`: `HalfEven`, `HalfUp` (ties
 away from zero), `HalfDown` (ties toward zero), `Floor`, `Ceiling`,
 `TowardZero`, `AwayFromZero` — the set of Java's `BigDecimal` and
 the IEEE 754-2008 decimal rounding attributes. `Math.quotient` is
-already a named rounding (Euclidean) and is unchanged.
+itself a named rounding (Euclidean).
 
 ## 2.11 Parameterised types — variance
 
@@ -1887,7 +1886,7 @@ unit is not one is rejected with `E_UNIT_MISSING`; any other value is
 rejected with `E_UNIT_MISMATCH` where its unit is commensurable with the
 slot's and with `E_DIMENSION_MISMATCH` where it is not. The literal zero
 is in the slot's unit. This rule is additional to the type rules, which
-are unchanged: a named value flows
+hold as stated: a named value flows
 only to its own type or to an ancestor (R-02-COUNT-8,
 R-02-SUBTYPE_ASSIGN-1), so two types of one unit stay distinct, and an
 intermediate adopts the slot's type and is proven within its range
@@ -1965,8 +1964,7 @@ weeks:  Weeks  = 7 * Day to Week                   # a static operand, judged by
 
 *Non-normative status note.* The straight scales of §2.15.1 are specified
 and implemented as far as §2.14 says. The modular scales of §2.15.2 are
-specified and not yet implemented: `modulo` and `centred` are not parsed.
-The reasoning is in
+implemented (finding #2635). The reasoning is in
 [`docs/rationale/38_modular_scales.md`](../rationale/38_modular_scales.md).
 
 A scale is a way of reading positions. It is straight (a line with a zero,

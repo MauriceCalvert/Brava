@@ -2,15 +2,13 @@
 
 Brava's earlier chapters claim that shared mutable state is impossible.
 Chapter 03 §3 says it outright; Chapter 10 builds the concurrency model
-on it. The language was designed with that assertion in mind from the
-start. This chapter records the audit that closed the gap between
-the assertion and the formal rules — and the two new constructs the
-audit produced.
+on it. This chapter records how the formal rules back that assertion,
+and the two constructs that close the gap between them.
 
 
 ## 1. The latent gap
 
-The pre-audit position rested on three rules:
+Three rules alone do not back the assertion:
 
 - `mutable` locals cannot escape a function (Chapter 03 §2).
 - Channels carry values, not references-to-locals (Chapter 03 §3).
@@ -18,33 +16,32 @@ The pre-audit position rested on three rules:
 
 These rules close the most common channels of mutation. They do not
 close all of them. A class with hidden mutable state, shared between
-two tasks via `@T` over a channel, would not have been rejected by any
-of them. Two readings of "class instance" were both consistent with
-the spec text:
+two tasks via `@T` over a channel, would not be rejected by any of
+them. Under these rules alone, two readings of "class instance" are
+both consistent:
 
 - *Imperative reading.* Methods may write fields of their first
   parameter; an `@Counter` shared across tasks races on `count`.
 - *Functional reading.* Class fields are immutable after construction;
   conceptually-updating methods return new instances.
 
-The rationale chapters had silently assumed the functional reading
-since 2025. The spec did not yet enforce it. The result was a textual
+Assuming the functional reading without enforcing it gives a textual
 guarantee with no compiler check — exactly the failure mode every
 other rejection in this rationale series exists to prevent (Chapter
 15 §1.4).
 
-The audit's purpose was to choose between the two readings explicitly,
-write the chosen one into the spec, and produce a structural theorem
-backed by mechanical enforcement.
+Brava therefore chooses between the two readings explicitly, writes the
+chosen one into the spec, and backs it with a structural theorem and
+mechanical enforcement.
 
 
 ## 2. Alternatives considered
 
-Three positions were on the table.
+Three positions are possible.
 
 ### Position A — Imperative classes, narrow rules
 
-Keep the existing rules. Accept that `@T`-shared classes can race on
+Keep the three rules above. Accept that `@T`-shared classes can race on
 hidden state. Document the gap as a non-claim ("data-race freedom
 applies only to mutable locals; classes are the programmer's
 responsibility").
@@ -93,12 +90,11 @@ manageable; §§4–7 work out the details.
 
 Three reasons, in order of weight.
 
-**The ground was already prepared.** Brava's String, List, Set, Map,
-and group types are already value-typed and immutable. Dead-value
-optimisation (Chapter 03 §4) already turns persistent operations into
-in-place mutation when the source is dead. The persistent-data
-infrastructure existed; classes were the one type kind not yet
-participating. Position C is consistent extrapolation, not a new
+**The ground is prepared.** Brava's String, List, Set, Map and group
+types are value-typed and immutable. Dead-value optimisation (Chapter
+03 §4) turns persistent operations into in-place mutation when the
+source is dead. Position C extends the same persistent-data
+infrastructure to classes: consistent extrapolation, not a new
 discipline.
 
 **The rule is structural.** The compiler check is "can this type
@@ -107,17 +103,15 @@ There is no tag to forget, no capability to specify, no annotation
 to maintain. Every existing class either satisfies the rule or does
 not, and the answer is fully determined by the type definition.
 
-**The audit found no breakage.** A `grep` over `examples/` and
-`standard_source/` for class-field assignments (`<binding>.<field> =
-...`) produced no matches. Every existing class already returns new
-instances from its update methods. The rule formalises prevailing
-practice; it does not require a single line of existing Brava code to
-be rewritten.
+**The rule matches practice.** Brava classes return new instances
+from their update methods; no class in `examples/` or
+`standard_source/` assigns a class field (`<binding>.<field> = ...`).
+The rule formalises that practice.
 
 These three together are decisive. Position B's capability machinery
-would have been justified only if practice were already imperative
-and forcing it functional would break code. Practice was already
-functional, and the only thing missing was the compiler check.
+would be justified only if practice were imperative and forcing it
+functional would break code. Practice is functional, and the rule adds
+the compiler check.
 
 
 ## 4. Class field immutability
@@ -140,8 +134,8 @@ There is no qualifier that turns mutation back on. The rule is
 structural, not annotated.
 
 The rule scopes to classes — the only construct that wraps hidden
-state with operations. Groups expose their members directly and were
-never writable through methods; `mutable` locals are scratch within a
+state with operations. Groups expose their members directly and are
+not writable through methods; `mutable` locals are scratch within a
 single function (Chapter 03 §2) and never escape.
 
 A class that needs to wrap genuinely mutable state — a file handle, a
@@ -222,9 +216,9 @@ the sendable predicate.
 
 Position C's headline cost is that imperative method bodies do not
 work. Without an ergonomic replacement, every "update" reads as a
-seven-line constructor call repeating every field. This was the
-single largest objection during the audit, and it is addressed by
-copy with changes (spec §7.4.2, §4.1.2): a class declares a template
+seven-line constructor call repeating every field. This is the
+single largest objection to Position C, and copy with changes answers
+it (spec §7.4.2, §4.1.2): a class declares a template
 constructor, and every update calls it with `from`.
 
 ```brava
@@ -245,7 +239,7 @@ end deposit
 The template constructor assigns only the changed fields; every other
 field is copied from `old`, and the constructor's `require` clauses run
 on every update. Groups use the same call spelling at any call site
-(`Date(from d, day = 16)`). The 2026-06 positional form
+(`Date(from d, day = 16)`). The rejected positional form
 (`Account(a, balance = …)`) is recorded in [chapter 15](15_what_was_rejected.md)
 §9.26.
 
@@ -257,7 +251,7 @@ the source is dead immediately after the call:
 account = Account(account, balance = ...)
 ```
 
-The compiler's existing dead-value analysis (Chapter 03 §4) recognises
+The compiler's dead-value analysis (Chapter 03 §4) recognises
 this and emits in-place field update. The same machinery that turns
 `names = append(names, x)` into in-place append turns
 `account = Account(account, balance = ...)` into in-place field
@@ -323,7 +317,7 @@ still a different mental model.
 **Hot-loop performance depends on dead-value optimisation.** When a
 loop updates a class instance every iteration, the optimiser
 recognises the dead-source pattern and emits in-place writes. The
-optimisation is well-understood and already in place for collections
+optimisation is well-understood and in place for collections
 (Chapter 03 §4); extending it to class fields is mechanical, but the
 programmer pays attention to it in the same way they pay attention
 to it for collections. For genuinely performance-critical inner
@@ -343,9 +337,9 @@ These costs are paid by every program. They are not optional.
 
 ## 10. What this gains
 
-**The headline claim becomes a theorem.** The sentence "shared
-mutable state is impossible in Brava" stops being a stated principle
-and becomes a structural property of the type system. Every value
+**The headline claim is a theorem.** The sentence "shared mutable
+state is impossible in Brava" is not a stated principle but a
+structural property of the type system. Every value
 visible to two tasks is either immutable or is a `Channel`. There
 is no third case, and no program can construct one.
 
@@ -363,8 +357,8 @@ visibility ordering bugs from missing memory barriers — all of these
 require shared mutable state. None of them can occur.
 
 **The safety claims document writes itself.** Claim C5 of [the claims document](../claims.md)
-becomes a single positive theorem with five citations into the spec.
-Before the audit, the same claim needed a hedge; after it, the hedge is gone.
+is a single positive theorem with five citations into the spec, with
+no hedge.
 
 **The certification story improves.** Brava is not pursuing avionics
 qualification. But the *amenability* to future
@@ -375,9 +369,8 @@ class instances; the structure rules it out.
 
 **The marketing line is honest.** "Brava prevents shared mutable
 state by construction" is a sentence that can be defended in front
-of the safety community without footnotes. The decision to pursue
-Position C, rather than Position A or B, is what makes that sentence
-defensible.
+of the safety community without footnotes. Position C, rather than
+Position A or B, is what makes that sentence defensible.
 
 
 ## 11. Cross-references
@@ -391,8 +384,8 @@ The rules:
 
 Existing chapters consistent with the position:
 
-- Chapter 03 §3 — "No shared mutable state" was the assertion this
-  audit set out to defend.
+- Chapter 03 §3 — "No shared mutable state", the assertion this
+  chapter backs.
 - Chapter 03 §4 — Dead-value optimisation; covers the performance of
   copy with changes (`from`).
 - Chapter 03 §7 — The snapshot pattern; the resource-actor pattern
@@ -401,9 +394,9 @@ Existing chapters consistent with the position:
   predicate.
 - Chapter 11 §4 — `Releasable` and `with`; the resource-actor pattern
   (§8) wraps a `with` in a task.
-- Chapter 15 §1.4 — Shared mutable state was rejected at the
+- Chapter 15 §1.4 — Shared mutable state is rejected at the
   language level. Position C operationalises that rejection.
-- Chapter 15 §5.4 — Transfer of `Releasable` through channels was
+- Chapter 15 §5.4 — Transfer of `Releasable` through channels is
   rejected for separate reasons (ownership transfer through channels).
   Position C subsumes this rejection: a `Releasable` is non-sendable,
   so the question of ownership transfer does not arise.
@@ -422,7 +415,7 @@ R-15-CAT-4), which a safety case cannot accept; JPL's Power of Ten
 rules, MISRA C and DO-178C practice all impose that restriction, and
 Ada expresses it as compiler-enforced restrictions.
 
-**The chosen solution**. Brava's design already
+**The chosen solution**. Brava's design
 removes the first two failures: the compiler inserts every count
 change, and references are immutable, so cycles cannot be built
 (§8.6.1). Shared counts are atomic (spec R-00-PERF-3) and release is
@@ -450,13 +443,13 @@ freedom from allocation is a property of the reachable call graph,
 which only the whole program knows — as for the C-export check
 (§16.8.2). A *Budgeted* discipline (a per-task memory budget, after
 Erlang's per-process heap limit and Ada's `Storage_Size`, the
-allocating task paying for a value until it is released) was designed
+allocating task paying for a value until it is released) is designed
 and deferred: per-object accounting would be the one substantial
-run-time cost; until it returns, separate processes with
+run-time cost; meanwhile, separate processes with
 operating-system memory limits give the same isolation.
 The precedents are Ada's `No_Standard_Allocators_After_Elaboration`,
 `No_Recursion`, bounded containers and the Ravenscar task
-restrictions; the floor panic sink (§15.8.6) already ran
+restrictions; the floor panic sink (§15.8.6) runs
 allocation-free.
 
 
@@ -474,4 +467,4 @@ allocation-free.
 The result is a language in which *every value visible to two tasks
 is either immutable or is a `Channel`*. This is the strong form of
 the safety claim. It is structural, not asserted; mechanical, not
-reviewed. The audit's purpose was to make it so.
+reviewed.

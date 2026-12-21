@@ -16,7 +16,7 @@ A running Brava process executes the code it was launched with for
 its entire lifetime. Replacing the code means terminating the
 process and starting a new one.
 
-The `.bravai` linkage format, fixed in v2.2, encodes this commitment:
+The `.bravai` linkage format encodes this commitment:
 a binary's package set is determined at link time and stable for the
 process lifetime. The runtime serves one fixed code image, and every
 call site resolves to that image's address at link time.

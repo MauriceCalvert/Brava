@@ -206,6 +206,37 @@ def main():
              "against the previous kernels (20,000 arguments per function and tier, identical "
              "outputs) were re-run on this version; the sweeps of the other functions ran on "
              "previous versions of the group, whose sources for them are byte-identical.")
+    L.append("")
+    L.append("Revision: the binary64 `cbrt` kernel was restructured to meet the engineering law "
+             "BL-8: one Newton step is a function (`cbrt_newton_step`) called three times. The "
+             "arithmetic is unchanged and every result bit-identical; the sweep of `cbrt` "
+             "(108,222 inputs, 0 mismatches) and a comparison of 28,222 arguments against the "
+             "previous kernel (identical outputs) were re-run on this version.")
+    L.append("")
+    L.append("Revision: the binary64 `exp` kernels were restructured to meet the engineering law "
+             "BL-8: the placement of |x|, the index N, the exact reduction, the series and the "
+             "rounding are stage functions of the generated package, the multi-word steps are the "
+             "helpers of `wide_words`. Every result is bit-identical to the previous version; the "
+             "sweep of `exp` (108,008 inputs, 0 mismatches) and the comparison against the previous "
+             "kernels with the 128-bit and the 256-bit tier forced first (28,008 arguments each, "
+             "identical outputs) were re-run on this version.")
+    L.append("")
+    L.append("Revision: the binary64 `ln`, `log2` and `log10` kernels were restructured to meet the "
+             "engineering law BL-8: the near-1 path and the far path are chains of stage functions "
+             "of the generated package over the helpers of `wide_words`. Every result is "
+             "bit-identical to the previous version; the sweeps of the three functions "
+             "(108,154 inputs each, 0 mismatches) and the comparison against the previous kernels "
+             "with the 128-bit and the 256-bit tier forced first (28,154 arguments each, identical "
+             "outputs) were re-run on this version.")
+    L.append("")
+    L.append("Revision: the binary64 `sin`, `cos` and `tan` kernels were restructured to meet the "
+             "engineering law BL-8: the reduction, the series, the Newton reciprocal of `tan` and "
+             "the rounding are stage functions of the generated package over the helpers of "
+             "`wide_words`. Every result is bit-identical to the previous version; the sweeps of the "
+             "three functions (about 100,000 inputs each, 0 mismatches, Payne-Hanek arguments "
+             "included) and the comparison against the previous kernels with the 128-bit and the "
+             "256-bit tier forced first (23,008, 23,008 and 20,008 arguments, identical outputs) "
+             "were re-run on this version.")
     (EV / "report.md").write_text("\n".join(L) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {EV / 'report.md'}")
 

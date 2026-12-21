@@ -99,7 +99,7 @@ One row per normative rule `R-12-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
@@ -115,13 +115,13 @@ These directories are named for a rule id that is not, or is no longer, a rule c
 | [R-12-COV-RES-HIDDEN-BARE](R-12-COV-RES-HIDDEN-BARE/README.md) | R-12-VIS-INTERNAL | `fixture/`, `neg_internal_bare.brava`, `neg_private_bare.brava` |
 | [R-12-COV-RES-USE-BROKEN](R-12-COV-RES-USE-BROKEN/README.md) | R-12-USE-4 | `fixture/`, `neg_use_broken.brava` |
 | [R-12-COV-RES-USE-DOTTED](R-12-COV-RES-USE-DOTTED/README.md) | R-12-USE-4 | `neg_dotted_through_class.brava`, `neg_dotted_through_type.brava` |
-| [R-12-DISK-1](R-12-DISK-1/README.md) | R-12-DISK-1 (the directory's own id is retired) | `pos.brava` |
-| [R-12-DISK-3](R-12-DISK-3/README.md) | R-12-DISK-3 (the directory's own id is retired) | `pos.brava` |
-| [R-12-DISK-4](R-12-DISK-4/README.md) | — (the directory's own id is retired) | `Disk4Dir/` |
+| [R-12-DISK-1](R-12-DISK-1/README.md) | R-12-DISK-1 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-12-DISK-3](R-12-DISK-3/README.md) | R-12-DISK-3 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-12-DISK-4](R-12-DISK-4/README.md) | — (the directory's own id is not a rule id) | `Disk4Dir/` |
 | [R-12-DISK-CASEFOLD](R-12-DISK-CASEFOLD/README.md) | R-12-DISK-CASEFOLD | `pos.brava` |
 | [R-12-FIX-CONSTCALL](R-12-FIX-CONSTCALL/README.md) | R-12-CONST-1 | `fixture/`, `pos.brava` |
 | [R-12-FIX-PROVIDERCHECK](R-12-FIX-PROVIDERCHECK/README.md) | R-12-IMPL-5, R-00-IMMUT-1 | `fixture/`, `manifest.brava`, `neg.brava` |
-| [R-12-MULTIFILE-7](R-12-MULTIFILE-7/README.md) | R-12-MULTIFILE-7 (the directory's own id is retired) | `pos.brava` |
+| [R-12-MULTIFILE-7](R-12-MULTIFILE-7/README.md) | R-12-MULTIFILE-7 (the directory's own id is not a rule id) | `pos.brava` |
 
 ## Generated type-matrix fixtures
 

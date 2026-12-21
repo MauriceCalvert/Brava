@@ -261,6 +261,9 @@ type tryCtx struct {
 }
 
 type fbuild struct {
+	// wholeUnion: the identifier whose read is the variable itself, not the
+	// member a `case` arm narrowed it to (narrowTarget)
+	wholeUnion *parse.IdentExpr
 	// rebind: the call the statement being built binds to a variable
 	// (sole.go)
 	rebind rebindCtx
@@ -1777,7 +1780,7 @@ func (b *fbuild) ifStmt(st *parse.IfStmt) {
 // reraise >= 0 is a try handler's record: an unmatched payload re-raises
 // it instead.
 func (b *fbuild) caseStmt(st *parse.CaseStmt, reraise int) {
-	subj := b.expr(st.Subject)
+	subj := b.wholeRead(st.Subject)
 	join := b.block("case.end")
 	for _, w := range st.Whens {
 		if w.Pattern.Others {
@@ -3356,12 +3359,8 @@ func (b *fbuild) ident(x *parse.IdentExpr) int {
 		// a union read where a `case` arm narrowed it (§5.4): the
 		// payload of the variant the arm selected, a projection
 		// (an `@U` narrowed to present, then by a `case` arm: likewise)
-		if sym := b.cr.Refs[x]; sym != nil && sym.Type != nil && (sym.Type.Kind == check.TkUnion ||
-			sym.Type.Kind == check.TkRef && sym.Type.Elem != nil && sym.Type.Elem.Kind == check.TkUnion) && b.f.Vars[v].Kind.Ref {
-			if nt := b.cr.TypeOf[x]; nt != nil && nt != sym.Type && nt.Kind != check.TkUnion && nt.Kind != check.TkBad && nt.Kind != check.TkRef {
-				k := b.kind(nt, "narrow")
-				return b.op1(CGet, "narrow", x, b.debugUnionRead(x), k, Arg{v, Val})
-			}
+		if nt := b.narrowTarget(x, v); nt != nil {
+			return b.op1(CGet, "narrow", x, b.debugUnionRead(x), b.kind(nt, "narrow"), Arg{v, Val})
 		}
 		return v
 	}
@@ -3401,6 +3400,68 @@ func (b *fbuild) ident(x *parse.IdentExpr) int {
 		return b.konst(Raw, name, x)
 	}
 	return b.op1(CPrim, "constant:"+name, x, true, k)
+}
+
+// MemberPath is the tags leading from the union ut down to its member nt
+// through members that are unions themselves (nil when nt is no member at
+// any depth).
+func MemberPath(ut, nt *check.TypeInfo, depth int) []int {
+	if ut == nil || ut.Kind != check.TkUnion || depth > 8 {
+		return nil
+	}
+	for i, c := range ut.Cases {
+		if c.Type != nil && c.Type == nt {
+			return []int{i}
+		}
+	}
+	for i, c := range ut.Cases {
+		if c.Type != nil && c.Type.Kind == check.TkUnion {
+			if p := MemberPath(c.Type, nt, depth+1); p != nil {
+				return append([]int{i}, p...)
+			}
+		}
+	}
+	return nil
+}
+
+// wholeRead builds the read of x, an identifier read as the variable itself
+// (narrowTarget).
+func (b *fbuild) wholeRead(x parse.Expr) int {
+	id, ok := x.(*parse.IdentExpr)
+	if !ok {
+		return b.expr(x)
+	}
+	saved := b.wholeUnion
+	b.wholeUnion = id
+	defer func() { b.wholeUnion = saved }()
+	return b.expr(x)
+}
+
+// narrowTarget is the type a read of the union variable x (bound to v) is
+// projected to, nil when it is the variable itself: the type the checker
+// gave the read when a `case` arm narrowed it to a member. A member that is a
+// union itself (`when Shape` of a `Shape | Text`) is projected to its own
+// box too (R-05-COMPOSE-3, R-05-NARROW-2; finding 3052), except where the
+// emitter finds the member by path from the variable: the subject of a case
+// (caseMatch) and the object of a variant field read (variantField), which
+// the builder marks (wholeUnion).
+func (b *fbuild) narrowTarget(x *parse.IdentExpr, v int) *check.TypeInfo {
+	sym := b.cr.Refs[x]
+	if sym == nil || sym.Type == nil || !b.f.Vars[v].Kind.Ref {
+		return nil
+	}
+	ut := sym.Type
+	if ut.Kind == check.TkRef {
+		ut = ut.Elem
+	}
+	nt := b.cr.TypeOf[x]
+	if ut == nil || ut.Kind != check.TkUnion || nt == nil || nt == sym.Type || nt.Kind == check.TkBad || nt.Kind == check.TkRef {
+		return nil
+	}
+	if nt.Kind == check.TkUnion && (b.wholeUnion == x || MemberPath(ut, nt, 0) == nil) {
+		return nil
+	}
+	return nt
 }
 
 // negatedWideLiteral: x is an integer literal whose value is past the
@@ -3570,7 +3631,7 @@ func (b *fbuild) member(x *parse.MemberExpr) int {
 		}
 		return b.op1(CPrim, "constant:"+x.Member.Name, x, true, k)
 	}
-	obj := b.expr(x.Object)
+	obj := b.wholeRead(x.Object)
 	k := b.result(x)
 	ty := b.typeOf(x.Object)
 	// a debug build checks the object's presence and tag and the field's

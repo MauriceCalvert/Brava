@@ -96,13 +96,12 @@ arithmetic on it, and `Quantity(L) * Quantity(T)` has no way to name its
 result. Unit equality is an equational theory (commutative, associative,
 with inverses), which is exactly what a nominal type system cannot
 state and what a checker implements once. The representation stays the
-numeric type it always was.
+plain numeric type.
 
 **Why the unit, and not the kind.** Addition and comparison need the
 same unit, and a `Torque` is still not an `Energy` wherever one is
-passed, returned or stored, because type names govern direct flow as
-they always have. Brava already had the declaration of kind: it is the
-type name. Where two kinds must stay apart inside arithmetic as well,
+passed, returned or stored, because type names govern direct flow.
+Brava's declaration of kind is the type name. Where two kinds must stay apart inside arithmetic as well,
 they get different units, and a base unit is one line; the catalogue
 does this for the three cases with a record of harm, the radian, the
 sievert and the bit. The SI defines the hertz and the becquerel as the

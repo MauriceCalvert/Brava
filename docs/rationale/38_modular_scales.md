@@ -4,7 +4,7 @@ Why a Brava scale can be a circle, why moving along it cannot fail, and why
 the difference of two points on it is asked for by name. The rules are
 §2.15.2 and §2.5.5, with R-17-DISC-5 and the collection key rule R-07-COLL-KEY-1.
 This chapter is the reasoning in short; the full design study, with its
-sources and decisions, is not yet published. The facility is specified and not yet implemented.
+sources and decisions, is not yet published. The facility is implemented (finding #2635).
 
 ## The problem
 

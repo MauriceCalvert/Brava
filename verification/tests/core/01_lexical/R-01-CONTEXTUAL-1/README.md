@@ -10,5 +10,6 @@ Conformance fixtures for rule `R-01-CONTEXTUAL-1`, defined in [its specification
 |---|---|
 | [`adjacent_next_identifier.brava`](adjacent_next_identifier.brava) | Compiles and runs to the expected output (checks R-01-CONTEXTUAL-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-01-CONTEXTUAL-1, R-10-NEXT-1). |
+| [`pos_modular_words.brava`](pos_modular_words.brava) | Compiles and runs to the expected output (checks R-01-CONTEXTUAL-1). |
 | [`pos_provides_identifier.brava`](pos_provides_identifier.brava) | Compiles and runs to the expected output (checks R-01-CONTEXTUAL-1, R-12-IMPL-1). |
 | [`pos_unit_words.brava`](pos_unit_words.brava) | Compiles and runs to the expected output (checks R-01-CONTEXTUAL-1). |

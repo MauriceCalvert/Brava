@@ -116,11 +116,12 @@ an explicit form there would document nothing.
 can be lost — widening a decimal, integer to decimal, integer to float
 within the mantissa's exact range. Every loss of precision is a call to
 `round` with a mode the programmer names; there is no default
-(§2.10, §17.4). Three reasons. *Undefined behaviour:* float-to-decimal
-was lowered through an unchecked `fptosi`, so `Currency(1e38)` was
+(§2.10, §17.4). Three reasons. *Undefined behaviour:* a float-to-decimal
+conversion lowered through an unchecked `fptosi` makes `Currency(1e38)`
 LLVM poison, not a panic. *Wrong answers:* `0.29 × 100` as a double is
-28.999999999999996, so truncation made `Currency(0.29)` 0.28, and a
-double's ~16 digits silently lost precision on wide decimal types.
+28.999999999999996, so a truncating conversion makes `Currency(0.29)`
+0.28, and a double's ~16 digits silently lose precision on wide decimal
+types.
 *Implicit rounding hides a decision:* half-to-even suits statistics
 but is legally wrong elsewhere — euro conversion (Regulation 1103/97)
 rounds ties up, Swiss cash rounds to 0.05, a pixel index wants `Floor`
@@ -128,8 +129,9 @@ and a page count `Ceiling`. The mode set is Java `BigDecimal`'s and the
 IEEE 754-2008 decimal rounding attributes. Decimal and float never
 convert directly: exact money and approximate measurement are
 different promises, and the crossing goes through a named integer type
-that states the unit (`cents`). The earlier implicit half-to-even
-conversions are recorded in [chapter 15](15_what_was_rejected.md) §9.5.
+that states the unit (`cents`). Implicit half-to-even conversion, the
+rejected alternative, is discussed in [chapter 15](15_what_was_rejected.md)
+§9.5.
 
 See §2.3.1, §2.10.
 
@@ -203,22 +205,21 @@ storage layouts — the programmer declares the range type that says so
 (`type PortNumber is 0..65535`). Signed quantities likewise get their
 own declared range type.
 
-**Why users may write it in signatures**. With the name visible only to the standard library,
+**Why users may write it in signatures**. If the name were visible only to the standard library,
 `count()` and `"[]"` could accept or return any integer, while a
-user's `nth` had to pick one range type and force conversions on every
-caller using another. Allowing `Integral` in parameters and returns
+user's `nth` would have to pick one range type and force conversions on
+every caller using another. Allowing `Integral` in parameters and returns
 gives user code the same power without allowing it to be stored, so
 every stored integer still has a named bounded range. The storage
 prohibition (`E_INTEGRAL_STORAGE`) is the price of a nameable courier;
 the error message says what to do. `Integral` says "any integer"
-without the non-negative suggestion of the old `Count`, and the integer
-half of the named-number model (§2.12) was already this concept —
+without the non-negative suggestion of a name such as `Count`, and the
+integer half of the named-number model (§2.12) is this same concept —
 exact, unbounded in meaning, never stored, converting at the use site —
-so one concept replaces two. The stdlib-only name of 2026-10-24 is
-recorded in [chapter 15](15_what_was_rejected.md) §9.23. The
-two flavours of the former `Count`, its word-width storage and the
-prohibition on arithmetic are recorded in [chapter 15](15_what_was_rejected.md)
-§9.4.
+so one concept serves both. A name visible only to the standard library
+is discussed in [chapter 15](15_what_was_rejected.md) §9.23; a `Count`
+type with two flavours, word-width storage and no arithmetic is
+discussed in [chapter 15](15_what_was_rejected.md) §9.4.
 
 **Exact arithmetic, checks at binding.** Integer arithmetic is exact:
 every intermediate holds its true mathematical value and is not
@@ -237,7 +238,7 @@ target. GNAT's "minimized" overflow mode uses the same technique; Brava
 makes it the only mode and enforces the ceiling at compile time. The
 formal semantics uses plain integers, and the implementation proof is
 interval arithmetic — each chosen width contains its computed range.
-Word-width evaluation, the earlier rule, is recorded in
+Word-width evaluation, the rejected alternative, is discussed in
 [chapter 15](15_what_was_rejected.md) §9.3.
 
 **Why.** Storage must commit to a bounded domain because the range is
@@ -391,13 +392,13 @@ is free.
 
 ## 8. Text is a list of code points
 
-**The problem.** Text was the last special type. A `String` class had
-its own indexing, iteration and UTF-8 representation, specified apart
-from `List`; a character was a one-character `String`; DNA, playing
-cards or Morse code, which are also sequences of symbols, got none of
-text's literals or operations; and an invalid-UTF-8 value had to be
-kept out by a checked constructor and an invariant stated separately
-from the type.
+**The problem.** Text is easily made a special type. A `String` class
+with its own indexing, iteration and UTF-8 representation is specified
+apart from `List`; a character becomes a one-character `String`; DNA,
+playing cards or Morse code, which are also sequences of symbols, get
+none of text's literals or operations; and an invalid-UTF-8 value has
+to be kept out by a checked constructor and an invariant stated
+separately from the type.
 
 **The chosen solution**. `CodePoint` is an ordinary
 enumeration of every Unicode scalar value, declared in `Core` as a
@@ -429,13 +430,12 @@ lets text, DNA, cards and Morse share literals, positional operations
 and conversions, with nothing added for text alone.
 
 *Validity by construction.* The enumeration has no surrogate members,
-so no `List(CodePoint)` can be invalid. The checked constructor, the
-UTF-8 invariant and the O(N) indexing note all became unnecessary.
+so no `List(CodePoint)` can be invalid. Validity needs no checked
+constructor and no separate UTF-8 invariant, and indexing is O(1).
 
 *The surface matches the core.* Featherweight Brava (chapter 27)
-already defined a string as a list of code points; the surface
-language now says the same, so the proofs cover text without a
-translation rule.
+defines a string as a list of code points, and so does the surface
+language, so the proofs cover text without a translation rule.
 
 *Proof stops at gateways.* Parsers are pure, deterministic and among
 the most bug-prone code written. Keeping them on the pure side of the
@@ -445,7 +445,7 @@ result: decoding bytes already in hand is pure; reading them, the
 operating system's names (`OsName`) and locale collation are not.
 
 *Storage is premature optimisation.* A plain four-byte store gives
-O(1) indexing now. If memory ever matters, a per-string width of one,
+O(1) indexing. If memory ever matters, a per-string width of one,
 two or four bytes keeps O(1) and changes nothing visible. A UTF-8 store
 with O(n) indexing is ruled out by the O(1) promise — the C++
 `vector<bool>` trap of a container whose cost model differs from its
@@ -456,10 +456,10 @@ it takes its type from context like a number, and an
 ambiguous one is qualified with a type-name call, `Base("A")`, a
 static literal conversion. Glyph attributes use the
 existing names: position is `'ordinal` and the next member
-`Discrete.succ`; `'code` is new because the number of a
+`Discrete.succ`; `'code` exists because the number of a
 `CodePoint` is not its position above U+D7FF.
 
-The 24 Oct 2026 rules on exact code-point sequences now hold by
+The rules on exact code-point sequences hold by
 construction: equality is `List` equality, ordering is `List`'s
 lexicographic order over code points, and every value is valid.
 
@@ -470,10 +470,10 @@ lexicographic order over code points, and every value is valid.
 | Ada `Character` and `String` | A character type is an enumeration; character literals are enumeration literals; string literals for arrays of such types | Runs in declarations; name and glyph separate; derived conversions; one name, no array/string split; no character literals, one quoted form typed by context |
 | Swift `String` | Text as a sequence under a shared positional contract | Code points, not grapheme clusters; O(1) indexing |
 | Rust `OsString` | Operating-system names as their own type, not text | Equality only; both conversions fallible |
-| Python PEP 393 | Adaptive-width storage as the later optimisation | Not adopted now |
+| Python PEP 393 | Adaptive-width storage as a possible optimisation | Not adopted |
 
-Chapter 15 §9.30 records the superseded position (text is one type; a
-character is a one-character `String`).
+Chapter 15 §9.30 discusses the rejected alternative (text is one type;
+a character is a one-character `String`).
 
 
 ## 9. Bytes are an encoding
@@ -499,13 +499,13 @@ shown: String = Utf8.decode_replacing(untrusted)           # lossy, named
 **Why.** Text processing needs code-point semantics ("the fifth
 character", "the width for padding"); wire protocols need byte
 semantics. Putting the bytes behind a named encoding keeps both
-available and impossible to confuse, and it removes the panicking
-`from_bytes`: a decode that panics on bad data is a run-time failure
+available and impossible to confuse, and it leaves no panicking
+decode: a decode that panics on bad data is a run-time failure
 no proof can rule out, so the one decode returns a
 `Result`, and lossy decoding is a separate function whose name says
 so. A source that does not promise UTF-8 at all — an operating-system
 name — gets its own type, `OsName`, rather than a `String` that might
-not be one. Chapter 15 §9.31 records the superseded position.
+not be one. Chapter 15 §9.31 discusses the rejected alternative.
 
 
 ## 10. Type attributes
@@ -613,15 +613,15 @@ it does not.
 `sum` of an empty sequence is `0`, the additive identity (§17.2): every `Numeric` type — integer ranges, `digits`, `delta` —
 has one, so the empty fold has a natural answer and needs no proof of
 non-emptiness. `average` of an empty sequence has none (it would divide
-by zero) and still requires a non-empty sequence. The superseded
-"empty sum panics" position is in [chapter 15](15_what_was_rejected.md) §9.39.
+by zero) and requires a non-empty sequence. The rejected alternative,
+an empty sum that panics, is in [chapter 15](15_what_was_rejected.md) §9.39.
 
 **Approximate and Exact**. `Numeric` is joined by two built-in contracts,
 `Approximate` (every `digits` type) and `Exact` (every `delta` type),
 satisfied by definition and usable only as placeholder constraints
 (spec R-06-STD-3). Real types have no supertype, so a maths library
-written against one type — `Coordinate`, `digits 6` — silently cut a
-`digits 15` argument to single precision and back. Generic signatures
+written against one type — `Coordinate`, `digits 6` — would silently
+cut a `digits 15` argument to single precision and back. Generic signatures
 (`sqrt(x: T: Approximate) return T`) give each instance its argument's
 own width, which is also what correct rounding needs: each instance
 rounds once to its own format. Reals cannot use the `Integral` approach:
@@ -665,14 +665,14 @@ rather than an operator, and the rejected alternatives.
 ## 14. Unions carry one tag per value
 
 **The problem.** A union value is "exactly one of the listed types, and
-the compiler knows which" (§5), but three gaps made the claim false.
-Overlapping members made tags ambiguous: with `Index | PositiveIndex`,
-implicit narrower→wider assignment lets a `PositiveIndex` value — or
-the literal `5` — fit both members, and `case` dispatch depends on the
-answer. Nested injection (`Circle` into `Drawable` via `Shape`) was
-never specified. And equality contradicted itself: direct `==` on a
-union of Equatable members compiled, yet such a union was "not
-Equatable", so it could not be a `Set` element.
+the compiler knows which" (§5), and three gaps can make the claim
+false. Overlapping members make tags ambiguous: with `Index |
+PositiveIndex`, implicit narrower→wider assignment lets a
+`PositiveIndex` value — or the literal `5` — fit both members, and
+`case` dispatch depends on the answer. Nested injection (`Circle` into
+`Drawable` via `Shape`) needs a defined path. And equality must agree
+with itself: if direct `==` on a union of Equatable members compiles
+while such a union is "not Equatable", it cannot be a `Set` element.
 
 **The chosen solution.** Members are disjoint (no ancestor/descendant
 pair; sibling nominal types are fine); a value enters through the one
@@ -692,16 +692,16 @@ standard tagged-sum model the formal core needs — and direct `==`,
 **The problem.** An enumeration has a declaration order whether or not
 its values are meaningfully ordered. `Day` and `TrafficLight` need
 `'first`, `'range` and iteration; only some enumerations (`Rank`,
-`Severity`) mean something by `<`. The spec called every enumeration
-"ordered" and `Comparable`, although the 2026-04-22 decision had made
-`Comparable` opt-in. And a literal shared by two enumerations
-(`TrafficLight.Red`, `Colour.Red`) was neither defined nor forbidden.
+`Severity`) mean something by `<`. Calling every enumeration "ordered"
+and `Comparable` conflates the two. And a literal shared by two
+enumerations (`TrafficLight.Red`, `Colour.Red`) needs a defined
+meaning.
 
 **The chosen solution.** Declaration order is structural and drives
 `'first`, `'last`, `'range`, `for`, `Monday..Friday` and
 `succ`/`pred` for every enumeration. The comparison operators exist
 only on an enumeration declared `Comparable`, written before the
-variant list as the April amendment chose: `type Rank is Comparable
+variant list: `type Rank is Comparable
 (Six, ..., As)`. Literals are scoped to their type: the qualified
 `Colour.Red` is always legal, and a bare literal resolves by lookup —
 unique among visible enumerations, or the choice of a `case` on its
@@ -713,40 +713,38 @@ rank can be compared. An enumeration is then a union of data-free
 variants plus declaration order; giving both the same scoping rule
 keeps that door open.
 
-**Names by lookup, literals by context**. Union variants now follow the same
-rule: R-05-BARE-1 used to resolve a bare variant against the expected
-type of an annotation, a return or a parameter, so `cmd: Command = Quit`
-was legal while the same `Quit` elsewhere needed qualifying. A reader
+**Names by lookup, literals by context**. Union variants follow the same
+rule (R-05-BARE-1): a bare variant is not resolved against the expected
+type of an annotation, a return or a parameter, which would make
+`cmd: Command = Quit` legal while the same `Quit` elsewhere needed
+qualifying. A reader
 should know what a bare name means from the name and what is visible,
 without working out the expected type; the `case` exception costs
 nothing, since the scrutinee fixes the type outright. Literals — numbers,
-strings — still take their type from context, because a literal names
+strings — take their type from context, because a literal names
 no declaration. A type-name call `X(...)` likewise has one meaning per
-kind of `X`, found by lookup: the old claim that types and values are
-told apart by spelling was false for literals and variants, which are
-spelled like types ([chapter 15](15_what_was_rejected.md) §9.24).
+kind of `X`, found by lookup: types and values cannot be told apart by
+spelling, since literals and variants are spelled like types
+([chapter 15](15_what_was_rejected.md) §9.24).
 
 **Enumerations are variant lists**. An
-enumeration is no longer a separate construct: `(...)` declares new
+enumeration is not a separate construct: `(...)` declares new
 variants, with or without data, and `A | B` only combines types that
 already exist. An enumeration is the discrete case — a variant list
 whose variants carry no data — and its order, `'range` and `Discrete`
 follow from that alone. Every rule about variants is then stated once.
-Mixing new variants and existing types in one declaration was removed:
-a data-free name in a union block could be a new variant or an existing
-type depending on what happened to be visible, so declaring an unrelated
+One declaration does not mix new variants and existing types: in a
+mixed union block a data-free name could be a new variant or an existing
+type depending on what happens to be visible, so declaring an unrelated
 type elsewhere could change a union's meaning silently. With two forms
 the syntax decides; the cost is one line, naming the variant list first.
 
 
 ## 16. Number formatting is exact
 
-**The problem.** The `:.N` specifier rounded without naming a mode,
-contradicting the rule that every rounding is named (§2). Its
-description treated `digits` as a scaled decimal integer, the model
-from before `delta` became the decimal type. Default float output was
-unspecified, and platform `printf`-style conversion differs between C
-libraries, which would break the bit-identical promise at the very
+**The problem.** A `:.N` format specifier rounds without naming a
+mode, contradicting the rule that every rounding is named (§2). Platform
+`printf`-style conversion differs between C libraries, which would break the bit-identical promise at the very
 point where a program's results become visible.
 
 **The chosen solution.** Default formatting is exact or
@@ -756,8 +754,8 @@ with Ryū, under a fixed rule for when an exponent appears, always with
 a decimal point (`3.0`, so a real never reads as an integer, chapter 15 §9.41), and never `-0`; decimals print exactly at their
 own scale (`Currency` always two places), with at least one place;
 integers, enumerations and Booleans print exactly; a derived
-group prints `Name(field = value, …)`. `:.N` is deleted; fewer digits
-are a named rounding, `fixed(x, places, mode)`.
+group prints `Name(field = value, …)`. There is no `:.N` specifier;
+fewer digits are a named rounding, `fixed(x, places, mode)`.
 
 **Why.** Shortest round-trip is the established standard — Steele and
 White's problem, solved efficiently by Ryū — and it is a pure function
@@ -773,8 +771,8 @@ programs. Intervals cannot relate two variables. The spec's own idiom —
 `for i in 1..count(list)` with `list[i]` in the body (R-09-RANGE-5), and
 R-17-LIST-1's "index proven in `1..count(s)`" — needs the fact `i <=
 count(list)`, which no interval holds: `i` lies in `1..MAX_LENGTH` and so
-does `count(list)`, and nothing says which is larger. The idiom the
-language taught was one it could not prove.
+does `count(list)`, and nothing says which is larger. Interval analysis
+alone cannot prove the idiom the language teaches.
 
 **The chosen solution.** Put the relation in a type (spec §2.13). `Position(xs)` is the type of the valid positions of the
 list bound to `xs`: `1..count(xs)` of that value. `xs'range`,
@@ -803,7 +801,7 @@ smallest form that does the job: the dependence is only on a list
 binding, never on an arbitrary expression, and it ends at reassignment,
 which fits immutable values, `'try`, `@T` and dead-binding tracking
 without a dependent type system. The alternatives (chapter 15 §9.48)
-either made the analysis relational by exception or left index
+either make the analysis relational by exception or leave index
 algorithms with `NONE` branches that cannot happen.
 
 

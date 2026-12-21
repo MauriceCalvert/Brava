@@ -5,11 +5,11 @@ measuring an interval with a clock that can be stepped, an ambiguous
 epoch, inconsistent units, counters that wrap, leap seconds, and time
 zones mixed into arithmetic. Brava's `Time` and `Clock` packages (spec
 §17.14) answer with two time scales and two difference types, each fixed by
-the specification and read through a build-bound provider. The positions
-this chapter argued before that decision — no Timestamp, civil time
-without leap seconds, one signed millisecond `Duration`, no monotonic
-clock in `Clock` — are kept, with their arguments, in
-[chapter 15](15_what_was_rejected.md) §9.19–§9.22.
+the specification and read through a build-bound provider. The rejected
+alternatives — no Timestamp, civil time without leap seconds, one signed
+millisecond `Duration`, no monotonic clock in `Clock` — are recorded,
+with their arguments, in [chapter 15](15_what_was_rejected.md)
+§9.19–§9.22.
 
 
 ## 1. Separate types for separate questions
@@ -50,11 +50,10 @@ makes a timeout mean real elapsed time; Windows'
 
 ## 2. One unsigned Duration in microseconds
 
-**The problem.** Brava had two Duration types: `Concurrent.Duration`
-for `sleep` and `select` timeouts, and a signed millisecond
-`Clock.Duration` for calendar arithmetic. Milliseconds are too coarse
-for control loops and instrument timing; a signed type lets a timeout
-be negative.
+**The problem.** Two Duration types, one for `sleep` and `select`
+timeouts and a signed millisecond one for calendar arithmetic, split one
+concept in two. Milliseconds are too coarse for control loops and
+instrument timing; a signed type lets a timeout be negative.
 
 **The chosen solution.** One `Duration` in `Clock`: unsigned integer
 microseconds from zero to the full span of `Timestamp` (about
@@ -83,13 +82,12 @@ type, so the sign cannot leak into waits.
 
 **Why integer microseconds.** Integers are exact (chapter 02); a
 microsecond is finer than a control loop or an instrument reading needs,
-and finer than the 16 ms system tick a wait can honour. The first
-version chose nanoseconds, and was revised: a nanosecond
-count over a 10,000-year span is 69 bits, so every count needed a
-128-bit integer, and a difference of two Timestamps more than 292 years
-apart (any historical date) would not have fitted a 64-bit nanosecond
-`SignedDuration` at all. Microseconds put every count under 2⁶⁰, in a
-plain 64-bit integer. The cost is that nothing finer than a microsecond
+and finer than the 16 ms system tick a wait can honour. Nanoseconds
+do not fit: a nanosecond count over a 10,000-year span is 69 bits, so
+every count would need a 128-bit integer, and a difference of two
+Timestamps more than 292 years apart (any historical date) would not
+fit a 64-bit nanosecond `SignedDuration` at all. Microseconds put
+every count under 2⁶⁰, in a plain 64-bit integer. The cost is that nothing finer than a microsecond
 is representable: a Linux nanosecond clock or a nanosecond packet-capture
 timestamp is truncated towards zero where it is read in, and text with
 more than six fractional digits is an error, not a rounding. One unit
@@ -150,8 +148,8 @@ date.
 still the civil reading people expect. Keeping the table out of the
 language means a future whole-second adjustment to UTC is a library
 update; an adjustment that whole-second entries cannot express would
-need a new decision. (The decision noted that no further entries are
-expected; that is not something the design relies on.)
+need a new decision. (No further entries are expected; the design does
+not rely on that.)
 
 
 ## 5. Waiting runs on Instant time
@@ -208,16 +206,16 @@ mocked clock cannot make a hung sink look prompt.
 
 ## 8. Dates, times of day and zones
 
-`Date` and `TimeOfDay` remain transparent groups with ranged fields
+`Date` and `TimeOfDay` are transparent groups with ranged fields
 (`Year` is `1..9999`, matching Timestamp; `Second` is `0..60`;
 `TimeOfDay` carries microseconds), comparable in calendar order by their declared
 field lists. Calendar arithmetic is in whole days on `Date`
 (`add_days`, `days_between`); a span on the time line is Timestamp
 arithmetic, so there is no `Date ± Duration` and no wrap-at-midnight
-`TimeOfDay ± Duration`. Zones still enter only through explicit, pure
+`TimeOfDay ± Duration`. Zones enter only through explicit, pure
 conversions once a `Zone` is in hand (`to_utc`, `from_utc`,
-`convert`); local civil time and the zone database are the subject of
-a separate decision, which will keep the zone explicit.
+`convert`); local civil time and the zone database (§17.18) keep the
+zone explicit too.
 
 
 ## 9. A recurring time of day
@@ -242,7 +240,7 @@ go back through the zone and the leap-second table, and what they do in a
 gap and in a fold is what `to_utc` already does there (R-17-CLOCK-8), so
 there is one rule for a local time that is skipped or repeated and not two.
 
-**Why `TimeOfDay` is unchanged and `daily` refuses second 60.** `TimeOfDay`
+**Why `TimeOfDay` keeps second 60 and `daily` refuses it.** `TimeOfDay`
 is a UTC reading and has second 60. A leap second recurs on no day, so it
 has no point on the circle, and the choices left are to read it as another
 time (23:59:59 or 00:00:00), which loses a fact the caller gave, or to

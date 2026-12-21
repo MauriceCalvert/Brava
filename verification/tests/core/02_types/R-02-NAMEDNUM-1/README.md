@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-02-NAMEDNUM-1`, defined in [its specification c
 
 | Name | Description |
 |---|---|
+| [`neg_not_a_type.brava`](neg_not_a_type.brava) | Is rejected (checks R-02-NAMEDNUM-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-1). |
 | [`pos_max_length.brava`](pos_max_length.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-1, R-07-COLL-6). |
 | [`pos_real.brava`](pos_real.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-1). |

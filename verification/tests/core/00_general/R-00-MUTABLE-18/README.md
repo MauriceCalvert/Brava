@@ -15,6 +15,7 @@ Conformance fixtures for rule `R-00-MUTABLE-18`, defined in [its specification c
 | [`run_bind_no_copy_from_dead_plain.brava`](run_bind_no_copy_from_dead_plain.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
 | [`run_bind_no_copy_from_fresh.brava`](run_bind_no_copy_from_fresh.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
 | [`run_inplace_before_move.brava`](run_inplace_before_move.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-00-MUTABLE-10). |
+| [`run_param_consumed_by_construct.brava`](run_param_consumed_by_construct.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-00-MUTABLE-20). |
 | [`run_rebind_branches_exit_next.brava`](run_rebind_branches_exit_next.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
 | [`run_rebind_class_template_collection_field.brava`](run_rebind_class_template_collection_field.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_rebind_class_template_collection_field_panic.brava`](run_rebind_class_template_collection_field_panic.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1, R-00-MUTABLE-17). |

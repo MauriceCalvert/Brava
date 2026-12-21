@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-07-BACKING-4`, defined in [its specification ch
 
 | Name | Description |
 |---|---|
+| [`neg_slice_cyclic_key.brava`](neg_slice_cyclic_key.brava) | Is rejected (checks R-07-BACKING-4, R-02-CYCLIC-1). |
 | [`neg_slice_enumeration_key.brava`](neg_slice_enumeration_key.brava) | Is rejected (checks R-07-BACKING-4). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-07-BACKING-4). |
 | [`run_slice_comparable_enumeration.brava`](run_slice_comparable_enumeration.brava) | Compiles and runs to the expected output (checks R-07-BACKING-4). |

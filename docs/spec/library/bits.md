@@ -1,9 +1,9 @@
 ## 17.4a Bits
 
 <!-- R-17-BITS-1, normal -->
-Bit-level operations on integer types. These functions
-replace the removed operator forms `band`, `bor`, `bxor`,
-`bnot`, `shl`, `shr` (see §1.5.7). They lower to ordinary
+Bit-level operations on integer types. Brava writes them as
+these functions, not as operators: `band`, `bor`, `bxor`,
+`bnot`, `shl`, `shr` are not operators (see §1.5.7). They lower to ordinary
 instructions or to allowlisted intrinsics (R-16-INTR-PURE-1); none
 needs a target-specific one, so `Bits` stays a package.
 

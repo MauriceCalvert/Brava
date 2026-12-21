@@ -3,9 +3,9 @@
 Brava's reference system does exactly two things: allow recursive data
 structures (a type cannot contain itself by value) and express optionality
 (a field that may not have a value). Every decision in this chapter
-follows from keeping the mechanism that narrow. Brava did not build a
-general-purpose pointer system and then constrain it; it started from
-two use cases and built the minimum that covers both.
+follows from keeping the mechanism that narrow. Brava's references are
+not a constrained general-purpose pointer system; they are the minimum
+that covers those two use cases.
 
 
 ## 1. One reference operator, everywhere
@@ -56,11 +56,11 @@ references.
 
 ## 2. Implicit promotion from T to @T
 
-**The problem.** Requiring an explicit `to_ref` function to convert a
-plain value to a reference was considered. Building a tree would mean
+**The problem.** The alternative is an explicit `to_ref` function to
+convert a plain value to a reference. Building a tree would mean
 wrapping every leaf value in `to_ref`. Returning a found value from a
 function with return type `@T` would require `return to_ref(result)`.
-The noise was proportional to how often you used optionality — exactly the wrong incentive.
+The noise would be proportional to how often you use optionality — exactly the wrong incentive.
 
 **The chosen solution.** A plain `T` appears wherever `@T` is expected.
 The compiler promotes silently (§8.2.1):
@@ -122,14 +122,15 @@ with_phone: Contact = Contact(
     phone = "+41 22 000 0000")
 ```
 
-**Why.** An automatic `NONE` hid additions. Adding an `@T` field to a
-group left every existing constructor compiling with `NONE` — the same
-failure `when others` causes for enumerations, which Brava already
+**Why.** An automatic `NONE` would hide additions. Adding an `@T` field
+to a group would leave every existing constructor compiling with `NONE`
+— the same failure `when others` causes for enumerations, which Brava
 forbids. A declared `= NONE` makes omission a decision taken once, in
 the type, and leaves the compiler free to report every construction
 site that has not decided. Style groups that want painless extension
-declare every field `@T = NONE`; they lose nothing. The superseded
-"automatic NONE" argument is in [chapter 15](15_what_was_rejected.md) §9.10.
+declare every field `@T = NONE`; they lose nothing. The case for an
+automatic `NONE`, and why Brava does not adopt it, is in
+[chapter 15](15_what_was_rejected.md) §9.10.
 
 
 ## 5. The ? existence check, not ==NONE
@@ -165,10 +166,12 @@ be non-NONE in that scope. This is flow-sensitive typing, though Brava
 doesn't need to call it that.
 
 Chains are guards joined with `and` — `if order? and order.customer?`
-narrows each link in turn (§8.3). The `?.` operator and `value_or` were
-removed so that absent values have one mechanism ([chapter 15](15_what_was_rejected.md) §9.27): `value_or` was a special form disguised
-as a function — its default was evaluated only when needed, which no
-function can do — and `?.` existed mainly to feed it.
+narrows each link in turn (§8.3). Absent values have one mechanism,
+the `?` guard; Brava has no `?.` operator and no `value_or`
+([chapter 15](15_what_was_rejected.md) §9.27): `value_or` would be a
+special form disguised as a function — its default evaluated only when
+needed, which no function can do — and `?.` would exist mainly to feed
+it.
 
 Narrowing persistence: after a successful `?` check, the narrowed type
 is stable within the guarded scope. In pure code, no other computation
@@ -292,7 +295,7 @@ manages ID allocation. These are the price of keeping the reference
 system cycle-free.
 
 **The library alternative considered.** A dedicated
-`Graph(K: Equatable, N, E)` class was designed to absorb the
+`Graph(K: Equatable, N, E)` class would absorb the
 ID-pattern boilerplate — `add_node` / `add_edge` construction, a
 `Graphs` package of algorithms (`bfs`, `dfs`, `topological_order`,
 `shortest_path`, `has_cycle`, `strongly_connected_components`), with
@@ -314,8 +317,8 @@ The other classic ADTs are List usage patterns, not classes. A stack is
 `append` and `last`/`remove` at the back of a `List`; a queue is
 `append` at the back and `first`/`remove` at the front; `prepend` and
 `append` together cover the deque shape. Dedicated `Stack(T)`,
-`Queue(T)`, `Deque(T)`, and `RootedTree(T)` classes were considered
-and not adopted.
+`Queue(T)`, `Deque(T)`, and `RootedTree(T)` classes are not
+adopted.
 
 **Why.** Each of these would be a thin veneer over `List` or `Map`
 operations that already exist and already read clearly at the call
@@ -370,7 +373,7 @@ end with `receive` in its own task. No cycles at the type level — the
 publisher holds the send ends it sends into; each subscriber holds the
 receive end of the channel it registered.
 
-**Why.** The observer pattern was always event dispatch; channels are
+**Why.** The observer pattern is event dispatch; channels are
 Brava's event-dispatch mechanism. Expressing it as cyclic references
 forces a memory-management problem (when do references die?) that does
 not arise when the pattern is expressed as what it actually is.

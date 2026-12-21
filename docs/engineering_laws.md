@@ -121,9 +121,8 @@ that quietly emits a zero for a construct it could not lower breaks that
 promise on the user's behalf, and the program carries the defect with no
 trace of where it came from.
 
-**State at adoption.** The lowerer's silent folds were drained and made
-a hard `E_LOWER` by default (findings #265, #289); finding #150 was a
-call that had vanished that way. Open cases: the incremental cache
+**State at adoption.** A construct the lowerer cannot lower is a hard
+`E_LOWER` by default (findings #265, #289). Open cases: the incremental cache
 reusing a result after the compiler changed (#2962), and the prover
 dying of memory exhaustion instead of reporting an over-budget function
 (#2960).

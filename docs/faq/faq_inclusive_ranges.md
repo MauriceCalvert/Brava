@@ -177,6 +177,6 @@ from the data rather than from a literal.
 Both conventions have proven successful in major languages. Half-open
 ranges compose well and align with zero-based indexing traditions.
 Inclusive ranges align with natural language, with 1-based positions
-and with type range declarations. Brava chose inclusive ranges for
+and with type range declarations. Brava uses inclusive ranges for
 consistency with its type system — since `type Level is 0..255`
 includes 255, all other uses of `..` follow the same rule.

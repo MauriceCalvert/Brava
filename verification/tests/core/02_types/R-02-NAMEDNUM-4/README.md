@@ -11,3 +11,5 @@ Conformance fixtures for rule `R-02-NAMEDNUM-4`, defined in [its specification c
 | [`neg_delta.brava`](neg_delta.brava) | Is rejected (checks R-02-NAMEDNUM-4). |
 | [`neg_digits.brava`](neg_digits.brava) | Is rejected (checks R-02-NAMEDNUM-4). |
 | [`pos_exact.brava`](pos_exact.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-4). |
+| [`pos_proved_by_value.brava`](pos_proved_by_value.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-4). |
+| [`run_static_quotient_exact.brava`](run_static_quotient_exact.brava) | Compiles and runs to the expected output (checks R-02-NAMEDNUM-4). |

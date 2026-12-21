@@ -9,6 +9,8 @@ Conformance fixtures for rule `R-07-COLL-KEY-1`, defined in [its specification c
 | Name | Description |
 |---|---|
 | [`neg_bounded_map_optional_key.brava`](neg_bounded_map_optional_key.brava) | Is rejected (checks R-07-COLL-KEY-1, R-17-BOUNDED-2). |
+| [`neg_digits_map_key.brava`](neg_digits_map_key.brava) | Is rejected (checks R-07-COLL-KEY-1, R-07-COLL-MAP-KEY-EQUATABLE). |
+| [`neg_digits_set_element.brava`](neg_digits_set_element.brava) | Is rejected (checks R-07-COLL-KEY-1). |
 | [`neg_map_boolean.brava`](neg_map_boolean.brava) | Is rejected (checks R-07-COLL-KEY-1). |
 | [`neg_map_group_equatable_only.brava`](neg_map_group_equatable_only.brava) | Is rejected (checks R-07-COLL-KEY-1). |
 | [`neg_map_optional_key.brava`](neg_map_optional_key.brava) | Is rejected (checks R-07-COLL-KEY-1, R-06-BUILTIN-4, R-08-CHECK-5). |
@@ -17,6 +19,8 @@ Conformance fixtures for rule `R-07-COLL-KEY-1`, defined in [its specification c
 | [`neg_set_class_comparable_only.brava`](neg_set_class_comparable_only.brava) | Is rejected (checks R-07-COLL-KEY-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1). |
 | [`pos_class_group_keys.brava`](pos_class_group_keys.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1). |
+| [`run_circle_key.brava`](run_circle_key.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1). |
 | [`run_class_full_field_order.brava`](run_class_full_field_order.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1, R-06-HASH-3, R-06-HASH-4). |
 | [`run_class_permuted_fields.brava`](run_class_permuted_fields.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1, R-06-HASH-3, R-06-HASH-4). |
+| [`run_cyclic_key.brava`](run_cyclic_key.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1). |
 | [`run_widened_key_fields.brava`](run_widened_key_fields.brava) | Compiles and runs to the expected output (checks R-07-COLL-KEY-1, R-06-HASH-3, R-06-HASH-4). |

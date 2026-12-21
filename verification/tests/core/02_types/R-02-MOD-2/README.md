@@ -8,7 +8,12 @@ Conformance fixtures for rule `R-02-MOD-2`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
+| [`neg_arc_reversed.brava`](neg_arc_reversed.brava) | Is rejected (checks R-02-MOD-2). |
 | [`neg_delta_range.brava`](neg_delta_range.brava) | Is rejected (checks R-02-MOD-2). |
+| [`neg_digits_range.brava`](neg_digits_range.brava) | Is rejected (checks R-02-MOD-2). |
 | [`neg_grid.brava`](neg_grid.brava) | Is rejected (checks R-02-MOD-2). |
+| [`neg_grid_integer.brava`](neg_grid_integer.brava) | Is rejected (checks R-02-MOD-2). |
 | [`neg_range.brava`](neg_range.brava) | Is rejected (checks R-02-MOD-2). |
+| [`neg_range_centred.brava`](neg_range_centred.brava) | Is rejected (checks R-02-MOD-2). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-MOD-2). |
+| [`run_bounds.brava`](run_bounds.brava) | Compiles and runs to the expected output (checks R-02-MOD-2, R-02-MOD-5). |

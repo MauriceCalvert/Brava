@@ -75,14 +75,14 @@ One row per normative rule `R-09-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
 | [R-09-COV-RES-FROM-BINDER](R-09-COV-RES-FROM-BINDER/README.md) | R-09-QUERY-3 | `neg_call_recv_three_binders.brava`, `neg_list_two_binders.brava`, `neg_literal_binder.brava`, `neg_no_binder.brava`, `neg_shadow_binder.brava` |
 | [R-09-FIX-ATTRCONST](R-09-FIX-ATTRCONST/README.md) | R-09-RANGE-2 | `pos.brava` |
-| [R-09-IDX-10](R-09-IDX-10/README.md) | R-09-IDX-10 (the directory's own id is retired) | `pos.brava`, `pos_run.brava` |
-| [R-09-IDX-5](R-09-IDX-5/README.md) | R-09-IDX-5 (the directory's own id is retired) | `pos.brava` |
+| [R-09-IDX-10](R-09-IDX-10/README.md) | R-09-IDX-10 (the directory's own id is not a rule id) | `pos.brava`, `pos_run.brava` |
+| [R-09-IDX-5](R-09-IDX-5/README.md) | R-09-IDX-5 (the directory's own id is not a rule id) | `pos.brava` |
 
 ## Generated type-matrix fixtures
 

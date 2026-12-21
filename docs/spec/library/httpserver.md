@@ -489,8 +489,8 @@ is logged without the reply's content.
   `205`, `301`, `302`, `303`, `304`, `307`, `308`, `400`, `401`, `403`,
   `404`, `409`, `410`, `412`, `422`, `428`, `429`, `451`, `500`, `501`,
   `503`. Every other code is produced only by the front end, or never.
-  The list grows only by named profiles that this section defines; the
-  first edition defines none.
+  The list grows only by named profiles that this section defines; it
+  defines none.
 - `201` and the redirect codes carry a `Location` that is an absolute
   path or an `https` URL; a URL naming a host other than the request's
   own needs that host in `redirect_hosts`. Every `Location` is checked,

@@ -142,7 +142,7 @@ In Java and C#, `new Widget(x, y)` performs allocation and initialisation
 in a single step. This is a reasonable design — it keeps object creation
 simple and familiar. Brava separates these concerns differently: the
 programmer writes only the initialisation (what values go into the type),
-and the compiler handles allocation. Removing `new` reflects this
+and the compiler handles allocation. The construction syntax reflects this
 separation — the programmer's job is to provide the right values, and the
 compiler's job is to place them efficiently.
 

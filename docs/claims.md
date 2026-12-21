@@ -1,6 +1,6 @@
 # What Brava guarantees, and what it assumes
 
-Claims document for an outside reader. Every claim is stated so that it can be shown false, with its assumptions and the command that checks it. Version v2.9. Rule ids refer to `docs/spec/`; theorem names refer to `lean/featherweight`. Items marked **[re-verify]** were stated before the current version and have not yet been re-checked against it.
+Claims document for an outside reader. Every claim is stated so that it can be shown false, with its assumptions and the command that checks it. Version v2.9. Rule ids refer to `docs/spec/`; theorem names refer to `lean/featherweight`. Items marked **[re-verify]** are not yet re-checked against this version.
 
 The [tightness ledger](tightness.md) records the coverage audit, current assurance levels, and the checks still needed.
 

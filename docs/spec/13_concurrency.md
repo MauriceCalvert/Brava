@@ -12,13 +12,12 @@ operating system (§13.10), and the schedule is information that reaches a
 program from outside it (R-00-PURITY-2). The packages of this chapter are
 gateway tier (§0.2.2), built on the `Threading` gateway (§13.9).
 
-*Status note (2026-12-13).* The text of this section is implemented: the
-fixtures of R-13-DET-1 and R-13-DET-2 no longer claim that `Task` and
-`Channel` are Core or that a program without `Concurrent` has one result on
-every schedule (the three `permuted_schedules` runs stay as scheduler
-regression tests under `--sched-seed`), the ownership of single-holder ends,
-the shared ends, the `Concurrent` gate on `select` and the `Deadlock` panic
-follow it, and the checker classes every task and channel operation impure.
+*Status note.* The text of this section is implemented: the fixtures of
+R-13-DET-1 and R-13-DET-2 (the three `permuted_schedules` runs are
+scheduler regression tests under `--sched-seed`), the ownership of
+single-holder ends, the shared ends, the `Concurrent` gate on `select`
+and the `Deadlock` panic follow it, and the checker classes every task
+and channel operation impure.
 The compiler computes no tier yet: when it does,
 `Task`, `Channel` and `Concurrent` compute gateway tier, and no task or
 channel operation becomes a compiler-provided Core operation (R-00-TIER-4).
@@ -481,9 +480,8 @@ is ... end detach
 <!-- R-13-START-2, normal -->
 `Task(T)` is a **value, not Releasable**. Dropping it on the
 floor is legal — the scope owns lifecycle, not the handle.
-(Earlier proposals made `Task(T)` Releasable; that design
-conflicted with `List(Task(T))` and was abandoned in favour of
-scope-owned cleanup.)
+(A Releasable `Task(T)` is not adopted: it would conflict with
+`List(Task(T))`, so cleanup is scope-owned.)
 
 <!-- R-13-START-3, robust, E_TYPE -->
 Each argument to `start` and `detach` must be of a sendable

@@ -12,3 +12,4 @@ Conformance fixtures for rule `R-05-COMPOSE-3`, defined in [its specification ch
 | [`pos_nested_argument.brava`](pos_nested_argument.brava) | Compiles and runs to the expected output (checks R-05-COMPOSE-3). |
 | [`pos_nested_run.brava`](pos_nested_run.brava) | Compiles and runs to the expected output (checks R-05-COMPOSE-3). |
 | [`pos_variant_values_run.brava`](pos_variant_values_run.brava) | Compiles and runs to the expected output (checks R-05-COMPOSE-3). |
+| [`run_narrowed_member_union_argument.brava`](run_narrowed_member_union_argument.brava) | Compiles and runs to the expected output (checks R-05-COMPOSE-3, R-05-NARROW-2). |

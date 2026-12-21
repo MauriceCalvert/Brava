@@ -85,6 +85,103 @@ public
         require none
         ensure  none
     is
+        prepared: Result(ScriptedSetup, String) = scripted_setup(connection)
+        scripted: @ScriptedSetup = NONE
+        case prepared is
+            when Err
+                return Result.Err(error = prepared.error)
+            when Ok
+                scripted = prepared.value
+        end case
+        if not scripted?
+            return Result.Err(error = "the connection was not set up")
+        end if
+        configuration: Configuration = scripted.configuration
+        tls_names: @List(String) = scripted.tls_names
+        https: Boolean = scripted.https
+
+        # The front end accepts the connection under the running version;
+        # a drain that began before it, and the versions the supervisor
+        # forwards while it is open, change the front end, not the
+        # connection's setting (R-17-HTTPD-3).
+        mutable state: FrontEndState = start_front_end(configuration)
+        if connection.draining
+            state = begin_drain(state, START_SECONDS)
+        end if
+        empty: ScriptedOutcome = ScriptedOutcome(output = List(), records = List())
+
+        preamble: Preamble = read_preamble(connection, configuration, scripted.address)
+        if preamble.refused
+            return Result.Ok(value = empty)
+        end if
+        now: PoolMilliseconds = preamble.now
+
+        accepted: @ConnectionSetting = accept_connection(state, ListenerIndex(connection.listener), tls_names,
+                                                         preamble.client)
+        if not accepted?
+            return Result.Err(error = f"listener {connection.listener} is not in the configuration")
+        end if
+        mutable setting: ConnectionSetting = accepted
+        certificate: @ScriptedCertificate = connection.client_certificate
+        if certificate?
+            setting = ConnectionSetting(from setting,
+                                        certificate = PeerCertificate(name = certificate.name,
+                                                                      anchors = certificate.anchors))
+        end if
+
+        # The connection's admission (R-17-HTTPD-14): it is its client key's
+        # only one, and the buckets start full.
+        limits: Limits = configuration.limits
+        buckets: BucketTable = bucket_table(BucketBound(limits.buckets))
+        admitted: AdmitStep = admit(connection_table(limits), buckets, setting.key, https, limits, now)
+        case admitted.admission is
+            when ClosedBeforeTls
+                return Result.Ok(value = empty)
+            when Admitted
+        end case
+
+        applied: Result(FrontEndState, String) = apply_reloads(connection, state)
+        case applied is
+            when Err
+                return Result.Err(error = applied.error)
+            when Ok
+                state = applied.value
+        end case
+
+        served: Served = serve_requests(connection, setting, state, admitted.buckets, preamble.used, now)
+        now = served.now
+
+        # Before the transport closes, the front end reads and discards
+        # input for up to 64 KiB or 2 s (R-17-HTTPD-13).
+        discarded: ElementCount = 0
+        if served.front_closed
+            lingered: ElementCount = arrived(connection, later_by(now, LINGER_MILLISECONDS))
+            if lingered > served.used
+                discarded = ElementCount(lingered - served.used)
+                if discarded > LINGER_BYTES
+                    discarded = LINGER_BYTES
+                end if
+            end if
+        end if
+        return Result.Ok(value = ScriptedOutcome(output = served.output, records = served.records,
+                                                 discarded = discarded,
+                                                 counters = counters_text(served.counted)))
+    end exchange
+
+private
+    # What a scripted connection's own fields resolve to once validated.
+    group ScriptedSetup is
+        configuration: Configuration
+        tls_names:     @List(String)
+        https:         Boolean
+        address:       String
+    end ScriptedSetup
+
+    # The connection's validated configuration, listener, TLS names, client
+    # address and pauses.
+    function scripted_setup(connection: ScriptedConnection) return Result(ScriptedSetup, String)
+        require none ensure none is
+
         read: Result(Configuration, String) = read_configuration(connection.configuration)
         configuration: @Configuration = NONE
         case read is
@@ -137,21 +234,23 @@ public
             first_pause = FALSE
         end for
         address: String = format_literal(literal)
+        return Result.Ok(value = ScriptedSetup(configuration = configuration, tls_names = tls_names,
+                                               https = https, address = address))
+    end scripted_setup
 
-        # The front end accepts the connection under the running version;
-        # a drain that began before it, and the versions the supervisor
-        # forwards while it is open, change the front end, not the
-        # connection's setting (R-17-HTTPD-3).
-        mutable state: FrontEndState = start_front_end(configuration)
-        if connection.draining
-            state = begin_drain(state, START_SECONDS)
-        end if
-        empty: ScriptedOutcome = ScriptedOutcome(output = List(), records = List())
+    # What the PROXY step leaves: the client's address, the input it used,
+    # the clock, and whether the connection ended there.
+    group Preamble is
+        refused: Boolean
+        client:  String
+        used:    ElementCount
+        now:     PoolMilliseconds
+    end Preamble
 
-        # A PROXY version 2 header is read only from a trusted balancer,
-        # and supplies the client's address; from any other address a PROXY
-        # header ends the connection (R-17-HTTPD-14). Both before TLS, within
-        # the head deadline.
+    function read_preamble(connection: ScriptedConnection, configuration: Configuration, address: String)
+        return Preamble
+        require none ensure none is
+
         mutable now: PoolMilliseconds = 0
         mutable used: ElementCount = 0
         mutable client: String = address
@@ -164,11 +263,11 @@ public
                 case header is
                     when ProxyIncomplete
                         if not waited(connection, now, HEAD_DEADLINE_MILLISECONDS)
-                            return Result.Ok(value = empty)
+                            return Preamble(refused = TRUE, client = client, used = used, now = now)
                         end if
                         now = next_arrival_or(connection, now)
                     when ProxyRefused
-                        return Result.Ok(value = empty)
+                        return Preamble(refused = TRUE, client = client, used = used, now = now)
                     when ProxyRead
                         proxied: @String = header.address
                         if proxied?
@@ -181,10 +280,10 @@ public
                 look: ProxyLook = proxy_look(available)
                 case look is
                     when IsProxy
-                        return Result.Ok(value = empty)
+                        return Preamble(refused = TRUE, client = client, used = used, now = now)
                     when MaybeProxy
                         if not waited(connection, now, HEAD_DEADLINE_MILLISECONDS)
-                            return Result.Ok(value = empty)
+                            return Preamble(refused = TRUE, client = client, used = used, now = now)
                         end if
                         now = next_arrival_or(connection, now)
                     when NotProxy
@@ -192,31 +291,13 @@ public
                 end case
             end if
         end while
+        return Preamble(refused = FALSE, client = client, used = used, now = now)
+    end read_preamble
 
-        accepted: @ConnectionSetting = accept_connection(state, ListenerIndex(connection.listener), tls_names,
-                                                         client)
-        if not accepted?
-            return Result.Err(error = f"listener {connection.listener} is not in the configuration")
-        end if
-        mutable setting: ConnectionSetting = accepted
-        certificate: @ScriptedCertificate = connection.client_certificate
-        if certificate?
-            setting = ConnectionSetting(from setting,
-                                        certificate = PeerCertificate(name = certificate.name,
-                                                                      anchors = certificate.anchors))
-        end if
-
-        # The connection's admission (R-17-HTTPD-14): it is its client key's
-        # only one, and the buckets start full.
-        limits: Limits = configuration.limits
-        mutable buckets: BucketTable = bucket_table(BucketBound(limits.buckets))
-        admitted: AdmitStep = admit(connection_table(limits), buckets, setting.key, https, limits, now)
-        buckets = admitted.buckets
-        case admitted.admission is
-            when ClosedBeforeTls
-                return Result.Ok(value = empty)
-            when Admitted
-        end case
+    function apply_reloads(connection: ScriptedConnection, start: FrontEndState)
+        return Result(FrontEndState, String)
+        require none ensure none is
+        mutable state: FrontEndState = start
 
         reload: ReloadNumber = 0
         for text in connection.reloads
@@ -235,6 +316,26 @@ public
                     end case
             end case
         end for
+        return Result.Ok(value = state)
+    end apply_reloads
+
+    group Served is
+        output:       List(Byte)
+        records:      List(String)
+        counted:      Counters
+        now:          PoolMilliseconds
+        used:         ElementCount
+        front_closed: Boolean
+    end Served
+
+    # The request loop: parse, route, answer, until the connection ends.
+    function serve_requests(connection: ScriptedConnection, setting: ConnectionSetting, state: FrontEndState,
+                            admitted: BucketTable, first_used: ElementCount, first_now: PoolMilliseconds)
+        return Served
+        require none ensure none is
+        mutable buckets: BucketTable = admitted
+        mutable used: ElementCount = first_used
+        mutable now: PoolMilliseconds = first_now
 
         mutable output: List(Byte) = List()
         mutable records: List(String) = List()
@@ -248,10 +349,7 @@ public
         open: Boolean = TRUE
         while open
             delivered: ElementCount = arrived(connection, now)
-            bytes: List(Byte) = List()
-            if delivered > used
-                bytes = slice(connection.input, used + 1..delivered)
-            end if
+            bytes: List(Byte) = fresh_bytes(connection, used, delivered)
             context: RequestContext = RequestContext(date = date_of(now), now = now, started = request_start,
                                                      request_id = padded_hex(sequence, 16),
                                                      trace = "00-" & padded_hex(sequence, 32) & "-" &
@@ -278,16 +376,8 @@ public
                     # The deadlines of R-17-HTTPD-13, counted from accept for
                     # the first request and from the first byte of a later
                     # one; progress never extends them.
-                    deadline: PoolMilliseconds = later_by(request_start, HEAD_DEADLINE_MILLISECONDS)
-                    case current.waiting is
-                        when InRequestHead
-                        when InRequestContent
-                            deadline = later_by(request_start, REQUEST_DEADLINE_MILLISECONDS)
-                        when BetweenRequests
-                            if answered > 0
-                                deadline = later_by(last_response, IDLE_MILLISECONDS)
-                            end if
-                    end case
+                    deadline: PoolMilliseconds = waiting_deadline(current.waiting, request_start, answered,
+                                                                  last_response)
                     more: Boolean = delivered < count(connection.input)
                     next: @PoolMilliseconds = next_arrival(connection, now)
                     arrives: Boolean = FALSE
@@ -305,15 +395,12 @@ public
                         # The deadline passes. A draining front end that ends
                         # first closes the connection without an answer.
                         now = deadline
-                        if not drain_over(state, date_of(deadline))
-                            answer: @LateAnswer = late(setting, current.waiting, ElementCount(count(bytes)),
-                                                       context_at(context, now, date_of(now)))
-                            if answer?
-                                output = output & answer.response
-                                records = append(records, answer.record)
-                                counted = count_response(counted, "-", 408, elapsed(request_start, now))
-                            end if
-                        end if
+                        lapsed: Lapsed = lapse(setting, state, current.waiting, ElementCount(count(bytes)), context,
+                                               request_start, now, Lapsed(output = output, records = records,
+                                                                          counted = counted))
+                        output = lapsed.output
+                        records = lapsed.records
+                        counted = lapsed.counted
                         open = FALSE
                         front_closed = TRUE
                     end if
@@ -334,24 +421,9 @@ public
                     panic "HttpServerScript: a routed request was not answered"
             end case
         end while
-
-        # Before the transport closes, the front end reads and discards
-        # input for up to 64 KiB or 2 s (R-17-HTTPD-13).
-        discarded: ElementCount = 0
-        if front_closed
-            lingered: ElementCount = arrived(connection, later_by(now, LINGER_MILLISECONDS))
-            if lingered > used
-                discarded = ElementCount(lingered - used)
-                if discarded > LINGER_BYTES
-                    discarded = LINGER_BYTES
-                end if
-            end if
-        end if
-        sent: List(Byte) = output
-        written: List(String) = records
-        return Result.Ok(value = ScriptedOutcome(output = sent, records = written, discarded = discarded,
-                                                 counters = counters_text(counted)))
-    end exchange
+        return Served(output = output, records = records, counted = counted, now = now, used = used,
+                      front_closed = front_closed)
+    end serve_requests
 
 private
     # 2026-01-01T00:00:00Z, where the scripted clock starts (R-17-HTTPD-18).
@@ -366,6 +438,58 @@ private
     IDLE_MILLISECONDS = 30_000
     type DelayMilliseconds is 1..MAX_WAIT_MILLISECONDS
     HEX_GLYPHS: String = "0123456789abcdef"
+
+    # The deadlines of R-17-HTTPD-13, counted from accept for the first
+    # request and from the first byte of a later one; progress never
+    # extends them.
+    function waiting_deadline(waiting: Waiting, request_start: PoolMilliseconds, answered: RequestCount,
+                              last_response: PoolMilliseconds) return PoolMilliseconds
+        require none ensure none is
+        case waiting is
+            when InRequestHead
+                return later_by(request_start, HEAD_DEADLINE_MILLISECONDS)
+            when InRequestContent
+                return later_by(request_start, REQUEST_DEADLINE_MILLISECONDS)
+            when BetweenRequests
+                if answered > 0
+                    return later_by(last_response, IDLE_MILLISECONDS)
+                end if
+                return later_by(request_start, HEAD_DEADLINE_MILLISECONDS)
+        end case
+    end waiting_deadline
+
+    group Lapsed is
+        output:  List(Byte)
+        records: List(String)
+        counted: Counters
+    end Lapsed
+
+    # The deadline passes. A draining front end that ends first closes the
+    # connection without an answer; any other sends its 408 (R-17-HTTPD-13).
+    function lapse(setting: ConnectionSetting, state: FrontEndState, waiting: Waiting, received: ElementCount,
+                   context: RequestContext, request_start: PoolMilliseconds, now: PoolMilliseconds,
+                   before: Lapsed) return Lapsed
+        require none ensure none is
+        if drain_over(state, date_of(now))
+            return before
+        end if
+        answer: @LateAnswer = late(setting, waiting, received, context_at(context, now, date_of(now)))
+        if not answer?
+            return before
+        end if
+        return Lapsed(output = before.output & answer.response, records = append(before.records, answer.record),
+                      counted = count_response(before.counted, "-", 408, elapsed(request_start, now)))
+    end lapse
+
+    # The input bytes that arrived after the ones already consumed.
+    function fresh_bytes(connection: ScriptedConnection, used: ElementCount, delivered: ElementCount)
+        return List(Byte)
+        require none ensure none is
+        if delivered > used
+            return slice(connection.input, used + 1..delivered)
+        end if
+        return List()
+    end fresh_bytes
 
     # How many bytes of input the client has sent by the time at: the
     # bytes before each pause arrive when the pause begins, and the rest

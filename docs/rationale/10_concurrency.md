@@ -129,9 +129,9 @@ form would hide: the exact function that will run, and the exact
 values it will receive as arguments. This is the same logic that
 produced named functions everywhere (Chapter 05 §1) — when control
 flow runs somewhere else, the data it uses must be at the dispatch
-site. And a library API needs no grammar: removing the `spawn` keyword
-removed a statement form, a reserved word, and a special case in every
-tool that walks the syntax tree.
+site. And a library API needs no grammar: task launch is an ordinary
+call, so it adds no statement form, no reserved word, and no special
+case to any tool that walks the syntax tree.
 
 
 ## 3. Task scopes, Task(T), and join
@@ -197,10 +197,9 @@ is
 end compute_or_timeout
 ```
 
-An earlier design made `join` carry a mandatory timeout parameter at
-every call site. It was dropped when scopes arrived: the deadlock
-damage a forgotten timeout was guarding against is now bounded by the
-scope (a hung child is killed when the scope exits), and the
+A mandatory timeout parameter on every `join` is not adopted: the
+deadlock damage a forgotten timeout would guard against is bounded by
+the scope (a hung child is killed when the scope exits), and the
 select-with-timeout form expresses the bounded wait where one is
 genuinely wanted, with the timeout policy next to the recovery code.
 
@@ -208,9 +207,9 @@ genuinely wanted, with the timeout policy next to the recovery code.
 return value through `join`; a task that panicked has the panic
 re-raised in the joiner, where the joiner's `try` blocks can catch it.
 `Task(T)` is a plain value, not Releasable — dropping it on the floor
-is legal, because the scope owns the lifecycle, not the handle. (An
-earlier proposal made `Task(T)` Releasable; it conflicted with
-`List(Task(T))` and was abandoned in favour of scope-owned cleanup.)
+is legal, because the scope owns the lifecycle, not the handle. (A
+Releasable `Task(T)` would conflict with `List(Task(T))`; scope-owned
+cleanup avoids the conflict.)
 Joining the same task twice violates `join`'s precondition: a task is
 joined at most once.
 
@@ -350,8 +349,8 @@ There is no `default` clause; a non-blocking poll is `try_receive`
 wanting to "send on one of several" is almost always a design smell —
 the real question is which destination applies, which is a
 conditional, not a multiplex. The rare genuine case (a load-balancer
-choosing among worker channels) uses `try_send` in a loop. Removing
-send cases eliminates a family of subtle bugs and simplifies the
+choosing among worker channels) uses `try_send` in a loop. Leaving
+out send cases eliminates a family of subtle bugs and simplifies the
 grammar.
 
 

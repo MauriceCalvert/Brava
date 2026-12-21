@@ -8,11 +8,22 @@ Conformance fixtures for rule `R-02-MOD-5`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
+| [`neg_direction_within.brava`](neg_direction_within.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_float_equality.brava`](neg_float_equality.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_max.brava`](neg_max.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_min.brava`](neg_min.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_min_cyclic.brava`](neg_min_cyclic.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_order.brava`](neg_order.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_order_ge.brava`](neg_order_ge.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_order_gt.brava`](neg_order_gt.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_order_le.brava`](neg_order_le.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_range.brava`](neg_range.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_range_for.brava`](neg_range_for.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_sort.brava`](neg_sort.brava) | Is rejected (checks R-02-MOD-5). |
+| [`neg_sort_cyclic.brava`](neg_sort_cyclic.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_within_unguarded.brava`](neg_within_unguarded.brava) | Is rejected (checks R-02-MOD-5). |
 | [`neg_within_wrong_arc.brava`](neg_within_wrong_arc.brava) | Is rejected (checks R-02-MOD-5). |
 | [`prove_within.brava`](prove_within.brava) | Compiles (checks R-02-MOD-5). |
+| [`run_equality.brava`](run_equality.brava) | Compiles and runs to the expected output (checks R-02-MOD-5). |
+| [`run_equality_literals.brava`](run_equality_literals.brava) | Compiles and runs to the expected output (checks R-02-MOD-5). |
 | [`run_within.brava`](run_within.brava) | Compiles and runs to the expected output (checks R-02-MOD-5). |

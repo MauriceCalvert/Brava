@@ -83,7 +83,7 @@ One row per normative rule `R-01-*` of the specification, in document order. The
 | [R-01-RESERVED-1](R-01-RESERVED-1/README.md) | normal | — | `adjacent_lookalike_identifier.brava`, `pos.brava` | The following are reserved words: `and`, `assert`, `callback`, `case`, `class`, `constructor`, `contract`, `delta`, `digits`, `else`, `elsif`, `end`, `ensure`, `exit`, `external`, `for`, `from`, `function`, … |
 | [R-01-CONTEXTUAL-1](R-01-CONTEXTUAL-1/README.md) | normal | — | `adjacent_next_identifier.brava`, `pos.brava`, `pos_provides_identifier.brava`, `pos_unit_words.brava` | **Contextual keywords** are words with a keyword meaning only in one syntactic position. |
 | [R-01-RESERVED-2](R-01-RESERVED-2/README.md) | robust | `E_LEX_RESERVED` | `adjacent_keyword_in_keyword_position.brava`, `boundary_renamed_identifier.brava`, `neg.brava` | A reserved word used as an identifier (variable, parameter, function, type, package, contract name) is rejected. |
-| [R-01-REMOVED-1](R-01-REMOVED-1/README.md) | robust | `E_LEX_REMOVED_KEYWORD` | `manifest.brava`, `neg.brava`, `neg_implements.brava`, `pos.brava` | The following words were removed from the language. |
+| [R-01-REMOVED-1](R-01-REMOVED-1/README.md) | robust | `E_LEX_REMOVED_KEYWORD` | `manifest.brava`, `neg.brava`, `neg_implements.brava`, `pos.brava` | The following words are not Brava words. |
 | [R-01-STMT_BOUND-1](R-01-STMT_BOUND-1/README.md) | normal | — | `adjacent_continuation_line.brava`, `pos.brava` | Brava uses no semicolons. |
 | [R-01-STMT_BOUND-2](R-01-STMT_BOUND-2/README.md) | normal | — | `adjacent_end_token_terminates.brava`, `pos.brava` | The lexer inserts an implicit terminator when the last token on a line *can* end a statement — an identifier, literal, `)`, `]`, `end`, `TRUE`, `FALSE`, `NONE`. |
 | [R-01-STMT_BOUND-3](R-01-STMT_BOUND-3/README.md) | normal | — | `adjacent_concat_continuation.brava`, `pos.brava` | Operators that cannot end a statement (binary `+`, `*`, `&`, `==`, `and`, etc.) keep the next physical line continuing the same statement. |
@@ -91,22 +91,22 @@ One row per normative rule `R-01-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
-| [R-01-CHAR_STR-1](R-01-CHAR_STR-1/README.md) | R-01-CHAR_STR-1 (the directory's own id is retired) | `adjacent_multichar_string.brava`, `pos.brava` |
-| [R-01-CHAR_STR-3](R-01-CHAR_STR-3/README.md) | R-01-CHAR_STR-3 (the directory's own id is retired) | `adjacent_ascii_via_string_literal.brava`, `pos.brava` |
-| [R-01-CHAR_STR-4](R-01-CHAR_STR-4/README.md) | R-01-CHAR_STR-4 (the directory's own id is retired) | `adjacent_ascii_range.brava`, `boundary_max_codepoint.brava`, `pos.brava`, `run_out_of_range_prove_off.brava` |
+| [R-01-CHAR_STR-1](R-01-CHAR_STR-1/README.md) | R-01-CHAR_STR-1 (the directory's own id is not a rule id) | `adjacent_multichar_string.brava`, `pos.brava` |
+| [R-01-CHAR_STR-3](R-01-CHAR_STR-3/README.md) | R-01-CHAR_STR-3 (the directory's own id is not a rule id) | `adjacent_ascii_via_string_literal.brava`, `pos.brava` |
+| [R-01-CHAR_STR-4](R-01-CHAR_STR-4/README.md) | R-01-CHAR_STR-4 (the directory's own id is not a rule id) | `adjacent_ascii_range.brava`, `boundary_max_codepoint.brava`, `pos.brava`, `run_out_of_range_prove_off.brava` |
 | [R-01-COV-DRV-CLSOP](R-01-COV-DRV-CLSOP/README.md) | R-01-OP_OVERLOAD-1 | `pos.brava` |
 | [R-01-COV-REALCTX](R-01-COV-REALCTX/README.md) | R-01-NUMLIT_TYPE-6 | `neg_field_default.brava`, `neg_named_arg.brava`, `neg_return.brava`, `neg_subtype_bound.brava`, `pos_pow_carveout.brava` |
 | [R-01-COV-REMOVED](R-01-COV-REMOVED/README.md) | R-01-REMOVED-1 | `neg_spawn.brava`, `neg_subtype.brava` |
 | [R-01-FIX-NONEIDENT](R-01-FIX-NONEIDENT/README.md) | R-01-RESERVED-1, R-01-CONTEXTUAL-1 | `pos.brava` |
-| [R-01-IDENT_CASE-3](R-01-IDENT_CASE-3/README.md) | R-01-IDENT_CASE-3 (the directory's own id is retired) | `adjacent_all_upper_is_constant.brava`, `pos.brava` |
-| [R-01-IDENT_CASE-4](R-01-IDENT_CASE-4/README.md) | R-01-IDENT_CASE-4 (the directory's own id is retired) | `adjacent_d435_camera_type.brava`, `pos.brava` |
-| [R-01-IDENT_CASE-5](R-01-IDENT_CASE-5/README.md) | R-01-IDENT_CASE-5 (the directory's own id is retired) | `adjacent_singleletter_type_param.brava`, `pos.brava` |
-| [R-01-IDENT_CASE-6](R-01-IDENT_CASE-6/README.md) | R-01-IDENT_CASE-6 (the directory's own id is retired) | `adjacent_constant_two_caps.brava`, `boundary_single_cap.brava`, `neg.brava` |
-| [R-01-IDENT_CASE-9](R-01-IDENT_CASE-9/README.md) | R-01-IDENT_CASE-9 (the directory's own id is retired) | `pos.brava` |
+| [R-01-IDENT_CASE-3](R-01-IDENT_CASE-3/README.md) | R-01-IDENT_CASE-3 (the directory's own id is not a rule id) | `adjacent_all_upper_is_constant.brava`, `pos.brava` |
+| [R-01-IDENT_CASE-4](R-01-IDENT_CASE-4/README.md) | R-01-IDENT_CASE-4 (the directory's own id is not a rule id) | `adjacent_d435_camera_type.brava`, `pos.brava` |
+| [R-01-IDENT_CASE-5](R-01-IDENT_CASE-5/README.md) | R-01-IDENT_CASE-5 (the directory's own id is not a rule id) | `adjacent_singleletter_type_param.brava`, `pos.brava` |
+| [R-01-IDENT_CASE-6](R-01-IDENT_CASE-6/README.md) | R-01-IDENT_CASE-6 (the directory's own id is not a rule id) | `adjacent_constant_two_caps.brava`, `boundary_single_cap.brava`, `neg.brava` |
+| [R-01-IDENT_CASE-9](R-01-IDENT_CASE-9/README.md) | R-01-IDENT_CASE-9 (the directory's own id is not a rule id) | `pos.brava` |
 
 ## Generated type-matrix fixtures
 

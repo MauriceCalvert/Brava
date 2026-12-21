@@ -310,7 +310,7 @@
 | `Html.ParseResult` | data type | [library/html.md §17.23](library/html.md#1723-html) |
 | `Html.text_of` | function | [library/html.md §17.23](library/html.md#1723-html) |
 | `if` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words); [10_statements.md §10.1](10_statements.md#101-if) |
-| `implements` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words) (removed) |
+| `implements` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words) (not a keyword) |
 | `implies` | operator | [01_lexical.md §1.5.5](01_lexical.md#155-logical); [09_expressions.md §9.1](09_expressions.md#91-operator-precedence); [09_expressions.md §9.4.1](09_expressions.md#941-implication) |
 | `impure` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words) (contextual); [11_functions.md §11.7.1](11_functions.md#1171-effects-in-function-types) |
 | `in` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words); [03_strings.md §3.6](03_strings.md#36-string-is-a-list-of-code-points) |
@@ -451,7 +451,7 @@
 | `midpoint` | function | [02_types.md §2.13](02_types.md#213-position-types) |
 | `mutable` | keyword | [01_lexical.md §1.6](01_lexical.md#16-reserved-words); [11_functions.md §11.8.3](11_functions.md#1183-mutable-parameters-and-captures-forbidden-on-yield-functions) |
 | `named number` | data type | [02_types.md §2.12](02_types.md#212-named-numbers-universal-numerics) |
-| `NanProduced` | data type | removed 2026-11-14 (R22): NaN is proven absent, [02_types.md §2.4.2](02_types.md#242-ieee-float-types) |
+| `NanProduced` | data type | not a Brava type: NaN is proven absent, [02_types.md §2.4.2](02_types.md#242-ieee-float-types) |
 | `Net` | data type | [library/net.md §17.12](library/net.md#1712-net) |
 | `Net.ByteCount` | data type | [library/net.md §17.12](library/net.md#1712-net) |
 | `Net.connect` | function | [library/net.md §17.12](library/net.md#1712-net) |
@@ -2001,7 +2001,7 @@ Each rule links to its defining section.
 | `R-16-EXT-3` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |
 | `R-16-EXT-4` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |
 | `R-16-EXT-5` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |
-| `R-16-FORM-1` | [16_gateways.md §16.9.8](16_gateways.md#1698-updated-gateway-function-table) |
+| `R-16-FORM-1` | [16_gateways.md §16.9.8](16_gateways.md#1698-gateway-function-table) |
 | `R-16-HWTYPE-1` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |
 | `R-16-HWTYPE-2` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |
 | `R-16-HWTYPE-3` | [16_gateways.md §16.1](16_gateways.md#161-external-functions) |

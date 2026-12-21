@@ -10,3 +10,4 @@ Conformance fixtures for rule `R-02-FLOAT-RANGE`, defined in [its specification 
 |---|---|
 | [`neg.brava`](neg.brava) | Is rejected (checks R-02-FLOAT-RANGE). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-FLOAT-RANGE). |
+| [`pos_circle.brava`](pos_circle.brava) | Compiles and runs to the expected output (checks R-02-FLOAT-RANGE, R-02-DELTA-1, R-02-MOD-2). |

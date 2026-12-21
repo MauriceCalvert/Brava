@@ -7,6 +7,7 @@ import (
 	"bravac/parse"
 	"bravac/scan"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -231,6 +232,12 @@ func (l *lowerer) lowerRoundTo(x *parse.CallExpr) (value, bool) {
 	dst := l.cr.TypeOf[x]
 	if dst == nil || (dst.Kind != check.TkDecimal && dst.Kind != check.TkReal) {
 		panic("lowerRoundTo: round(x, to = T, mode) with a non-real T (the checker rejects it)")
+	}
+	if f, ok := l.cr.RoundFolds[x]; ok && dst.Kind == check.TkReal {
+		// a static operand rounded once from its exact value (finding #2925)
+		v := value{reg: fmt.Sprintf("0x%016X", math.Float64bits(f)), ty: "double"}
+		l.emitFloatBoundCheckNamed(v.reg, dst, "RangeOverflow")
+		return v, true
 	}
 	if bin, ok := valE.(*parse.BinaryExpr); ok && dst.Kind == check.TkDecimal && bin.Op == scan.STARSTAR && isExactDecimalLHS(l.cr, bin.Left) {
 		// R-00-REALPOW-1: the exact power of a delta base, rounded once

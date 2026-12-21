@@ -157,19 +157,19 @@ does not import `Platform` from user-space. This avoids
 self-hosting circularity (Phase 3) — the compiler-being-built and
 the compiler-doing-the-building are independent on this point.
 
-**Where the manifest lives**. The manifest used to be found as
-`./manifest.brava` in the working directory, else synthesised with no
-providers, a console sink, the host's triple and default limits. The
-same source and command could then build different programs depending
-on where the command ran: a different target, sink, provider set or
-compile-time limit, with nothing in the tree to say which. Since the
-target, the providers, the floor sink and the compile-time limits all
-live in the manifest, its location must be as deterministic as the
-source. It is now `manifest.brava` in the source root, beside the
+**Where the manifest lives**. The target, the providers, the floor
+sink and the compile-time limits all live in the manifest, so its
+location must be as deterministic as the source. A manifest looked up
+in the working directory, or synthesised when none is found there,
+would let the same source and command build different programs
+depending on where the command ran: a different target, sink, provider
+set or compile-time limit, with nothing in the tree to say which. The
+manifest is `manifest.brava` in the source root, beside the
 entry-point file (§14.3, R-14-MANIFEST-13). A project without one does
-not build (R-14-MANIFEST-14); the synthesised default — and the host
-triple — survive only for a single-file script, where there is no tree
-to hold a manifest. A manifest must name its target (R-14-MANIFEST-15),
+not build (R-14-MANIFEST-14); a synthesised default — no providers, a
+console sink, the host's triple and default limits — applies only to a
+single-file script, where there is no tree to hold a manifest. A
+manifest must name its target (R-14-MANIFEST-15),
 and every artefact records the digest of the manifest it was built with
 (R-14-MANIFEST-16), so two binaries can be shown to share one
 configuration.

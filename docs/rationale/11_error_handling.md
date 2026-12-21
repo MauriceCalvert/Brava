@@ -226,9 +226,9 @@ Windows-specific value. Picking the same number everywhere keeps
 
 ## 5. Any formattable value is a valid panic payload
 
-**The problem.** A marker contract `Panicable` on panic payloads was
-considered. The rationale was type-discipline: panic payloads are
-exceptional, so their types deserve a marker. In practice this requires
+**The problem.** A marker contract `Panicable` on panic payloads is the
+type-discipline answer: panic payloads are exceptional, so their types
+would deserve a marker. In practice this requires
 every library that might panic with a structured error to declare
 `derives Panicable` on every error group — a ceremonial marker with no
 semantic content.
@@ -266,12 +266,12 @@ end try
 ```
 
 **Why `Formattable`.** An unrecovered panic is delivered to sinks as an
-immutable record. Its payload used to be typed `Any` — the only dynamic
-type in a language with no reflection, with nothing defining its use.
-The record now carries the payload's type name and its image, rendered
-at the panic site, exactly as catalogue panics already rendered
-offending values (R-15-CAT-3). Typed access stays where it belongs, in
-`try` handlers. The superseded "any value" position is in
+immutable record. The record carries the payload's type name and its
+image, rendered at the panic site, exactly as catalogue panics render
+offending values (R-15-CAT-3). Typing the payload `Any` would make it
+the only dynamic type in a language with no reflection, with nothing
+defining its use. Typed access stays where it belongs, in `try`
+handlers. The rejected "any value" position is in
 [chapter 15](15_what_was_rejected.md) §9.14.
 
 **Why no marker.** The dispatch mechanism pattern-matches on the payload's type
@@ -315,14 +315,14 @@ when panic(e, info: PanicInfo)
 end try
 ```
 
-**Why.** A catch-all swallowed contract violations: a handler meant
-for `ParseError` whose `when others` returned a fallback also turned
+**Why.** A catch-all would swallow contract violations: a handler meant
+for `ParseError` whose `when others` returns a fallback would also turn
 assertion and postcondition failures into default values. Java's
 `Error`/`Exception` split is the precedent for separating the two;
 Brava goes further and makes the bug half a compile-time obligation,
 so no handler can absorb it. There is no `LogicError` group: code
 that detects an impossible state panics with its own payload or
-asserts. The superseded "catches everything" position is in
+asserts. The rejected "catches everything" position is in
 [chapter 15](15_what_was_rejected.md) §9.11.
 
 
@@ -375,40 +375,39 @@ exits with the code the build manifest fixes, by default 139 (chapter 15 §9.43)
 The code is a build-time choice because the environment that reads
 it — a supervisor, a CI system, an embedded watchdog — differs between
 deployments, while at run time nothing may change it: no user code
-runs after a fault. `GatewayError` is gone. Stack exhaustion in Brava code
-becomes the resource panic `StackExhausted`, made reliable by
-mandatory stack probes.
+runs after a fault. Stack exhaustion in Brava code is the resource
+panic `StackExhausted`, made reliable by mandatory stack probes.
 
-**Why.** The former trampolines (R-16-TRAP-1 to -4) turned every
-platform exception into a catchable `GatewayError`. But after a fault
-in foreign code, memory — Brava's heap included — may already be
+**Why.** Trampolines that turn every platform exception into a
+catchable `GatewayError` (R-16-TRAP-1 to -4) are not adopted: after a
+fault in foreign code, memory — Brava's heap included — may already be
 corrupt, and escaping a signal handler skips the foreign code's
-cleanup, possibly leaving locks held. Resuming made later behaviour
-undefined, which contradicts the first promise of the panic model:
+cleanup, possibly leaving locks held. Resuming would make later
+behaviour undefined, which contradicts the first promise of the panic model:
 panic is a defined outcome, never undefined behaviour (R-15-PANIC-1).
 Calling C is a concession; if C fails, corruption is the only valid
 assumption, because the trust premise (spec §16, R-16-TRUST-1) has
 failed.
 
-The immutability argument that once justified "everything is
-catchable" still holds for Brava's own failures: a panic in Brava code
-cannot corrupt a Brava value, so resource panics stay recoverable. It
-never held for foreign code, which is not bound by Brava's rules. The
-floor sink already obeyed the right discipline for a damaged process —
-allocation-free and `panics none` (R-15-FLOOR-1) — so it is the one
-delivery a foreign fault still gets.
+The immutability argument for "everything is catchable" holds for
+Brava's own failures: a panic in Brava code cannot corrupt a Brava
+value, so resource panics stay recoverable. It does not hold for
+foreign code, which is not bound by Brava's rules. The floor sink obeys
+the right discipline for a damaged process — allocation-free and
+`panics none` (R-15-FLOOR-1) — so it is the one delivery a foreign
+fault gets.
 
-Stack exhaustion had no catalogue entry, so a deep recursion's outcome
-was undefined. Mandatory probes (a guard page where the target has an
-MMU or MPU, an explicit limit comparison otherwise) make it a defined,
-catchable panic on every target.
+Without a catalogue entry for stack exhaustion, a deep recursion's
+outcome would be undefined. Mandatory probes (a guard page where the
+target has an MMU or MPU, an explicit limit comparison otherwise) make
+it a defined, catchable panic on every target.
 
 A program that must survive an unreliable library runs it in a child
 process behind a gateway; the child's crash then reaches the parent as
 a broken connection, an ordinary contained error (R-16-TRAP-7). That is
 a pattern, not a language feature.
 
-The superseded "all panics are catchable" position is kept in
+The rejected "all panics are catchable" position is recorded in
 [chapter 15](15_what_was_rejected.md) §9.9.
 
 
@@ -515,22 +514,22 @@ knows statically what to release. `release(x)` is a move too, and a class
 with a `Releasable` field has no template constructor (spec R-07-TEMPLATE-3),
 so no copy can duplicate a resource.
 
-**Why.** §15.4 as first written did not guarantee exactly-once release.
-A `with`-bound handle passed to a constructor that stored it was never
-killed at the source, so it was released twice; inside a class's
-`release`, `s.left` stayed reachable after `release(s.left)`; the
-template constructor copied unchanged fields, duplicating any
-`Releasable` among them; and nothing forbade `panic handle` with a
+**Why.** Exactly-once release needs every one of these rules. Each of
+the following breaks it: a `with`-bound handle passed to a constructor
+that stores it, without being killed at the source (it is released
+twice); `s.left` still reachable after `release(s.left)` inside a
+class's `release`; a template constructor that copies unchanged fields,
+duplicating any `Releasable` among them; and `panic handle` with a
 `Releasable` `handle`. `Releasable` is the only genuine state in sequential
 Brava — everything else is an immutable value — so it is the one place
 an ownership discipline is needed. Confining linearity to one contract
 keeps the proof small: a per-path count of owners, much like
 definite-assignment checking, with no general ownership theory. Affine
-types were rejected for iterators as too heavy (chapter 06); here the
-scope is narrow enough to justify them. SPARK introduced the same
+types are too heavy for iterators (chapter 06); here the scope is
+narrow enough to justify them. SPARK introduced the same
 discipline for pointers in 2019.
 
-The earlier "loan, not transfer" rule, which forbade every move, is
+The rejected "loan, not transfer" rule, which forbids every move, is
 recorded in chapter 15 §9.1.
 
 A consequence is visible at acquisition: two `Releasable` values bound
@@ -544,7 +543,7 @@ primitives that would otherwise be forbidden, since it is the sanctioned
 site for releasing the resource.
 
 Transfer through channels (a Releasable sent from one task to another)
-remains forbidden. Ownership is tracked per path within one task; a
+is forbidden. Ownership is tracked per path within one task; a
 channel-transferred Releasable would need ownership transfer across
 task boundaries, which is deferred. If a program needs to hand off a
 resource between tasks, the correct pattern is to have the first task
@@ -641,17 +640,16 @@ know, not to fix the situation.
 **Sinks are functions of the record**. A sink maps an
 immutable `PanicRecord` to a `SinkResult` carrying its outcome, the
 annotations to add for later sinks and an optional exit code; the
-runtime threads the updated record on. "Pure" in the decision's title
-means *a function of the record*: a sink that writes a log is still
-impure. The earlier design had a `mutable annotations` field on the
-record — a mutable group field the value model forbids — and an exit
-code set by a side effect (`set_exit_code`) whose effect depended on
-whether the sink beat its timer. A timed-out sink was "abandoned" on
-the grounds that the process was exiting, which held only at the
-root; in a spawned task it kept running after its task ended. Now a
-timed-out sink is killed and produced no result, and the one
-remaining timing dependence — whether a slow sink finishes in time —
-is stated.
+runtime threads the updated record on. "Pure" here means *a function
+of the record*: a sink that writes a log is still impure. A `mutable
+annotations` field on the record would be a mutable group field, which
+the value model forbids, and an exit code set by a side effect
+(`set_exit_code`) would depend on whether the sink beat its timer.
+Abandoning a timed-out sink on the grounds that the process is exiting
+holds only at the root; in a spawned task the sink would keep running
+after its task ended. A timed-out sink is therefore killed and produces
+no result, and the one remaining timing dependence — whether a slow
+sink finishes in time — is stated.
 
 
 ## 13. Panic delivery is a link-time decision
@@ -697,19 +695,17 @@ else dealt with it — is not.
 
 **Sinks are registered by value**.
 `Panic.register` takes a top-level function value, optionally with an
-explicit configuration group, never an object. Sinks used to be
-instances of different classes implementing a `PanicSink` contract,
-and the runtime needed run-time contract dispatch to call them; that
-was supplied by a privileged intrinsic, `method_address`, which
-returned a code address typed `@Byte` and called through it — outside
-the type system, in a language that claims no `unsafe` escape hatch,
-and justified by the false claim that user code has no first-class
-function values. A stack of function values is homogeneous and needs
-no dispatch. The cost is that a registered function cannot carry
-state captured at registration; what it needs is a constant, the
-configuration value passed explicitly at registration, or a gateway
-read — consistent with nested functions, whose data must also be
-explicit. The superseded position is recorded in
+explicit configuration group, never an object. Sinks as instances of
+different classes implementing a `PanicSink` contract would need
+run-time contract dispatch, which only a privileged intrinsic such as
+`method_address` could supply, returning a code address typed `@Byte`
+and calling through it — outside the type system, in a language that
+claims no `unsafe` escape hatch. A stack of function values is
+homogeneous and needs no dispatch. The cost is that a registered
+function cannot carry state captured at registration; what it needs
+is a constant, the configuration value passed explicitly at
+registration, or a gateway read — consistent with nested functions, whose data must also be
+explicit. The rejected position is recorded in
 [chapter 15](15_what_was_rejected.md) §9.35.
 
 **Console output uses `Io`.** Console output uses the standard `Io`
@@ -750,13 +746,13 @@ inferred panic set and purity of every public function, and consumers
 compile against it; the link step checks bindings only. A panic that
 matches no arm re-propagates, so the semantics is total.
 
-**Why.** The decision's first form assumed a whole-program, link-time
-call graph in which a function-value call reaches every address-taken
-function of matching signature — the function-value analogue of Class
-Hierarchy Analysis (Dean, Grove and Chambers, 1995). Brava compiles
+**Why.** A whole-program, link-time call graph in which a
+function-value call reaches every address-taken function of matching
+signature — the function-value analogue of Class Hierarchy Analysis
+(Dean, Grove and Chambers, 1995) — does not fit Brava: Brava compiles
 packages separately, before downstream packages exist, so the
-address-taken set is not known where the `try` is checked; Brava
-moves the result into the interface instead. Effects in function types
+address-taken set is not known where the `try` is checked. Brava
+records the result in the interface instead. Effects in function types
 close the remaining gap: the check happens where a value is created,
 in whichever package creates it, so a value arriving from a package
 compiled later still keeps the promise of its type, and calls through
@@ -765,20 +761,18 @@ keeps the notation off the common case — a pure, non-panicking
 callback is written `function(Event) return Action` — while a library
 function that accepts anything says so once (`panics any`), at no cost
 to its callers, whose call sites substitute the actual function. The
-earlier rule (calls through stored values impure and open) is chapter
+rejected rule (calls through stored values impure and open) is chapter
 15 §9.45.
 
 
 ## 15. Proven ranges; resource limits at acquisition
 
-**The problem.** With logic panics declared proof obligations (§8),
-the rules still had to say *what* the compiler proves, from *what*,
-and what a program does when the proof fails. The former position was
-weaker: a run-time range check at every binding, which the compiler
-*could* elide where it proved the value in range (spec R-00-VERIFY-3 as
-of 2026-06, R-02-DELTA-OVERFLOW). Under it `RangeOverflow` meant two
-different things: a software bug, and a sum over a list longer than
-any machine could hold.
+**The problem.** With logic panics proof obligations (§8), the rules
+must say *what* the compiler proves, from *what*, and what a program
+does when the proof fails. A weaker rule — a run-time range check at
+every binding, which the compiler *may* elide where it proves the value
+in range — makes `RangeOverflow` mean two different things: a software
+bug, and a sum over a list longer than any machine could hold.
 
 **The chosen solution**. Every implicit check — binding, index, divisor, step,
 `require`, `ensure`, `assert`, loop invariant, NaN — is proven or the
@@ -795,8 +789,8 @@ types. Floats are proven too: no NaN, no ±∞ intermediate, no
 `NanProduced` in the catalogue; math domain limits are `require`
 clauses.
 
-**Why.** *Consistency with exact integer arithmetic*: that decision
-already rejected any intermediate needing more than 128 bits;
+**Why.** *Consistency with exact integer arithmetic*: exact integer
+arithmetic rejects any intermediate needing more than 128 bits;
 extending "proven or rejected" from intermediates to bindings removes
 the last implicit overflow by the same rule. *A bug and a full
 machine are different events*: bounding length at the growth site moves
@@ -805,8 +799,8 @@ meaning only "the program's reasoning is wrong". *One constant keeps
 behaviour identical across targets*: a bound derived from each
 target's memory would let a program prove on x86-64 and fail to compile
 on AVR; with `MAX_LENGTH` the proof is the same everywhere and a small
-target simply fails earlier, as a resource. *The ingredients already
-existed*: no package-level variables, no shared mutable state and no
+target simply fails earlier, as a resource. *The ingredients are
+in the language*: no package-level variables, no shared mutable state and no
 aliasing make modular proof sound without the frame annotations SPARK
 needs. *Panic sets shrink*: a discharged check contributes nothing, so
 `panics none` becomes a compiler-checked certificate for most pure
@@ -823,10 +817,10 @@ power is fixed exactly (interval analysis, trip counts, invariants):
 acceptance is what that analysis proves, no more and no less, so an
 accepted program does not depend on which compiler compiled it — a
 program accepted by one conforming compiler is accepted by all. The reference interpreter of the formal core (chapter 27) is to
-take over the definition. The superseded "an implementation may prove
+take over the definition. The rejected "an implementation may prove
 more" position is in [chapter 15](15_what_was_rejected.md) §9.38.
 
-The superseded run-time-check position is kept in
+The rejected run-time-check position is recorded in
 [chapter 15](15_what_was_rejected.md) §9.15; panic-at-source for NaN and ∞ in §9.16.
 
 

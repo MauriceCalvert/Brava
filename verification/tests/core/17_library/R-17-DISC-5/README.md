@@ -11,3 +11,5 @@ Conformance fixtures for rule `R-17-DISC-5`, defined in [its specification chapt
 | [`neg_advance_plain.brava`](neg_advance_plain.brava) | Is rejected (checks R-17-DISC-5). |
 | [`neg_arc_subset.brava`](neg_arc_subset.brava) | Is rejected (checks R-17-DISC-5). |
 | [`run_advance_arc.brava`](run_advance_arc.brava) | Compiles and runs to the expected output (checks R-17-DISC-5). |
+| [`run_advance_far.brava`](run_advance_far.brava) | Compiles and runs to the expected output (checks R-17-DISC-5). |
+| [`run_arc_integer.brava`](run_arc_integer.brava) | Compiles and runs to the expected output (checks R-17-DISC-5). |

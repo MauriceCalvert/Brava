@@ -89,11 +89,11 @@ One row per normative rule `R-07-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
-| [R-07-BACKING-2](R-07-BACKING-2/README.md) | R-07-BACKING-2 (the directory's own id is retired) | `pos.brava` |
+| [R-07-BACKING-2](R-07-BACKING-2/README.md) | R-07-BACKING-2 (the directory's own id is not a rule id) | `pos.brava` |
 | [R-07-COV-CNV-MAPKEY-BASES](R-07-COV-CNV-MAPKEY-BASES/README.md) | R-07-LIT-4 | `pos.brava` |
 | [R-07-COV-CNV-MAPKEY-DELTA](R-07-COV-CNV-MAPKEY-DELTA/README.md) | R-07-LIT-4 | `pos.brava` |
 | [R-07-COV-CNV-MAPKEY-EXPRSTR](R-07-COV-CNV-MAPKEY-EXPRSTR/README.md) | R-07-LIT-9 | `pos.brava` |

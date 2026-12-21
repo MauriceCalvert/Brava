@@ -70,10 +70,9 @@ immediately rather than silently binding to the wrong thing.
 from variables and constants at a glance, without underscores doing
 double duty: in `half_way_point: HalfWayPoint = HALF_WAY_POINT` the
 underscore only ever separates words of a value or constant name.
-Classifying by letters alone, with digits caseless, removed an old
-inconsistency where §1.1 called `D2` both a constant and, by its own
-rule, a type parameter: a constant now has two or more characters, and
-a single capital letter is only ever a type parameter.
+Classifying by letters alone, with digits caseless, keeps a name such
+as `D2` unambiguous: a constant has two or more characters, and a
+single capital letter is only ever a type parameter.
 
 **Why type parameters are single capital letters.** A generic function
 rarely has more than two or three type parameters, and `T`, `K` and `V`
@@ -94,19 +93,18 @@ from its arguments. The parameters are rigid: the body is checked
 against the contract, so it is valid for every type the contract admits
 (R-11-TYPEPARAM-4).
 
-The alternatives were weighed (chapter 15 §9.47): word names recognised
-by naming no visible type made typos silently generic and let an import
+The alternatives are in chapter 15 §9.47: word names recognised by
+naming no visible type make typos silently generic and let an import
 change a signature; a type-parameter list after the function name,
-`function first(Element)(…)`, read as currying; a leading
-`generic Element function …` added a keyword and a second style and
-pushed the name right; a sigil plus a word (`!Element`, `$Element`) was
+`function first(Element)(…)`, reads as currying; a leading
+`generic Element function …` adds a keyword and a second style and
+pushes the name right; a sigil plus a word (`!Element`, `$Element`) is
 noisy, and `!` reads as "not".
 
-**Why skeletons.** Under the earlier `Initial_capital_snake` rule two
-legal type names could never differ only in case; mixed case loses
-that guarantee, and package names are directories on case-insensitive
-file systems. The skeleton rule (§1.1.2) restores it and extends it to
-underscore confusables: a name's skeleton is its letters and digits,
+**Why skeletons.** Mixed case on its own lets two legal type names
+differ only in case, and package names are directories on
+case-insensitive file systems. The skeleton rule (§1.1.2) forbids that
+and extends the protection to underscore confusables: a name's skeleton is its letters and digits,
 lowercased, without underscores, and two different names of one
 category with the same skeleton may not share a scope — `Database`
 against `DataBase`, `half_way` against `halfway`. For packages the
@@ -123,20 +121,20 @@ parameters of formulas (`atan2(y, x)`). Elsewhere a one-letter name is
 a missed description. `l`, `I` and `O` read as `1`, `l` and `0`.
 
 Operating-system reserved file names (Windows `Aux`, `Con` and so on)
-were considered for the package rule and left to a toolchain
+are not part of the package rule; they are left to a toolchain
 portability lint: the list varies between systems and versions, and a
 tree using one fails loudly at checkout rather than building wrongly.
 
-The earlier argument for underscores in type names — one
-interpretation, against CamelCase's "parsing problems" — is kept in
+The rejected argument for underscores in type names — one
+interpretation, against CamelCase's "parsing problems" — is recorded in
 chapter 15 §9.32.
 
 
 ## 2. Unified variant casing
 
-**The problem.** A split where enum variants are lowercase
+**The problem.** Consider a split where enum variants are lowercase
 (`monday`, `tuesday`) and union variants are MixedCase (`Move`,
-`Ok`) was considered. Structurally, a variant with no data and a variant
+`Ok`). Structurally, a variant with no data and a variant
 with data are the same thing — a named tag within a sum type. The split
 has no principled basis.
 
@@ -256,7 +254,7 @@ intended.
 small fixed set of numeric types; fails with user-defined ranges).
 Inference with disambiguation (inconsistent: some declarations have
 annotations, some do not). Mandatory annotation with a constructor
-exception (the pre-2026-10 rule; chapter 15 §9.2).
+exception (chapter 15 §9.2).
 
 **The chosen solution.** Every declaration carries an explicit type
 annotation, without exception (§4.7). A statement without `:` is always an
@@ -284,11 +282,11 @@ syntactically unambiguous: the colon distinguishes a declaration
 `attempts = 0` is illegal as a declaration because the literal names no
 type, and illegal as an assignment if `attempts` has not been declared.
 
-The constructor exception broke that second property. With locals
-reassigning by `=`, `home = Location(...)` declared or assigned
-depending on whether `home` already existed, so a typo such as
-`totl = Total(sum = s)` silently created a new variable and left
-`total` unchanged; unannotated destructuring had the same hazard.
+A constructor exception would break that second property. With locals
+reassigning by `=`, `home = Location(...)` would declare or assign
+depending on whether `home` already exists, so a typo such as
+`totl = Total(sum = s)` would silently create a new variable and leave
+`total` unchanged; unannotated destructuring has the same hazard.
 `cmd = Command.Move(...)` could type `cmd` as the union or as the
 generated variant group. The cost of the rule is repeating long type
 names; the gain is one rule with no exception.
@@ -311,17 +309,17 @@ that names its kind.
 The same principle that keeps `function` (Chapter 05 §11) keeps `type`.
 Introducer keywords answer "what kind of thing is this?" at column 1;
 separator keywords don't answer that question and are candidates for
-removal. Both categories were audited; `type` stayed.
+removal.
 
 
 ## 7. Comparable requires an explicit field list
 
-**The problem.** The original design of `derives Comparable` compared
-fields in declaration order. Reordering a group's fields for readability
-— moving `score` before `surname`, say — silently changed the comparison
+**The problem.** A `derives Comparable` that compares fields in
+declaration order makes reordering a group's fields for readability —
+moving `score` before `surname`, say — silently change the comparison
 semantics of every sort, search, and ordered-collection use in the
-application. The compiler could not detect this because both versions
-compiled.
+application. The compiler cannot detect this because both versions
+compile.
 
 **The chosen solution.** `Comparable` requires an explicit field list:
 

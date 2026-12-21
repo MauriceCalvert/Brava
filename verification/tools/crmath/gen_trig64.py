@@ -7,6 +7,7 @@ import sys
 import trig64 as T
 
 MASK = (1 << 64) - 1
+FNS = None          # the stage functions of the kernels (set by main)
 
 
 def hexw(v):
@@ -334,6 +335,8 @@ def series(g, z, k, name, nt, rho=None):
     for i, a in enumerate(acc):
         g.e('%s: Word64 = %s_coefficient_%d(%d)' % (a, name, i + 1, nt))
     g.e('for term in 1..%d step -1' % (nt - 1))
+    if hasattr(g, 'loop_begin'):
+        g.loop_begin(nt - 1)
     g.ind += 1
     p = g.mul_trunc(z, acc)
     cw = []
@@ -343,14 +346,395 @@ def series(g, z, k, name, nt, rho=None):
         cw.append(c)
     g.sub(cw, p, dst=acc)
     g.ind -= 1
+    if hasattr(g, 'loop_end'):
+        g.loop_end()
     g.e('end for')
     return g.mul_trunc(z, acc)
+
+
+def stages(k, n, decide):
+    """Define the stage functions of the K-word kernel (BL-8: a stage is a
+    function of its own, called by the kernel in order)."""
+    from outline import wparams
+    u = 64 * k
+    fns = FNS
+
+    def near(h, field, mantissa):
+        h.e('# a <= pi/4 (the binary64 below it) is the reduced argument itself:')
+        h.e('# a = (mantissa 2^-53) 2^-(1022 - field), 2^-27 <= a < 1.')
+        h.e('near_field: ExponentField = %s' % field)
+        h.e('if near_field < 996 near_field = 996 end if')
+        h.e('if near_field > 1022 near_field = 1022 end if')
+        h.e('top: Word64 = Bits.shift_left(%s, 11)' % mantissa)
+        h.e('half_shift: HalfShift = 1022 - near_field')
+        return ['top', 'half_shift']
+    fns.define('trig_near', [('field', 'ExponentField'), ('mantissa', 'Word64')], ['Word64', 'HalfShift'], near,
+               'The reduced argument of a <= pi/4: its top word and the shift h of r = rho 2^-h.',
+               require='mantissa <= 0x001F_FFFF_FFFF_FFFF')
+
+    def window(h, field):
+        h.e('# Payne-Hanek: a = mantissa 2^e, e = field - 1075 in -53..971 (a > pi/4,')
+        h.e('# finite). The window of 2/pi from bit e - 1 (virtual bit e + 63)')
+        h.e('# times the mantissa, modulo 2^%d, is a 2/pi mod 4 with %d fraction' % (64 * n, 64 * n - 2))
+        h.e('# bits, too small by less than 2^%d.' % (55 - 64 * n))
+        h.e('far_field: ExponentField = %s' % field)
+        h.e('if far_field < 1022 far_field = 1022 end if')
+        h.e('if far_field > 2046 far_field = 2046 end if')
+        h.e('window_bit: WindowBit = far_field - 1013')
+        h.e('word_index: WindowWord = WindowWord(Math.quotient(window_bit, 64))')
+        h.e('bit_offset: WordShift = WordShift(Math.remainder(window_bit, 64))')
+        tw = []
+        for j in range(n + 1):
+            nm = 'table_%d' % j
+            h.e('%s: Word64 = two_over_pi_word(word_index + %d)' % (nm, j))
+            tw.append(nm)
+        win = []
+        for j in range(n):
+            nm = 'window_%d' % (j + 1)
+            h.e('%s: Word64 = %s' % (nm, tw[j]))
+            win.append(nm)
+        h.e('if bit_offset > 0')
+        h.ind += 1
+        for j in range(n):
+            h.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, 64 - bit_offset))'
+                % (win[j], shl_low(tw[j], 'bit_offset', h), tw[j + 1]))
+        h.ind -= 1
+        h.e('end if')
+        return win
+    fns.define('trig_window_%d' % k, [('field', 'ExponentField')], ['Word64'] * n, window,
+               'The %d-word window of 2/pi for the exponent field.' % n)
+
+    def product(h, mantissa, *win):
+        his, los = [], []
+        for j in range(n):
+            hh, ll = 'mh_%d' % (j + 1), 'ml_%d' % (j + 1)
+            h.e('%s: Word64, %s: Word64 = Bits.multiply_wide(%s, %s)' % (hh, ll, mantissa, win[j]))
+            his.append(hh)
+            los.append(ll)
+        red = [None] * n
+        red[n - 1] = los[n - 1]
+        carry = '0'
+        for j in range(n - 2, -1, -1):
+            r, c = 'red_%d' % (j + 1), 'rc_%d' % (j + 1)
+            h.e('%s: Word64, %s: CarryBit = Bits.add_with_carry(%s, %s, %s)' % (r, c, los[j], his[j + 1], carry))
+            red[j] = r
+            carry = c
+        h.e('quadrant: Quadrant = Math.remainder(Bits.shift_right(%s, 62), 4)' % red[0])
+        h.e('folded: Boolean = FALSE')
+        fr = ['frac_%d' % (j + 1) for j in range(n)]
+        h.e('%s: Word64 = Bits.bit_and(%s, 0x3FFF_FFFF_FFFF_FFFF)' % (fr[0], red[0]))
+        for j in range(1, n):
+            h.e('%s: Word64 = %s' % (fr[j], red[j]))
+        h.e('if Bits.bit_and(%s, 0x2000_0000_0000_0000) <> 0' % red[0])
+        h.ind += 1
+        h.e('# fraction >= 1/2: take 1 - fraction (r < 0) in the next quadrant')
+        h.sub(['0x4000_0000_0000_0000'] + ['0'] * (n - 1), fr, dst=fr)
+        h.e('quadrant = Math.remainder(quadrant + 1, 4)')
+        h.e('folded = TRUE')
+        h.ind -= 1
+        h.e('end if')
+        return ['quadrant', 'folded'] + fr
+    fns.define('trig_product_%d' % k, [('mantissa', 'Word64')] + wparams('ww', n),
+               ['Quadrant', 'Boolean'] + ['Word64'] * n, product,
+               'mantissa times the window mod 2^%d: the quadrant, whether the fraction was folded, and the fraction.' % (64 * n))
+
+    def phi(h, *fr):
+        fr = list(fr)
+        h.e('# |fraction| >= 2^-61.54 for every binary64 above pi/4 (the')
+        h.e('# continued-fraction bound of trig64_reduction_bound.py), so its top')
+        h.e('# word is not zero and has 2..63 leading zeros.')
+        h.e('lead_zeros: Word64BitCount = Bits.leading_zeros(%s)' % fr[0])
+        h.e('if lead_zeros < 2 or lead_zeros > 63 panic "Math: a reduced fraction outside 2 ** -64..2 ** -2" end if')
+        h.e('norm_shift: NormShift = NormShift(lead_zeros)')
+        ph = ['phi_%d' % (i + 1) for i in range(k)]
+        for i in range(k):
+            up = 'Bits.shift_left(%s, lead_zeros)' % fr[i] if i == 0 else shl_low(fr[i], 'norm_shift', h)
+            h.e('%s: Word64 = Bits.bit_or(%s, Bits.shift_right(%s, 64 - norm_shift))' % (ph[i], up, fr[i + 1]))
+        return ph + ['norm_shift']
+    fns.define('trig_phi_%d' % k, wparams('wf', n + 0), ['Word64'] * k + ['NormShift'], phi,
+               'phi in [1/2, 1), fraction = phi 2^-(norm_shift - 2), as %d words, and norm_shift.' % k)
+
+    def fold(h, norm_shift, *ph):
+        ph = list(ph)
+        h.e('# phi in [1/2, 1), fraction = phi 2^-(norm_shift - 2); t = phi pi/4.')
+        cn = []
+        for i in range(k):
+            nm = 'pio4_%d' % (i + 1)
+            h.e('%s: Word64 = %s' % (nm, hexw((T.PIO4[k] >> (64 * (k - 1 - i))) & MASK)))
+            cn.append(nm)
+        t = h.mul_trunc(ph, cn)
+        rho = h.decl_words('rho', k)
+        h.e('half_shift: HalfShift = 0')
+        h.e('if %s >= 0x8000_0000_0000_0000' % t[0])
+        h.ind += 1
+        h.e('# r = t 2^-(norm_shift - 3); t >= 1/2 needs norm_shift >= 3')
+        h.assign(rho, t)
+        h.e('if %s >= 3 half_shift = %s - 3 end if' % (norm_shift, norm_shift))
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        h.e('# r = (2 t) 2^-(norm_shift - 2)')
+        h.assign(rho, t)
+        h.shift_left_var(rho, '1')
+        h.e('half_shift = %s - 2' % norm_shift)
+        h.ind -= 1
+        h.e('end if')
+        return rho + ['half_shift']
+    fns.define('trig_fold_%d' % k, [('norm_shift', 'NormShift')] + wparams('wp', k), ['Word64'] * k + ['HalfShift'], fold,
+               'r = phi pi/4 as rho 2^-h: rho in [1/2, 1) as %d words, and h.' % k)
+
+    def square(h, half_shift, *rho):
+        rho = list(rho)
+        h.e('# r = rho 2^-shift_h, rho in [1/2, 1); z = r^2 = rho^2 2^-(2 shift_h).')
+        sq = h.mul_trunc(rho, rho)
+        z = ['z_%d' % (i + 1) for i in range(k)]
+        for i in range(k):
+            h.e('%s: Word64 = %s' % (z[i], sq[i]))
+        h.e('double_shift: DoubleShift = 2 * %s' % half_shift)
+        h.e('if double_shift >= 64')
+        h.ind += 1
+        for i in range(k - 1, 0, -1):
+            h.e('%s = %s' % (z[i], z[i - 1]))
+        h.e('%s = 0' % z[0])
+        h.ind -= 1
+        h.e('end if')
+        h.e('bit_shift: WordShift = WordShift(Math.remainder(double_shift, 64))')
+        h.e('if bit_shift > 0')
+        h.ind += 1
+        h.shift_right_var(z, 'bit_shift')
+        h.ind -= 1
+        h.e('end if')
+        return z
+    fns.define('trig_square_%d' % k, [('half_shift', 'HalfShift')] + wparams('wr', k), ['Word64'] * k, square,
+               'z = r^2 = rho^2 2^-(2 shift_h) as %d words.' % k)
+
+    def series_fn(name, nt):
+        def build(h, *z):
+            return series(h, list(z), k, name, nt)
+        return fns.define('trig_series_%s_%d' % (name, k), wparams('wz', k), ['Word64'] * k, build,
+                          'z P(z) (%s) by Horner to the term %d.' % (name, nt))
+    series_sine = series_fn('sine', T.NS[k])
+    series_cosine = series_fn('cosine', T.NC[k])
+
+    def sine(h, *p):
+        rho, z = list(p[:k]), list(p[k:])
+        h.e('# sin r = rho (1 - z P(z)) 2^-shift_h, P the Taylor series of')
+        h.e('# (1 - sin r / r) / z to term %d' % T.NS[k])
+        d = fns.call(h, series_sine, z, prefix='sd')
+        sp = h.mul_trunc(rho, d)
+        out = h.decl_words('sine', k)
+        h.sub(rho, sp, dst=out)
+        return out
+    fns.define('trig_sine_%d' % k, wparams('wr', k) + wparams('wz', k), ['Word64'] * k, sine,
+               'sin r / 2^-h = rho (1 - z P(z)) as %d words.' % k)
+
+    def cosine(h, *z):
+        z = list(z)
+        h.e('# cos r = 1 - z Q(z), Q the Taylor series of (1 - cos r) / z to')
+        h.e('# term %d; z Q(z) > 0 (r >= 2^-62), so 1 - z Q(z) < 1' % T.NC[k])
+        ee = fns.call(h, series_cosine, z, prefix='ce')
+        out = h.decl_words('cosine', k)
+        h.sub(['0'] * k, ee, dst=out)
+        h.e('if %s' % ' and '.join('%s == 0' % c for c in out))
+        h.ind += 1
+        for c in out:
+            h.e('%s = 0xFFFF_FFFF_FFFF_FFFF' % c)
+        h.ind -= 1
+        h.e('end if')
+        return out
+    fns.define('trig_cosine_%d' % k, wparams('wz', k), ['Word64'] * k, cosine, 'cos r = 1 - z Q(z) as %d words.' % k)
+
+    steps = 2 if k == 2 else 3
+
+    def newton(h, *p):
+        den, y0 = list(p[:k]), list(p[k:])
+        y = h.copy('y', y0)
+        half = ['0x8000_0000_0000_0000'] + ['0'] * (k - 1)
+        pr = h.mul_trunc(den, y)
+        cond = '%s < 0x8000_0000_0000_0000 or (%s == 0x8000_0000_0000_0000 and %s)' % (
+            pr[0], pr[0], ' and '.join('%s == 0' % w for w in pr[1:]))
+        h.e('if %s' % cond)
+        h.ind += 1
+        h.e('# 2 d y <= 1: y = y + 2 y (1/2 - d y)')
+        dlt = h.sub(half, pr)
+        corr = h.mul_trunc(y, dlt)
+        cw = h.copy('cr', corr)
+        h.shift_left_var(cw, '1')
+        sm, cy = h.add(y, cw)
+        h.assign(y, sm)
+        h.e('if %s == 1' % cy)
+        h.ind += 1
+        h.e('# y stays below 1 (it approaches 1 / (2 d) <= 1 from below)')
+        for w in y:
+            h.e('%s = 0xFFFF_FFFF_FFFF_FFFF' % w)
+        h.ind -= 1
+        h.e('end if')
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        h.e('# 2 d y > 1: y = y - 2 y (d y - 1/2)')
+        dlt = h.sub(pr, half)
+        corr = h.mul_trunc(y, dlt)
+        cw = h.copy('cs', corr)
+        h.shift_left_var(cw, '1')
+        h.sub(y, cw, dst=y)
+        h.ind -= 1
+        h.e('end if')
+        return y
+    step_name = fns.define('trig_newton_%d' % k, wparams('wd', k) + wparams('wy', k), ['Word64'] * k, newton,
+                           'One Newton step of y ~ 1 / (2 d) on %d words.' % k)
+
+    def reciprocal(h, *den):
+        den = list(den)
+        h.e('# Newton reciprocal: y ~ 1 / (2 d), d = denominator 2^-%d in [1/2, 1),' % u)
+        h.e('# seeded by the binary64 quotient 1 / d0 (d0 the top 53 bits of d,')
+        h.e('# |1 - 2 d y| < 2^-51), %d steps (the error squares each step).' % steps)
+        h.e('d_top: BitPattern = Bits.bit_and(Bits.shift_right(%s, 11), 0x000F_FFFF_FFFF_FFFF)' % den[0])
+        h.e('d_seed: Real64 = bits_to_f64(Bits.bit_or(d_top, 0x3FE0_0000_0000_0000))')
+        h.e('# d0 in [1/2, 1) by its pattern; the narrowing states it.')
+        h.e('if d_seed < 0.5 d_seed = 0.5 end if')
+        h.e('if d_seed > ONE_BELOW d_seed = ONE_BELOW end if')
+        h.e('y_seed: Real64 = 1.0 / d_seed')
+        h.e('y_top: Word64 = 0x001F_FFFF_FFFF_FFFF')
+        h.e('if y_seed < 2.0')
+        h.e('    y_top = Bits.bit_or(Bits.bit_and(f64_to_bits(y_seed), 0x000F_FFFF_FFFF_FFFF), 0x0010_0000_0000_0000)')
+        h.e('end if')
+        y = h.decl_words('recip', k)
+        h.e('%s = Bits.shift_left(y_top, 11)' % y[0])
+        for _ in range(steps):
+            y = fns.call(h, step_name, den + y, prefix='rc')
+        return y
+    recip_name = fns.define('trig_reciprocal_%d' % k, wparams('wd', k), ['Word64'] * k, reciprocal,
+                            '1 / (2 d) for d in [1/2, 1) as %d words.' % k)
+
+    def tan(h, odd, half_shift, *p):
+        sn, cs = list(p[:k]), list(p[k:])
+        h.e('# tan r = sin r / cos r (quadrant even) or -cos r / sin r (odd)')
+        num = h.decl_words('numerator', k)
+        den = h.decl_words('denominator', k)
+        h.e('numerator_shift: TrigShift = TrigShift(%s)' % half_shift)
+        h.e('denominator_shift: TrigShift = 0')
+        h.e('if %s' % odd)
+        h.ind += 1
+        h.assign(num, cs)
+        h.assign(den, sn)
+        h.e('numerator_shift = 0')
+        h.e('denominator_shift = TrigShift(%s)' % half_shift)
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        h.assign(num, sn)
+        h.assign(den, cs)
+        h.ind -= 1
+        h.e('end if')
+        h.e('lead_shift: WordShift = 0')
+        h.normalise(num, 'lead_shift')
+        h.e('numerator_shift = numerator_shift + lead_shift')
+        h.normalise(den, 'lead_shift')
+        h.e('denominator_shift = denominator_shift + lead_shift')
+        y = fns.call(h, recip_name, den, prefix='tr')
+        qm = h.mul_trunc(num, y)
+        out = h.copy('quotient', qm)
+        h.e('# num / den = 2 q 2^(denominator_shift - numerator_shift)')
+        h.e('tan_shift: TrigPreShift = numerator_shift - denominator_shift - 1')
+        return out + ['tan_shift']
+    tan_name = fns.define('trig_tan_%d' % k, [('odd', 'Boolean'), ('half_shift', 'HalfShift')] + wparams('ws', k) + wparams('wc', k),
+                          ['Word64'] * k + ['TrigPreShift'], tan, 'tan r = sin r / cos r (or -cos r / sin r) as %d words and its shift.' % k)
+
+    def value(h, kind, quadrant, folded, half_shift, *p):
+        rho, z = list(p[:k]), list(p[k:])
+        h.e('odd: Boolean = Math.remainder(%s, 2) == 1' % quadrant)
+        res = h.decl_words('result', k)
+        h.e('result_shift: TrigPreShift = 0')
+        h.e('negative: Boolean = FALSE')
+        h.e('if %s == TrigKind.Tangent' % kind)
+        h.ind += 1
+        sn = fns.call(h, 'trig_sine_%d' % k, rho + z, prefix='sn')
+        cs = fns.call(h, 'trig_cosine_%d' % k, z, prefix='cs')
+        fns.call(h, tan_name, ['odd', half_shift] + sn + cs, lhs=res + ['result_shift'])
+        h.e('negative = %s xor odd' % folded)
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        h.e('need_sine: Boolean = (%s == TrigKind.Sine) xor odd' % kind)
+        h.e('if need_sine')
+        h.ind += 1
+        fns.call(h, 'trig_sine_%d' % k, rho + z, lhs=res)
+        h.e('result_shift = TrigPreShift(%s)' % half_shift)
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        fns.call(h, 'trig_cosine_%d' % k, z, lhs=res)
+        h.ind -= 1
+        h.e('end if')
+        h.e('if %s == TrigKind.Sine' % kind)
+        h.e('    negative = (%s >= 2) xor (%s and (not odd))' % (quadrant, folded))
+        h.e('else')
+        h.e('    negative = (%s == 1 or %s == 2) xor (%s and odd)' % (quadrant, quadrant, folded))
+        h.e('end if')
+        h.ind -= 1
+        h.e('end if')
+        return res + ['result_shift', 'negative']
+    fns.define('trig_value_%d' % k,
+               [('kind', 'TrigKind'), ('quadrant', 'Quadrant'), ('folded', 'Boolean'), ('half_shift', 'HalfShift')]
+               + wparams('wr', k) + wparams('wz', k),
+               ['Word64'] * k + ['TrigPreShift', 'Boolean'], value,
+               'The value of sin, cos or tan of r as %d words, its shift and its sign.' % k)
+
+    def rnd(h, kind, negative, result_shift, *p):
+        res = h.copy('final', list(p))
+        h.e('lead_shift: WordShift = 0')
+        h.normalise(res, 'lead_shift')
+        h.e('final_shift: ResultShift = %s + lead_shift' % result_shift)
+        h.e('# Round result 2^-%d 2^-result_shift (result normalised) to 53 bits:' % u)
+        h.e('# the low 11 bits of the top word and the %d words below are the' % (k - 1))
+        h.e('# tail; the midpoint is 0x400 followed by zeros.')
+        h.e('tail_top: Word64 = Math.remainder(%s, 2048)' % res[0])
+        lower = res[1:]
+        h.e('round_up: CarryBit = 0')
+        h.e('if tail_top > 0x400 round_up = 1 end if')
+        if decide:
+            h.e('# Ziv test: the value is within EPS units of its last place of the')
+            h.e('# exact one (%d for sin and cos, %d for tan, the bound of the' % (T.EPS['sin'], T.EPS['tan']))
+            h.e('# evaluation); the rounding is decided when no value that close is')
+            h.e('# a midpoint.')
+            h.e('eps: Word64 = %d' % T.EPS['sin'])
+            h.e('if %s == TrigKind.Tangent eps = %d end if' % (kind, T.EPS['tan']))
+            h.e('if tail_top == 0x400')
+            h.ind += 1
+            above = ' or '.join(['%s > 0' % w for w in lower[:-1]] + ['%s > eps' % lower[-1]])
+            h.e('if not (%s) return UNDECIDED end if' % above)
+            h.e('round_up = 1')
+            h.ind -= 1
+            h.e('end if')
+            h.e('if tail_top == 0x3FF')
+            h.ind += 1
+            below = ' and '.join(['%s == 0xFFFF_FFFF_FFFF_FFFF' % w for w in lower[:-1]] +
+                                 ['%s >= 0xFFFF_FFFF_FFFF_FFFF - eps' % lower[-1]])
+            h.e('if %s return UNDECIDED end if' % below)
+            h.ind -= 1
+            h.e('end if')
+        else:
+            h.e('if tail_top == 0x400')
+            h.ind += 1
+            h.e('if %s round_up = 1 end if' % ' or '.join('%s > 0' % w for w in lower))
+            h.ind -= 1
+            h.e('end if')
+        h.e('# The pattern of (top 53 bits + round_up) 2^-(53 + result_shift); a')
+        h.e('# carry out of the 53 bits moves into the exponent field.')
+        h.e('pattern: BitPattern = (1021 - final_shift) * 0x0010_0000_0000_0000 + Math.quotient(%s, 2048) + round_up' % res[0])
+        h.e('if %s pattern = pattern + 0x8000_0000_0000_0000 end if' % negative)
+        h.e('return bits_to_f64(pattern)')
+        return None
+    fns.define('trig_round_%d' % k,
+               [('kind', 'TrigKind'), ('negative', 'Boolean'), ('result_shift', 'TrigPreShift')] + wparams('wr', k),
+               ['Real64'], rnd, 'The binary64 nearest the value (or UNDECIDED when the Ziv test cannot decide it).')
 
 
 def kernel(g, k, n, decide):
     u = 64 * k
     fname = 'trig_kernel_%d' % k
-    eps = {'sin': T.EPS['sin'], 'tan': T.EPS['tan']}
+    stages(k, n, decide)
     g.e('# sin, cos or tan of a, %d-bit evaluation (K = %d words), %d-word' % (u, k, n))
     g.e('# reduction window; the pattern of the nearest binary64, signed by the')
     if decide:
@@ -371,319 +755,34 @@ def kernel(g, k, n, decide):
     g.e('folded: Boolean = FALSE')
     g.e('if bits <= 0x3FE9_21FB_5444_2D18')
     g.ind += 1
-    g.e('# a <= pi/4 (the binary64 below it) is the reduced argument itself:')
-    g.e('# a = (mantissa 2^-53) 2^-(1022 - field), 2^-27 <= a < 1.')
-    g.e('near_field: ExponentField = field')
-    g.e('if near_field < 996 near_field = 996 end if')
-    g.e('if near_field > 1022 near_field = 1022 end if')
-    g.e('%s = Bits.shift_left(mantissa, 11)' % rho[0])
-    g.e('shift_h = 1022 - near_field')
+    FNS.call(g, 'trig_near', ['field', 'mantissa'], lhs=[rho[0], 'shift_h'])
     g.ind -= 1
     g.e('else')
     g.ind += 1
-    g.e('# Payne-Hanek: a = mantissa 2^e, e = field - 1075 in -53..971 (a > pi/4,')
-    g.e('# finite). The window of 2/pi from bit e - 1 (virtual bit e + 63)')
-    g.e('# times the mantissa, modulo 2^%d, is a 2/pi mod 4 with %d fraction' % (64 * n, 64 * n - 2))
-    g.e('# bits, too small by less than 2^%d.' % (55 - 64 * n))
-    g.e('far_field: ExponentField = field')
-    g.e('if far_field < 1022 far_field = 1022 end if')
-    g.e('if far_field > 2046 far_field = 2046 end if')
-    g.e('window_bit: WindowBit = far_field - 1013')
-    g.e('word_index: WindowWord = WindowWord(Math.quotient(window_bit, 64))')
-    g.e('bit_offset: WordShift = WordShift(Math.remainder(window_bit, 64))')
-    tw = []
-    for j in range(n + 1):
-        nm = 'table_%d' % j
-        g.e('%s: Word64 = two_over_pi_word(word_index + %d)' % (nm, j))
-        tw.append(nm)
-    win = []
-    for j in range(n):
-        nm = 'window_%d' % (j + 1)
-        g.e('%s: Word64 = %s' % (nm, tw[j]))
-        win.append(nm)
-    g.e('if bit_offset > 0')
-    g.ind += 1
-    for j in range(n):
-        g.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, 64 - bit_offset))'
-            % (win[j], shl_low(tw[j], 'bit_offset', g), tw[j + 1]))
+    win = FNS.call(g, 'trig_window_%d' % k, ['field'], prefix='win')
+    pr = FNS.call(g, 'trig_product_%d' % k, ['mantissa'] + win, lhs=['quadrant', 'folded'] + ['frac_%d: Word64' % (i + 1) for i in range(n)])
+    fr = pr[2:]
+    ph = FNS.call(g, 'trig_phi_%d' % k, fr, prefix='ph')
+    FNS.call(g, 'trig_fold_%d' % k, [ph[k]] + ph[:k], lhs=rho + ['shift_h'])
     g.ind -= 1
     g.e('end if')
-    his = []
-    los = []
-    for j in range(n):
-        h = 'mh_%d' % (j + 1)
-        l = 'ml_%d' % (j + 1)
-        g.e('%s: Word64, %s: Word64 = Bits.multiply_wide(mantissa, %s)' % (h, l, win[j]))
-        his.append(h)
-        los.append(l)
-    red = [None] * n
-    red[n - 1] = los[n - 1]
-    carry = '0'
-    for j in range(n - 2, -1, -1):
-        r = 'red_%d' % (j + 1)
-        c = 'rc_%d' % (j + 1)
-        g.e('%s: Word64, %s: CarryBit = Bits.add_with_carry(%s, %s, %s)' % (r, c, los[j], his[j + 1], carry))
-        red[j] = r
-        carry = c
-    g.e('quadrant = Math.remainder(Bits.shift_right(%s, 62), 4)' % red[0])
-    fr = ['frac_%d' % (j + 1) for j in range(n)]
-    g.e('%s: Word64 = Bits.bit_and(%s, 0x3FFF_FFFF_FFFF_FFFF)' % (fr[0], red[0]))
-    for j in range(1, n):
-        g.e('%s: Word64 = %s' % (fr[j], red[j]))
-    g.e('if Bits.bit_and(%s, 0x2000_0000_0000_0000) <> 0' % red[0])
-    g.ind += 1
-    g.e('# fraction >= 1/2: take 1 - fraction (r < 0) in the next quadrant')
-    quarter = ['0x4000_0000_0000_0000'] + ['0'] * (n - 1)
-    g.sub(quarter, fr, dst=fr)
-    g.e('quadrant = Math.remainder(quadrant + 1, 4)')
-    g.e('folded = TRUE')
-    g.ind -= 1
-    g.e('end if')
-    g.e('# |fraction| >= 2^-61.54 for every binary64 above pi/4 (the')
-    g.e('# continued-fraction bound of trig64_reduction_bound.py), so its top')
-    g.e('# word is not zero and has 2..63 leading zeros.')
-    g.e('lead_zeros: Word64BitCount = Bits.leading_zeros(%s)' % fr[0])
-    g.e('if lead_zeros < 2 or lead_zeros > 63 panic "Math: a reduced fraction outside 2 ** -64..2 ** -2" end if')
-    g.e('norm_shift: NormShift = NormShift(lead_zeros)')
-    phi = ['phi_%d' % (i + 1) for i in range(k)]
-    for i in range(k):
-        up = 'Bits.shift_left(%s, lead_zeros)' % fr[i] if i == 0 else shl_low(fr[i], 'norm_shift', g)
-        g.e('%s: Word64 = Bits.bit_or(%s, Bits.shift_right(%s, 64 - norm_shift))'
-            % (phi[i], up, fr[i + 1]))
-    g.e('# phi in [1/2, 1), fraction = phi 2^-(norm_shift - 2); t = phi pi/4.')
-    cpi = [hexw((T.PIO4[k] >> (64 * (k - 1 - i))) & MASK) for i in range(k)]
-    cn = []
-    for i in range(k):
-        nm = 'pio4_%d' % (i + 1)
-        g.e('%s: Word64 = %s' % (nm, cpi[i]))
-        cn.append(nm)
-    t = g.mul_trunc(phi, cn)
-    g.e('if %s >= 0x8000_0000_0000_0000' % t[0])
-    g.ind += 1
-    g.e('# r = t 2^-(norm_shift - 3); t >= 1/2 needs norm_shift >= 3')
-    g.assign(rho, t)
-    g.e('if norm_shift >= 3 shift_h = norm_shift - 3 end if')
-    g.ind -= 1
-    g.e('else')
-    g.ind += 1
-    g.e('# r = (2 t) 2^-(norm_shift - 2)')
-    g.assign(rho, t)
-    g.shift_left_var(rho, '1')
-    g.e('shift_h = norm_shift - 2')
-    g.ind -= 1
-    g.e('end if')
-    g.ind -= 1
-    g.e('end if')
-    g.e('# r = rho 2^-shift_h, rho in [1/2, 1); z = r^2 = rho^2 2^-(2 shift_h).')
-    sq = g.mul_trunc(rho, rho)
-    z = ['z_%d' % (i + 1) for i in range(k)]
-    for i in range(k):
-        g.e('%s: Word64 = %s' % (z[i], sq[i]))
-    g.e('double_shift: DoubleShift = 2 * shift_h')
-    g.e('if double_shift >= 64')
-    g.ind += 1
-    for i in range(k - 1, 0, -1):
-        g.e('%s = %s' % (z[i], z[i - 1]))
-    g.e('%s = 0' % z[0])
-    g.ind -= 1
-    g.e('end if')
-    g.e('bit_shift: WordShift = WordShift(Math.remainder(double_shift, 64))')
-    g.e('if bit_shift > 0')
-    g.ind += 1
-    g.shift_right_var(z, 'bit_shift')
-    g.ind -= 1
-    g.e('end if')
-    g.e('odd: Boolean = Math.remainder(quadrant, 2) == 1')
-    g.e('need_sine: Boolean = TRUE')
-    g.e('need_cosine: Boolean = TRUE')
-    g.e('if kind == TrigKind.Sine')
-    g.e('    need_sine = not odd')
-    g.e('    need_cosine = odd')
-    g.e('end if')
-    g.e('if kind == TrigKind.Cosine')
-    g.e('    need_sine = odd')
-    g.e('    need_cosine = not odd')
-    g.e('end if')
-    sine = g.decl_words('sine', k)
-    cosine = g.decl_words('cosine', k)
-    g.e('if need_sine')
-    g.ind += 1
-    g.e('# sin r = rho (1 - z P(z)) 2^-shift_h, P the Taylor series of')
-    g.e('# (1 - sin r / r) / z to term %d' % T.NS[k])
-    d = series(g, z, k, 'sine', T.NS[k])
-    sp = g.mul_trunc(rho, d)
-    g.sub(rho, sp, dst=sine)
-    g.ind -= 1
-    g.e('end if')
-    g.e('if need_cosine')
-    g.ind += 1
-    g.e('# cos r = 1 - z Q(z), Q the Taylor series of (1 - cos r) / z to')
-    g.e('# term %d; z Q(z) > 0 (r >= 2^-62), so 1 - z Q(z) < 1' % T.NC[k])
-    ee = series(g, z, k, 'cosine', T.NC[k])
-    zero = ['0'] * k
-    g.sub(zero, ee, dst=cosine)
-    g.e('if %s' % ' and '.join('%s == 0' % c for c in cosine))
-    g.ind += 1
-    for c in cosine:
-        g.e('%s = 0xFFFF_FFFF_FFFF_FFFF' % c)
-    g.ind -= 1
-    g.e('end if')
-    g.ind -= 1
-    g.e('end if')
-    res = g.decl_words('result', k)
-    g.e('result_shift: ResultShift = 0')
-    g.e('negative: Boolean = FALSE')
-    g.e('lead_shift: ResultShift = 0')
-    g.e('if kind == TrigKind.Tangent')
-    g.ind += 1
-    g.e('# tan r = sin r / cos r (quadrant even) or -cos r / sin r (odd)')
-    num = g.decl_words('numerator', k)
-    den = g.decl_words('denominator', k)
-    g.e('numerator_shift: ResultShift = ResultShift(shift_h)')
-    g.e('denominator_shift: ResultShift = 0')
-    g.e('if odd')
-    g.ind += 1
-    g.assign(num, cosine)
-    g.assign(den, sine)
-    g.e('numerator_shift = 0')
-    g.e('denominator_shift = ResultShift(shift_h)')
-    g.ind -= 1
-    g.e('else')
-    g.ind += 1
-    g.assign(num, sine)
-    g.assign(den, cosine)
-    g.ind -= 1
-    g.e('end if')
-    g.e('negative = folded xor odd')
-    g.normalise(num, 'lead_shift')
-    g.e('numerator_shift = numerator_shift + lead_shift')
-    g.normalise(den, 'lead_shift')
-    g.e('denominator_shift = denominator_shift + lead_shift')
-    g.e('# Newton reciprocal: y ~ 1 / (2 d), d = denominator 2^-%d in [1/2, 1),' % u)
-    g.e('# seeded by the binary64 quotient 1 / d0 (d0 the top 53 bits of d,')
-    g.e('# |1 - 2 d y| < 2^-51), %d steps (the error squares each step).' % (2 if k == 2 else 3))
-    g.e('d_top: BitPattern = Bits.bit_and(Bits.shift_right(%s, 11), 0x000F_FFFF_FFFF_FFFF)' % den[0])
-    g.e('d_seed: Real64 = bits_to_f64(Bits.bit_or(d_top, 0x3FE0_0000_0000_0000))')
-    g.e('# d0 in [1/2, 1) by its pattern; the narrowing states it.')
-    g.e('if d_seed < 0.5 d_seed = 0.5 end if')
-    g.e('if d_seed > ONE_BELOW d_seed = ONE_BELOW end if')
-    g.e('y_seed: Real64 = 1.0 / d_seed')
-    g.e('y_top: Word64 = 0x001F_FFFF_FFFF_FFFF')
-    g.e('if y_seed < 2.0')
-    g.e('    y_top = Bits.bit_or(Bits.bit_and(f64_to_bits(y_seed), 0x000F_FFFF_FFFF_FFFF), 0x0010_0000_0000_0000)')
-    g.e('end if')
-    y = g.decl_words('recip', k)
-    g.e('%s = Bits.shift_left(y_top, 11)' % y[0])
-    half = ['0x8000_0000_0000_0000'] + ['0'] * (k - 1)
-    for step in range(2 if k == 2 else 3):
-        p = g.mul_trunc(den, y)
-        cond = '%s < 0x8000_0000_0000_0000 or (%s == 0x8000_0000_0000_0000 and %s)' % (
-            p[0], p[0], ' and '.join('%s == 0' % w for w in p[1:]))
-        g.e('if %s' % cond)
-        g.ind += 1
-        g.e('# 2 d y <= 1: y = y + 2 y (1/2 - d y)')
-        dlt = g.sub(half, p)
-        corr = g.mul_trunc(y, dlt)
-        cw = ['cr_%d_%d' % (step, i + 1) for i in range(k)]
-        for i in range(k):
-            g.e('%s: Word64 = %s' % (cw[i], corr[i]))
-        g.shift_left_var(cw, '1')
-        sm, cy = g.add(y, cw)
-        g.assign(y, sm)
-        g.e('if %s == 1' % cy)
-        g.ind += 1
-        g.e('# y stays below 1 (it approaches 1 / (2 d) <= 1 from below)')
-        for w in y:
-            g.e('%s = 0xFFFF_FFFF_FFFF_FFFF' % w)
-        g.ind -= 1
-        g.e('end if')
-        g.ind -= 1
-        g.e('else')
-        g.ind += 1
-        g.e('# 2 d y > 1: y = y - 2 y (d y - 1/2)')
-        dlt = g.sub(p, half)
-        corr = g.mul_trunc(y, dlt)
-        cw = ['cs_%d_%d' % (step, i + 1) for i in range(k)]
-        for i in range(k):
-            g.e('%s: Word64 = %s' % (cw[i], corr[i]))
-        g.shift_left_var(cw, '1')
-        g.sub(y, cw, dst=y)
-        g.ind -= 1
-        g.e('end if')
-    qm = g.mul_trunc(num, y)
-    g.assign(res, qm)
-    g.e('# num / den = 2 q 2^(denominator_shift - numerator_shift)')
-    g.e('result_shift = numerator_shift - denominator_shift - 1')
-    g.ind -= 1
-    g.e('else')
-    g.ind += 1
-    g.e('if need_sine')
-    g.ind += 1
-    g.assign(res, sine)
-    g.e('result_shift = ResultShift(shift_h)')
-    g.ind -= 1
-    g.e('else')
-    g.ind += 1
-    g.assign(res, cosine)
-    g.ind -= 1
-    g.e('end if')
-    g.e('if kind == TrigKind.Sine')
-    g.e('    negative = (quadrant >= 2) xor (folded and (not odd))')
-    g.e('else')
-    g.e('    negative = (quadrant == 1 or quadrant == 2) xor (folded and odd)')
-    g.e('end if')
-    g.ind -= 1
-    g.e('end if')
-    g.normalise(res, 'lead_shift')
-    g.e('result_shift = result_shift + lead_shift')
-    g.e('# Round result 2^-%d 2^-result_shift (result normalised) to 53 bits:' % u)
-    g.e('# the low 11 bits of the top word and the %d words below are the' % (k - 1))
-    g.e('# tail; the midpoint is 0x400 followed by zeros.')
-    g.e('tail_top: Word64 = Math.remainder(%s, 2048)' % res[0])
-    lower = res[1:]
-    g.e('round_up: CarryBit = 0')
-    g.e('if tail_top > 0x400 round_up = 1 end if')
-    if decide:
-        e = T.EPS['sin']
-        g.e('# Ziv test: the value is within EPS units of its last place of the')
-        g.e('# exact one (%d for sin and cos, %d for tan, the bound of the' % (T.EPS['sin'], T.EPS['tan']))
-        g.e('# evaluation); the rounding is decided when no value that close is')
-        g.e('# a midpoint.')
-        g.e('eps: Word64 = %d' % T.EPS['sin'])
-        g.e('if kind == TrigKind.Tangent eps = %d end if' % T.EPS['tan'])
-        g.e('if tail_top == 0x400')
-        g.ind += 1
-        above = ' or '.join(['%s > 0' % w for w in lower[:-1]] + ['%s > eps' % lower[-1]])
-        g.e('if not (%s) return UNDECIDED end if' % above)
-        g.e('round_up = 1')
-        g.ind -= 1
-        g.e('end if')
-        g.e('if tail_top == 0x3FF')
-        g.ind += 1
-        below = ' and '.join(['%s == 0xFFFF_FFFF_FFFF_FFFF' % w for w in lower[:-1]] +
-                             ['%s >= 0xFFFF_FFFF_FFFF_FFFF - eps' % lower[-1]])
-        g.e('if %s return UNDECIDED end if' % below)
-        g.ind -= 1
-        g.e('end if')
-    else:
-        g.e('if tail_top == 0x400')
-        g.ind += 1
-        above = ' or '.join('%s > 0' % w for w in lower)
-        g.e('if %s round_up = 1 end if' % above)
-        g.ind -= 1
-        g.e('end if')
-    g.e('# The pattern of (top 53 bits + round_up) 2^-(53 + result_shift); a')
-    g.e('# carry out of the 53 bits moves into the exponent field.')
-    g.e('pattern: BitPattern = (1021 - result_shift) * 0x0010_0000_0000_0000 + Math.quotient(%s, 2048) + round_up' % res[0])
-    g.e('if negative pattern = pattern + 0x8000_0000_0000_0000 end if')
-    g.e('return bits_to_f64(pattern)')
+    z = FNS.call(g, 'trig_square_%d' % k, ['shift_h'] + rho, prefix='z')
+    vv = FNS.call(g, 'trig_value_%d' % k, ['kind', 'quadrant', 'folded', 'shift_h'] + rho + z, prefix='v')
+    FNS.call(g, 'trig_round_%d' % k, ['kind', vv[k + 1], vv[k]] + vv[:k], lhs=['answer: Real64'])
+    g.e('return answer')
     g.ind -= 1
     g.e('end %s' % fname)
     g.blank()
 
 
 def main():
-    g = G()
+    import sys as _sys
+    _sys.stdout.reconfigure(encoding='utf-8', newline='\n')   # the kernel is UTF-8 with LF on every platform
+    global FNS
+    from wordgen64 import G2
+    from outline import Fns
+    FNS = Fns()
+    g = G2()
     g.ind = 0
     out = g.lines
     head = '''# trig_kernels.brava: the correctly rounded binary64 sin, cos and tan
@@ -723,8 +822,8 @@ def main():
 # except those within 2^-68 binary64 ulp of a midpoint.
 #
 # Worst-case cost (fixed sequences, the Horner loops of fixed trip
-# count), in wide-word primitives: trig_kernel_2 463 (sin, cos) or 1,019
-# (tan), trig_kernel_4 3,307 or 7,387; tan adds one binary64 division per
+# count), in wide-word primitives: trig_kernel_2 311 (sin, cos) or 683
+# (tan), trig_kernel_4 1,687 or 3,769; tan adds one binary64 division per
 # kernel. Measured (x64, 2026-11-26): 91 ns (sin, cos) and 176 ns (tan)
 # on the fast path, 0.5 us and 1.0 us on the slow path.
 
@@ -752,6 +851,8 @@ internal
     type HalfShift     is 0..61
     type DoubleShift   is 0..122
     type ResultShift   is -256..255
+    type TrigShift     is 0..124
+    type TrigPreShift  is -125..124
     type Quadrant      is 0..3
     type TermIndex     is 1..%d
 
@@ -780,6 +881,7 @@ internal
     coefficient_functions(g, 'cosine', T.COS_COEF, T.NMAX_C)
     kernel(g, 2, 4, True)
     kernel(g, 4, 6, False)
+    FNS.emit(out)
     g.ind = 0
     g.e('end Math')
     print('\n'.join(out))

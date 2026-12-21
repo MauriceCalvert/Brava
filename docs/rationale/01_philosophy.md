@@ -154,7 +154,7 @@ the intervening fifty years of programming experience suggests:
 - Declarations at point of use rather than top of function (departure from
   the Wirth/Ada tradition; the readability benefit of putting the
   declaration next to the first use outweighs the single-pass benefit that
-  modern compilers no longer need).
+  modern compilers do not need).
 
 The bullets above describe surface and module changes. Four deeper
 properties are structural to the language:

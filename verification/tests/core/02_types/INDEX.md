@@ -167,14 +167,14 @@ One row per normative rule `R-02-*` of the specification, in document order. The
 
 ## Further fixture directories
 
-These directories are named for a rule id that is not, or is no longer, a rule comment in the specification (the rule was renumbered, merged or retired, or the directory groups extra cases). The rule each one tests is the `#@spec` line of its fixtures.
+These directories are named for an id that is not a rule comment in the specification, or they group extra cases. The rule each one tests is the `#@spec` line of its fixtures.
 
 | Directory | Tests (`#@spec`) | Fixtures |
 |---|---|---|
-| [R-02-COUNT-10](R-02-COUNT-10/README.md) | R-02-COUNT-10 (the directory's own id is retired) | `neg.brava`, `pos.brava` |
-| [R-02-COUNT-11](R-02-COUNT-11/README.md) | R-02-COUNT-11 (the directory's own id is retired) | `pos.brava` |
-| [R-02-COUNT-2](R-02-COUNT-2/README.md) | R-02-COUNT-2 (the directory's own id is retired) | `pos.brava` |
-| [R-02-COUNT-3](R-02-COUNT-3/README.md) | R-02-COUNT-3 (the directory's own id is retired) | `pos.brava` |
+| [R-02-COUNT-10](R-02-COUNT-10/README.md) | R-02-COUNT-10 (the directory's own id is not a rule id) | `neg.brava`, `pos.brava` |
+| [R-02-COUNT-11](R-02-COUNT-11/README.md) | R-02-COUNT-11 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-02-COUNT-2](R-02-COUNT-2/README.md) | R-02-COUNT-2 (the directory's own id is not a rule id) | `pos.brava` |
+| [R-02-COUNT-3](R-02-COUNT-3/README.md) | R-02-COUNT-3 (the directory's own id is not a rule id) | `pos.brava` |
 | [R-02-COV-CNV-BYTE-BOOL](R-02-COV-CNV-BYTE-BOOL/README.md) | R-02-CONV-3 | `pos.brava` |
 | [R-02-COV-CNV-DELTA-BASES](R-02-COV-CNV-DELTA-BASES/README.md) | R-02-CONV-1 | `pos.brava` |
 | [R-02-COV-CNV-DELTA-BYTE](R-02-COV-CNV-DELTA-BYTE/README.md) | R-02-CONV-3 | `pos.brava` |
@@ -187,7 +187,7 @@ These directories are named for a rule id that is not, or is no longer, a rule c
 | [R-02-FIX-BOOLCONV](R-02-FIX-BOOLCONV/README.md) | R-02-CONV-2 | `overflow.brava`, `pos.brava` |
 | [R-02-FIX-BYTEDELTA](R-02-FIX-BYTEDELTA/README.md) | R-02-DELTA-1 | `pos.brava` |
 | [R-02-FIX-DELTADIV](R-02-FIX-DELTADIV/README.md) | R-02-DELTA-3 | `pos.brava` |
-| [R-02-INT_RANGE-4](R-02-INT_RANGE-4/README.md) | R-02-INT_RANGE-4, C-6-1 (the directory's own id is retired) | `pos.brava` |
+| [R-02-INT_RANGE-4](R-02-INT_RANGE-4/README.md) | R-02-INT_RANGE-4, C-6-1 (the directory's own id is not a rule id) | `pos.brava` |
 
 ## Generated type-matrix fixtures
 

@@ -1,6 +1,10 @@
 package oir
 
-import "bravac/check"
+import (
+	"strings"
+
+	"bravac/check"
+)
 
 // Rep is a value's run-time representation (docs/implement/rc_migration_plan.md 1.3), the
 // representation oracle's answer for a checked type. Ownership reads only
@@ -27,11 +31,11 @@ func (r Rep) String() string { return repNames[r] }
 
 type repOracle struct {
 	cr  *check.CheckResult
-	rel map[*check.TypeInfo]bool
+	rel map[*check.TypeInfo]relAnswer
 }
 
 func newRepOracle(cr *check.CheckResult) *repOracle {
-	return &repOracle{cr: cr, rel: map[*check.TypeInfo]bool{}}
+	return &repOracle{cr: cr, rel: map[*check.TypeInfo]relAnswer{}}
 }
 
 func (r *repOracle) releasable(ti *check.TypeInfo, sc *check.Scope) bool {
@@ -40,12 +44,22 @@ func (r *repOracle) releasable(ti *check.TypeInfo, sc *check.Scope) bool {
 	default:
 		return false
 	}
-	if v, ok := r.rel[ti]; ok {
-		return v
+	key := ti.ClassName + "|" + strings.Join(ti.ContractNames, ",") + "|" + check.DisplayName(r.cr, ti)
+	if a, ok := r.rel[ti]; ok && a.key == key {
+		return a.v
 	}
 	v := check.IsReleasableType(r.cr, sc, ti)
-	r.rel[ti] = v
+	r.rel[ti] = relAnswer{key: key, v: v}
 	return v
+}
+
+// relAnswer is a cached Releasable answer with the type's name it was
+// given for: a generic instance overwrites the type-parameter nodes in
+// place (lowerGenericInstanceBody), so the same TypeInfo pointer names
+// another type in the next instance (finding #2986).
+type relAnswer struct {
+	key string
+	v   bool
 }
 
 // rep classifies ti; ok is false for a type with no value (a package, an

@@ -184,6 +184,43 @@ func isPrim(e *Expr, op string, n int) bool {
 	return e.K == EPrim && e.Op.Op == op && len(e.Args) == n
 }
 
+// rangeCountLength is the length of the range start..end as peval sees it:
+// the interval of end - start + 1, exact when the two differ by a constant,
+// and never below zero.
+func rangeCountLength(st AState, start, end *Expr) Itv {
+	length := peval(st, end).itv().sub(peval(st, start).itv()).add(ptI(1))
+	if lo, lok := linOf(nil, start); lok {
+		if hi, hok := linOf(nil, end); hok {
+			delta := hi.sub(lo).norm()
+			if len(delta.Ts) == 0 {
+				length = pt(add(delta.C, bi(1)))
+			}
+		}
+	}
+	if length.Lo == nil || length.Lo.Sign() < 0 {
+		length.Lo = bi(0)
+	}
+	if length.Hi != nil {
+		length.Hi = maxI(bi(0), length.Hi)
+	}
+	return length
+}
+
+// pevalFloatArith evaluates two floats known by their keys under + - * /:
+// a condition over `x * 1e-300` or `x / u` is decided by the keys. It
+// returns nil when e is not such an expression.
+func pevalFloatArith(st AState, e *Expr) *AVal {
+	switch e.Op.Op {
+	case "add", "sub", "mul", "quot":
+		if len(e.Args) == 2 {
+			if a, b := peval(st, e.Args[0]), peval(st, e.Args[1]); a.K == AFlt && b.K == AFlt {
+				return fltArith(e.Op.Op, a, b)
+			}
+		}
+	}
+	return nil
+}
+
 // peval is the pure part of abstract evaluation, used by path conditions.
 func peval(st AState, e *Expr) *AVal {
 	e = asInline(e)
@@ -205,6 +242,9 @@ func peval(st AState, e *Expr) *AVal {
 			return topOf(e.Ty)
 		}
 	case EPrim:
+		if r := pevalFloatArith(st, e); r != nil {
+			return r
+		}
 		switch {
 		case isPrim(e, "add", 2):
 			return anum(peval(st, e.Args[0]).itv().add(peval(st, e.Args[1]).itv()))
@@ -260,23 +300,7 @@ func peval(st AState, e *Expr) *AVal {
 				return a.Elem
 			}
 		case isPrim(e, "atRangeCount", 3):
-			start, end := e.Args[1], e.Args[2]
-			length := peval(st, end).itv().sub(peval(st, start).itv()).add(ptI(1))
-			if lo, lok := linOf(nil, start); lok {
-				if hi, hok := linOf(nil, end); hok {
-					delta := hi.sub(lo).norm()
-					if len(delta.Ts) == 0 {
-						length = pt(add(delta.C, bi(1)))
-					}
-				}
-			}
-			if length.Lo == nil || length.Lo.Sign() < 0 {
-				length.Lo = bi(0)
-			}
-			if length.Hi != nil {
-				length.Hi = maxI(bi(0), length.Hi)
-			}
-			return anum(length)
+			return anum(rangeCountLength(st, e.Args[1], e.Args[2]))
 		case isPrim(e, "not", 1):
 			// `not` of a Boolean known exactly (Lean `peval`, finding #1329)
 			if a := peval(st, e.Args[0]); a.K == ABool {
@@ -469,6 +493,14 @@ func keyHi(h, b *big.Int) *big.Int {
 // narrowKey narrows the keys of a float variable to i.
 func narrowKey(st AState, e *Expr, i Itv) (AState, bool) {
 	if e.K != EVar {
+		// a float expression whose keys miss i cannot satisfy it: the
+		// assumption is infeasible (`out * 1e-300 <= inp` over ranges that
+		// keep the left below the right is proven, not unknown)
+		if v := peval(st, e); v.K == AFlt {
+			if hi, lo := keyHi(v.Hi, i.Hi), keyLo(v.Lo, i.Lo); hi.Cmp(lo) < 0 {
+				return nil, false
+			}
+		}
 		return st, true
 	}
 	v := st.get(e.X)

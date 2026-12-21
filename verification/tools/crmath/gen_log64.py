@@ -7,6 +7,9 @@ import wide64 as W
 import log64 as L
 from wordgen64 import G2, hexw, words_of
 from gen_trig64 import shl_low
+from outline import Fns, wparams
+
+FNS = Fns()
 
 COSTS = {}
 
@@ -31,9 +34,302 @@ def series(g, ua, k, nt, alternating):
     return g.mul_trunc(ua, acc)
 
 
+def series_function(name, k, nt, alternating):
+    """u A(u) (alternating) or u B(u) on k words."""
+    def build(h, *ua):
+        return series(h, list(ua), k, nt, alternating)
+    return FNS.define(name, wparams('wu', k), ['Word64'] * k, build,
+                      'u %s(u) on %d words: Horner over 1/n to the term %d.' % ('A' if alternating else 'B', k, nt))
+
+
+def halve(h, mm, sm, k):
+    h.e('%s = Math.quotient(%s, 2) + 0x8000_0000_0000_0000' % (mm[0], sm[0]))
+    for i in range(1, k):
+        h.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, 1))' % (mm[i], shl_low(sm[i - 1], 63), sm[i]))
+
+
+def near_value_function(k):
+    nt = L.NT_NEAR[k]
+    add_name = series_function('log_series_near_up_%d' % k, k, nt, False)
+    sub_name = series_function('log_series_near_down_%d' % k, k, nt, True)
+
+    def build(h, fraction, near_negative):
+        h.e('# Near 1: u = x - 1 or v = 1 - x, exact, below 2^-12; ln(1 + u) =')
+        h.e('# u (1 - u A(u)), ln(1 - v) = -v (1 + v B(v)), relative to u or v.')
+        ua = h.decl_words('near', k)
+        h.e('if %s' % near_negative)
+        h.e('    # x = (fraction + 2^52) 2^-53, v = (2^52 - fraction) 2^-53')
+        h.e('    below_one: Word64 = 0x0010_0000_0000_0000 - %s' % fraction)
+        h.e('    %s = Bits.shift_left(below_one, 11)' % ua[0])
+        h.e('else')
+        h.e('    %s = Bits.shift_left(%s, 12)' % (ua[0], fraction))
+        h.e('end if')
+        h.e('near_shift: WordShift = 0')
+        rho = h.copy('rho', ua)
+        h.normalise(rho, 'near_shift')
+        h.e('near_scale: LogNearScale = 0 - near_shift')
+        mm = h.decl_words('near_result', k)
+        h.e('if %s' % near_negative)
+        h.arms_begin()
+        h.ind += 1
+        gb = FNS.call(h, add_name, ua, prefix='gb')
+        pr = h.mul_trunc(rho, gb)
+        sm, cy = h.add(rho, pr)
+        h.assign(mm, sm)
+        h.e('if %s == 1' % cy)
+        h.ind += 1
+        h.e('# rho (1 + v B) >= 1: halve it')
+        halve(h, mm, sm, k)
+        h.e('near_scale = near_scale + 1')
+        h.ind -= 1
+        h.e('end if')
+        h.ind -= 1
+        h.e('else')
+        h.arm_next()
+        h.ind += 1
+        ga = FNS.call(h, sub_name, ua, prefix='ga')
+        w = h.sub(['0'] * k, ga)
+        pr = h.mul_trunc(rho, w)
+        h.assign(mm, pr)
+        h.ind -= 1
+        h.arms_end()
+        h.e('end if')
+        return mm + ['near_scale']
+    return FNS.define('log_near_value_%d' % k, [('fraction', 'Word64'), ('near_negative', 'Boolean')],
+                      ['Word64'] * k + ['LogNearScale'], build,
+                      'ln(x) / u or ln(x) / v near 1 as k words and its binary scale.',
+                      require='fraction <= 0x000F_FFFF_FFFF_FFFF')
+
+
+def near_kind_function(k):
+    def build(h, scale, kind, *wm):
+        mm = h.copy('kind_result', list(wm))
+        h.e('kind_scale: LogKindScale = LogKindScale(%s)' % scale)
+        for kname in ('log2', 'log10'):
+            c, ce = L.C2N[kname]
+            h.e('if kind == LogKind.%s' % ('Log2' if kname == 'log2' else 'Log10'))
+            h.ind += 1
+            cn = h.const('scale_%s' % kname, W.top(c, W.MASTER_K, k), k)
+            pr = h.mul_trunc(mm, cn)
+            h.assign(mm, pr)
+            h.e('kind_scale = kind_scale + %d' % ce)
+            h.ind -= 1
+            h.e('end if')
+        return mm + ['kind_scale']
+    return FNS.define('log_near_kind_%d' % k, [('scale', 'LogNearScale'), ('kind', 'LogKind')] + wparams('wm', k),
+                      ['Word64'] * k + ['LogKindScale'], build,
+                      'The near-1 value times 1/ln 2 (log2) or log10 e (log10).')
+
+
+def near_round_function(k, decide):
+    def build(h, scale, near_negative, *wm):
+        mm = h.copy('near_final', list(wm))
+        h.e('near_lead: WordShift = 0')
+        h.normalise(mm, 'near_lead')
+        h.e('near_exponent: LogScale = %s - near_lead' % scale)
+        h.round_return(mm, 'near_exponent', L.EPS_NEAR if decide else None, near_negative, 'LOG_UNDECIDED')
+        return None
+    return FNS.define('log_near_round_%d' % k, [('scale', 'LogKindScale'), ('near_negative', 'Boolean')] + wparams('wm', k),
+                      ['Real64'], build, 'The binary64 nearest the near-1 value (or LOG_UNDECIDED).')
+
+
+def split_function():
+    def build(h, field, fraction):
+        h.e('# Elsewhere: x = m 2^e, m = mantissa 2^-52 in [1, 2) (a subnormal')
+        h.e('# normalised by its leading-zero count, exactly).')
+        h.e('mantissa: Word64 = Bits.bit_or(%s, 0x0010_0000_0000_0000)' % fraction)
+        h.e('binary_exponent: LogExponent = %s - 1023' % field)
+        h.e('if %s == 0' % field)
+        h.ind += 1
+        h.e('# x > 0: the fraction is not zero, so it has 12..63 leading zeros')
+        h.e('sub_lead: Word64BitCount = Bits.leading_zeros(%s)' % fraction)
+        h.e('if sub_lead < 12 or sub_lead > 63 panic "Math: a subnormal fraction is zero" end if')
+        h.e('sub_shift: WordShift = sub_lead - 11')
+        h.e('mantissa = Bits.shift_right(Bits.shift_left(%s, sub_lead), 11)' % fraction)
+        h.e('binary_exponent = -1022 - sub_shift')
+        h.ind -= 1
+        h.e('end if')
+        return ['mantissa', 'binary_exponent']
+    return FNS.define('log_split', [('field', 'ExponentField'), ('fraction', 'Word64')], ['Word64', 'LogExponent'],
+                      build, 'x = m 2^e: the mantissa m 2^52 and e.', require='fraction <= 0x000F_FFFF_FFFF_FFFF')
+
+
+def far_reduce_function(k):
+    u = 64 * k
+
+    def build(h, mantissa):
+        h.e('# m r1 = (1 + w1): r1 = R1 2^-10 by the top 6 fraction bits; then')
+        h.e('# (1 + w1) r2 = 1 + w, r2 = R2 2^-16 by the next 12 bits: exact.')
+        h.e('first_index: LogFirstIndex = Math.remainder(Bits.shift_right(%s, 46), 64)' % mantissa)
+        h.e('first_high: Word64, first_product: Word64 = Bits.multiply_wide(%s, Word64(log_first_reciprocal(first_index)))' % mantissa)
+        h.e('second_top: Word64 = Bits.shift_right(first_product, 50)')
+        h.e('# m r1 is in [2^62, 2^62 (1 + 2^-5.9)): the narrowing changes no value')
+        h.e('if second_top < 4096 second_top = 4096 end if')
+        h.e('if second_top > %d second_top = %d end if' % (4096 + L.J2MAX, 4096 + L.J2MAX))
+        h.e('second_index: LogSecondIndex = second_top - 4096')
+        h.e('second_high: Word64, second_low: Word64 = Bits.multiply_wide(first_product, Word64(log_second_reciprocal(second_index)))')
+        h.e('# (1 + w) 2^78 = second_high 2^64 + second_low, second_high in')
+        h.e('# [2^14, 2^14 + 2^2.1): w 2^%d is that less 2^78, shifted left %d.' % (u, u - 78))
+        h.e('second_excess: Word64 = 0')
+        h.e('if second_high >= 16384 and second_high <= 16399 second_excess = second_high - 16384 end if')
+        wv = h.decl_words('far', k)
+        h.e('%s = Bits.bit_or(Bits.shift_left(second_excess, 50), Bits.shift_right(second_low, 14))' % wv[0])
+        if k > 1:
+            h.e('%s = %s' % (wv[1], shl_low('second_low', 50)))
+        return ['first_index', 'second_index'] + wv
+    return FNS.define('log_far_reduce_%d' % k, [('mantissa', 'Word64')],
+                      ['LogFirstIndex', 'LogSecondIndex'] + ['Word64'] * k, build,
+                      'm r1 r2 = 1 + w: the two table indices and w as %d words.' % k)
+
+
+def far_ln_function(k):
+    series_name = series_function('log_series_far_%d' % k, k, L.NT_FAR[k], True)
+
+    def build(h, first_index, second_index, *wv):
+        wv = list(wv)
+        h.e('# ln m = T1 + T2 + w - w^2 A(w) in [0, ln 2)')
+        t1 = h.lookup('first_term', 'log_first_term', first_index, k)
+        t2 = h.lookup('second_term', 'log_second_term', second_index, k)
+        ga = FNS.call(h, series_name, wv, prefix='ga')
+        wg = h.mul_trunc(wv, ga)
+        s1 = h.add_free(t1, t2)
+        s2 = h.add_free(s1, wv)
+        return h.sub(s2, wg)
+    return FNS.define('log_far_ln_%d' % k,
+                      [('first_index', 'LogFirstIndex'), ('second_index', 'LogSecondIndex')] + wparams('ww', k),
+                      ['Word64'] * k, build, 'ln m as %d words, from the table indices and w.' % k)
+
+
+def far_scale_function(k):
+    def build(h, kind, *wl):
+        wl = list(wl)
+        lc = h.decl_words('scaled', k)
+        h.assign(lc, wl)
+        h.e('if kind == LogKind.Log2')
+        h.ind += 1
+        c2 = h.const('log2_e_less_1', W.top(L.C2W['log2'], W.MASTER_K, k), k)
+        pr = h.mul_trunc(wl, c2)
+        h.assign(lc, h.add_free(wl, pr))
+        h.ind -= 1
+        h.e('end if')
+        h.e('if kind == LogKind.Log10')
+        h.ind += 1
+        c2 = h.const('log10_e', W.top(L.C2W['log10'], W.MASTER_K, k), k)
+        pr = h.mul_trunc(wl, c2)
+        h.assign(lc, pr)
+        h.ind -= 1
+        h.e('end if')
+        return lc
+    return FNS.define('log_far_scale_%d' % k, [('kind', 'LogKind')] + wparams('wl', k), ['Word64'] * k, build,
+                      '(ln m) C2: ln m, ln m / ln 2 or ln m log10 e.')
+
+
+def far_total_function(k):
+    def build(h, binary_exponent, kind, *lc):
+        lc = list(lc)
+        h.e('# e C1: ln 2 or log10 2 floored to %d words, or the integer e itself' % (k + 1))
+        h.e('exponent_magnitude: Word64 = 0')
+        h.e('if %s >= 0' % binary_exponent)
+        h.e('    exponent_magnitude = %s' % binary_exponent)
+        h.e('else')
+        h.e('    exponent_magnitude = 0 - %s' % binary_exponent)
+        h.e('end if')
+        ec = h.decl_words('integral', k + 1)
+        h.e('%s = exponent_magnitude' % ec[0])
+        for kind_name, kname in (('ln', 'Ln'), ('log10', 'Log10')):
+            h.e('if %s == LogKind.%s' % (kind, kname))
+            h.ind += 1
+            cw = h.const('%s_2' % kind_name, W.top(L.C1W[kind_name], W.MASTER_K + 1, k + 1), k + 1)
+            pr = h.mul_small(cw, 'exponent_magnitude')
+            h.assign(ec, pr[:k + 1])
+            h.ind -= 1
+            h.e('end if')
+        rv = h.decl_words('total', k + 1)
+        h.e('if %s < 0' % binary_exponent)
+        h.arms_begin()
+        h.ind += 1
+        h.e('# e C1 > ln(m) C2 (ln m < ln 2): |result| = e C1 - ln(m) C2')
+        h.sub(ec, ['0'] + lc, dst=rv)
+        h.ind -= 1
+        h.e('else')
+        h.arm_next()
+        h.ind += 1
+        h.assign(rv, h.add_free(ec, ['0'] + lc))
+        h.ind -= 1
+        h.arms_end()
+        h.e('end if')
+        return rv
+    return FNS.define('log_far_total_%d' % k, [('binary_exponent', 'LogExponent'), ('kind', 'LogKind')] + wparams('wl', k),
+                      ['Word64'] * (k + 1), build, 'e C1 -/+ (ln m) C2 as %d words.' % (k + 1))
+
+
+def far_normalise_function(k):
+    def build(h, *rv):
+        rv = list(rv)
+        h.e('# |result| >= 2^-13.3 (|x - 1| >= 2^-12): normalise, at most 14 bits')
+        h.e('# left or 11 right (|e| <= 1074).')
+        res = h.decl_words('result', k)
+        h.e('far_scale: LogScale = 0')
+        if k == 1:
+            h.e('# The Ziv bound of this tier follows the normalisation (finding #1630):')
+            h.e('# the absolute error of r is at most %d units of 2^-64 (log64.EPS1_ABS);' % L.EPS1_ABS)
+            h.e('# a left shift by s multiplies it by 2^s (1024, always undecided, from')
+            h.e('# s = 7: the tail holds 11 bits), a right shift leaves %d.' % (L.EPS1_ABS // 2 + 1))
+            h.e('far_eps: Word64 = 1024')
+        h.e('if %s > 0' % rv[0])
+        h.ind += 1
+        h.e('top_lead: Word64BitCount = Bits.leading_zeros(%s)' % rv[0])
+        h.e('right_shift: WordShift = 1')
+        h.e('if top_lead >= 53 and top_lead <= 63 right_shift = 64 - top_lead end if')
+        for i in range(k):
+            h.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, right_shift))'
+                % (res[i], shl_low(rv[i], '64 - right_shift', h), rv[i + 1]))
+        h.e('far_scale = LogScale(right_shift)')
+        if k == 1:
+            h.e('far_eps = %d' % (L.EPS1_ABS // 2 + 1))
+        h.ind -= 1
+        h.e('else')
+        h.ind += 1
+        h.assign(res, rv[1:])
+        h.e('far_lead: WordShift = 0')
+        h.normalise(res, 'far_lead')
+        h.e('far_scale = 0 - far_lead')
+        if k == 1:
+            h.e('if far_lead >= 0 and far_lead <= 6 far_eps = Bits.shift_left(Word64(%d), WordShift(far_lead)) end if' % L.EPS1_ABS)
+        h.ind -= 1
+        h.e('end if')
+        return res + ['far_scale'] + (['far_eps'] if k == 1 else [])
+    return FNS.define('log_far_normalise_%d' % k, wparams('wv', k + 1),
+                      ['Word64'] * k + ['LogScale'] + (['Word64'] if k == 1 else []), build,
+                      'The far result as %d normalised words, its binary scale%s.' % (k, ' and the Ziv bound of this tier' if k == 1 else ''))
+
+
+def far_round_function(k, decide):
+    def build(h, far_negative, scale, *rest):
+        rest = list(rest)
+        res = h.copy('final', rest[:k])
+        h.e('far_exponent: LogScale = %s' % scale)
+        far_bound = (rest[k] if k == 1 else L.EPS_FAR) if decide else None
+        h.round_return(res, 'far_exponent', far_bound, far_negative, 'LOG_UNDECIDED')
+        return None
+    params = [('far_negative', 'Boolean'), ('scale', 'LogScale')] + wparams('wm', k) + ([('wz', 'Word64')] if k == 1 else [])
+    return FNS.define('log_far_round_%d' % k, params, ['Real64'], build,
+                      'The binary64 nearest the far result (or LOG_UNDECIDED).')
+
+
 def kernel(g, k, decide):
     u = 64 * k
     name = 'log_kernel_%d' % k
+    near_value_function(k)
+    near_kind_function(k)
+    near_round_function(k, decide)
+    split_function()
+    far_reduce_function(k)
+    far_ln_function(k)
+    far_scale_function(k)
+    far_total_function(k)
+    far_normalise_function(k)
+    far_round_function(k, decide)
     g.cost_begin()
     g.e('# ln, log2 or log10 of x > 0, %d-bit evaluation (K = %d words): the' % (u, k))
     if decide:
@@ -49,193 +345,30 @@ def kernel(g, k, decide):
     g.e('if bits == 0x3FF0_0000_0000_0000 return 0.0 end if')
     g.e('field: ExponentField = Math.remainder(Bits.shift_right(bits, 52), 2048)')
     g.e('fraction: Word64 = Bits.bit_and(bits, 0x000F_FFFF_FFFF_FFFF)')
+    g.e('answer: Real64 = 0.0')
     g.e('if bits > 0x3FEF_FE00_0000_0000 and bits < 0x3FF0_0100_0000_0000')
     g.arms_begin()
     g.ind += 1
-    g.e('# Near 1: u = x - 1 or v = 1 - x, exact, below 2^-12; ln(1 + u) =')
-    g.e('# u (1 - u A(u)), ln(1 - v) = -v (1 + v B(v)), relative to u or v.')
     g.e('near_negative: Boolean = bits < 0x3FF0_0000_0000_0000')
-    ua = g.decl_words('near', k)
-    g.e('if near_negative')
-    g.e('    # x = (fraction + 2^52) 2^-53, v = (2^52 - fraction) 2^-53')
-    g.e('    below_one: Word64 = 0x0010_0000_0000_0000 - fraction')
-    g.e('    %s = Bits.shift_left(below_one, 11)' % ua[0])
-    g.e('else')
-    g.e('    %s = Bits.shift_left(fraction, 12)' % ua[0])
-    g.e('end if')
-    g.e('near_shift: ResultShift = 0')
-    rho = g.copy('rho', ua)
-    g.normalise(rho, 'near_shift')
-    g.e('near_scale: LogScale = 0 - near_shift')
-    mm = g.decl_words('near_result', k)
-    g.e('if near_negative')
-    g.arms_begin()
-    g.ind += 1
-    gb = series(g, ua, k, L.NT_NEAR[k], False)
-    pr = g.mul_trunc(rho, gb)
-    sm, cy = g.add(rho, pr)
-    g.assign(mm, sm)
-    g.e('if %s == 1' % cy)
-    g.ind += 1
-    g.e('# rho (1 + v B) >= 1: halve it')
-    g.e('%s = Math.quotient(%s, 2) + 0x8000_0000_0000_0000' % (mm[0], sm[0]))
-    for i in range(1, k):
-        g.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, 1))' % (mm[i], shl_low(sm[i - 1], 63), sm[i]))
-    g.e('near_scale = near_scale + 1')
-    g.ind -= 1
-    g.e('end if')
+    nv = FNS.call(g, 'log_near_value_%d' % k, ['fraction', 'near_negative'], prefix='near')
+    nk = FNS.call(g, 'log_near_kind_%d' % k, [nv[k], 'kind'] + nv[:k], prefix='near')
+    FNS.call(g, 'log_near_round_%d' % k, [nk[k], 'near_negative'] + nk[:k], lhs=['answer'])
     g.ind -= 1
     g.e('else')
     g.arm_next()
     g.ind += 1
-    ga = series(g, ua, k, L.NT_NEAR[k], True)
-    zero = ['0'] * k
-    w = g.sub(zero, ga)
-    pr = g.mul_trunc(rho, w)
-    g.assign(mm, pr)
-    g.ind -= 1
-    g.arms_end()
-    g.e('end if')
-    for kind in ('log2', 'log10'):
-        c, ce = L.C2N[kind]
-        g.e('if kind == LogKind.%s' % ('Log2' if kind == 'log2' else 'Log10'))
-        g.ind += 1
-        cn = g.const('scale_%s' % kind, W.top(c, W.MASTER_K, k), k)
-        pr = g.mul_trunc(mm, cn)
-        g.assign(mm, pr)
-        g.e('near_scale = near_scale + %d' % ce)
-        g.ind -= 1
-        g.e('end if')
-    g.e('near_lead: ResultShift = 0')
-    g.normalise(mm, 'near_lead')
-    g.e('near_scale = near_scale - near_lead')
-    g.round_return(mm, 'near_scale', L.EPS_NEAR if decide else None, 'near_negative', 'LOG_UNDECIDED')
-    g.ind -= 1
-    g.arm_next()
-    g.e('end if')
-    g.e('# Elsewhere: x = m 2^e, m = mantissa 2^-52 in [1, 2) (a subnormal')
-    g.e('# normalised by its leading-zero count, exactly).')
-    g.e('mantissa: Word64 = Bits.bit_or(fraction, 0x0010_0000_0000_0000)')
-    g.e('binary_exponent: LogExponent = field - 1023')
-    g.e('if field == 0')
-    g.ind += 1
-    g.e('# x > 0: the fraction is not zero, so it has 12..63 leading zeros')
-    g.e('sub_lead: Word64BitCount = Bits.leading_zeros(fraction)')
-    g.e('if sub_lead < 12 or sub_lead > 63 panic "Math: a subnormal fraction is zero" end if')
-    g.e('sub_shift: WordShift = sub_lead - 11')
-    g.e('mantissa = Bits.shift_right(Bits.shift_left(fraction, sub_lead), 11)')
-    g.e('binary_exponent = -1022 - sub_shift')
-    g.ind -= 1
-    g.e('end if')
-    g.e('# m r1 = (1 + w1): r1 = R1 2^-10 by the top 6 fraction bits; then')
-    g.e('# (1 + w1) r2 = 1 + w, r2 = R2 2^-16 by the next 12 bits: exact.')
-    g.e('first_index: LogFirstIndex = Math.remainder(Bits.shift_right(mantissa, 46), 64)')
-    g.e('first_high: Word64, first_product: Word64 = Bits.multiply_wide(mantissa, Word64(log_first_reciprocal(first_index)))')
-    g.e('second_top: Word64 = Bits.shift_right(first_product, 50)')
-    g.e('# m r1 is in [2^62, 2^62 (1 + 2^-5.9)): the narrowing changes no value')
-    g.e('if second_top < 4096 second_top = 4096 end if')
-    g.e('if second_top > %d second_top = %d end if' % (4096 + L.J2MAX, 4096 + L.J2MAX))
-    g.e('second_index: LogSecondIndex = second_top - 4096')
-    g.e('second_high: Word64, second_low: Word64 = Bits.multiply_wide(first_product, Word64(log_second_reciprocal(second_index)))')
-    g.e('# (1 + w) 2^78 = second_high 2^64 + second_low, second_high in')
-    g.e('# [2^14, 2^14 + 2^2.1): w 2^%d is that less 2^78, shifted left %d.' % (u, u - 78))
-    g.e('second_excess: Word64 = 0')
-    g.e('if second_high >= 16384 and second_high <= 16399 second_excess = second_high - 16384 end if')
-    wv = g.decl_words('far', k)
-    g.e('%s = Bits.bit_or(Bits.shift_left(second_excess, 50), Bits.shift_right(second_low, 14))' % wv[0])
-    if k > 1:
-        g.e('%s = %s' % (wv[1], shl_low('second_low', 50)))
-    g.e('# ln m = T1 + T2 + w - w^2 A(w) in [0, ln 2)')
-    t1 = g.lookup('first_term', 'log_first_term', 'first_index', k)
-    t2 = g.lookup('second_term', 'log_second_term', 'second_index', k)
-    ga = series(g, wv, k, L.NT_FAR[k], True)
-    wg = g.mul_trunc(wv, ga)
-    s1 = g.add_free(t1, t2)
-    s2 = g.add_free(s1, wv)
-    lnm = g.sub(s2, wg)
-    lc = g.decl_words('scaled', k)
-    g.assign(lc, lnm)
-    g.e('if kind == LogKind.Log2')
-    g.ind += 1
-    c2 = g.const('log2_e_less_1', W.top(L.C2W['log2'], W.MASTER_K, k), k)
-    pr = g.mul_trunc(lnm, c2)
-    g.assign(lc, g.add_free(lnm, pr))
-    g.ind -= 1
-    g.e('end if')
-    g.e('if kind == LogKind.Log10')
-    g.ind += 1
-    c2 = g.const('log10_e', W.top(L.C2W['log10'], W.MASTER_K, k), k)
-    pr = g.mul_trunc(lnm, c2)
-    g.assign(lc, pr)
-    g.ind -= 1
-    g.e('end if')
-    g.e('# e C1: ln 2 or log10 2 floored to %d words, or the integer e itself' % (k + 1))
-    g.e('exponent_magnitude: Word64 = 0')
-    g.e('if binary_exponent >= 0')
-    g.e('    exponent_magnitude = binary_exponent')
-    g.e('else')
-    g.e('    exponent_magnitude = 0 - binary_exponent')
-    g.e('end if')
-    ec = g.decl_words('integral', k + 1)
-    g.e('%s = exponent_magnitude' % ec[0])
-    for kind, kname in (('ln', 'Ln'), ('log10', 'Log10')):
-        g.e('if kind == LogKind.%s' % kname)
-        g.ind += 1
-        cw = g.const('%s_2' % kind, W.top(L.C1W[kind], W.MASTER_K + 1, k + 1), k + 1)
-        pr = g.mul_small(cw, 'exponent_magnitude')
-        g.assign(ec, pr[:k + 1])
-        g.ind -= 1
-        g.e('end if')
-    rv = g.decl_words('total', k + 1)
+    mant, expo = FNS.call(g, 'log_split', ['field', 'fraction'], lhs=['mantissa: Word64', 'binary_exponent: LogExponent'])
+    fr = FNS.call(g, 'log_far_reduce_%d' % k, [mant], prefix='far')
+    lnm = FNS.call(g, 'log_far_ln_%d' % k, fr, prefix='lnm')
+    lc = FNS.call(g, 'log_far_scale_%d' % k, ['kind'] + lnm, prefix='scaled')
+    rv = FNS.call(g, 'log_far_total_%d' % k, [expo, 'kind'] + lc, prefix='total')
+    nm = FNS.call(g, 'log_far_normalise_%d' % k, rv, prefix='norm')
     g.e('far_negative: Boolean = binary_exponent < 0')
-    g.e('if far_negative')
-    g.arms_begin()
-    g.ind += 1
-    g.e('# e C1 > ln(m) C2 (ln m < ln 2): |result| = e C1 - ln(m) C2')
-    g.sub(ec, ['0'] + lc, dst=rv)
-    g.ind -= 1
-    g.e('else')
-    g.arm_next()
-    g.ind += 1
-    g.assign(rv, g.add_free(ec, ['0'] + lc))
+    FNS.call(g, 'log_far_round_%d' % k, ['far_negative', nm[k]] + nm[:k] + nm[k + 1:], lhs=['answer'])
     g.ind -= 1
     g.arms_end()
     g.e('end if')
-    g.e('# |result| >= 2^-13.3 (|x - 1| >= 2^-12): normalise, at most 14 bits')
-    g.e('# left or 11 right (|e| <= 1074).')
-    res = g.decl_words('result', k)
-    g.e('far_scale: LogScale = 0')
-    if k == 1:
-        g.e('# The Ziv bound of this tier follows the normalisation (finding #1630):')
-        g.e('# the absolute error of r is at most %d units of 2^-64 (log64.EPS1_ABS);' % L.EPS1_ABS)
-        g.e('# a left shift by s multiplies it by 2^s (1024, always undecided, from')
-        g.e('# s = 7: the tail holds 11 bits), a right shift leaves %d.' % (L.EPS1_ABS // 2 + 1))
-        g.e('far_eps: Word64 = 1024')
-    g.e('if %s > 0' % rv[0])
-    g.ind += 1
-    g.e('top_lead: Word64BitCount = Bits.leading_zeros(%s)' % rv[0])
-    g.e('right_shift: WordShift = 1')
-    g.e('if top_lead >= 53 and top_lead <= 63 right_shift = 64 - top_lead end if')
-    for i in range(k):
-        g.e('%s = Bits.bit_or(%s, Bits.shift_right(%s, right_shift))'
-            % (res[i], shl_low(rv[i], '64 - right_shift', g), rv[i + 1]))
-    g.e('far_scale = LogScale(right_shift)')
-    if k == 1:
-        g.e('far_eps = %d' % (L.EPS1_ABS // 2 + 1))
-    g.ind -= 1
-    g.e('else')
-    g.ind += 1
-    g.assign(res, rv[1:])
-    g.e('far_lead: ResultShift = 0')
-    g.normalise(res, 'far_lead')
-    g.e('far_scale = 0 - far_lead')
-    if k == 1:
-        g.e('if far_lead >= 0 and far_lead <= 6 far_eps = Bits.shift_left(Word64(%d), WordShift(far_lead)) end if' % L.EPS1_ABS)
-    g.ind -= 1
-    g.e('end if')
-    far_bound = ('far_eps' if k == 1 else L.EPS_FAR) if decide else None
-    g.round_return(res, 'far_scale', far_bound, 'far_negative', 'LOG_UNDECIDED')
-    g.arms_end()
+    g.e('return answer')
     g.ind -= 1
     g.e('end %s' % name)
     g.blank()
@@ -243,6 +376,8 @@ def kernel(g, k, decide):
 
 
 def main():
+    import sys as _sys
+    _sys.stdout.reconfigure(encoding='utf-8', newline='\n')   # the kernel is UTF-8 with LF on every platform
     g = G2()
     g.ind = 0
     out = g.lines
@@ -302,6 +437,8 @@ internal
 
     type LogExponent      is -1075..1024
     type LogScale         is -128..64
+    type LogNearScale     is -63..1
+    type LogKindScale     is -64..2
     type LogFirstIndex    is 0..63
     type LogSecondIndex   is 0..%d
     type LogFirstFactor   is 513..1024
@@ -341,6 +478,7 @@ internal
     kernel(g, 1, True)
     kernel(g, 2, True)
     kernel(g, 4, False)
+    FNS.emit(out)
     g.ind = 0
     g.e('end Math')
     print('\n'.join(out))

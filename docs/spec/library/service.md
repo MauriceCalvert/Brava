@@ -4,7 +4,7 @@
 The common service gateway API consists of bounded process acquisition
 and channel ownership in `Process` (§17.33.3), connections and links
 in `Net` (§17.12), and the framing of §17.35.1. Worker settings are
-values. The existing §12.14 provider binding selects a Brava adapter
+values. The §12.14 provider binding selects a Brava adapter
 when a package uses separate slots. The adapter selects and validates
 the service's protocol. These API and lifecycle rules apply together
 with the process boundary in §16.12.

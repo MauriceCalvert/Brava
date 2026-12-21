@@ -158,27 +158,27 @@ limit a match's extent, state what you accept (`none_of(delimiter)`,
 use cases that regex solves with lookahead and lookbehind — "match X
 only if followed by Y" — are expressed as compound parsers that match
 the full context and extract the wanted part through captures, or as
-post-match predicates on the captured value. Chapter 15 records the
-backtracking-engine features that were considered and rejected.
+post-match predicates on the captured value. Chapter 15 lists the
+backtracking-engine features Brava does not adopt, and why.
 
 
 ## 4. Grammars: named rules, one semantics
 
 **The problem.** A regular language cannot count: no rule-free parser
 matches arbitrarily nested brackets. Nested formats need a context-free
-grammar. The first design added `lazy(f)`, which deferred building a
-parser until match time, and matched any parser containing it by
-recursive descent with ordered choice. That made the engine part of the
-meaning:
+grammar. One alternative is a `lazy(f)` combinator, which defers
+building a parser until match time, with any parser containing it
+matched by recursive descent with ordered choice. That makes the engine
+part of the meaning:
 
-- `either(text("a") & lazy(nothing), text("ab"))` failed on `"ab"`,
-  while the same parser without the empty `lazy(nothing)` matched it.
-  Adding a parser that matches only the empty text changed the
+- `either(text("a") & lazy(nothing), text("ab"))` fails on `"ab"`,
+  while the same parser without the empty `lazy(nothing)` matches it.
+  Adding a parser that matches only the empty text changes the
   language.
-- Left recursion looped, so grammars had to be rewritten into a
+- Left recursion loops, so grammars have to be rewritten into a
   right-recursive form.
-- Nesting depth was bounded only by the machine stack, so deeply
-  nested input ended in `StackExhausted` instead of a defined outcome.
+- Nesting depth is bounded only by the machine stack, so deeply
+  nested input ends in `StackExhausted` instead of a defined outcome.
 
 **The chosen solution.** A grammar is written from named rules, and its
 meaning is its language:

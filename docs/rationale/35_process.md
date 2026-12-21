@@ -2,8 +2,8 @@
 
 [§17.33](../spec/library/process.md) specifies `Process` and
 [§17.41](../spec/library/shell.md) `Shell`. This chapter records why
-they look the way they do. They replace `Dos`, whose name read as
-MS-DOS and whose normative text was written in Windows terms
+they look the way they do. They take the place of `Dos`, whose name
+reads as MS-DOS and whose normative text is written in Windows terms
 (CreateProcessW, job objects, handle lists, `cmd /c`).
 
 ## 1. The problem
@@ -65,8 +65,8 @@ current directory on Windows because `CreateProcessW` does.
    process tree unless the caller writes `Uncontained`. Where a target
    cannot enforce containment — Linux without a delegated cgroup — the
    start fails: a weaker guarantee with the same name would be a lie a
-   caller cannot detect. A process group was rejected as a fallback,
-   since a process leaves its group with one call.
+   caller cannot detect. A process group is not a fallback, since a
+   process leaves its group with one call.
 5. **Brava communicates over channels; streams are the OS's.** A
    byte stream is how an operating system moves bytes, not how Brava
    programs talk. Files and the console
@@ -108,22 +108,20 @@ current directory on Windows because `CreateProcessW` does.
     never from `PATH`. Its spec says plainly that the script's language
     is the target's.
 
-## 4. What was rejected
+## 4. Rejected alternatives
 
-- **Keeping `Dos` and fixing its defects.** The surface carried two
+- **Keeping `Dos` and fixing its defects.** Its surface carries two
   implementations (batch and streaming) of different strength, `String`
   names where `Args` and `Environment` use `OsName`, decoded output, and
-  safety as opt-in booleans. Each fix would have changed the surface
-  anyway.
+  safety as opt-in booleans. Each fix would change the surface anyway.
 - **A raw command-line field in `Command`.** It would make every caller
   responsible for Windows quoting. The one parser that needs a raw line,
   `cmd.exe`, is known to the provider and handled there.
-- **Byte streams as the child interface, with a channel adapter.** The
-  first version of this specification gave a child
-  `PipeReader`/`PipeWriter` ends, a readiness primitive `await_any` and
-  a `Concurrent.pump` adapter for programs wanting channels. It put the
-  OS's model in the user surface and made every program that streams
-  with a child solve the two-pipe deadlock itself. Replaced the same day
-  by decision 5.
+- **Byte streams as the child interface, with a channel adapter.**
+  `PipeReader`/`PipeWriter` ends for a child, a readiness primitive
+  `await_any` and a `Concurrent.pump` adapter for programs wanting
+  channels put the OS's model in the user surface and make every
+  program that streams with a child solve the two-pipe deadlock itself.
+  Decision 5 takes their place.
 - **Containment opt-in.** The safe behaviour is the default; the unsafe
   one is spelled out.

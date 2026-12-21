@@ -12,8 +12,10 @@ Conformance fixtures for rule `R-02-MOD-4`, defined in [its specification chapte
 | [`neg_defining_loop.brava`](neg_defining_loop.brava) | Is rejected (checks R-02-MOD-4). |
 | [`neg_defining_stale.brava`](neg_defining_stale.brava) | Is rejected (checks R-02-MOD-4). |
 | [`neg_difference.brava`](neg_difference.brava) | Is rejected (checks R-02-MOD-4). |
+| [`neg_difference_compound.brava`](neg_difference_compound.brava) | Is rejected (checks R-02-MOD-4). |
 | [`neg_direction.brava`](neg_direction.brava) | Is rejected (checks R-02-MOD-4). |
 | [`neg_direction_ahead.brava`](neg_direction_ahead.brava) | Is rejected (checks R-02-MOD-4). |
 | [`neg_nearest_range.brava`](neg_nearest_range.brava) | Is rejected (checks R-02-MOD-4). |
 | [`prove_difference.brava`](prove_difference.brava) | Compiles (checks R-02-MOD-4). |
 | [`run_difference.brava`](run_difference.brava) | Compiles and runs to the expected output (checks R-02-MOD-4). |
+| [`run_tie.brava`](run_tie.brava) | Compiles and runs to the expected output (checks R-02-MOD-4). |

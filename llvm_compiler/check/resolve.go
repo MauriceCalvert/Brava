@@ -2854,8 +2854,7 @@ func (r *resolver) resolveTypeExpr(te parse.TypeExpr) *TypeInfo {
 			}
 			sym = next[0]
 		}
-		if sym.Kind == SymUnit {
-			r.unitIsNotAType(sym, parse.NodeSpan(t)) // R-02-UNIT-4
+		if r.notATypeName(sym, t) { // a unit (R-02-UNIT-4) or a named number (#2927)
 			return BadType
 		}
 		sym = namesakeType(sym)
@@ -3631,4 +3630,22 @@ func (r *resolver) qualifyBareMathCall(x *parse.CallExpr) {
 // fitsI128 reports whether v lies in the signed 128-bit word.
 func fitsI128(v *big.Int) bool {
 	return v.BitLen() <= 127 || (v.Sign() < 0 && new(big.Int).Add(v, big.NewInt(1)).BitLen() <= 127)
+}
+
+// notATypeName reports a unit, or a named number or quantity, written where a
+// type goes (a value is no type: finding #2927).
+func (r *resolver) notATypeName(sym *Symbol, t *parse.NamedType) bool {
+	if sym.Kind == SymUnit {
+		r.unitIsNotAType(sym, parse.NodeSpan(t))
+		return true
+	}
+	if sym.Kind != SymConstant {
+		return false
+	}
+	if _, isConst := sym.Decl.(*parse.ConstDecl); !isConst {
+		return false
+	}
+	r.errorf(parse.NodeSpan(t), "E_TYPE",
+		"%s is a named number, not a type: a slot's type is a type name (R-04-ANNOT-1)", sym.Name)
+	return true
 }

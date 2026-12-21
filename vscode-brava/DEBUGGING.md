@@ -11,8 +11,8 @@ LLVM's `lldb-dap`.
 Set `brava.debugger.adapter` if LLVM is installed outside
 `C:\Program Files\LLVM\bin` on Windows or if `lldb-dap` is outside
 `PATH` on Linux. The adapter and its Python runtime must match.
-Use the tested LLVM 23.1.7 adapter on Windows. The Linux verification
-used LLVM 22.1.3, whose binaries use Python 3.11. Set
+Use the tested LLVM 23.1.7 adapter on Windows. The tested Linux adapter
+is LLVM 22.1.3, whose binaries use Python 3.11. Set
 `brava.debugger.pythonHome` to that installation if LLVM needs help
 finding it. The extension passes this setting to the adapter process.
 It also recognises the per-user `brava-debug` Python install used by the

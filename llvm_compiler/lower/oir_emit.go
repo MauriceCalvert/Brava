@@ -3728,19 +3728,34 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 				// folded a move back into that same slot.
 				continue
 			}
-			if e.l.debugMode && a.M == oir.Consume && a.V >= 0 &&
-				e.debugOwnerSlot(a.V) && e.counted[e.slot[a.V]] && !slices.Contains(in.T, a.V) {
-				// A consuming operation can take the slot's last reference
-				// without an explicit move or drop. Its source name may still
-				// be visible to the debugger after that operation.
-				e.emit("store volatile ptr null, ptr %s", e.slot[a.V])
-				if e.debugPointerOptionSlot(a.V) {
-					e.setDebugOptionLive(a.V, false)
-				}
-			}
+			e.nullConsumedSlot(in, a)
 		}
 	default:
 		e.refuse("opcode-%s", in.Op)
+	}
+}
+
+// nullConsumedSlot nulls the slot an operation consumed from. A `mutable`
+// parameter's reference given to an operation (rule L, oir termUses) leaves
+// the caller's slot null, so that the panic exit gives the loan back
+// droppable; a call that takes it nulls it itself (finding #3012: a
+// construct consuming it left the pointer). A debug build also nulls the
+// slot of a consumed owner the debugger may still show.
+func (e *oirEmitter) nullConsumedSlot(in *oir.Instr, a oir.Arg) {
+	if a.M != oir.Consume || a.V < 0 || slices.Contains(in.T, a.V) {
+		return
+	}
+	if !in.Takes && e.loanSlot(a.V) {
+		e.emit("store ptr null, ptr %s", e.slot[a.V])
+	}
+	if e.l.debugMode && e.debugOwnerSlot(a.V) && e.counted[e.slot[a.V]] {
+		// A consuming operation can take the slot's last reference
+		// without an explicit move or drop. Its source name may still
+		// be visible to the debugger after that operation.
+		e.emit("store volatile ptr null, ptr %s", e.slot[a.V])
+		if e.debugPointerOptionSlot(a.V) {
+			e.setDebugOptionLive(a.V, false)
+		}
 	}
 }
 
@@ -5084,24 +5099,7 @@ func (e *oirEmitter) caseStmtOf(src parse.Node) *parse.CaseStmt {
 // memberPath is the tags leading from the union ut down to its member
 // nt through members that are unions themselves (nil when nt is no
 // member at any depth).
-func memberPath(ut, nt *check.TypeInfo, depth int) []int {
-	if ut == nil || ut.Kind != check.TkUnion || depth > 8 {
-		return nil
-	}
-	for i, c := range ut.Cases {
-		if c.Type != nil && c.Type == nt {
-			return []int{i}
-		}
-	}
-	for i, c := range ut.Cases {
-		if c.Type != nil && c.Type.Kind == check.TkUnion {
-			if p := memberPath(c.Type, nt, depth+1); p != nil {
-				return append([]int{i}, p...)
-			}
-		}
-	}
-	return nil
-}
+func memberPath(ut, nt *check.TypeInfo, depth int) []int { return oir.MemberPath(ut, nt, depth) }
 
 // memberLayout is the layout of the member box of tag in the union ut
 // (one payload field: the member's value).

@@ -75,7 +75,7 @@ func typeImplementsReleasable(cr *CheckResult, ti *TypeInfo) bool {
 	}
 	cd := classDeclForType(cr, ti)
 	if cd == nil {
-		return false
+		return contractsReleasable(ti)
 	}
 	for _, ie := range cd.Impls {
 		if simpleTypeName(ie) == "Releasable" {
@@ -139,4 +139,26 @@ func TypeImplementsReleasable(cr *CheckResult, ti *TypeInfo) bool {
 // the ownership IR's Linear representation (docs/implement/rc_migration_plan.md 1.3).
 func IsReleasableType(cr *CheckResult, sc *Scope, ti *TypeInfo) bool {
 	return (&checker{cr: cr, scope: sc}).relTI(ti)
+}
+
+// contractsReleasable reads Releasable from the contracts a class's
+// TypeInfo carries (ContractNames, the `is` list closed over composed
+// contracts): the answer for a class whose declaration is not in the
+// checking unit, such as a generic instance's type argument (an in-place
+// copy of the class's TypeInfo, lowerGenericInstanceBody) or a class of
+// another package (finding #2986: `T: ByteReader` over a PipeWire was
+// Counted, so a callee's panic exit dropped the lent Releasable without
+// running its release function). One predicate for both
+// `typeImplementsReleasable` and `relTI`. An instantiation of a generic
+// class keeps its base's answer.
+func contractsReleasable(ti *TypeInfo) bool {
+	if ti == nil || ti.Kind != TkClass || len(ti.Params) > 0 {
+		return false
+	}
+	for _, n := range ti.ContractNames {
+		if n == "Releasable" {
+			return true
+		}
+	}
+	return false
 }

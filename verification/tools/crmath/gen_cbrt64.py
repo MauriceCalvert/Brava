@@ -8,6 +8,9 @@ import wide64 as W
 import cbrt64 as C
 from wordgen64 import G2, hexw
 from gen_trig64 import shl_low
+from outline import Fns
+
+FNS = Fns()
 
 COSTS = {}
 
@@ -70,7 +73,17 @@ def step(g, t):
     g.e('end if')
 
 
+def newton_step_function():
+    def build(h, scaled, root):
+        h.e('step_root: Word64 = %s' % root)
+        step(h, 'step_root')
+        return ['step_root']
+    return FNS.define('cbrt_newton_step', [('scaled', 'Word64'), ('root', 'Word64')], ['Word64'], build,
+                      'One Newton step t\' = t + t (1 - v t^3) / 3 in one word (v = scaled 2^-52).')
+
+
 def kernel(g):
+    newton_step_function()
     g.cost_begin()
     g.e('# cbrt(magnitude) for magnitude > 0, correctly rounded (see above).')
     g.e('function cbrt_kernel(magnitude: Real64) return Real64')
@@ -106,7 +119,7 @@ def kernel(g):
     g.e('for _ in 1..3')
     g.loop_begin(3)
     g.ind += 1
-    step(g, t[0])
+    FNS.call(g, 'cbrt_newton_step', ['scaled', t[0]], lhs=[t[0]])
     g.ind -= 1
     g.loop_end()
     g.e('end for')
@@ -155,6 +168,8 @@ def kernel(g):
 
 
 def main():
+    import sys as _sys
+    _sys.stdout.reconfigure(encoding='utf-8', newline='\n')   # the kernel is UTF-8 with LF on every platform
     g = G2()
     g.ind = 0
     out = g.lines
@@ -219,6 +234,7 @@ internal
     g.e('end cbrt_seed')
     g.blank()
     kernel(g)
+    FNS.emit(out)
     g.ind = 0
     g.e('end Math')
     print('\n'.join(out))

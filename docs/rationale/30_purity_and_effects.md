@@ -1,26 +1,24 @@
 # 30. Purity and effects
 
-*Design note. Its first version proposed three classes of function (pure,
-deterministic, impure); a revision placed tasks and channels outside Core
-and withdrew the middle class. This text states the final answer; section
-5 keeps what the middle class offered, and section 9 summarises the
-history. The normative text is §0.2 of [spec chapter 00](../spec/00_general.md)
-and §13.0 of [spec chapter 13](../spec/13_concurrency.md). The compiler
-already computes the two classes this note decides.*
+*Design note. Brava has two classes of function, pure and impure, and
+places tasks and channels outside Core. Section 5 sets out what a middle
+class between them would offer. The normative text is §0.2 of
+[spec chapter 00](../spec/00_general.md) and §13.0 of
+[spec chapter 13](../spec/13_concurrency.md). The compiler computes the
+two classes this note describes.*
 
 
 ## 1. The question and the answer in brief
 
-The specification defined purity one way and computed it another.
-R-00-PURITY-2 said "purity means determinism: a pure function always
-produces the same output for the same inputs". R-00-PURITY-1 computes
-something stricter: a function is impure as soon as it reaches a gateway
-function or an `is separate` slot, whether that leaf brings information in
-or only sends it out. A program that writes "Hello, world" to the console
-met the definition and failed the analysis.
+Purity can be defined as determinism: "a pure function always produces
+the same output for the same inputs". R-00-PURITY-1 computes something
+stricter: a function is impure as soon as it reaches a gateway function
+or an `is separate` slot, whether that leaf brings information in or only
+sends it out. A program that writes "Hello, world" to the console meets
+the first definition and fails the analysis.
 
 The analysis is the one every rule of the language relies on, so the
-definition is corrected to match it. Brava has two classes of function:
+definition (R-00-PURITY-2) matches it. Brava has two classes of function:
 
 | Class | Definition | Who relies on it |
 |---|---|---|
@@ -33,16 +31,16 @@ in prose: a single-task program that only writes behaves the same on every
 run, because what a program does follows from its entry arguments and from
 the values its impure leaves return to it (rationale 27, T3).
 
-Two further decisions complete the picture. Tasks and
+Two further points complete the picture. Tasks and
 channels are gateways, so Core is single-task and every Core function is
-pure (section 6). The pure set stays exactly as it is, so every rule that
-says "must be pure" keeps its meaning and its diagnostics, and the
-compiler, the library and the formal core stand as they are.
+pure (section 6). The pure set is exactly the set the analysis computes,
+so every rule that says "must be pure" has one meaning and one set of
+diagnostics, shared by the compiler, the library and the formal core.
 
 
 ## 2. Facts checked first
 
-Five facts were checked before anything was decided.
+Five facts underlie the design.
 
 **The parallel gate (R-09-QUERY-8, -14 to -17, R-00-PERF-2).** A chain may
 run in parallel only if every operation in it is pure, functions passed as
@@ -50,7 +48,7 @@ arguments included. The rules need all of purity: results indistinguishable
 from the sequential meaning (-8), work past `take` / `first` / `any` / `all`
 thrown away with its panics (-15), the earliest panic in order delivered
 (-16), and `AllocationFailure` / `StackExhausted` as the one permitted
-difference (-17). R-09-QUERY-14 already speaks of effects: a chain that
+difference (-17). R-09-QUERY-14 speaks of effects: a chain that
 reaches an impure function "runs sequentially, so its effects occur in
 sequential order". The gate is specified ahead of the back end: the lowerer
 has one sequential path for chains (`lower/query.go`) and leaves purity to
@@ -66,7 +64,7 @@ takes the effects of the function passed, any other call the declared ones.
 **`say`.** The debugging builtin stands outside the classification, by
 design: `check/universe.go` keeps it out of `impureNames` and of every rule,
 the compile-time evaluator treats it as the identity and the Featherweight
-translation erases it. It is a compiler aid, and section 10 proposes that it
+translation erases it. It is a compiler aid, and section 9 proposes that it
 stays one.
 
 **Panics and failure at gateways.** A foreign failure is the fatal
@@ -92,14 +90,14 @@ atom of the linear facts, and the quantifier translation
 matter below: `send`, `receive`, `Task` and `Channel` are impure leaves
 there, and so are all seven `Io` functions.
 
-One further fact came out of the reading. The formal core models a
+One further fact follows. The formal core models a
 program's standard output as "the log of its output gateway calls"
 (rationale 27), and the reference run answers every `Io.print_line` step
 with the same value, so the oracle has a choice only at the other gateway
 steps. T3 reads "given the values gateway calls return, a program's outcome
 is fixed"; for a program whose only gateway steps are writes, that premise
 is empty. The reproducibility of hello world is therefore a theorem about
-the program, already in hand.
+the program.
 
 
 ## 3. What purity is used for
@@ -124,9 +122,10 @@ means a call may be repeated, moved or dropped unseen.
 | 12 | Reproducible runs: T3, "testability without mocking" (§0.2.1), the `#@expect-stdout` fixtures | — | Input-free. A statement about a whole program |
 
 Uses 1 to 11 are the compiler's and the prover's, and each needs purity as
-the analysis computes it today. Use 12 is the only one stated about
-programs, and it needs input-freedom alone. R-00-PURITY-2's old sentence
-belonged to use 12; R-00-PURITY-1's analysis belongs to uses 1 to 11.
+the analysis computes it. Use 12 is the only one stated about
+programs, and it needs input-freedom alone. A definition of purity as
+determinism belongs to use 12; R-00-PURITY-1's analysis belongs to uses 1
+to 11.
 
 
 ## 4. The decision: two classes
@@ -141,19 +140,19 @@ The second question offers the shapes. Tested against section 3:
   appear in any order, at compile time, zero times or forty. Uses 1 to 9
   each need the stricter property.
 - *Two properties on a ladder.* Purity keeps uses 1 to 11; a second,
-  computed class carries use 12. This was the note's first recommendation,
-  and section 5 records why it was withdrawn.
-- *One property, with the definition corrected to match the analysis.*
-  The smallest edit. Uses 1 to 11 are served by the rule they already
+  computed class carries use 12. Section 5 sets out why Brava does not
+  adopt it.
+- *One property, defined to match the analysis.*
+  The simplest shape. Uses 1 to 11 are served by the rule they already
   cite, and use 12 is served by T3, which holds of every program.
 
-The third shape is the decision. Its strength is that the class of a
+Brava takes the third shape. Its strength is that the class of a
 function is read off the call graph with nothing taken on trust: a function
 is impure exactly when it reaches a leaf, and the leaves are a closed list.
 
 ### 4.2 Rule text
 
-The rule text, as it stands in [spec chapter 00](../spec/00_general.md) §0.2:
+The rule text of [spec chapter 00](../spec/00_general.md) §0.2:
 
 **R-00-PURITY-2. What purity is.** The *outcome* of a call is the value it
 returns or the panic it raises, together with the new values of its
@@ -214,16 +213,16 @@ reaches: the reachability report traces every symbol of the executable to
 its source unit (R-14-REACH-3), so they are listed there by name.
 
 
-## 5. The middle class, proposed and withdrawn
+## 5. Why there is no middle class
 
-The first version of this note gave use 12 a class of its own:
+A middle class would give use 12 a class of its own:
 *deterministic*, for a function that has effects and takes no input. A
 gateway function or a slot would state `deterministic` where its author
 vouched that it only sends, function types would carry the word, and the
 analysis would compute the greatest class among the leaves a function
-reaches. It was adopted for a day and then withdrawn.
+reaches. Brava does not adopt it.
 
-**What it offered.**
+**What it would offer.**
 
 1. A rule behind tests that compare output: R-00-DET-1, "a program whose
    `main` is deterministic produces the same result, the same panics and
@@ -232,7 +231,7 @@ reaches. It was adopted for a day and then withdrawn.
 3. A statement for the reviewer of generated code: "this function takes no
    input".
 4. A function type for a callback that may write and reads nothing.
-5. Core's invariant, at a time when Core held tasks and channels: "Core is
+5. Core's invariant, if Core held tasks and channels: "Core is
    deterministic, and pure except the task and channel operations".
 
 **Why two classes serve better.**
@@ -245,7 +244,7 @@ reaches. It was adopted for a day and then withdrawn.
   and taken as given (a fourth item in the trust premise, R-16-TRUST-1).
   With two classes the premise keeps its three items, and "reaches a
   gateway" is all the analysis needs to know.
-- *Its structural use left with the tasks.* Once tasks and channels are
+- *Its structural use goes with the tasks.* Once tasks and channels are
   gateways (section 6), Core is pure, and the invariant of item 5 is the
   plain one.
 - *The reviewer has the precise answer already.* The reachability report
@@ -254,19 +253,14 @@ reaches. It was adopted for a day and then withdrawn.
 - *The pure style covers the same ground.* A function computes its lines
   as a value and `main` writes them: the computation is pure and proven,
   and the writing is one call.
-- *Its members were few.* Console writes, the entry arguments, sink
+- *Its members would be few.* Console writes, the entry arguments, sink
   registration, callback replies and one `Clock` slot.
 
-**What the withdrawal leaves in place.** The property itself: a
+**What holds without it.** The property itself: a
 single-task program that only writes is reproducible, by T3. The
 `#@expect-stdout` fixtures rest on that theorem. The
-ladder remains available to a later version, since it divides the impure
+ladder stays available to a later version, since it divides the impure
 set and leaves the pure set as it is.
-
-Withdrawn with the class: the word `deterministic` and its diagnostic, the
-third word in function types, the rules R-00-DET-1 to -3, R-16-EFFECT-1,
-R-17-IO-6 and R-17-ARGS-6, and the grammar production `fn_type_class`.
-None of them reached the published specification.
 
 
 ## 6. Tasks and channels stand outside Core
@@ -294,7 +288,7 @@ schedule, and the schedule reaches it through panics at three places:
    meets it depends on the interleaving, and a program that catches the
    panic goes on differently.
 
-Four arguments for keeping tasks in Core were weighed:
+Four arguments for keeping tasks in Core, and why each falls short:
 
 - *The values are the same on every schedule.* This is Kahn's result for
   networks of single-holder channels, and it holds of runs with enough
@@ -302,8 +296,8 @@ Four arguments for keeping tasks in Core were weighed:
   panics as well.
 - *The first two places can be closed by rule* (a scope that waits for its
   children, a child's panic delivered at `join` alone). R-13-SCOPE-5 and
-  R-13-SCOPE-6 are earlier rules of this kind, each written after a
-  defect was found. A single-task Core holds the property by
+  R-13-SCOPE-6 are rules of this kind, each closing one gap. A
+  single-task Core holds the property by
   construction, since one task has one order of execution.
 - *Fork and join over pure functions is invisible.* It is parallel
   evaluation of pure code, which Core offers through query chains
@@ -316,10 +310,10 @@ Four arguments for keeping tasks in Core were weighed:
 - `Task`, `Channel` and `Concurrent` are packages in `standard_source`
   that bind the runtime with `is external`. A gateway is the unit where
   `is external` is legal (R-16-EXT-1), so as gateways they stand under the
-  general rule, and the "compiler-provided" status the tier text gave the
-  task and channel operations (R-00-TIER-4) is theirs to give up.
+  general rule, and the task and channel operations are not
+  compiler-provided operations (R-00-TIER-4).
 - "Every Core function is pure" holds, subject to the check listed in
-  section 10, item 4.
+  section 9, item 4.
 - The compiler keeps the checks that make tasks safe: sendability,
   single-owner channel ends, scope lifetimes (§13.1.1, R-13-DET-3,
   R-13-SCOPE-6). They are safety rules, and they stand whatever the tier
@@ -334,15 +328,15 @@ Four arguments for keeping tasks in Core were weighed:
 |---|---|
 | §13.0, R-13-DET-1 | All three packages are gateway tier; the section, "Concurrency and Core", states that Core is single-task |
 | R-13-DET-2, -3, -4, -7 | The ways the schedule reaches a program; the isolation of tasks, the ownership of ends and the defined outcomes (`ChannelClosed`, `Deadlock`) |
-| R-13-DET-5, -6 | The three package names and the two families of ends; "single-holder" names the ends of `Channel`; the spellings are provisional (section 10) |
-| R-00-TIER-2, -4 | A program of Core-tier units runs as one task; the task and channel operations are not compiler-provided operations. "Every Core function is pure" waits for the placement of task-current state (section 10) |
+| R-13-DET-5, -6 | The three package names and the two families of ends; "single-holder" names the ends of `Channel`; the spellings are provisional (section 9) |
+| R-00-TIER-2, -4 | A program of Core-tier units runs as one task; the task and channel operations are not compiler-provided operations. "Every Core function is pure" waits for the placement of task-current state (section 9) |
 | Chapters 15 and 17 | The wording for the ends; the tier of `Task` and `Channel` |
 
 
 ## 7. The eight questions
 
 1. **What the compiler uses purity for.** Section 3.
-2. **Two properties or one.** One, with its definition corrected
+2. **Two properties or one.** One, defined to match the analysis
    (section 4).
 3. **Telling a read from a write.** Every gateway function and every slot
    is an impure leaf, whichever way information flows, so the language
@@ -359,8 +353,9 @@ Four arguments for keeping tasks in Core were weighed:
 6. **Is the guarantee worth having.** It is true and it is stated
    (§0.2.1): a program that only writes is reproducible. It rests on T3
    and needs no class of its own (section 5).
-7. **Function types, interface records, the prover, the report.** As they
-   are. The migration cost is the wording of section 8.
+7. **Function types, interface records, the prover, the report.** They
+   carry the two classes as the analysis computes them; section 8 lists
+   the wording.
 8. **Core.** Every Core function is pure. Allocation is pure, capacity
    standing outside purity (R-00-PURITY-7). The task and channel
    operations are gateway functions.
@@ -378,7 +373,7 @@ Four arguments for keeping tasks in Core were weighed:
 | [00](../spec/00_general.md) (tiers) | R-00-TIER-2 and R-00-TIER-4, and the status note of §0.2.2 |
 | [15](../spec/15_panic.md), [17](../spec/17_library.md) | R-15-WITH-3 and -4 (wording for the ends); §17.8 (the tier of `Task` and `Channel`) |
 
-**The compiler, the library and the formal core** stand as they are: the
+**The compiler, the library and the formal core** agree with it: the
 checker computes two classes, the interface records `Pure` per function,
 and the Lean `PureSet` is the pure class. The table of R-00-PURITY-1
 matches the checker's leaves (`check/effects.go`, `check/purity.go`):
@@ -390,29 +385,16 @@ registration (§15.9), which the library has yet to gain.
 **The tier of `Task` and `Channel` is specified ahead of the
 implementation.** The specification places the two packages on the gateway
 side; the compiler's tier computation and the conformance fixtures of
-R-13-DET-1 and R-13-DET-2 still follow the earlier text. The programs the
-language accepts and rejects are the same before and after; what changes is
-the tier computed for the two packages, the fixtures that assert the
-earlier text, and the spellings of section 10. That work is open.
+R-13-DET-1 and R-13-DET-2 do not yet, and place them in Core. Aligning
+them changes no accepted or rejected program; it changes the tier
+computed for the two packages, those fixtures, and the spellings of
+section 9. That work is open.
 
 
-## 9. History
-
-The note went through two positions. The first had three classes (pure,
-deterministic, impure), kept `Task` and `Channel` in Core, and called Core
-deterministic. The second, stated above, drops the deterministic class and
-places tasks and channels on the gateway side, so that Core is
-single-task and pure. Of the smaller questions settled along the way, two
-became moot when every gateway function was classed impure — whether a
-refused write reports anything, and whether `Args` differs in class from
-`Environment` — and the shape of the console was left to a later redesign
-of `Io`.
-
-
-## 10. What stays open
+## 9. What stays open
 
 1. **One gateway or three names.** The split between `Task` and
-   `Concurrent` separated the operations that were independent of the
+   `Concurrent` separates the operations that are independent of the
    schedule from those that depend on it. With all of them impure,
    `Task.start` and `Concurrent.start` are one operation, and the names
    are free to follow the concepts (tasks, channels).

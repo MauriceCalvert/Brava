@@ -9,7 +9,9 @@ Conformance fixtures for rule `R-02-MOD-8`, defined in [its specification chapte
 | Name | Description |
 |---|---|
 | [`neg_comparable.brava`](neg_comparable.brava) | Is rejected (checks R-02-MOD-8). |
+| [`neg_cyclic_delta.brava`](neg_cyclic_delta.brava) | Is rejected (checks R-02-MOD-8). |
 | [`neg_literal_point.brava`](neg_literal_point.brava) | Is rejected (checks R-02-MOD-8). |
 | [`neg_modular.brava`](neg_modular.brava) | Is rejected (checks R-02-MOD-8). |
 | [`neg_order_generic.brava`](neg_order_generic.brava) | Is rejected (checks R-02-MOD-8). |
 | [`run_generic.brava`](run_generic.brava) | Compiles and runs to the expected output (checks R-02-MOD-8). |
+| [`run_generic_cyclic.brava`](run_generic_cyclic.brava) | Compiles and runs to the expected output (checks R-02-MOD-8). |

@@ -3,10 +3,12 @@
 *Non-normative status note.* `Level` is implemented:
 `standard_source/Level/level.brava`, written by hand (it has functions, so
 the units generator does not make it). The fixtures are `R-17-LEVEL-*`.
-The run fixtures carry `#@prove: off`: the proof layer has no interval for
-`log10` or `exp` (finding #2490) and does not assume a generic function's
-`require` over a point, so a program that proves its calls guards them
-(R-17-LEVEL-4); the units are the checker's and the numbers are the run's.
+The run fixtures prove with the layer on. A program that proves its calls
+meets two limits of the layer: the quantity of a level function must be
+bounded away from zero in its type (`1.0e-6..1.0e9 unit Watt`, not
+`0.0..1.0e9`), and the type `to` of an inverse must hold every quantity the
+level range can stand for (R-17-LEVEL-4), since the layer cannot relate the
+level to the result's range; a narrower type makes the call unproven.
 
 <!-- R-17-LEVEL-1, structural -->
 `Level` is the package of levels in decibels. It is pure and in Core, uses
@@ -42,9 +44,9 @@ out: its relation to the decibel involves ln 10.
 <!-- R-17-LEVEL-3, normal -->
 **Types.** `Gain` is an amount in `Decibel`; `Dbw`, `Dbm`, `Dbv`, `Dbmv`,
 `Dbuv`, `Dbu` and `DbSpl` are points on the scale of the same name, each
-`digits 15` over -22 000.0..22 000.0 (the interval the proof layer
-guarantees to hold `20 log10 x` for any positive finite `x`). `Ratio` is
-`digits 15 0.0..1.0e300`. A program that knows its levels declares narrower
+`digits 15` over -22 000.0..22 000.0 (it holds the level of any
+quantity within 10⁻³⁰⁰ and 10³⁰⁰ of the reference, and a gain of two). `Ratio` is
+`digits 15` over 0.0 to the largest binary64. A program that knows its levels declares narrower
 types of its own over the same scales.
 
 <!-- R-17-LEVEL-4, normal -->

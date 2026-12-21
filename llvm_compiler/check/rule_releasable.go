@@ -352,6 +352,10 @@ func (c *checker) relTI(ti *TypeInfo) bool {
 			}
 			return false
 		}
+		// No declaration here: read the contracts the TypeInfo carries.
+		if contractsReleasable(ti) {
+			return true
+		}
 		// Panic.SinkHandle is a universe class with no declaration in
 		// the checked program (universe.go); it is Releasable
 		// (R-15-REG-3).
@@ -402,7 +406,11 @@ func (c *checker) classSymbolVia(ti *TypeInfo) *Symbol {
 		return nil
 	}
 	if v, ok := classSymbols.Load(ti); ok {
-		return v.(*Symbol)
+		// (a generic instance overwrites a type-parameter node in place:
+		// the pointer's earlier class is not this one's)
+		if sym := v.(*Symbol); sym.Type != nil && sym.Type.ClassName == ti.ClassName {
+			return sym
+		}
 	}
 	decl := classSymbolForType(c.cr, ti)
 	if decl == nil {

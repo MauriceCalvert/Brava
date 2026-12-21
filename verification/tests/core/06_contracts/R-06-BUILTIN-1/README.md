@@ -8,4 +8,6 @@ Conformance fixtures for rule `R-06-BUILTIN-1`, defined in [its specification ch
 
 | Name | Description |
 |---|---|
+| [`neg_equatable_digits.brava`](neg_equatable_digits.brava) | Is rejected (checks R-06-BUILTIN-1, R-02-MOD-8). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-06-BUILTIN-1). |
+| [`pos_modular_rows.brava`](pos_modular_rows.brava) | Compiles and runs to the expected output (checks R-06-BUILTIN-1, R-02-MOD-8). |

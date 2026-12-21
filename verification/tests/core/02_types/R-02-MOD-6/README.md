@@ -10,4 +10,7 @@ Conformance fixtures for rule `R-02-MOD-6`, defined in [its specification chapte
 |---|---|
 | [`neg_line.brava`](neg_line.brava) | Is rejected (checks R-02-MOD-6). |
 | [`neg_line_to_circle.brava`](neg_line_to_circle.brava) | Is rejected (checks R-02-MOD-6). |
+| [`neg_nearest_other_scale.brava`](neg_nearest_other_scale.brava) | Is rejected (checks R-02-MOD-6). |
+| [`neg_unrelated_circles.brava`](neg_unrelated_circles.brava) | Is rejected (checks R-02-MOD-6). |
 | [`run_convert.brava`](run_convert.brava) | Compiles and runs to the expected output (checks R-02-MOD-6). |
+| [`run_convert_chain.brava`](run_convert_chain.brava) | Compiles and runs to the expected output (checks R-02-MOD-6). |

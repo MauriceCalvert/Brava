@@ -9,5 +9,6 @@ Conformance fixtures for rule `R-15-WITH-13`, defined in [its specification chap
 | Name | Description |
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-15-WITH-13). |
+| [`run_generic_releasable_loan_panics.brava`](run_generic_releasable_loan_panics.brava) | Compiles and runs to the expected output (checks R-15-WITH-13, R-15-WITH-3, R-00-MUTABLE-20). |
 | [`run_p6_moved_binding_release_panics.brava`](run_p6_moved_binding_release_panics.brava) | Compiles and runs to the expected output (checks R-15-WITH-13, R-15-WITH-3). |
 | [`run_p6_return_release_panics.brava`](run_p6_return_release_panics.brava) | Compiles and runs to the expected output (checks R-15-WITH-13, R-15-WITH-14, R-15-WITH-3). |

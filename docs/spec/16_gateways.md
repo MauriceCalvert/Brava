@@ -1624,7 +1624,7 @@ Outside the runtime, `@R` of a group is the ordinary optional (§8.1) and
 the two record intrinsics are `E_INTRINSIC_RUNTIME_ONLY` like the rest
 of R-16-INTR-16's.
 
-### 16.9.8 Updated gateway function table
+### 16.9.8 Gateway function table
 
 <!-- R-16-FORM-1, structural -->
 | Signature types | Body / binding | Result |
@@ -1640,8 +1640,8 @@ With `is intrinsic`, Brava spans the complete software
 stack: from application code, through OS APIs
 (`is external`), through OS callbacks (C-export), to bare
 CPU instructions (`is intrinsic`). No C or assembly file is
-required at any level. Every software artifact previously
-requiring C or assembly is expressible in Brava source.
+required at any level. Every software artifact that would otherwise
+require C or assembly is expressible in Brava source.
 
 ### 16.9.9 Pure intrinsics in packages
 
@@ -1713,8 +1713,8 @@ impure.) The
 impure families — control-register access, interrupt control,
 cache management, memory barriers, and atomics (R-16-INTR-1,
 R-16-LAUNDER-2) — remain gateway-only; they reach process-global
-or device state that only a gateway may surface. This relaxation
-restores the gateway discipline rather than weakening it: a pure
+or device state that only a gateway may surface. The allowlist
+keeps the gateway discipline rather than weakening it: a pure
 popcount has no outside-world contact for a gateway to mediate,
 while everything that does retains its gateway.
 
