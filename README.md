@@ -6,6 +6,8 @@
 
 Most safe languages make a class of bugs rare. Brava refuses to compile a program until every place that could panic has been proven unable to. The analysis that does the refusing is proven sound in Lean 4, with no `sorry`. You write contracts; you do not write proofs.
 
+The specification, the design rationale and the examples can be read with Brava's syntax highlighting at [mauricecalvert.github.io/Brava](https://mauricecalvert.github.io/Brava/).
+
 ## Seeing it
 
 Take a score between 0 and 100 and a bonus between 0 and 100:

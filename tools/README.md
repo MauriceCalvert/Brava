@@ -8,7 +8,7 @@ Helper scripts: syntax highlighting, the documentation-site builder and the spec
 
 | Name | Description |
 |---|---|
-| [`publish/`](publish/README.md) | Static documentation site for calvert.ch/brava. |
+| [`publish/`](publish/README.md) | Static documentation site of the public repository. |
 | [`pygments/`](pygments/README.md) |  |
 | [`crossref_gen.py`](crossref_gen.py) |  |
 | [`rule_coverage.py`](rule_coverage.py) |  |

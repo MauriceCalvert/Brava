@@ -1,6 +1,6 @@
 # Brava publish
 
-Static documentation site for `calvert.ch/brava`. Built with Sphinx +
+Static documentation site of the public repository. Built with Sphinx +
 Furo + myst-parser, with the Brava Pygments lexer registered for syntax
 highlighting.
 
@@ -33,9 +33,13 @@ small wrapper page that renders the source via Pygments.
 
 ## Deploy
 
-The build output is plain static HTML — upload the contents of
-`tools/publish/build/html/` to the web root that serves
-`calvert.ch/brava`.
+The site is served by GitHub Pages at
+<https://mauricecalvert.github.io/Brava/>, from the `gh-pages` branch of
+the public repository. Build it from the public export, never from this
+tree, so only exported text reaches the site: export with
+`tools/export/export.py --out DIR`, run `build.py` inside `DIR`, and
+commit the contents of `DIR/tools/publish/build/html/`, plus an empty
+`.nojekyll` file, as the `gh-pages` branch.
 
 ## Pygments lexer
 
