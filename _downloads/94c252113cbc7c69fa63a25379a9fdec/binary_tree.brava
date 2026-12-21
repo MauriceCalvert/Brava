@@ -1,0 +1,168 @@
+# binary_tree.brava
+#
+# A worked example: AVL-balanced persistent binary search tree.
+#
+# This example demonstrates that non-trivial data structures can be
+# written entirely in brava, with no compiler support and no 'is
+# external' functions. The only runtime-provided primitives used are
+# @T (references) and the Comparable constraint.
+#
+# The tree is persistent: insert and remove return new trees,
+# sharing unchanged subtrees with the original (path-copying).
+# Because the new tree shares subtrees with the old one, insert
+# retains its argument (§0.3.1 R-00-MUTABLE-21): a tree is built on a
+# plain binding, and path-copying keeps each insert O(log n).
+# The persistent style suits AVL well — rotations are just
+# different Node constructions, not pointer rewiring.
+#
+# AVL balance guarantee: the height of the left and right subtrees
+# of every node differ by at most one. This gives O(log n) for
+# insert, remove, and contains. Rebalancing is handled by a single
+# 'rebalance' function called on the way back up from every insert
+# and remove — the four rotation cases (LL, RR, LR, RL) are
+# detected and resolved in one place.
+#
+# Key brava features exercised:
+#   - Parameterised class with type constraint (T: Comparable)
+#   - Recursive structure via @Node references
+#   - Implicit T to @T promotion (no wrapper function needed)
+#   - Private nested group, private constructor and helper functions
+#   - Persistent operations with structural sharing (path-copying)
+#   - Yield from for recursive in-order traversal
+#   - Pure functions throughout (no gateways, no side effects)
+#   - Unsigned arithmetic only (no signed balance factor)
+#
+# Usage:
+#   use BinaryTree
+#
+#   t: Tree(Score) = tree()
+#   t = insert(t, Score(5))
+#   t = insert(t, Score(3))
+#   t = insert(t, Score(7))
+#   found: Boolean = contains(t, Score(3))    # TRUE
+#   t = remove(t, Score(5))
+#
+#   for value in t
+#       Io.print_line(f"{value}")              # in-order: 3, 7
+#   end for
+#
+#   # Bulk construction on a plain binding:
+#   working: Tree(Score) = tree()
+#   for i in 0..999
+#       working = insert(working, Score(i))    # shares all but one path
+#   end for
+#   # 1000 sorted insertions: O(n log n), not O(n^2).
+
+
+# ===================================================================
+# 1. PACKAGE BinaryTree
+# ===================================================================
+
+# The BinaryTree package lives in BinaryTree/binary_tree.brava (a
+# package is a directory, §12.6).
+
+
+# ===================================================================
+# MAIN — exercises the tree
+# ===================================================================
+
+use BinaryTree
+use Io
+
+# Element type of the demo trees.
+type Score is 0..9999
+
+# Counts and values compared by the checks below.
+type Tally is 0..4294967296
+
+function check(label: String, actual: Tally, expected: Tally) is
+    if actual == expected
+        Io.print_line(f"  PASS  {label}: {actual}")
+    else
+        Io.print_line(f"  FAIL  {label}: got {actual}, expected {expected}")
+    end if
+end check
+
+function check_bool(label: String, actual: Boolean, expected: Boolean) is
+    if actual == expected
+        Io.print_line(f"  PASS  {label}: {actual}")
+    else
+        Io.print_line(f"  FAIL  {label}: got {actual}, expected {expected}")
+    end if
+end check_bool
+
+function main() is
+
+    Io.print_line("=== AVL Binary Tree ===")
+    Io.print_line("")
+
+    # Insert seven values in arbitrary order. The AVL invariant
+    # (subtree heights differ by at most 1) is maintained after
+    # each insert; min/max must remain correct, contains must
+    # agree with what we put in.
+    Io.print_line("Build a tree by inserting 5, 3, 7, 1, 4, 9, 2:")
+    value_t: Tree(Score) = tree()
+    value_t = insert(value_t, Score(5))
+    value_t = insert(value_t, Score(3))
+    value_t = insert(value_t, Score(7))
+    value_t = insert(value_t, Score(1))
+    value_t = insert(value_t, Score(4))
+    value_t = insert(value_t, Score(9))
+    value_t = insert(value_t, Score(2))
+
+    check     ("count       ", Tally(count(value_t)), 7)
+    check     ("min         ", Tally(min(value_t)),   1)
+    check     ("max         ", Tally(max(value_t)),   9)
+    check_bool("contains 3? ", contains(value_t, Score(3)), TRUE)
+    check_bool("contains 4? ", contains(value_t, Score(4)), TRUE)
+    check_bool("contains 6? ", contains(value_t, Score(6)), FALSE)
+    check_bool("contains 99?", contains(value_t, Score(99)), FALSE)
+    Io.print_line("")
+
+    # In-order traversal via the class's `yield from` iterator. The
+    # `for v in t` drives the Iterable contract's `iterator(t)`, which
+    # recursively yields left subtree, value, right subtree.
+    # For a binary search tree this gives the values in sorted order.
+    Io.print("In-order traversal: ")
+    for v in value_t
+        Io.print(f"{v} ")
+    end for
+    Io.print_line("")
+    Io.print_line("")
+
+    # Persistent removes — a remove returns a new tree, the
+    # original is untouched.
+    Io.print_line("Remove 3 and 1 (persistent — original is untouched):")
+    t2: Tree(Score) = remove(value_t, Score(3))
+    t2 = remove(t2, Score(1))
+    check     ("original count       ", Tally(count(value_t)),  7)
+    check     ("removed-2 count      ", Tally(count(t2)), 5)
+    check_bool("removed-2 has 3?     ", contains(t2, Score(3)), FALSE)
+    check_bool("removed-2 has 5?     ", contains(t2, Score(5)), TRUE)
+    check     ("removed-2 min        ", Tally(min(t2)),   2)
+    Io.print_line("")
+
+    # Duplicates are no-ops — the tree is set-like.
+    Io.print_line("Re-insert 5 (already present — no duplicate):")
+    t3: Tree(Score) = insert(t2, Score(5))
+    check("after re-insert 5", Tally(count(t3)), 5)
+    Io.print_line("")
+
+    # Bulk build: 20 successive inserts. Demonstrates that the
+    # balancing rotations don't lose elements at scale.
+    Io.print_line("Bulk-build a tree of 1..20 via 20 successive inserts:")
+    working: Tree(Score) = tree()
+    for i in 1..20
+        working = insert(working, Score(i))
+    end for
+    frozen: Tree(Score) = working
+    check("bulk count", Tally(count(frozen)), 20)
+    check("bulk min  ", Tally(min(frozen)),    1)
+    check("bulk max  ", Tally(max(frozen)),   20)
+    check_bool("bulk has 1? ", contains(frozen, Score(1)),  TRUE)
+    check_bool("bulk has 10?", contains(frozen, Score(10)), TRUE)
+    check_bool("bulk has 20?", contains(frozen, Score(20)), TRUE)
+    check_bool("bulk has 0? ", contains(frozen, Score(0)),  FALSE)
+    check_bool("bulk has 21?", contains(frozen, Score(21)), FALSE)
+
+end main

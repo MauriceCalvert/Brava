@@ -1,0 +1,342 @@
+# database.brava
+#
+# Database access — a worked example.
+#
+# This example demonstrates brava's approach to SQL databases:
+# the programmer writes SQL, the compiler validates it.
+#
+# THE DESIGN DECISION
+#
+# brava does not attempt to translate query chains into SQL at
+# runtime (the LINQ-to-SQL / Entity Framework approach). That
+# requires expression trees, runtime translation, and opaque
+# failure modes ("this LINQ expression cannot be translated").
+#
+# Instead, the programmer writes SQL directly. The compiler
+# validates the SQL at compile time against a DDL schema file
+# checked into source control alongside the code:
+#
+#   - Every table name is verified.
+#   - Every column name is verified.
+#   - Column types are checked against brava group fields.
+#   - SELECT results must cover the target group.
+#   - Parameters (@name) must match the provided params.
+#   - Typos are caught with "did you mean?" suggestions.
+#
+# SQL that passes the compiler is structurally correct. It may
+# still return zero rows (a data concern, not a schema concern),
+# but it will never fail because of a misspelled column name.
+#
+# WHY HAND-WRITTEN SQL
+#
+# SQL is a good language. It has been refined for 50 years.
+# Every DBA, every tutorial, every StackOverflow answer speaks
+# SQL. Wrapping it in an ORM gains nothing and hides the query
+# plan from the programmer and the database optimiser.
+#
+# brava's contribution is compile-time validation, parameterised
+# queries (injection-safe by construction), and typed row
+# mapping. Not query generation.
+#
+#
+# THE SCHEMA
+#
+# This example assumes the following DDL file is available to
+# the compiler at build time:
+#
+# schema.ddl:
+#
+#   CREATE TABLE student (
+#       id          INT PRIMARY KEY IDENTITY,
+#       surname     VARCHAR(50) NOT NULL,
+#       first_name  VARCHAR(50) NOT NULL,
+#       email       VARCHAR(100) NOT NULL,
+#       score       INT NOT NULL DEFAULT 0,
+#       active      BIT NOT NULL DEFAULT 1
+#   );
+#
+#   CREATE TABLE course (
+#       id          INT PRIMARY KEY IDENTITY,
+#       name        VARCHAR(100) NOT NULL,
+#       credits     INT NOT NULL,
+#       department  VARCHAR(50) NOT NULL
+#   );
+#
+#   CREATE TABLE enrolment (
+#       student_id  INT NOT NULL REFERENCES student(id),
+#       course_id   INT NOT NULL REFERENCES course(id),
+#       grade       VARCHAR(2),
+#       enrolled    DATE NOT NULL,
+#       PRIMARY KEY (student_id, course_id)
+#   );
+
+
+
+
+# ===============================================================
+# 1. SQL SERVER GATEWAY — SqlServer/sql_server.brava
+# ===============================================================
+#
+# Thin wrapper over a database driver. Raw SQL in, column text out.
+# Parameterised queries are first-class — the SQL string and the
+# parameter values are always sent separately. There is no
+# function that sends unparameterised SQL.
+#
+# A package is a directory (§12.6): SqlServer/sql_server.brava
+# declares the driver operations `is separate`; the manifest binds
+# their provider, here SqlServerMocked/ (a scripted school database).
+
+
+# ===============================================================
+# 2. Db PACKAGE — typed database access — Db/db.brava
+# ===============================================================
+#
+# Typed query and execute functions, the Connection and
+# Transaction classes (both Releasable), and row mapping: the
+# programmer passes a group type, a SQL string and the function
+# that maps one result row to the group.
+
+
+# ===============================================================
+# 3. DOMAIN TYPES — SchoolTypes/school_types.brava
+# ===============================================================
+#
+# Groups matching the schema tables: Student, StudentSummary,
+# Course, Enrolment, the JOIN result StudentEnrolment and the
+# aggregate DepartmentStats.
+
+
+# ===============================================================
+# 4. SCHOOL REPOSITORY — SchoolRepository/school_repository.brava
+# ===============================================================
+#
+# Every SQL string of the programme, validated at compile time
+# against the DDL schema, plus the row-mapping functions.
+
+
+# ===============================================================
+# 5. QUERY CHAINS ON TABLES (phase 2 — future)
+# ===============================================================
+#
+# Phase 1 (above) uses hand-written SQL with compile-time
+# validation. Phase 2 adds query chain translation: the same
+# .where().order_by().select() syntax that works on List(T)
+# also works on Table(T). The compiler translates the chain to
+# SQL at compile time.
+#
+# The programmer can use either approach — they coexist. Use
+# query chains for simple single-table queries. Use hand-written
+# SQL for complex joins, CTEs, window functions, or any SQL that
+# the chain translator cannot express.
+#
+# Why brava is better positioned for this than C#:
+#
+#   C# builds expression trees at runtime, walks them at runtime,
+#   emits SQL at runtime, and throws at runtime if the expression
+#   is untranslatable.
+#
+#   brava has the query chain as an AST node at compile time. The
+#   compiler walks its own AST, emits a SQL string constant in
+#   the generated code, and rejects untranslatable expressions
+#   at compile time. No expression trees. No runtime provider.
+#   No runtime surprises.
+
+# package SchoolQueries is
+#
+#     use Db
+#     use SchoolTypes
+#
+# public
+#
+#     # Same result as top_students above, but expressed as a
+#     # query chain instead of hand-written SQL.
+#     # The compiler translates this to:
+#     #   SELECT TOP(@n) surname, first_name, score
+#     #   FROM student WHERE active = 1
+#     #   ORDER BY score DESC
+#     function top_students(c: Connection, n: Tally)
+#         return List(StudentSummary) is
+#         students: Table(Student) = table(Student, "student", c)
+#         return students
+#             .where(active)
+#             .order_by(score)
+#             .reverse()
+#             .take(n)
+#             .select(surname, first_name, score)
+#             .to_sequence()
+#     end top_students
+#
+#     # Search by prefix. Translated to:
+#     #   SELECT surname, first_name, score FROM student
+#     #   WHERE surname LIKE @prefix AND active = 1
+#     #   ORDER BY surname
+#     function search_students(c: Connection, prefix: String)
+#         return List(StudentSummary) is
+#         students: Table(Student) = table(Student, "student", c)
+#         return students
+#             .where(starts_with(surname, prefix) and active)
+#             .order_by(surname)
+#             .select(surname, first_name, score)
+#             .to_sequence()
+#     end search_students
+#
+#     # Aggregate. Translated to:
+#     #   SELECT AVG(score) FROM student WHERE active = 1
+#     function average_score(c: Connection) return Score is
+#         students: Table(Student) = table(Student, "student", c)
+#         return students
+#             .where(active)
+#             .average(score)
+#     end average_score
+#
+#     # Existence check. Translated to:
+#     #   SELECT CASE WHEN EXISTS(SELECT 1 FROM student
+#     #   WHERE score > 95 AND active = 1) THEN 1 ELSE 0 END
+#     function has_top_scorer(c: Connection) return Boolean is
+#         students: Table(Student) = table(Student, "student", c)
+#         return students
+#             .where(active)
+#             .any(score > 95)
+#     end has_top_scorer
+#
+#     # Department summary. Translated to:
+#     #   SELECT department, COUNT(*) AS course_count,
+#     #          SUM(credits) AS total_credits
+#     #   FROM course GROUP BY department ORDER BY department
+#     function department_summary(c: Connection)
+#         return List(DepartmentStats) is
+#         courses: Table(Course) = table(Course, "course", c)
+#         return courses
+#             .group_by(department)
+#             .select(department, count(), sum(credits))
+#             .order_by(department)
+#             .to_sequence()
+#     end department_summary
+#
+#     # Compile-time rejections:
+#
+#     # function bad_query(c: Connection) is
+#     #     students: Table(Student) = table(Student, "student", c)
+#     #     return students.where(my_function(score) > 10)
+#     #     # compile error: function call in Table predicate.
+#     #     # Table predicates may only use column references,
+#     #     # literals, arithmetic, comparison, and logical ops.
+#     # end bad_query
+#
+#     # function also_bad(c: Connection) is
+#     #     students: Table(Student) = table(Student, "student", c)
+#     #     return students.where(Io.read_line() == surname)
+#     #     # compile error: impure expression in Table predicate.
+#     #     # read_line is impure (calls gateway transitively).
+#     # end also_bad
+#
+# end SchoolQueries
+
+
+# ===============================================================
+# 6. MAIN — a school administration programme
+# ===============================================================
+
+use Db
+use SchoolTypes
+use SchoolRepository
+use Collections
+use Memory
+use Io
+
+function main() require none ensure none is
+
+    CONN_STRING: String = "Server=localhost;Database=school;" &
+                          "Trusted_Connection=yes"
+
+    with conn: Connection = connection(CONN_STRING)
+
+        # Add some students.
+        id_a: StudentId = add_student(conn, "Adams", "John",
+                                      "john.adams@example.com")
+        id_b: StudentId = add_student(conn, "Baker", "Nina",
+                                      "nina.baker@example.com")
+        id_c: StudentId = add_student(conn, "Carter", "Lucy",
+                                      "lucy.carter@example.com")
+
+        # Update scores.
+        update_score(conn, id_a, 85)
+        update_score(conn, id_b, 92)
+        update_score(conn, id_c, 78)
+
+        # Enrol in a course (transactional).
+        enrol(conn, id_b, 1)
+
+        # Query: top students.
+        top: List(StudentSummary) = top_students(conn, 10)
+        Io.print_line(f"Top students: {count(top)}")
+        for s in top
+            Io.print_line(f"  {s.surname}, {s.first_name}: {s.score}")
+        end for
+
+        # Query: search by prefix.
+        bs: List(StudentSummary) = search_students(conn, "B")
+        Io.print_line(f"Students with surname B*: {count(bs)}")
+
+        # Query: find one student.
+        found: @Student = find_student(conn, id_c)
+        if found?
+            Io.print_line(f"Found: {found.first_name} {found.surname}")
+        else
+            Io.print_line("Student not found")
+        end if
+
+        # Query: department summary.
+        depts: List(DepartmentStats) = department_summary(conn)
+        for d in depts
+            Io.print_line(f"  {d.department}: {d.course_count} courses, " &
+                          f"{d.total_credits} credits")
+        end for
+
+        # Query: average score.
+        avg: Score = average_score(conn)
+        Io.print_line(f"Average score: {avg}")
+
+        # Deactivate a student.
+        deactivate_student(conn, id_a)
+
+    end with
+    # disconnect called automatically by Releasable.release()
+
+end main
+
+# ===============================================================
+# APPENDIX: WHAT THE COMPILER CHECKS
+# ===============================================================
+#
+# Given this brava code:
+#
+#   function find(c: Connection, id: StudentId) return @Student is
+#       SQL: String = """
+#           SELECT id, surname, first_nam, score, active
+#           FROM student
+#           WHERE id = @student_id
+#           """
+#       return query_optional(c, Student, SQL,
+#           Map("id" = f"{id}"), student_from_row)
+#   end find
+#
+# The compiler reports (all at compile time, before the programme
+# exists):
+#
+#   school.brava:12:5: SQL error: unknown column "first_nam" in
+#       table "student". Did you mean "first_name"?
+#
+#   school.brava:12:5: SQL error: query result does not cover all
+#       fields of Student. Missing: email.
+#
+#   school.brava:12:5: SQL error: parameter @student_id in query
+#       not found in params. Available: "id".
+#
+#   school.brava:16:5: SQL error: parameter "id" in params not
+#       used in query. Query uses: @student_id.
+#
+# Four errors, four messages, zero runtime. The programme does
+# not compile. The developer fixes the SQL, the params, or the
+# group definition. The database is never contacted with broken
+# SQL.

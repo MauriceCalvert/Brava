@@ -1,0 +1,295 @@
+# rocket.brava: a sounding rocket from the launch rail to impact, and
+# everything else that was measured that morning. See rocket.md.
+#
+# Demonstrates units of measure (docs/spec/02_types.md 2.14, the Si and
+# Customary packages): quantity types that state their unit once, derived
+# units, `to` between units and scales, points on the Celsius scale,
+# angles, a program's own units, and the handover to Core's time types.
+# The printed digits agree with an independent model of the flight
+# (rocket.md says how they were compared).
+
+use Si
+use Customary
+use Math
+use Format
+use Time
+use Clock
+use Io
+
+# ── quantity types: each states its unit once ────────────────────────
+type Number             is digits 15 -1.0e9..1.0e9
+type Seconds            is digits 15  0.0..1.0e7      unit Second
+type Minutes            is digits 15 -1.0e4..1.0e4    unit Minute
+type Metres             is digits 15 -1.0e3..1.0e12   unit Metre
+type SquareMetres       is digits 15  0.0..1.0e3      unit Metre ** 2
+type MetresPerSecond    is digits 15 -1.0e5..1.0e5    unit Metre / Second
+type SquareSpeed        is digits 15  0.0..1.0e12     unit Metre ** 2 / Second ** 2
+type Acceleration       is digits 15 -1.0e4..1.0e4    unit Metre / Second ** 2
+type Kilograms          is digits 15  0.0..1.0e5      unit Kilogram
+type KilogramsPerSecond is digits 15  0.0..1.0e3      unit Kilogram / Second
+type Newtons            is digits 15 -1.0e7..1.0e7    unit Newton
+type Pascals            is digits 15  0.0..1.0e7      unit Pascal
+type Density            is digits 15  0.0..2.0        unit Kilogram / Metre ** 3
+type Gravitation        is digits 15  0.0..1.0e21     unit Metre ** 3 / Second ** 2
+type Kelvins            is digits 15  0.0..1.0e3      unit Kelvin
+type LapseRate          is digits 15  0.0..1.0        unit Kelvin / Metre
+type MolarMass          is digits 15  0.0..1.0        unit Kilogram / Mole
+type GasConstant        is digits 15  0.0..100.0      unit Joule / (Mole * Kelvin)
+type Percentage         is digits 15  0.0..100.0      unit Percent
+type AirTemperature     is digits 15 -100.0..60.0     scale Celsius
+type Radians            is digits 15 -3.2..3.2        unit Radian
+type Microteslas        is digits 15  0.0..100.0      unit Microtesla
+type Micrograys         is digits 15  0.0..1.0e6      unit Microgray
+type Microsieverts      is digits 15  0.0..1.0e6      unit Microsievert
+
+# ── the body under the launch pad: swap it and fly somewhere else ────
+group Body is
+    name:        String
+    gravitation: Gravitation          # G × mass
+    radius:      Metres
+    day:         Seconds              # one turn against the stars
+    air:         Boolean
+end Body
+
+EARTH: Body = Body(name = "Earth", gravitation = 3.986_004_418e14 * Metre ** 3 / Second ** 2,
+                   radius = 6_371.0 * Kilometre to Metre, day = 86_164.1 * Second, air = TRUE)
+MOON:  Body = Body(name = "Moon", gravitation = 4.902_8e12 * Metre ** 3 / Second ** 2,
+                   radius = 1_737.4 * Kilometre to Metre, day = 27.321_661 * Day to Second, air = FALSE)
+
+MARS_GRAVITATION: Gravitation = 4.282_837e13 * Metre ** 3 / Second ** 2
+MARS_DISTANCE:    Metres      = 0.52 * AstronomicalUnit to Metre
+MARS_PULL:        Acceleration = MARS_GRAVITATION / MARS_DISTANCE ** 2     # Mars at the zenith, doing its best
+
+# ── the data sheet, in the units it was written in ───────────────────
+LAUNCH_WEIGHT    = 1_100.0 * Pound
+PROPELLANT       = 620.0 * Pound
+RATED_THRUST     = 6_000.0 * PoundForce
+SPECIFIC_IMPULSE: Seconds = 235.0 * Second
+BODY_DIAMETER    = 12.0 * Inch
+LAUNCH_RAIL      = 40.0 * Foot
+DRAG_COEFFICIENT: Number = 0.45                    # a plain number, and none the worse for it
+RAIL_ELEVATION   = 84.0 * Degree
+LATITUDE         = 67.9 * Degree
+LONGITUDE        = 21.1 * Degree
+
+# ── the weather, and the standard atmosphere (ISO 2533) ──────────────
+SEA_LEVEL_AIR:       AirTemperature = 15.0 * Celsius
+SEA_LEVEL_PRESSURE:  Pascals        = 1.0 * Atmosphere to Pascal
+HUMIDITY:            Percentage     = 60.0 * Percent
+SURFACE_WIND:        MetresPerSecond = 15.0 * Knot to Metre / Second  # a headwind, measured at 10 m
+ANEMOMETER:          Metres         = 10.0 * Metre
+LAPSE_RATE:          LapseRate      = 6.5 * Kelvin / Kilometre to Kelvin / Metre
+TROPOPAUSE:          Metres         = 11.0 * Kilometre to Metre
+MOLAR_MASS_OF_AIR:   MolarMass      = 28.964_4 * Gram / Mole to Kilogram / Mole
+MOLAR_MASS_OF_WATER: MolarMass      = 18.015_28 * Gram / Mole to Kilogram / Mole
+
+STEP: Seconds = 0.05 * Second
+
+# The two exact named numbers meet a float once each, here, with the rounding named
+# (R-02-NAMEDNUM-4, design 17 corner 17). A package constant cannot hold the committed value:
+# the compile-time evaluator does not fold round into a digits type (finding #2491).
+function committed_gravity() return Acceleration
+    require none
+    ensure  none
+is
+    return round(STANDARD_GRAVITY, to = Acceleration, mode = HalfEven)
+end committed_gravity
+
+function committed_gas_constant() return GasConstant
+    require none
+    ensure  none
+is
+    return round(MOLAR_GAS_CONSTANT, to = GasConstant, mode = HalfEven)
+end committed_gas_constant
+
+# The temperature gradient of an isothermal column of air: g M / R, 34.16 K/km.
+function gas_gradient() return LapseRate
+    require none
+    ensure  none
+is
+    # bound to a local first: a returned product is range-checked against its first operand's type (finding #2493)
+    gradient: LapseRate = committed_gravity() * MOLAR_MASS_OF_AIR / committed_gas_constant()
+    return gradient
+end gas_gradient
+
+function air_temperature(altitude: Metres) return AirTemperature
+    require none
+    ensure  none
+is
+    return SEA_LEVEL_AIR - LAPSE_RATE * min(altitude, TROPOPAUSE)
+end air_temperature
+
+function air_pressure(altitude: Metres) return Pascals
+    require none
+    ensure  none
+is
+    lower:  Metres  = min(altitude, TROPOPAUSE)
+    here:   Kelvins = air_temperature(lower) - ABSOLUTE_ZERO
+    ground: Kelvins = SEA_LEVEL_AIR - ABSOLUTE_ZERO
+    decay:  Number  = gas_gradient() / LAPSE_RATE                  # 5.256, a plain number
+    below:  Pascals = SEA_LEVEL_PRESSURE * power(here / ground, decay)
+    height: Number  = -gas_gradient() * (altitude - lower) / here  # the scale heights above the tropopause
+    return below * exp(height)                                      # isothermal there
+end air_pressure
+
+# The Magnus formula is an empirical fit, so it works on the Celsius reading as a plain number.
+function saturation_pressure(air: AirTemperature) return Pascals
+    require none
+    ensure  none
+is
+    reading: Number = air / Celsius
+    return 610.94 * Pascal * exp(17.625 * reading / (reading + 243.04))
+end saturation_pressure
+
+function air_density(body: Body, altitude: Metres) return Density
+    require none
+    ensure  none
+is
+    if not body.air
+        return 0.0
+    end if
+    air:      AirTemperature = air_temperature(altitude)
+    absolute: Kelvins        = air - ABSOLUTE_ZERO
+    total:    Pascals        = air_pressure(altitude)
+    # damp is bound before `min`: a Math call checks its argument against the first operand's type (finding #2494)
+    damp:     Pascals        = HUMIDITY * saturation_pressure(air) to Pascal
+    vapour:   Pascals        = min(damp, total)
+    dry:      Pascals        = total - vapour
+    return (dry * MOLAR_MASS_OF_AIR + vapour * MOLAR_MASS_OF_WATER) / (committed_gas_constant() * absolute)
+end air_density
+
+function wind(body: Body, altitude: Metres) return MetresPerSecond
+    require none
+    ensure  none
+is
+    if not body.air
+        return 0.0
+    end if
+    return -SURFACE_WIND * power(max(altitude, ANEMOMETER) / ANEMOMETER, 1.0 / 7.0)
+end wind
+
+function gravity(body: Body, altitude: Metres) return Acceleration
+    require none
+    ensure  none
+is
+    return body.gravitation / (body.radius + altitude) ** 2 - MARS_PULL
+end gravity
+
+group Flight is
+    launch_mass: Kilograms
+    thrust:      Newtons
+    burn_time:   Seconds
+    fastest:     MetresPerSecond
+    loading:     Pascals
+    apex:        Metres
+    reach:       Metres
+    duration:    Seconds
+end Flight
+
+function fly(body: Body) return Flight
+    require none
+    ensure  none
+is
+    # The data sheet is American: convert once, on the way in.
+    launch_mass: Kilograms = LAUNCH_WEIGHT to Kilogram
+    fuel:        Kilograms = PROPELLANT to Kilogram
+    thrust:      Newtons   = RATED_THRUST to Newton
+    diameter:    Metres    = BODY_DIAMETER to Metre
+    rail:        Metres    = LAUNCH_RAIL to Metre
+
+    frontal:   SquareMetres       = PI * diameter ** 2 / 4.0
+    burn_rate: KilogramsPerSecond = thrust / (SPECIFIC_IMPULSE * committed_gravity())
+    burn_time: Seconds            = fuel / burn_rate
+
+    mutable clock:    Seconds         = 0.0
+    mutable mass:     Kilograms       = launch_mass
+    mutable reach:    Metres          = 0.0
+    mutable altitude: Metres          = 0.0
+    mutable forward:  MetresPerSecond = 0.0
+    mutable upward:   MetresPerSecond = 0.0
+    mutable pitch:    Radians         = RAIL_ELEVATION to Radian
+    mutable apex:     Metres          = 0.0
+    mutable fastest:  MetresPerSecond = 0.0
+    mutable worst:    Pascals         = 0.0
+
+    while altitude >= 0.0
+        # Drag acts on the airspeed: the velocity relative to the moving air.
+        drift:    MetresPerSecond = forward - wind(body, altitude)
+        # the squares have a type of their own, for the same reason (finding #2494)
+        squares:  SquareSpeed     = drift ** 2 + upward ** 2
+        airspeed: MetresPerSecond = sqrt(squares)
+        loading:  Pascals         = 0.5 * air_density(body, altitude) * airspeed ** 2
+        drag:     Newtons         = loading * DRAG_COEFFICIENT * frontal
+
+        if altitude > rail
+            pitch = atan2(upward, drift) * Radian        # clear of the rail, it turns into the wind
+        end if
+
+        mutable push: Newtons = 0.0
+        if clock < burn_time
+            push = thrust
+            mass -= burn_rate * STEP
+        end if
+
+        along: Acceleration = (push - drag) / mass
+        forward  += along * cos(pitch) * STEP
+        upward   += (along * sin(pitch) - gravity(body, altitude)) * STEP
+        reach    += forward * STEP
+        altitude += upward * STEP
+        clock    += STEP
+
+        apex    = max(apex, altitude)
+        fastest = max(fastest, airspeed)
+        worst   = max(worst, loading)
+    end while
+
+    return Flight(launch_mass = launch_mass, thrust = thrust, burn_time = burn_time, fastest = fastest,
+                  loading = worst, apex = apex, reach = reach, duration = clock)
+end fly
+
+# ── the log book: readings that steer nothing, measured all the same ─
+unit Okta as "okta" is 1 / 8                       # cloud cover, in eighths of the sky
+
+CLOUD_COVER      = 3 * Okta
+SURFACE_FIELD    = 53_200.0 * Nanotesla
+FLARE_DOSE_RATE  = 45.0 * Microgray / Hour         # a solar flare, on the payload dosimeter
+PROTON_WEIGHTING = 2.0 * Sievert / Gray            # harm per dose absorbed, for protons
+
+function main()
+    require none
+    ensure  none
+is
+    flight: Flight = fly(EARTH)
+    Io.print_line(f"launch mass   {fixed(flight.launch_mass, 1, HalfEven)}")
+    Io.print_line(f"thrust        {fixed(flight.thrust to Kilonewton, 2, HalfEven)}")
+    Io.print_line(f"burn time     {fixed(flight.burn_time, 1, HalfEven)}")
+    Io.print_line(f"top airspeed  {fixed(flight.fastest, 0, HalfEven)}")
+    Io.print_line(f"max q         {fixed(flight.loading to Kilopascal, 1, HalfEven)}")
+    Io.print_line(f"apex          {fixed(flight.apex to Kilometre, 1, HalfEven)}")
+    Io.print_line(f"range         {fixed(flight.reach to Kilometre, 1, HalfEven)}")
+    Io.print_line(f"flight time   {fixed(flight.duration to Minute, 2, HalfEven)}")
+
+    lunar: Flight = fly(MOON)                          # same rocket, no air, a sixth of the gravity
+    Io.print_line(f"on the Moon   {fixed(lunar.apex to Kilometre, 0, HalfEven)} up, {fixed(lunar.reach to Kilometre, 0, HalfEven)} downrange, {fixed(lunar.duration to Hour, 2, HalfEven)} aloft")
+
+    # The launch site: what the turning Earth gives, and how far the Sun is ahead of Greenwich.
+    eastward:   MetresPerSecond = TAU * EARTH.radius * cos(LATITUDE to Radian) / EARTH.day
+    solar_lead: Minutes         = LONGITUDE / (Revolution / Day) to Minute
+    Io.print_line(f"site speed    {fixed(eastward, 1, HalfEven)} eastward")
+    Io.print_line(f"solar time    {fixed(solar_lead, 1, HalfEven)} ahead of Greenwich")
+    Io.print_line(f"Mars pulls    {fixed(MARS_PULL, 12, HalfEven)}")
+
+    # The log book.
+    absorbed:   Micrograys    = FLARE_DOSE_RATE * flight.duration to Microgray
+    equivalent: Microsieverts = absorbed * PROTON_WEIGHTING
+    field:      Microteslas   = SURFACE_FIELD * (EARTH.radius / (EARTH.radius + flight.apex)) ** 3 to Microtesla
+
+    Io.print_line(f"flare dose    {fixed(absorbed, 2, HalfEven)} absorbed, {fixed(equivalent, 2, HalfEven)} equivalent")
+    Io.print_line(f"field at apex {fixed(field, 2, HalfEven)}")
+    Io.print_line(f"cloud cover   {CLOUD_COVER to Percent}")
+
+    # Core's own time types take over at their boundary: divide by the unit, hand over the number.
+    # (the manifest binds ClockMocked, so the launch instant, and the line below, are fixed)
+    lift_off: Timestamp = to_timestamp(mark())
+    Io.print_line(f"touchdown     {lift_off + from_seconds(flight.duration / Second, HalfEven)}")
+end main

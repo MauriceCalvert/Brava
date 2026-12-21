@@ -1,0 +1,147 @@
+# orderbook.brava
+#
+# Capital markets — a worked example.
+#
+# This example demonstrates a limit order book with price-time
+# priority matching. Orders arrive, the matching engine pairs
+# buyers and sellers, and fills are emitted.
+#
+# WHAT THIS EXAMPLE DEMONSTRATES
+#
+#   - Multiple return values with destructuring: the match
+#     function returns both the fills and the updated book.
+#
+#   - Range types for prices and quantities: a price cannot be
+#     negative, a quantity cannot be zero. The types encode the
+#     business rules.
+#
+#   - Pure matching engine: the core matching function is pure.
+#     Give it a book and an incoming order, get back fills plus
+#     the updated book. Fully testable, fully deterministic.
+#
+#   - Mutable working structures for the bid/ask queues:
+#     in-place mutation during the matching loop, with the
+#     result frozen as immutable on return.
+#
+# Different from forex.brava: this is exchange microstructure
+# (matching bids and offers), not FX rate conversion.
+
+
+# ===============================================================
+# 1-3. PACKAGES — one directory each (a package is a directory, §12.6)
+# ===============================================================
+#
+#   OrderTypes/order_types.brava         Price, Quantity, Order, Fill, Side
+#   OrderBook/order_book.brava           sorted bid/ask queues
+#   MatchingEngine/matching_engine.brava price-time priority matching,
+#                                        multiple return values
+
+
+# ===============================================================
+# 4. MAIN — demonstration
+# ===============================================================
+
+use OrderTypes
+use OrderBook
+use MatchingEngine
+use Collections
+use Memory
+use Io
+
+# Print the book as a price ladder. Bids on the left, asks on the
+# right, sorted high-to-low. Each row prints the resting quantity at
+# one price level. The ladder makes the spread (the gap between best
+# bid and best ask) visible at a glance.
+function print_ladder(book: Book) is
+    LBL: String = "  bid qty | price    | ask qty"
+    SEP: String = "  --------+----------+--------"
+    Io.print_line(LBL)
+    Io.print_line(SEP)
+    # Asks from highest to lowest (a negative step walks the
+    # ascending ask queue backwards).
+    asks: List(Order) = book.asks
+    for i in asks'range step -1
+        ask: Order = asks[i]
+        Io.print_line(f"          | {display_price(ask.price)}  |    {ask.quantity}")
+    end for
+    # Bids from highest to lowest.
+    for bid in book.bids
+        Io.print_line(f"     {bid.quantity} | {display_price(bid.price)}  |")
+    end for
+    Io.print_line(SEP)
+    bb: @Price = best_bid(book)
+    ba: @Price = best_ask(book)
+    sp: @Price = spread(book)
+    if bb? and ba? and sp?
+        Io.print_line(f"  best bid {display_price(bb)}, best ask {display_price(ba)}, spread {display_price(sp)}")
+    end if
+end print_ladder
+
+function main() is
+
+    Io.print_line("=== Limit Order Book ===")
+    Io.print_line("")
+
+    book: Book = EMPTY_BOOK
+
+    # Seed the book with resting orders.
+    # Bids: buyers willing to pay up to $100.50.
+    book = add_order(book, Order(
+        id = OrderId(1), side = Side.Buy,
+        price = Price(10_050), quantity = Quantity(100),
+        timestamp = 1000))
+    book = add_order(book, Order(
+        id = OrderId(2), side = Side.Buy,
+        price = Price(10_045), quantity = Quantity(200),
+        timestamp = 1001))
+    book = add_order(book, Order(
+        id = OrderId(3), side = Side.Buy,
+        price = Price(10_040), quantity = Quantity(150),
+        timestamp = 1002))
+
+    # Asks: sellers willing to sell at $100.55 or higher.
+    book = add_order(book, Order(
+        id = OrderId(4), side = Side.Sell,
+        price = Price(10_055), quantity = Quantity(100),
+        timestamp = 1003))
+    book = add_order(book, Order(
+        id = OrderId(5), side = Side.Sell,
+        price = Price(10_060), quantity = Quantity(250),
+        timestamp = 1004))
+
+    Io.print_line("Initial book (seeded with three resting bids and two asks):")
+    print_ladder(book)
+    Io.print_line("")
+
+    # Incoming market sell order: sell 250 shares at $100.40
+    # (aggressive — will sweep through bids).
+    Io.print_line("Event 1 — incoming aggressive SELL 250 @ $100.40")
+    Io.print_line("(price crosses the bids — will sweep down the bid side)")
+    fills: List(Fill) = List()
+    fills, book = match(book, Order(
+        id = OrderId(6), side = Side.Sell,
+        price = Price(10_040), quantity = Quantity(250),
+        timestamp = 2000))
+    for f in fills
+        Io.print_line(f"  {display_fill(f)}")
+    end for
+    Io.print_line("")
+    Io.print_line("Book after Event 1:")
+    print_ladder(book)
+    Io.print_line("")
+
+    # Incoming limit buy: buy 50 at $100.55 (crosses the spread).
+    Io.print_line("Event 2 — incoming BUY 50 @ $100.55")
+    Io.print_line("(crosses the spread — lifts the offer at the inside ask)")
+    fills, book = match(book, Order(
+        id = OrderId(7), side = Side.Buy,
+        price = Price(10_055), quantity = Quantity(50),
+        timestamp = 3000))
+    for f in fills
+        Io.print_line(f"  {display_fill(f)}")
+    end for
+    Io.print_line("")
+    Io.print_line("Book after Event 2:")
+    print_ladder(book)
+
+end main
