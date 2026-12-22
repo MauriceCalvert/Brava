@@ -481,9 +481,9 @@ func (l *lowerer) lowerSretVariant(fd *parse.FunctionDecl, pkg, name string) {
 
 func sretName(mangled string) string {
 	if strings.HasPrefix(mangled, "@\"") {
-		return mangled[:len(mangled)-1] + ".sret\""
+		return mangled[:len(mangled)-1] + SuffixSret + "\""
 	}
-	return mangled + ".sret"
+	return mangled + SuffixSret
 }
 
 // sretRewrite turns the plain call being emitted into its result-slot

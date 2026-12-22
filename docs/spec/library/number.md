@@ -4,10 +4,10 @@
 `standard_source/Number/number.brava`, pure Brava, in Core. Its exact
 reading is the one `Json` uses for typed numbers (R-17-JSON-9): `Json`
 takes `read_decimal`, `scaled_value` and `decimal_real` from this package. The fixtures are
-`R-17-NUMBER-*`. A call `parse(text, to = Altitude)` that returns the
-quantity itself is not written: a generic Core function cannot make a
-`T` from a number, so the program attaches the unit where it names it
-(R-17-NUMBER-8; finding #2950).
+`R-17-NUMBER-*`. `parse(text, to = Speed)` returns the quantity itself for a
+`digits` type (R-17-NUMBER-9, finding #2951). For a `delta` type the program
+attaches the unit where it names it (R-17-NUMBER-8): a generic body cannot yet
+round a reading onto a `delta` grid.
 
 <!-- R-17-NUMBER-1, normal -->
 **The text of a number.** `read(text)` returns the exact reading of
@@ -141,4 +141,30 @@ case parsed is
     when Err
         ...
 end case
+```
+
+<!-- R-17-NUMBER-9, normal -->
+**A quantity of the type the caller names.** For a `digits` type `U`
+(contract `Approximate`), `parse(text, to = U)` is
+`Result(U, NumberError)`: the number and the symbol of `U`'s unit read as
+`parse_real_quantity` reads them (R-17-NUMBER-6), the value placed in `U`
+by its unit operand (`U'unit`, R-02-UNIT-12) and checked against `U'first`
+and `U'last`. The reading is rounded once, in the width of `U` (`Binary32` for
+`digits 1..6`, `Binary64` for `digits 7..15`, R-17-NUMBER-4), never at 64 bits
+and then narrowed. A value outside `U` is `OutOfRange` (it never panics); the
+other faults are those of R-17-NUMBER-5. The program writes the type once:
+no sample, no unit operand, no narrowing of its own. The symbol the reading
+expects is `U'symbol`, the text a formatted quantity of `U` ends with
+(R-17-FORMAT-6: a space and the unit's symbol, the symbol alone for `°`, `′`
+and `″`, nothing for a plain number); `U'symbol` is defined on a type
+parameter in the body of its function and is bound at each instance.
+
+```brava
+type Speed  is digits 15 0.0..400.0 unit Metre / Second
+type Ratio  is digits 15 0.0..1.0                 # no unit: the text is the number alone
+
+parse("35.5 m/s", to = Speed)       # Ok: 35.5 m/s
+parse("500 m/s", to = Speed)        # Err: OutOfRange
+parse("35.5 ft/s", to = Speed)      # Err: UnitMismatch (R-17-NUMBER-6)
+parse("0.25", to = Ratio)           # Ok
 ```

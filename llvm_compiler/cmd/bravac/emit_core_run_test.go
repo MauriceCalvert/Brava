@@ -33,7 +33,7 @@ func emitCoreRun(t *testing.T, path, rel, panicName string) string {
 	t.Helper()
 	exe := os.Getenv("FEATHERWEIGHT_EXE")
 	if exe == "" {
-		t.Skip("FEATHERWEIGHT_EXE not set")
+		t.Skip("FEATHERWEIGHT_EXE not set") // law: BL-4 opt-in: the Lean interpreter is not part of CI
 	}
 	std, err := filepath.Abs(filepath.Join("..", "..", "..", "standard_source"))
 	if err != nil {
@@ -663,7 +663,7 @@ func emitCoreHostFixture(t *testing.T, rel string) string {
 	t.Helper()
 	exe := os.Getenv("FEATHERWEIGHT_EXE")
 	if exe == "" {
-		t.Skip("FEATHERWEIGHT_EXE not set")
+		t.Skip("FEATHERWEIGHT_EXE not set") // law: BL-4 opt-in: the Lean interpreter is not part of CI
 	}
 	std, err := filepath.Abs(filepath.Join("..", "..", "..", "standard_source"))
 	if err != nil {
@@ -719,7 +719,7 @@ func TestEmitCoreDeterministicExportRunsInLean(t *testing.T) {
 func TestEmitCoreTaskCancellationReleaseIsClean(t *testing.T) {
 	exe := os.Getenv("FEATHERWEIGHT_EXE")
 	if exe == "" {
-		t.Skip("FEATHERWEIGHT_EXE not set")
+		t.Skip("FEATHERWEIGHT_EXE not set") // law: BL-4 opt-in: the Lean interpreter is not part of CI
 	}
 	dir := t.TempDir()
 	root := filepath.Join("..", "..", "..")

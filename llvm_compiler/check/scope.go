@@ -41,6 +41,10 @@ type Symbol struct {
 	Name       string
 	Kind       SymbolKind
 	Type       *TypeInfo
+	// Sigs are the parameter lists of a built-in function the universe binds
+	// without a declaration (universe_sigs.go), one per receiver kind: the
+	// types its arguments enter.
+	Sigs       []*TypeInfo
 	Decl       parse.Node
 	Scope      *Scope
 	Visibility Visibility

@@ -63,6 +63,7 @@ One row per normative rule R-11-* of the specification, in document order.
 | [`R-11-NOLAMBDA-1/`](R-11-NOLAMBDA-1/README.md) | Fixtures for rule R-11-NOLAMBDA-1. |
 | [`R-11-OVERLOAD-1/`](R-11-OVERLOAD-1/README.md) | Fixtures for rule R-11-OVERLOAD-1. |
 | [`R-11-OVERLOAD-2/`](R-11-OVERLOAD-2/README.md) | Fixtures for rule R-11-OVERLOAD-2. |
+| [`R-11-OVERLOAD-3/`](R-11-OVERLOAD-3/README.md) | Fixtures for rule R-11-OVERLOAD-3. |
 | [`R-11-POSPARAM-1/`](R-11-POSPARAM-1/README.md) | Fixtures for rule R-11-POSPARAM-1. |
 | [`R-11-PURITY-1/`](R-11-PURITY-1/README.md) | Fixtures for rule R-11-PURITY-1. |
 | [`R-11-PURITY-2/`](R-11-PURITY-2/README.md) | Fixtures for rule R-11-PURITY-2. |

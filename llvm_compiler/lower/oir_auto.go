@@ -153,6 +153,9 @@ func (l *lowerer) oirAutoRecord(r *AutoRecord) {
 // compile error (lowerFunctionNamed).
 func (l *lowerer) lowerOIRAuto(fd *parse.FunctionDecl, name string, sig ir.Signature) bool {
 	st := l.oirAuto
+	if l.vpDry != nil {
+		return l.vpDryOIR(fd, name, sig) // (a variant emitted to be thrown away, sub-step 7.7)
+	}
 	rec := &AutoRecord{Func: fd.Name.Name}
 	if l.instSubst != nil {
 		rec.Func += " " + name // a generic instance: one record per instance
@@ -215,7 +218,7 @@ type oirEmitted struct {
 }
 
 // ownName is the symbol of the owned entry of the function symbol sym.
-func ownName(sym string) string { return p6SymSuffix(sym, "$own") }
+func ownName(sym string) string { return p6SymSuffix(sym, SuffixOwn) }
 
 // ownedSplit is the mask of the parameters fd takes by move when its
 // symbol is split into the owned entry and the borrowed wrapper, nil
@@ -223,7 +226,7 @@ func ownName(sym string) string { return p6SymSuffix(sym, "$own") }
 // result-slot variant, not a nested function, which take the owned
 // convention under their one symbol or none).
 func (l *lowerer) ownedSplit(fd, enc *parse.FunctionDecl, nest *oirNest) []bool {
-	if enc != nil || nest != nil || l.curSret != "" || l.curReuse || l.curSole != nil || l.instSubst != nil || l.foreignInstCR != nil {
+	if enc != nil || nest != nil || l.curSret != "" || l.curReuse || l.curSole != nil || l.curBor || l.curVP != nil || l.instSubst != nil || l.foreignInstCR != nil {
 		return nil
 	}
 	return l.oirBuilder().OwnedMask(fd)
@@ -236,6 +239,15 @@ func (l *lowerer) ownedSplit(fd, enc *parse.FunctionDecl, nest *oirNest) []bool 
 // an optimisation, never a reason to refuse a function.
 func (l *lowerer) oirEmitOne(fd, enc *parse.FunctionDecl, name string, sig ir.Signature, nest *oirNest) (*oirEmitted, string) {
 	em, reason := l.oirEmitOne0(fd, enc, name, sig, nest)
+	for round := 0; em == nil && l.vpForce(reason); round++ {
+		// a by-value parameter the body cannot keep as a block (sub-step
+		// 7.5) is boxed at the entry and owned from there: built again so
+		// that the OIR owns it
+		if round > 2 {
+			panic("lower: the by-value parameter fallback of " + fd.Name.Name + " does not settle (value-representation step 7.5)")
+		}
+		em, reason = l.oirEmitOne0(fd, enc, name, sig, nest)
+	}
 	if em == nil && strings.HasPrefix(reason, "emit:") && !l.loopsOff && !l.noLoops {
 		// a loop the pass versioned that the emitter cannot honour is kept
 		// as specified: the loop pass is an optimisation, never a reason
@@ -282,7 +294,7 @@ func (l *lowerer) oirEmitOne0(fd, enc *parse.FunctionDecl, name string, sig ir.S
 		bl.Subst = l.builtinCollection
 	}
 	if enc == nil && nest == nil {
-		bl.SoleMask = l.curSole // a sole variant's owned parameters (finding #2285)
+		bl.SoleMask = l.variantOwnedMask(fd)
 	}
 	fn, err := bl.Build(fd, enc)
 	bl.Subst, bl.SoleMask = nil, nil
@@ -314,12 +326,10 @@ func (l *lowerer) oirEmitOne0(fd, enc *parse.FunctionDecl, name string, sig ir.S
 		os.Stderr.WriteString(fn.Dump())
 	}
 	fsig := sig.Clone()
-	raiser := raisesExplicitly(fd)
-	if raiser && (!l.p6() || l.lazyBody) {
-		// a frame of its own in the call chain (R-15-SINK-20): no status
-		// pass to decide it (keepRaiserFrames), or a generator's body
+	if raisesExplicitly(fd) && (!l.p6() || l.lazyBody) {
+		// a frame of its own in the call chain (R-15-SINK-20) where the
+		// status pass does not run (no status ABI) and in a generator's body
 		fsig.AddAttr("noinline")
-		raiser = false
 	}
 	if l.oirNestName == nil {
 		l.oirNestName = map[*parse.FunctionDecl]string{}
@@ -343,12 +353,6 @@ func (l *lowerer) oirEmitOne0(fd, enc *parse.FunctionDecl, name string, sig ir.S
 		wrapName, wrapSig = name, wrap
 		name = ownName(wrapName)
 		fsig.Name = name
-	}
-	if raiser {
-		if l.raiserSyms == nil {
-			l.raiserSyms = map[string]bool{}
-		}
-		l.raiserSyms[name] = true // (inlined unless a raise can pass through it: keepRaiserFrames)
 	}
 	e := newOIREmitter(l, fd, fn, bl.U, name, fsig)
 	e.nest = nest
@@ -462,9 +466,10 @@ func (l *lowerer) oirCommit(fd *parse.FunctionDecl, em *oirEmitted, rec *AutoRec
 			l.p6W3[irfn] = em.e.w3Facts()
 		}
 	}
-	if strings.HasSuffix(strings.TrimSuffix(em.name, "\""), ".sret") {
-		// a result-slot variant called before its definition (a recursive
-		// call, a caller above its callee) was declared where it was called
+	if vn := strings.TrimSuffix(em.name, "\""); strings.HasSuffix(vn, SuffixSret) || strings.HasSuffix(vn, SuffixVP) {
+		// a result-slot or by-value-parameter variant called before its
+		// definition (a recursive call, a caller above its callee) was
+		// declared where it was called
 		l.b.Mod.RemoveExtern(em.name)
 	}
 	l.b.Mod.Funcs = append(l.b.Mod.Funcs, irfn)

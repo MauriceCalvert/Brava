@@ -76,6 +76,42 @@ func TestCellLayoutOrderAndWidths(t *testing.T) {
 	}
 }
 
+// TestSinkOptionsRegisteredRecord: SinkOptions.priority is a SinkPriority
+// (R-15-REG-2), a narrow range, so check.CellLayoutOf puts the wider budget
+// first and stores priority as i16. The runtime reads the options through the
+// registered record (preregister.go): two i64 words, priority then budget,
+// which the lowerer builds and reads (the fixture
+// R-15-REG-2/run_options_reach_runtime_in_own_fields registers distinct values
+// and checks the runtime orders by the priority). The test pins both: the cell
+// layout holds the same fields as the declaration, and the program's
+// %SinkOptions is the registered record, never the cell.
+func TestSinkOptionsRegisteredRecord(t *testing.T) {
+	ti := check.UniverseSinkRecord("SinkOptions")
+	if ti == nil || len(ti.Fields) != 2 || ti.Fields[0].Name != "priority" || ti.Fields[1].Name != "budget" {
+		t.Fatalf("SinkOptions is not (priority, budget): %+v", ti)
+	}
+	lay := check.CellLayoutOf(ti, cellTarget)
+	got := map[string]bool{}
+	for _, c := range lay.Components {
+		got[c.Name] = true
+	}
+	if len(lay.Components) != 2 || !got["priority"] || !got["budget"] {
+		t.Errorf("SinkOptions cell components %v, want priority and budget", lay.Components)
+	}
+	ir := compileSource(t, `use Panic
+
+function main() require none ensure none is
+    options: SinkOptions = SinkOptions(priority = 7)
+    if options.priority == 7
+        assert TRUE
+    end if
+end main
+`)
+	if !strings.Contains(ir, "%SinkOptions = type { i64, i64 }") {
+		t.Errorf("the program's SinkOptions is not the registered two-word record:\n%s", ir)
+	}
+}
+
 // TestCellLayoutRuntimeRecords: the universe records whose layout the
 // runtime builds at fixed offsets (registerBuiltinLayouts; the runtime's
 // RA_* and PanicInfo words) are laid out by check.CellLayoutOf in
@@ -91,6 +127,9 @@ func TestCellLayoutRuntimeRecords(t *testing.T) {
 		if ti == nil || len(ti.Fields) == 0 {
 			t.Errorf("%s: no universe type", name)
 			continue
+		}
+		if name == "SinkOptions" {
+			continue // TestSinkOptionsRegisteredRecord
 		}
 		lay := check.CellLayoutOf(ti, cellTarget)
 		for i, c := range lay.Components {

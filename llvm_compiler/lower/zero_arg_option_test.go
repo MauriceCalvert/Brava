@@ -46,7 +46,9 @@ end main
 	}
 	// Two option-slot stores: width supplied, height from its `= NONE`
 	// default.
-	count := strings.Count(body, "store {i1, i64} ")
+	// (an optional Width or Height is one i16 word in the cell, the value or
+	// the sentinel 4097 past the range, value-representation step 7).
+	count := strings.Count(body, "store i16 ")
 	if count != 2 {
 		t.Errorf("expected two option-slot stores (width supplied, height defaulted), got %d:\n%s",
 			count, body)
@@ -54,6 +56,12 @@ end main
 	// Width must still use the brief-55 insertvalue chain.
 	if !strings.Contains(body, "insertvalue {i1, i64} zeroinitializer, i1 true, 0") {
 		t.Errorf("supplied width must use insertvalue chain:\n%s", body)
+	}
+	// The omitted height is absent: its option has the flag false, and each
+	// option word falls back to the sentinel when its flag is clear.
+	if !strings.Contains(body, "insertvalue {i1, i64} zeroinitializer, i1 false, 0") ||
+		strings.Count(body, "i16 4097") != 2 {
+		t.Errorf("omitted height must be an absent option stored as the sentinel:\n%s", body)
 	}
 }
 

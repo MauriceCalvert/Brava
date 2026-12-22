@@ -62,7 +62,7 @@ One row per normative rule `R-03-*` of the specification, in document order. The
 | [R-03-OPS_LR-1](R-03-OPS_LR-1/README.md) | normal | — | `pos.brava` | `left` / `right` with `length` greater than `count(s)` return the whole list (no panic). |
 | [R-03-OPS_BUILDER-1](R-03-OPS_BUILDER-1/README.md) | normal | — | `pos.brava` | **Building text is building a list.** There is no builder type. |
 | [R-03-OPS_PAD-1](R-03-OPS_PAD-1/README.md) | normal | — | `char_width_padding.brava`, `pos.brava` | `pad_left` / `pad_right` measure `width` in elements, as `count` does. |
-| [R-03-OPS_BOUND-1](R-03-OPS_BOUND-1/README.md) | normal | — | `pos.brava`, `run_produced_limit.brava` | **The cost follows the result.** `pad_left`, `pad_right`, `join` and `repeat` take time and space proportional to the number of elements of the list they return plus the sizes of their arguments, whatever the size of … |
+| [R-03-OPS_BOUND-1](R-03-OPS_BOUND-1/README.md) | normal | — | `pos.brava`, `run_produced_limit.brava`, `run_repeat_elements_hold_references.brava`, `run_repeat_empty_and_nonpositive.brava`, `run_repeat_one_element_acquires_once.brava`, `run_repeat_wide_and_optional_elements.brava` | **The cost follows the result.** `pad_left`, `pad_right`, `join` and `repeat` take time and space proportional to the number of elements of the list they return plus the sizes of their arguments, whatever the size of … |
 | [R-03-OPS_PREDICATE-1](R-03-OPS_PREDICATE-1/README.md) | normal | — | `pos.brava` | `includes`, `starts_with`, `ends_with` with an empty probe argument all return `TRUE` (the empty list is a sublist, prefix and suffix of every list). |
 
 ## Further fixture directories

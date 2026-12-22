@@ -9,7 +9,19 @@ Conformance fixtures for rule `R-00-REPR-2`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`run_by_value_locals.brava`](run_by_value_locals.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
+| [`run_by_value_member_unions.brava`](run_by_value_member_unions.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-05-COMPOSE-3). |
+| [`run_by_value_mutable_params.brava`](run_by_value_mutable_params.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-13, R-00-MUTABLE-18, R-00-MUTABLE-20). |
+| [`run_by_value_optional_calls.brava`](run_by_value_optional_calls.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-08-MAP_OPT-1). |
+| [`run_by_value_optionals.brava`](run_by_value_optionals.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-08-MAP_OPT-1). |
+| [`run_by_value_params.brava`](run_by_value_params.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
 | [`run_by_value_refs.brava`](run_by_value_refs.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
+| [`run_by_value_result_unions.brava`](run_by_value_result_unions.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-05-NARROW-2). |
 | [`run_by_value_results.brava`](run_by_value_results.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-MUTABLE-18). |
+| [`run_by_value_union_params.brava`](run_by_value_union_params.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-05-DISPATCH-1). |
+| [`run_by_value_union_results.brava`](run_by_value_union_results.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-05-DISPATCH-1). |
+| [`run_by_value_unions.brava`](run_by_value_unions.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-05-DISPATCH-1). |
+| [`run_linked_node_walk.brava`](run_linked_node_walk.brava) | Compiles and runs to the expected output (checks R-00-REPR-2). |
 | [`run_optional_fields_in_cells.brava`](run_optional_fields_in_cells.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-REPR-1, R-08-CHECK-2). |
 | [`run_range_fields_in_cells.brava`](run_range_fields_in_cells.brava) | Compiles and runs to the expected output (checks R-00-REPR-2, R-00-REPR-1). |
+| [`run_recursive_union_param_variant.brava`](run_recursive_union_param_variant.brava) | Compiles and runs to the expected output (checks R-00-REPR-2). |
+| [`run_result_of_other_package_binding.brava`](run_result_of_other_package_binding.brava) | Compiles and runs to the expected output (checks R-00-REPR-2). |

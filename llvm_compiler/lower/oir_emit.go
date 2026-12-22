@@ -143,10 +143,13 @@ type oirEmitter struct {
 	pqTmp       map[int]bool                   // the temporaries their rebindings bind
 	pqChecks    []*oir.Instr                   // the capacity checks of the rebinding being emitted
 	fgroup      map[int]*frameGroup            // the frame groups (oir_frame_group.go)
+	vpExpect    *oir.Instr                     // a call that must be written through its by-value-parameter variant (inline_value_vp.go)
+	vpPending   [][2]int                      // the payload-pointer parameters a by-value-parameter variant copies at its entry (value, parameter index)
 	sretInl     *frameGroup                    // the by-value variable the call being emitted writes its result into (sub-step 7.4)
 	inlDefOn    bool                           // the instruction being emitted is a call defining the by-value variable inlDefV
 	inlDefV     int
 	inlStored   bool // ... and e.store has given it its value
+	inlInPlace  bool // ... and the call's result, a block or null for an optional, is its slot's value (inline_value_opt.go)
 	inlTake     map[*oir.Instr]bool            // the reads of a by-value variable that move its reference out (oir_inline_value.go inlineTake)
 	escape      map[int]value                  // a frame local's heap copy read by the instruction being emitted
 	escapeDrop  map[int]bool                   // the escape copies of borrowed operands, dropped after the instruction (takeEscapeCopy)
@@ -173,8 +176,10 @@ type oirEmitter struct {
 	panicRec  map[int]bool              // the record of the builder's synthetic exit (never runs), or of a panic statement
 	panicStmt map[int]*oir.Instr        // a panic statement's record: its instruction
 	whens     map[*parse.Block]*parse.WhenClause
+	borCall   map[*oir.Instr]bool // calls of a projection read as a borrow (borrow_result.go)
 	borrowed  map[int]bool // a projection or iterator read as a borrow (borrows): no copy, no drop
 	token     map[int]bool // a take's token (rule T, take.go): its drop frees the cell alone
+	tokenHeld map[int]bool // a token whose cell keeps a counted field (Instr.Kept): its drop releases the object
 	injSeen   map[*oir.Instr]int
 	noneAt    map[int]bool // a NONE the checker left untyped
 	reboxAt   map[int]int  // a representation change's result: its source (typed by its destination, typeNones)
@@ -1881,7 +1886,7 @@ func (e *oirEmitter) typeOp(in *oir.Instr, set func(int, *check.TypeInfo)) {
 				ti = integralTI
 			}
 			set(res(0), ti)
-		case "attr:bits", "attr:digits", "attr:ordinal", "attr:name", "attr:code":
+		case "attr:bits", "attr:digits", "attr:ordinal", "attr:name", "attr:code", "attr:symbol":
 			// a static attribute of a type or of an enumeration literal
 			// (§2.9, lowerAttrExpr's fold): `Byte'bits`, `T'digits`,
 			// `Monday'ordinal`, `Monday'name`, `Eff'code`
@@ -1890,7 +1895,7 @@ func (e *oirEmitter) typeOp(in *oir.Instr, set func(int, *check.TypeInfo)) {
 				e.refuse("prim-%s", in.What)
 			}
 			ti := e.exprTI(x)
-			if in.What == "attr:name" {
+			if in.What == "attr:name" || in.What == "attr:symbol" {
 				ti = stringTI
 			} else if ti == nil || plainIntegral(ti) {
 				ti = integralTI
@@ -3066,7 +3071,7 @@ func (e *oirEmitter) emitBody() {
 		if !e.used[v] || e.ti[v] == nil {
 			continue
 		}
-		if pi, ok := e.params[v]; ok && e.f.Params[pi].Loan {
+		if pi, ok := e.params[v]; ok && e.f.Params[pi].Loan && !e.byValueLoan(v) {
 			e.slot[v] = paramReg(e.fd.Params[pi].Name.Name)
 			if e.ll[v] == "ptr" && e.countedTI(e.ti[v]) && !(e.linear[v] && e.ti[v].Kind != check.TkClass) {
 				e.counted[e.slot[v]] = true
@@ -3128,21 +3133,14 @@ func (e *oirEmitter) emitBody() {
 	}
 	for _, p := range e.f.Params {
 		v, pi := p.V, e.params[p.V]
-		if p.Loan || !e.used[v] {
+		if (p.Loan && !e.byValueLoan(v)) || !e.used[v] {
 			continue
 		}
 		if pi >= len(e.fd.Params) {
-			// a capture: its value where the enclosing function holds
-			// it, read when the function is called (R-11-NEST-6)
-			k := pi - len(e.fd.Params)
-			sp, addr, x := e.reg(), e.reg(), e.reg()
-			e.emit("%s = getelementptr "+pInb+" [%d x ptr], ptr %%__env, i64 0, i64 %d", sp, len(e.nest.caps), k)
-			e.l.b.EmitLoad(ir.Load{Dst: addr, Ty: "ptr", Addr: sp})
-			e.l.b.EmitLoad(ir.Load{Dst: x, Ty: e.ll[v], Addr: addr})
-			e.emit("store %s %s, ptr %s", e.ll[v], x, e.slot[v])
-			if e.ll[v] == "ptr" && e.countedTI(e.ti[v]) {
-				e.borrow[e.slot[v]] = true
-			}
+			e.captureParam(v, pi)
+			continue
+		}
+		if e.vpDeferBox(p, v, pi) {
 			continue
 		}
 		e.emit("store %s%s %s, ptr %s", e.debugAccess(v), e.ll[v], paramReg(e.fd.Params[pi].Name.Name), e.slot[v])
@@ -3158,6 +3156,7 @@ func (e *oirEmitter) emitBody() {
 	e.frameBlocks()
 	e.pqBlocks()
 	e.frameGroupBlocks()
+	e.vpEntryBoxes()
 	e.emit("br label %%%s", blockLabel(0))
 	e.findPeeps()
 	for bi, b := range e.f.Blocks {
@@ -3283,10 +3282,7 @@ func (e *oirEmitter) store(v int, x value) {
 		// already (a result-slot variant), or a heap cell copied into it
 		fg := e.fgroup[v]
 		e.inlStored = true
-		if x.reg != fg.value {
-			e.inlAdopt(v, fg, x)
-		}
-		x = value{reg: fg.value, ty: "ptr"}
+		x = e.inlDefValue(v, fg, x)
 	}
 	if fr := e.frame[v]; fr != nil {
 		if !e.frameTemp[v] || x.ty != "ptr" {
@@ -3541,19 +3537,7 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 	}
 	defer e.frameEscapes(in)()
 	defer e.inlEscapes(in)()
-	if in.Op == oir.IOp && in.Class == oir.CCall && len(in.T) == 1 {
-		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil {
-			// a call defining a by-value variable: the result lands in its
-			// block (a result-slot variant) or is adopted by e.store
-			e.inlDefOn, e.inlDefV, e.inlStored = true, in.T[0], false
-			defer func() {
-				if !e.inlStored {
-					panic("lower: a call defining a by-value variable did not store its result (value-representation step 7.4): " + calleeNameOf(in.Src.(*parse.CallExpr)))
-				}
-				e.inlDefOn = false
-			}()
-		}
-	}
+	defer e.callGuards(in)()
 	if e.l.p6() && in.Op != oir.IOp && in.Op != oir.IConst && len(in.Args) == 1 && e.panicRec[in.Args[0].V] {
 		if buf := e.p6Recovered[in.Args[0].V]; in.Op == oir.IDrop && buf != "" {
 			// the record of a panic a `try` handler took dies: the panic
@@ -3602,7 +3586,7 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 			x.reg = e.l.normalizeRealZero(x.reg, x.ty)
 		}
 		if e.ll[t] == "ptr" {
-			e.dup(x, e.ti[t])
+			e.dupCopy(t, x)
 		} else {
 			e.narrow(t, a, x, in.Src)
 		}
@@ -3689,9 +3673,7 @@ func (e *oirEmitter) instr(b *oir.Block, ii int, in *oir.Instr) {
 			x = value{reg: p, ty: "ptr"}
 		}
 		if e.token[a] {
-			// a take's token (rule T, oir/take.go): the cell alone, its
-			// fields moved out; null when the take copied
-			e.freeToken(x)
+			e.dropToken(a, x) // (rule T, take.go)
 			return
 		}
 		e.drop(x, e.ti[a])
@@ -4113,7 +4095,7 @@ func (e *oirEmitter) term(b *oir.Block) {
 			}
 			if fg := e.fgroup[t.Xs[0]]; fg != nil && fg.inl != nil {
 				// a result leaves the frame: a heap copy of the block
-				e.escape = map[int]value{t.Xs[0]: {reg: e.l.boxBlock(fg.inl, fg.value), ty: "ptr"}}
+				e.escape = map[int]value{t.Xs[0]: {reg: e.boxVar(t.Xs[0], fg, false), ty: "ptr"}}
 			}
 			x := e.load(t.Xs[0])
 			delete(e.escape, t.Xs[0])
@@ -4156,7 +4138,7 @@ func (e *oirEmitter) term(b *oir.Block) {
 		if !e.syntheticRaise(b) {
 			e.refuse("raise")
 		}
-		e.l.emitPanicStub("AssertError")
+		e.l.emitPanicStub("AssertError: control reached the end of " + e.fd.Name.Name + ", which the checker proved unreachable")
 	case oir.TSwitch:
 		e.switchTerm(t)
 	default:
@@ -4374,7 +4356,7 @@ func (e *oirEmitter) whenOf(src parse.Node) *parse.WhenClause {
 //   - the iterator of a `for` over a borrowed parameter (never
 //     redefined, never dropped in the frame).
 func (e *oirEmitter) borrows() {
-	e.borrowed = map[int]bool{}
+	e.borrowed, e.borCall = map[int]bool{}, map[*oir.Instr]bool{}
 	for bi, b := range e.f.Blocks {
 		if !e.reach[bi] {
 			continue
@@ -4453,6 +4435,11 @@ func (e *oirEmitter) borrows() {
 			}
 			e.borrowed[el], e.borrowed[bv] = true, true
 		}
+	}
+	if e.l.curBor {
+		e.borResult() // (borrow_result.go)
+	} else {
+		e.borrowCursors()
 	}
 }
 
@@ -4604,6 +4591,10 @@ func (e *oirEmitter) unwrapOpt(x value) value {
 // binding of T (R-02-ARITH-4); a narrowed `@T` read bound to a T unwraps
 // it. A pointer-shaped T and its `@T` share the pointer.
 func (e *oirEmitter) fit(x value, from, toTI *check.TypeInfo, to string) value {
+	if widerRealIntoSingle(x, from, toTI, to) {
+		// R-02-CONV-7: a conversion never rounds; the checker refuses it (#3496)
+		panic("lower: a digits value of more than 6 digits stored in a single without round(x, to = T, mode): the checker refuses it")
+	}
 	promoted := toTI != nil && toTI.Kind == check.TkRef && (from == nil || from.Kind != check.TkRef)
 	if promoted && isIntType(x.ty) && from != toTI.Elem {
 		e.l.emitNarrowCheck(toTI.Elem, x)
@@ -4986,7 +4977,7 @@ func (e *oirEmitter) staticAttr(in *oir.Instr) {
 	}
 	n := len(e.l.b.Block.Lines)
 	v := e.l.lowerAttrExpr(x)
-	if in.What == "attr:name" && v.ty == "ptr" && len(e.l.b.Block.Lines) == n+1 &&
+	if (in.What == "attr:name" || in.What == "attr:symbol") && v.ty == "ptr" && len(e.l.b.Block.Lines) == n+1 &&
 		strings.Contains(ir.Plain(e.l.b.Block.Lines[n]), "getelementptr inbounds i8, ptr @.strh.") {
 		e.store(in.T[0], v) // a static String (staticString: immortal, allocates nothing)
 		return
@@ -5226,7 +5217,7 @@ func (e *oirEmitter) inject(in *oir.Instr) {
 	}
 	av := e.load(a)
 	v := e.bindStore(a, av, pt, vl.fieldTypes[0]) // a member's value is a binding (#2109)
-	obj := l.allocVariant(vl)
+	obj := e.variantTarget(in.T[0], vl)
 	e.emit("store %s %d, ptr %s", vl.tagType(), vl.tag, obj)
 	fp := l.variantGEP(vl, obj, 0)
 	l.storePayload(vl, fp, 0, v.reg)
@@ -5286,7 +5277,7 @@ func (e *oirEmitter) constructVariant(in *oir.Instr, call *parse.CallExpr, ti *c
 			l.inlineCheckFits(vals[i], c)
 		}
 	}
-	obj := l.allocVariant(vl)
+	obj := e.variantTarget(in.T[0], vl)
 	e.emit("store %s %d, ptr %s", vl.tagType(), vl.tag, obj)
 	// each inline field's block initialised, its slot pointing at it, and
 	// a literal written straight in (variantInlineStore): building one may
@@ -5344,7 +5335,7 @@ func (e *oirEmitter) nullaryVariant(in *oir.Instr, name string, ti *check.TypeIn
 	if !ok || len(vl.fieldNames) != 0 || !vl.counted || vl.member {
 		e.refuse("nullary-variant")
 	}
-	obj := e.l.allocVariant(vl)
+	obj := e.variantTarget(in.T[0], vl)
 	e.emit("store %s %d, ptr %s", vl.tagType(), vl.tag, obj)
 	e.store(in.T[0], value{reg: obj, ty: "ptr"})
 }
@@ -5550,7 +5541,7 @@ func (e *oirEmitter) constructResult(in *oir.Instr, tag int) {
 	av := e.load(a)
 	v := e.bindStore(a, av, pt, e.llOf(pt)) // a payload is a binding (#2109)
 	e.dup(v, pt)
-	obj := l.allocVariant(vl)
+	obj := e.variantTarget(in.T[0], vl)
 	e.emit("store %s %d, ptr %s", vl.tagType(), vl.tag, obj)
 	fp := l.variantGEP(vl, obj, 0)
 	w := coerce(l.b, v, vl.fieldTypes[0])
@@ -7039,4 +7030,28 @@ func openTI(ti *check.TypeInfo, depth int) bool {
 		}
 	}
 	return openTI(ti.Elem, depth+1) || openTI(ti.Key, depth+1) || openTI(ti.Value, depth+1)
+}
+
+// captureParam stores the capture at index pi of the nested function being
+// emitted: its value where the enclosing function holds it, read when the
+// function is called (R-11-NEST-6).
+func (e *oirEmitter) captureParam(v, pi int) {
+	k := pi - len(e.fd.Params)
+	sp, addr, x := e.reg(), e.reg(), e.reg()
+	e.emit("%s = getelementptr "+pInb+" [%d x ptr], ptr %%__env, i64 0, i64 %d", sp, len(e.nest.caps), k)
+	e.l.b.EmitLoad(ir.Load{Dst: addr, Ty: "ptr", Addr: sp})
+	e.l.b.EmitLoad(ir.Load{Dst: x, Ty: e.ll[v], Addr: addr})
+	e.emit("store %s %s, ptr %s", e.ll[v], x, e.slot[v])
+	if e.ll[v] == "ptr" && e.countedTI(e.ti[v]) {
+		e.borrow[e.slot[v]] = true
+	}
+}
+
+// widerRealIntoSingle: x, a double of a digits type wider than a single,
+// where a digits 1..6 slot is required. Only round(x, to = T, mode) makes
+// one (its result has the slot's type); every other path is a conversion
+// that rounds silently (R-02-CONV-7).
+func widerRealIntoSingle(x value, from, toTI *check.TypeInfo, to string) bool {
+	return x.ty == "double" && to == "double" && toTI != nil && check.IsSingle(toTI) &&
+		from != nil && check.IsApproximate(from) && !check.IsSingle(from) && from.FloatDigits > 6
 }

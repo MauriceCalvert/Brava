@@ -180,7 +180,7 @@ func TestWriteReadNamedPanicTypes(t *testing.T) {
 }
 
 func TestReadComments(t *testing.T) {
-	data := "# banner comment\n\nbravai 4\npackage Foo\n\ntype Bar is range 0..5\n"
+	data := "# banner comment\n\nbravai 5\npackage Foo\n\ntype Bar is range 0..5\n"
 	out, err := Read(strings.NewReader(data))
 	if err != nil {
 		t.Fatalf("Read: %v", err)
@@ -191,19 +191,20 @@ func TestReadComments(t *testing.T) {
 }
 
 func TestReadVersionHeader(t *testing.T) {
-	// Only format version 4 is read: an older file lacks what a consumer
+	// Only format version 5 is read: an older file lacks what a consumer
 	// needs (a version-1 file the proof's texts, R-12-MULTIFILE-9; a
-	// version-2 file the units, §2.14; a version-3 file the layouts), a
+	// version-2 file the units, §2.14; a version-3 file the layouts; a
+	// version-4 file the reference lists, R-12-MULTIFILE-13), a
 	// newer one may hold what this reader does not know. Either is an
 	// error, never a partial reading.
-	for _, data := range []string{"bravai 7\npackage P\n", "bravai 1\npackage P\n", "bravai 2\npackage P\n", "bravai 3\npackage P\n", "package P\n"} {
+	for _, data := range []string{"bravai 7\npackage P\n", "bravai 1\npackage P\n", "bravai 2\npackage P\n", "bravai 3\npackage P\n", "bravai 4\npackage P\n", "package P\n"} {
 		if _, err := Read(strings.NewReader(data)); !errors.Is(err, ErrFormatVersion) {
 			t.Errorf("Read(%q) err = %v, want ErrFormatVersion", data, err)
 		}
 	}
-	out, err := Read(strings.NewReader("bravai 4\npackage P\n"))
-	if err != nil || out.Version != 4 {
-		t.Errorf("Read(bravai 4) = %+v, %v", out, err)
+	out, err := Read(strings.NewReader("bravai 5\npackage P\n"))
+	if err != nil || out.Version != 5 {
+		t.Errorf("Read(bravai 5) = %+v, %v", out, err)
 	}
 }
 
@@ -337,8 +338,8 @@ func TestReadUnknownRecord(t *testing.T) {
 	// The reader is strict: an unknown top-level keyword, or an unknown
 	// line inside a function entry, is an error.
 	for _, data := range []string{
-		"bravai 4\npackage Foo\nfuture_keyword\tfield\ttype\tBar\n",
-		"bravai 4\npackage Foo\nfunction f()\n    panics none\n    frobnicate\n",
+		"bravai 5\npackage Foo\nfuture_keyword\tfield\ttype\tBar\n",
+		"bravai 5\npackage Foo\nfunction f()\n    panics none\n    frobnicate\n",
 	} {
 		if _, err := Read(strings.NewReader(data)); err == nil {
 			t.Errorf("Read(%q) accepted an unknown line", data)
@@ -641,10 +642,10 @@ func TestWriteReadRetains(t *testing.T) {
 		t.Errorf("size retains %v, want none", got)
 	}
 	for _, bad := range []string{
-		"bravai 4\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n",                                   // no retains line
-		"bravai 4\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains ys\n",                   // no such parameter
-		"bravai 4\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains xs\n    retains none\n", // twice
-		"bravai 4\npackage Keep\nfunction f(a: Byte, b: Byte)\n    panics none\n    retains b, a\n",               // out of order
+		"bravai 5\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n",                                   // no retains line
+		"bravai 5\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains ys\n",                   // no such parameter
+		"bravai 5\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains xs\n    retains none\n", // twice
+		"bravai 5\npackage Keep\nfunction f(a: Byte, b: Byte)\n    panics none\n    retains b, a\n",               // out of order
 	} {
 		if _, err := Read(strings.NewReader(bad)); err == nil {
 			t.Errorf("Read accepted %q", bad)
@@ -744,7 +745,7 @@ func TestWriteReadStaticConstant(t *testing.T) {
 	if len(out.Constants) != 2 || !out.Constants[0].Static || out.Constants[1].Static {
 		t.Errorf("round trip: %+v", out.Constants)
 	}
-	if _, err := Read(strings.NewReader("bravai 4\npackage P\n\nstatic MISSING\n")); err == nil {
+	if _, err := Read(strings.NewReader("bravai 5\npackage P\n\nstatic MISSING\n")); err == nil {
 		t.Errorf("a static line naming no constant was accepted")
 	}
 }
@@ -777,8 +778,8 @@ func TestWriteReadOwns(t *testing.T) {
 		t.Errorf("size owns %v, want none", got)
 	}
 	for _, bad := range []string{
-		"bravai 4\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains none\n    owns\n",
-		"bravai 4\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains none\n    owns xs\n    owns xs\n",
+		"bravai 5\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains none\n    owns\n",
+		"bravai 5\npackage Keep\nfunction f(xs: List(Byte))\n    panics none\n    retains none\n    owns xs\n    owns xs\n",
 	} {
 		if _, err := Read(strings.NewReader(bad)); err == nil {
 			t.Errorf("Read accepted %q", bad)
@@ -893,7 +894,7 @@ end Math
 		"P inline size=x align=1 k=0 ref=none niche=flag@0 eb=i64",            // not a number
 		"P inline size=1 align=1 k=0 ref=none niche=flag@0 eb=i64 fields=a:0", // no storage
 	} {
-		if _, err := Read(strings.NewReader("bravai 4\npackage P\nlayout " + bad + "\n")); err == nil {
+		if _, err := Read(strings.NewReader("bravai 5\npackage P\nlayout " + bad + "\n")); err == nil {
 			t.Errorf("Read accepted `layout %s`", bad)
 		}
 	}

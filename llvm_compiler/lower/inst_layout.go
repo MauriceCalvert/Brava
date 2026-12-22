@@ -44,7 +44,7 @@ func (l *lowerer) instanceLayout(base groupLayout, ti *check.TypeInfo) (groupLay
 		if f.Name != base.fieldNames[i] {
 			panic(fmt.Sprintf("lower: instance layout of %s: field %d is %s, declared %s", base.typeName, i, f.Name, base.fieldNames[i]))
 		}
-		ft := l.instFieldType(inst, f.Type)
+		ft := l.instParamField(inst, l.instFieldType(inst, f.Type))
 		if (ft == nil || ft.Kind == check.TkBad) && i < len(base.paramOf) && base.paramOf[i] >= 0 && base.paramOf[i] < len(inst.Params) {
 			// a class field the resolver left untyped (finding #50)
 			ft = inst.Params[base.paramOf[i]]
@@ -132,6 +132,22 @@ func (l *lowerer) instLayoutName(want string) string {
 func hasGroupLayout(l *lowerer, name string) bool {
 	_, ok := l.groupLayouts[name]
 	return ok
+}
+
+// instParamField is the field type ft of the instance inst with a bare type
+// parameter replaced by its type argument: an instance the lowerer built (a
+// Collection's element type, a bounded queue's entries) keeps the checker's
+// declaration field types, whose bare parameters were never substituted.
+func (l *lowerer) instParamField(inst, ft *check.TypeInfo) *check.TypeInfo {
+	if ft == nil || ft.Kind != check.TkTypeParam {
+		return ft
+	}
+	for k, n := range l.typeParamNames(l.cr.GenericBase(inst)) {
+		if n == ft.ParamName && k < len(inst.Params) {
+			return inst.Params[k]
+		}
+	}
+	return ft
 }
 
 // concreteInstanceOf is ti as a concrete instance: an erased body's

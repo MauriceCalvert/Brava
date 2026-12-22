@@ -19,7 +19,7 @@ func TestProveLibraryGenericInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(stdlib, "Math")); err != nil {
-		t.Skipf("standard_source not present at %s", stdlib)
+		t.Fatalf("the standard library has no Math at %s", stdlib)
 	}
 	const query = "use Collections\nuse Query\n\ntype Score is 0..1000\n\n" +
 		"function score_of(s: Score) return Score require none ensure none is\n    return s\nend score_of\n\n"

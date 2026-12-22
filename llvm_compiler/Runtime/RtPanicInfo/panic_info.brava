@@ -38,7 +38,10 @@
 -- own: their Store headers carry the immortal count (D-RC-1,
 -- interior_seq), so no holder's drop frees them.
 --
--- A handler's copy of a PanicInfo (panic_info_copy, INFO_COPY_BYTES):
+-- A handler's copy of a PanicInfo (panic_info_copy, INFO_COPY_BYTES), behind a
+-- Store header with the immortal count (16 bytes before it), so that holders
+-- count it like any PanicInfo (the kept one, panic_info_clone, is a counted
+-- object of the Store):
 --   0    the PanicInfo (40 bytes)
 --   40   the stack List behind its Store header (the List at 56), 80 its 16
 --        frame names
@@ -51,6 +54,8 @@
 package Runtime.RtPanicInfo is
     use Runtime.RtIntrinsics
     use Runtime.RtMemory
+    use Runtime.RtSequencesL0
+    use Runtime.RtStoreKinds
     use Runtime.RtPanicInfoL0
     use Runtime.RtPanicInfoL1
     use Runtime.RtPanicStateL0
@@ -61,14 +66,66 @@ public
 
 public
 
-    -- panic_info_clone(): the panic in flight's info copied onto the heap,
-    -- for a handler whose `info` outlives the handler (kept, returned,
-    -- passed on). AllocationFailure raises.
+    PANIC_INFO_OBJ_BYTES: Count = 48
+
+    PANIC_INFO_TAG: Count = 40
+
+    PANIC_INFO_TAG_VALUE: Count = 2
+
+    -- panic_info_clone(): the panic in flight's info as a counted value of
+    -- its own, for a handler whose `info` outlives the handler (kept,
+    -- returned, passed on): an object of PANIC_INFO_OBJ_BYTES in the Store
+    -- (STORE_PANIC_RECORD, tag PANIC_INFO_TAG, the fields of the PanicInfo
+    -- then the tag), its stack and suppressed Lists ordinary seqs holding
+    -- the static names. Its holders give it back by the Store's count
+    -- (panic_record_release); nothing in it points into the task's block.
+    -- AllocationFailure raises.
     function panic_info_clone() return @Byte is
         b: @Byte = load_ptr(wp(PS_INFO))
-        p: @Byte = heap_new(INFO_COPY_BYTES)
-        panic_info_copy(b, p)
+        panic_symbolize(b)
+        n: Count = load_i64(ptr_add(b, PB_STACK_LIST))
+        if n > 16
+            n = 16
+        end if
+        p: @Byte = clone_info_object(b, n)
+        sup: @Byte = clone_names(b, 0)
+        store_ptr(ptr_add(p, 32), sup)
+        if load_ptr(ptr_add(b, PB_SUPPRESSED))?
+            nested: @Byte = clone_info_object(ptr_add(b, PB_NESTED), 0)
+            store_ptr(load_ptr(ptr_add(sup, 16)), nested)
+            store_i64(sup, 1)
+        end if
         return p
     end panic_info_clone
+
+    -- clone_info_object(src, names): a PanicInfo object holding src's source,
+    -- line and utc, and a List of the first `names` call-chain names of
+    -- the block src (none for an entry of its own).
+    function clone_info_object(src: @Byte, names: Count) return @Byte is
+        p: @Byte = acquire_zeroed(STORE_PANIC_RECORD, PANIC_INFO_OBJ_BYTES)
+        store_i64(ptr_add(p, PANIC_INFO_TAG), PANIC_INFO_TAG_VALUE)
+        store_ptr(p, load_ptr(ptr_add(src, PB_SOURCE)))
+        store_i64(ptr_add(p, 8), load_i64(ptr_add(src, PB_LINE)))
+        store_i64(ptr_add(p, 24), load_i64(ptr_add(src, PB_UTC)))
+        store_ptr(ptr_add(p, 16), clone_names(src, names))
+        return p
+    end clone_info_object
+
+    -- clone_names(src, n): a List of owned slots holding the first n names
+    -- of src (static texts), with room for at least one more slot.
+    function clone_names(src: @Byte, n: Count) return @Byte is
+        l: @Byte = acquire_zeroed(STORE_SEQ_SEQ, SEQ_HEADER)
+        room: Count = raw_add(n, 1)
+        data: @Byte = acquire_zeroed(STORE_UNDESCRIBED, raw_shift_left(room, 3))
+        store_i64(ptr_add(l, 8), room)
+        store_ptr(ptr_add(l, 16), data)
+        i: Count = 0
+        while i < n
+            store_ptr(ptr_add(data, raw_shift_left(i, 3)), load_ptr(ptr_add(ptr_add(src, PB_NAMES), raw_shift_left(i, 3))))
+            i = raw_add(i, 1)
+        end while
+        store_i64(l, n)
+        return l
+    end clone_names
 
 end Runtime.RtPanicInfo

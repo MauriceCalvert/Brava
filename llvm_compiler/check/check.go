@@ -69,6 +69,7 @@ func CheckWithOptions(pkg *parse.Package, scope *Scope, cr *CheckResult, isStdli
 	c.foldConstInits()
 	c.checkPublicVariable()
 	computeAlloc(c)
+	computeReferences(c) // R-12-MULTIFILE-13: the interface's reference list
 	c.recordRetention()    // R-00-MUTABLE-22: the interface's `retains` records
 	c.recordOwned()        // finding #1277: the interface's `owns` records
 	c.checkSteadyState()   // §14.5, R-14-NOALLOC-3, R-11-RECUR-2
@@ -88,6 +89,9 @@ func CheckWithOptions(pkg *parse.Package, scope *Scope, cr *CheckResult, isStdli
 
 // checker holds Pass 5 state while walking the AST.
 type checker struct {
+	// narrowSeen: the expressions already refused as a wider value entering
+	// a type parameter (R-02-CONV-7, #3496), each reported once
+	narrowSeen map[parse.Expr]bool
 	// mutRebindFrom: the `from` argument of a template constructor call
 	// whose result is rebound to that same binding, `x = C(from x, …)`:
 	// not another holder (R-00-MUTABLE-21 versus R-00-MUTABLE-18, finding
@@ -154,6 +158,8 @@ type checker struct {
 	slotSyms map[*parse.FunctionDecl]*Symbol
 	// retainMemo stores retention while checking a function's unit.
 	retainMemo map[retainKey]retentionFact
+	// retainCycle is the retention fixpoint over recursion cycles in progress.
+	retainCycle retentionCycle
 	// ownedCur is rule P's fixpoint in progress (recordOwned): per
 	// function of the unit, which parameters are owned so far.
 	ownedCur map[*parse.FunctionDecl][]bool
@@ -556,10 +562,7 @@ func (c *checker) checkStmt(s parse.Stmt) {
 		c.checkReturnBindings(st)
 		c.checkForwardedResults(st) // R-11-RET-3 (#1123)
 	case *parse.YieldStmt:
-		c.checkExpr(st.Value)
-		for _, v := range st.More {
-			c.checkExpr(v)
-		}
+		c.checkYieldValues(st)
 	case *parse.YieldFromStmt:
 		c.checkExpr(st.Iter)
 	case *parse.PanicStmt:
@@ -2279,7 +2282,7 @@ func (c *checker) typeExpr0(e parse.Expr) *TypeInfo {
 			return xt
 		}
 		// Finding #417: `Day'first` / `Day'last` are enumeration values.
-		if et := enumTypeAttr(c.cr, x, "first", "last"); et != nil {
+		if et := c.typeNameAttrType(x); et != nil {
 			return et
 		}
 		if x.Attr.Name == "first" || x.Attr.Name == "last" {
@@ -2796,7 +2799,7 @@ func (c *checker) checkCallArity(call *parse.CallExpr) {
 	if len(arityOK) == 0 {
 		return
 	}
-	arityOK = c.filterParamContract(call, arityOK)
+	arityOK = c.filterContracts(call, arityOK)
 	if c.glyphLiteralAmbiguous(call, sym.Name, arityOK) { // R-02-GLYPH-5 (#431)
 		return
 	}

@@ -70,6 +70,7 @@ entry:
   MULTITASK
   br i1 %plain, label %pl, label %at
 pl:
+  TALLY0
   %pcur = load i64, ptr %rc, ` + pAl8 + `TBAA
   %pimm = icmp eq i64 %pcur, 0
   br i1 %pimm, label %done, label %padd
@@ -78,6 +79,7 @@ padd:
   store i64 %pnew, ptr %rc, ` + pAl8 + `TBAA
   br label %done
 at:
+  TALLY1
   %cur = load atomic i64, ptr %rc monotonic, ` + pAl8 + `TBAA
   %imm = icmp eq i64 %cur, 0
   br i1 %imm, label %done, label %add
@@ -95,6 +97,7 @@ entry:
   MULTITASK
   br i1 %plain, label %pl, label %at
 pl:
+  TALLY2
   %pcur = load i64, ptr %rc, ` + pAl8 + `TBAA
   %psole = icmp eq i64 %pcur, 1
   br i1 %psole, label %last, label %pmore
@@ -106,6 +109,7 @@ psub:
   store i64 %pnew, ptr %rc, ` + pAl8 + `TBAA
   ret i1 false
 at:
+  TALLY3
   %cur = load atomic i64, ptr %rc acquire, ` + pAl8 + `TBAA
   %sole = icmp eq i64 %cur, 1
   br i1 %sole, label %last, label %more
@@ -182,6 +186,7 @@ func (l *lowerer) ensureStoreHelpers() {
 	check := ""
 	if l.debugHeap {
 		l.ensureExtern("@brava_rt_store_check")
+		l.ensureExtern("@brava_rt_store_tally")
 		check = "call void @brava_rt_store_check(ptr %v)"
 	}
 	l.declareMultitask()
@@ -201,7 +206,16 @@ func (l *lowerer) declareMultitask() {
 // storeHelpers is storeHelperText with its CHECK line, its read of the
 // link word and its count accesses' TBAA attachment (", !tbaa …" or "").
 func storeHelpers(check, tbaa string) string {
-	return strings.NewReplacer("CHECK", check, "MULTITASK", multitaskLoad, "TBAA", tbaa).Replace(storeHelperText)
+	args := []string{"CHECK", check, "MULTITASK", multitaskLoad, "TBAA", tbaa}
+	for i := 0; i < 4; i++ {
+		tally := ""
+		if check != "" {
+			// a --debug-heap unit counts every count update by kind (the debug heap's exit report)
+			tally = fmt.Sprintf("call void @brava_rt_store_tally(i64 %d)", i)
+		}
+		args = append(args, fmt.Sprintf("TALLY%d", i), tally)
+	}
+	return strings.NewReplacer(args...).Replace(storeHelperText)
 }
 
 // storeDescType is the LLVM type of a descriptor record

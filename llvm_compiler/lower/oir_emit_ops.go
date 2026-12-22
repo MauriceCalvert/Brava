@@ -167,7 +167,7 @@ func (e *oirEmitter) op1(b *oir.Block, ii int, in *oir.Instr) {
 			e.storeRecordField(in)
 			return
 		}
-		e.copyWithChanges(in)
+		e.copyWithChanges(b, ii, in)
 	case oir.CGet:
 		e.get(in)
 	case oir.CIter:
@@ -1534,7 +1534,7 @@ func (e *oirEmitter) prim(in *oir.Instr) {
 			return
 		}
 		e.storeNone(in.T[0])
-	case "attr:first", "attr:last", "attr:count", "attr:bits", "attr:digits", "attr:ordinal", "attr:name", "attr:code":
+	case "attr:first", "attr:last", "attr:count", "attr:bits", "attr:digits", "attr:ordinal", "attr:name", "attr:code", "attr:symbol":
 		e.staticAttr(in)
 	case "modular":
 		e.modular(in)
@@ -3718,15 +3718,53 @@ func (l *lowerer) calleeSymOf(call *parse.CallExpr) *check.Symbol {
 }
 
 // emitForeignMethod emits the method-form call `v.f(args)` of a used
-// package's function, the receiver first. The OIR builder resolves no
-// callee for this form (no Overload / MethodOverload record), so its operands
-// are borrowed and the call takes the callee's borrowing symbol, not the
-// owned-parameter one (the owned convention would need the consumed operands
-// the OIR does not have: emit:owned-call-operands, a Parser combinator on a
-// chain step, R-17-PARSE-24).
+// package's function, the receiver first: the callee the OIR builder resolved
+// from the checker's ForeignMethods / CoreMethodOverload (calleeSym), so the
+// owned-parameter convention the OIR describes applies (R-17-PARSE-24).
 func (e *oirEmitter) emitForeignMethod(in *oir.Instr, call *parse.CallExpr, fd *parse.FunctionDecl, ptypes []*check.TypeInfo, rt *check.TypeInfo, name string, fsym *check.Symbol) {
-	e.borrowedContractCall = true
 	e.emitCall(in, call, fd, ptypes, rt, name, fsym, append([]int{in.Args[0].V}, in.Pos...))
+}
+
+// emitGatewayExtern emits the call of a gateway's `is external` binding
+// (gatewayExternCall) at the Brava widths; a binding of a runtime accessor of
+// a layout the compiler builds is read inline, never called.
+func (e *oirEmitter) emitGatewayExtern(in *oir.Instr, ps []*check.TypeInfo, rt *check.TypeInfo, callee string) {
+	var args []string
+	for i, v := range in.Pos {
+		pt := ir.LLVMType(ps[i])
+		x := e.fit(e.load(v), e.ti[v], ps[i], pt)
+		args = append(args, pt+" "+x.reg)
+	}
+	rll := ir.LLVMType(rt)
+	if rt.Kind == check.TkUnit || rll == "void" {
+		if len(in.T) != 0 && !(len(in.T) == 1 && e.ti[in.T[0]] != nil && e.ti[in.T[0]].Kind == check.TkUnit) {
+			e.refuse("gateway-results")
+		}
+		if e.inlineGatewayAccessor(callee, args) {
+			return // (a layout the compiler builds: read inline, never a runtime call)
+		}
+		e.emit("call void %s(%s)", callee, strings.Join(args, ", "))
+		return
+	}
+	if len(in.T) != 1 {
+		e.refuse("gateway-results")
+	}
+	r := e.reg()
+	e.emit("%s = call %s %s(%s)", r, rll, callee, strings.Join(args, ", "))
+	e.store(in.T[0], e.fit(value{reg: r, ty: rll}, rt, e.ti[in.T[0]], e.ll[in.T[0]]))
+}
+
+// inlineGatewayAccessor emits the inline form of a gateway external bound to
+// a runtime accessor of a layout the compiler builds (`net_bytes_set_length`,
+// rt_accessors.go) in place of the runtime call; false when callee is none.
+func (e *oirEmitter) inlineGatewayAccessor(callee string, args []string) bool {
+	vals := make([]value, len(args))
+	for i, a := range args {
+		k := strings.LastIndexByte(a, ' ')
+		vals[i] = value{reg: a[k+1:], ty: a[:k]}
+	}
+	_, ok := e.l.inlineAccessorCall(callee, vals)
+	return ok
 }
 
 // gatewayExternCall is a call `Gw.f(...)` of a platform function of one of
@@ -4758,28 +4796,8 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 		e.emitCall(in, call, fd, fsym.Type.Params, rt, ent.mangled, fsym, in.Pos)
 		return
 	}
-	if fn, ps, rt, callee, ok := e.gatewayExternCall(call); ok {
-		var args []string
-		for i, v := range in.Pos {
-			pt := ir.LLVMType(ps[i])
-			x := e.fit(e.load(v), e.ti[v], ps[i], pt)
-			args = append(args, pt+" "+x.reg)
-		}
-		rll := ir.LLVMType(rt)
-		if rt.Kind == check.TkUnit || rll == "void" {
-			if len(in.T) != 0 && !(len(in.T) == 1 && e.ti[in.T[0]] != nil && e.ti[in.T[0]].Kind == check.TkUnit) {
-				e.refuse("gateway-results")
-			}
-			e.emit("call void %s(%s)", callee, strings.Join(args, ", "))
-			return
-		}
-		if len(in.T) != 1 {
-			e.refuse("gateway-results")
-		}
-		r := e.reg()
-		e.emit("%s = call %s %s(%s)", r, rll, callee, strings.Join(args, ", "))
-		e.store(in.T[0], e.fit(value{reg: r, ty: rll}, rt, e.ti[in.T[0]], e.ll[in.T[0]]))
-		_ = fn
+	if _, ps, rt, callee, ok := e.gatewayExternCall(call); ok {
+		e.emitGatewayExtern(in, ps, rt, callee)
 		return
 	}
 	// A Releasable composite explicitly releases each owned field.
@@ -5057,7 +5075,7 @@ func (e *oirEmitter) call(b *oir.Block, ii int, in *oir.Instr) {
 		// by-value variable: its `.sret` variant writes the result into the
 		// variable's block (sub-step 7.4); any other call of it takes the
 		// plain symbol and a heap cell
-		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil && l.sameCellLayout(e.ti[in.T[0]], returnType(l.cr, fd)) {
+		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil && l.sameHeld(e.ti[in.T[0]], returnType(l.cr, fd)) {
 			e.sretBlock, e.sretInl = fg.value, fg
 			e.emitCall(in, call, fd, sym.Type.Params, returnType(l.cr, fd), ent.mangled, sym, pos)
 			if e.sretBlock != "" {
@@ -5333,17 +5351,7 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 			continue // a type argument's slot (its zero, below)
 		}
 		if e.llOf(pt) == "" {
-			if os.Getenv("OIR_WHY") != "" {
-				el := setElemType(pt)
-				_, lok := e.l.layoutForTypeInfo(el)
-				fmt.Fprintf(os.Stderr, "oir-why: callee-param %s #%d %s elem=%s ll=%q holds=%v layout=%v tp=%v elholds=%v\n", calleeNameOf(call), i, typeName(pt), typeName(el), e.llOf(el), e.l.holdsEnds(pt, 0), lok, hasTypeParam(el), e.l.holdsEnds(el, 0))
-				if pt.Kind == check.TkFunc {
-					for _, x := range append(append([]*check.TypeInfo{}, pt.Params...), pt.Returns...) {
-						fmt.Fprintf(os.Stderr, "oir-why:   fn part %s %v open=%v\n", typeName(x), x != nil && x.Kind == check.TkTypeParam, x != nil && mentionsTypeParam(x))
-					}
-				}
-				fmt.Fprintf(os.Stderr, "oir-why:   elem name %q display %q fields %d inst %v foreign %v\n", e.l.baseTypeName(el), check.DisplayName(e.l.cr, el), len(el.Fields), e.l.instSubst != nil, e.l.foreignInstCR != nil)
-			}
+			e.whyCalleeParam(call, i, pt)
 			e.refuse("callee-param-%s", typeName(pt)) // a representation outside the slice (a word, a wide Integral)
 		}
 	}
@@ -5401,6 +5409,11 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 			drop()
 		}()
 	}
+	// a by-value argument of a payload-pointer parameter: the callee's
+	// by-value-parameter variant (sub-step 7.5, inline_value_vp.go), which
+	// takes the block's address as the borrowed value and the owned
+	// parameters as the owned entry does, under its one symbol
+	mangled, vpV := e.vpCallee(in, fd, mangled, soleM, soleSkip, instCall)
 	var consumed []int
 	if ownM != nil {
 		if e.envArg != "" || len(ownM) != len(pos) {
@@ -5447,13 +5460,7 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 		}
 		e.iterableArg(ptypes[i], v)
 		if fd.Params[i].Mutable {
-			if i < off || !call.Args[i-off].Mutable || e.slot[v] == "" {
-				e.refuse("loan-form")
-			}
-			if e.ll[v] != ir.LLVMType(ptypes[i]) {
-				e.refuse("loan-type")
-			}
-			args = append(args, "ptr "+e.slot[v])
+			args = append(args, e.loanArg(fd, call, i, i < off || !call.Args[i-off].Mutable, v, ptypes[i], vpV))
 			continue
 		}
 		pt := ir.LLVMType(ptypes[i])
@@ -5512,7 +5519,7 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 			// the result is in the variable's block
 			e.sretInl = nil
 			finish()
-			e.store(in.T[0], value{reg: inl.value, ty: "ptr"})
+			e.storeSret(in.T[0], inl, r)
 		}
 		return
 	}
@@ -5541,6 +5548,8 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 		mangled = soleSym
 		e.ownCalls[mangled] = ownM
 		l.declareOwnEntry(mangled, rt, args)
+	} else if vpV {
+		e.vpDeclare(ownM, mangled, rt, args)
 	} else if n, ok := e.rebindsTemplate(in, fd, ptypes, retTI, mangled, pos, instCall, ownM); ok {
 		// `x = C(from x, …)` with x dropped right after: the template
 		// constructor's in-place variant (finding #2256, rebind.go), which
@@ -5554,9 +5563,10 @@ func (e *oirEmitter) emitCall(in *oir.Instr, call *parse.CallExpr, fd *parse.Fun
 		l.declareOwnEntry(mangled, rt, args)
 	} else if ownM != nil {
 		// the owned entry of the function (ownedWrapper)
-		mangled = ownName(mangled)
-		e.ownCalls[mangled] = ownM
-		l.declareOwnEntry(mangled, rt, args)
+		mangled = e.declareOwned(mangled, ownM, rt, args)
+	} else if e.borCall[in] {
+		// a projection read as a borrow: its borrowing variant (borrow_result.go)
+		mangled = e.declareBor(in, fd, mangled, rt, args, instCall || e.sretBlock != "" || len(collectDrops) > 0 || soleSym != "" || vpV)
 	}
 	if rt == "void" {
 		if len(in.T) != 0 {
@@ -5756,6 +5766,9 @@ func (e *oirEmitter) roundTo(in *oir.Instr, call *parse.CallExpr) bool {
 		e.refuse("round-to-form")
 	}
 	dst := l.cr.TypeOf[call]
+	if dst != nil && dst.Kind == check.TkTypeParam && len(in.T) == 1 {
+		dst = e.ti[in.T[0]] // `to = U`: the instance's type (#3101)
+	}
 	if dst == nil || (dst.Kind != check.TkDecimal && dst.Kind != check.TkReal) {
 		e.refuse("round-to-type")
 	}
@@ -5769,7 +5782,7 @@ func (e *oirEmitter) roundTo(in *oir.Instr, call *parse.CallExpr) bool {
 		e.store(in.T[0], r)
 		return true
 	}
-	if bin, ok := fusedRoundOperand(l, call.Args[vi].Value, dst); ok {
+	if bin, ok := fusedRoundOperand(l, call.Args[vi].Value, dst); ok && (e.fusedBin[in] != nil || !unitScaled(bin)) {
 		// one rounding of the exact product, quotient or power
 		// (lowerRoundTo's fused forms): the operation's operands, its
 		// own instruction not emitted (fusedRounds)
@@ -5865,7 +5878,7 @@ func (e *oirEmitter) fusedRounds() {
 				continue
 			}
 			bin, ok := fusedRoundOperand(e.l, call.Args[vi].Value, e.l.cr.TypeOf[call])
-			if !ok {
+			if !ok || unitScaled(bin) {
 				continue
 			}
 			v := in.Pos[vi]
@@ -7024,12 +7037,15 @@ func (e *oirEmitter) lastUseUpdate(b *oir.Block, ii, xs, t int, ct *check.TypeIn
 	e.emit("br i1 %s, label %%%s, label %%%s", u, inL, cpL)
 	l.b.StartBlock(inL)
 	op(cur, true)
-	e.store(t, cur) // xs's reference moves into t
+	// xs's reference moves into t, through a fresh load of its slot: an
+	// op that loops (the Map merge's resolver, #2947) leaves W3 no alias
+	// fact for cur past the loop's head, and the slot is unchanged
+	e.store(t, e.load(xs))
 	e.emit("store ptr null, ptr %s", e.slot[xs])
 	e.emit("br label %%%s", jn)
 	l.b.StartBlock(cpL)
 	r := op(cur, false)
-	e.drop(cur, ct)
+	e.drop(e.load(xs), ct)
 	e.store(t, value{reg: r.reg, ty: "ptr"})
 	e.emit("store ptr null, ptr %s", e.slot[xs])
 	e.emit("br label %%%s", jn)
@@ -7792,10 +7808,13 @@ func (e *oirEmitter) constructGroup(in *oir.Instr, call *parse.CallExpr, ti *che
 	}
 	gl, ok := l.layoutForTypeInfo(ti)
 	if !ok && e.fieldless(ti) && len(call.Args) == 0 && len(in.Args) == 0 && !call.CtorTemplate {
-		// an object of no fields (lowerConstructor's fallback)
-		r := e.reg()
-		l.emitRTCallAssign(r, "ptr @brava_rt_obj_new(i64 0)")
-		e.store(in.T[0], value{reg: r, ty: "ptr"})
+		// an object of no fields (lowerConstructor's fallback): it holds
+		// nothing, so every one is the same immortal block (static, behind
+		// the Store's immortal header; an allocated one nothing counts
+		// would never be freed)
+		global := fmt.Sprintf("@.fieldless.obj.%d", len(l.b.Mod.Globals))
+		l.b.Mod.AddGlobal(fmt.Sprintf("%s = private constant { i64, i64, i64 } { i64 0, i64 %d, i64 0 }, align 8", global, storeImmortal))
+		e.store(in.T[0], value{reg: "getelementptr " + pInbStatic + " (i8, ptr " + global + ", i64 16)", ty: "ptr"})
 		return
 	}
 	if !ok || !gl.counted || call.CtorTemplate || len(in.Args) != len(call.Args) || len(call.Args) > len(gl.fieldNames) {
@@ -9231,7 +9250,7 @@ func (e *oirEmitter) recordFieldAddress(in *oir.Instr) {
 // object whose named fields are the values given (moved in) and whose
 // other fields are the template's, each taking its own reference; the
 // template, consumed by the operation, is then dropped.
-func (e *oirEmitter) copyWithChanges(in *oir.Instr) {
+func (e *oirEmitter) copyWithChanges(b *oir.Block, ii int, in *oir.Instr) {
 	call := in.Src.(*parse.CallExpr)
 	l := e.l
 	ti := e.ti[in.T[0]]
@@ -9329,10 +9348,11 @@ func (e *oirEmitter) copyWithChanges(in *oir.Instr) {
 		// in place when the caller's binding and this copy are its only
 		// holders (rebind.go, finding #2256)
 		reused = e.reuseInPlace(in, gl, tmpl, over, fieldType, reuseCountParam)
-	} else if !boxedOver && e.groupRebindInPlace(in, gl, ti, tv) {
-		// a group's template held by nothing else: updated in place
+	} else if !boxedOver {
+		// a group's template held by nothing else, or an element of a
+		// container rebuilt into the same slot: updated in place
 		// (rebind.go, R-00-MUTABLE-18)
-		reused = e.reuseInPlace(in, gl, tmpl, over, fieldType, "1")
+		reused = e.groupRebindReuse(b, ii, in, gl, ti, tv, tmpl, over, fieldType)
 	}
 	var obj string
 	if fg := e.fgroup[in.T[0]]; fg != nil {
@@ -12554,4 +12574,53 @@ func (e *oirEmitter) doublingV(x *parse.BinaryExpr, a, b value) value {
 	r := e.reg()
 	e.emit("%s = fadd double %s, %s", r, b.reg, b.reg)
 	return l.realArithV(x, a, value{reg: r, ty: "double"}, bound)
+}
+
+// whyCalleeParam prints, under OIR_WHY, why parameter i of the call, of type
+// pt, has no representation the emitter carries.
+func (e *oirEmitter) whyCalleeParam(call *parse.CallExpr, i int, pt *check.TypeInfo) {
+	if os.Getenv("OIR_WHY") == "" {
+		return
+	}
+		el := setElemType(pt)
+		_, lok := e.l.layoutForTypeInfo(el)
+		fmt.Fprintf(os.Stderr, "oir-why: callee-param %s #%d %s elem=%s ll=%q holds=%v layout=%v tp=%v elholds=%v\n", calleeNameOf(call), i, typeName(pt), typeName(el), e.llOf(el), e.l.holdsEnds(pt, 0), lok, hasTypeParam(el), e.l.holdsEnds(el, 0))
+		if pt.Kind == check.TkFunc {
+			for _, x := range append(append([]*check.TypeInfo{}, pt.Params...), pt.Returns...) {
+				fmt.Fprintf(os.Stderr, "oir-why:   fn part %s %v open=%v\n", typeName(x), x != nil && x.Kind == check.TkTypeParam, x != nil && mentionsTypeParam(x))
+			}
+		}
+		fmt.Fprintf(os.Stderr, "oir-why:   elem name %q display %q fields %d inst %v foreign %v\n", e.l.baseTypeName(el), check.DisplayName(e.l.cr, el), len(el.Fields), e.l.instSubst != nil, e.l.foreignInstCR != nil)
+}
+
+// loanArg is the argument written for the `mutable` parameter i of fd: the
+// address of the caller's slot, or, where the callee's variant takes the
+// parameter as a block (sub-step 7.7), the address of the by-value variable's
+// block, which the callee writes in place. notLent is true when the call does
+// not lend the operand.
+func (e *oirEmitter) loanArg(fd *parse.FunctionDecl, call *parse.CallExpr, i int, notLent bool, v int, pt *check.TypeInfo, vpV bool) string {
+	if vpV && e.l.vpMutParam(fd, i) {
+		fg := e.fgroup[v]
+		if notLent || fg == nil || fg.inl == nil || fg.value == "" {
+			panic("lower: a writable by-value parameter given no block (value-representation step 7.7): " + calleeNameOf(call))
+		}
+		return "ptr " + fg.value
+	}
+	if notLent || e.slot[v] == "" {
+		e.refuse("loan-form")
+	}
+	if e.ll[v] != ir.LLVMType(pt) {
+		e.refuse("loan-type")
+	}
+	return "ptr " + e.slot[v]
+}
+
+// unitScaled: `x * U'unit` (or `U'unit * x`): the unit operand is erased to the literal one,
+// so the product is x itself and there is no second operation to fuse.
+func unitScaled(bin *parse.BinaryExpr) bool {
+	isUnit := func(e parse.Expr) bool {
+		lit, ok := e.(*parse.IntLiteral)
+		return ok && lit.UnitOne
+	}
+	return bin.Op == scan.STAR && (isUnit(bin.Right) || isUnit(bin.Left))
 }

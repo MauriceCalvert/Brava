@@ -53,7 +53,7 @@ import (
 // soleSuffix is the symbol suffix of the sole variant with owned mask m.
 func soleSuffix(m []bool) string {
 	var b strings.Builder
-	b.WriteString("$sole")
+	b.WriteString(SuffixSole)
 	for i, o := range m {
 		if o {
 			b.WriteString(".")

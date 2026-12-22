@@ -318,6 +318,11 @@ def AVal.join : AVal → AVal → AVal
   | .lits f os, .ofTy (.enum e ls) =>
       if e == f && os.all (fun o => decide (o < ls.length)) then .ofTy (.enum e ls) else .top
   | .flt f l h, .flt g l' h' => if f = g then .flt f (min l l') (max h h') else .top
+  -- a whole number of no known bound joined with an interval is the interval with no
+  -- bounds: the branches of a disjunctive clause stay an open number that the next clause
+  -- narrows (finding #2260; a top would lose it)
+  | .ofTy .integral, .num _ => .num Itv.top
+  | .num _, .ofTy .integral => .num Itv.top
   | _, _ => .top
 
 def joinFields : List (String × AVal) → List (String × AVal) → Option (List (String × AVal))

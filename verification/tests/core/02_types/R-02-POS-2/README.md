@@ -11,3 +11,4 @@ Conformance fixtures for rule `R-02-POS-2`, defined in [its specification chapte
 | [`neg_integer.brava`](neg_integer.brava) | Is rejected (checks R-02-POS-2). |
 | [`neg_local.brava`](neg_local.brava) | Is rejected (checks R-02-POS-2). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-02-POS-2). |
+| [`pos_same_name_after_for.brava`](pos_same_name_after_for.brava) | Compiles and runs to the expected output (checks R-02-POS-2). |

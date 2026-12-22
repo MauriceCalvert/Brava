@@ -20,6 +20,10 @@ package lower
 // the bytes of a block and the payload of a cell are one and the same and
 // a box or an unbox is a memcpy of the payload.
 //
+// A union (sub-step 7.6, level 3 of the knob) is held by value too, but has no
+// one cell struct to be congruent with: its helpers work by the tag, member by
+// member (inline_value_union.go; inlineInfo.un).
+//
 // Ownership: boxBlock moves the block's reference into the cell (the
 // caller stops owning it: the slot that held it is nulled); unboxBlock and
 // copyBlock leave the source and give the destination a reference of its
@@ -38,13 +42,17 @@ type inlineInfo struct {
 	lay *check.Layout
 	// refTI is the type of the one reference, nil for k = 0
 	refTI *check.TypeInfo
+	// un is set for a union held by value (sub-step 7.6, inline_value_union.go):
+	// gl, lay and refTI are then unset, every helper works by the tag
+	un *unionBlock
 }
 
 // inlineHeld reports whether a value of type ti is held by value, and what
 // the helpers need of it. The exclusions of sub-step 7.1: debug mode, the
 // runtime units, Releasable (linear) types, a type parameter, a Hardware
-// group, a bounded collection held in the object, and a type whose inline
-// layout is not its cell's. The knob gives the level: 1 admits k = 0, 2
+// group, a bounded collection held in the object, a node of a linked
+// structure (linkedNode), and a type whose inline layout is not its cell's.
+// The knob gives the level: 1 admits k = 0, 2
 // also k = 1.
 func (l *lowerer) inlineHeld(ti *check.TypeInfo) (*inlineInfo, bool) {
 	if l.testInlineValues <= 0 || ti == nil || l.debugMode || l.runtime || (l.cr != nil && l.cr.RuntimeUnit) {
@@ -82,11 +90,28 @@ func (l *lowerer) inlineHeld(ti *check.TypeInfo) (*inlineInfo, bool) {
 	info := &inlineInfo{ti: ti, gl: gl, lay: lay}
 	if lay.Refs == 1 {
 		info.refTI = refComponentType(lay)
-		if info.refTI == nil {
+		if info.refTI == nil || l.linkedNode(info) {
 			return nil, false
 		}
 	}
 	return info, true
+}
+
+// linkedNode reports whether the one reference of the group info describes is
+// of the group's own type: a node of a list or a tree (`next: @Node`). Its
+// values are the nodes of a structure the program walks and shares, and a
+// node held by value is a copy of one that exists: a function stepping to a
+// node (`return node.next`) wrote its bytes into the caller's block, retained
+// what they hold and released the original, and every loop that walked a list
+// did it per step (finding #3340: List was 74% slower than by reference). A
+// node stays a cell, which is what a node is built into.
+func (l *lowerer) linkedNode(info *inlineInfo) bool {
+	el := unopt(info.refTI)
+	if el == info.ti {
+		return true
+	}
+	gl, ok := l.layoutForTypeInfo(el)
+	return ok && gl.typeName == info.gl.typeName
 }
 
 // congruentWithCell reports whether the inline layout lay and the cell
@@ -138,6 +163,11 @@ func (l *lowerer) blockAlloca(info *inlineInfo) string {
 	l.layoutSlots++
 	name := fmt.Sprintf("%%iv.slot%d", l.layoutSlots)
 	entry := l.b.Fn.Blocks[0]
+	if info.un != nil {
+		line := fmt.Sprintf("  %s = alloca [%d x i8], align %d", name, info.un.size, info.un.align)
+		entry.Lines = append([]string{line}, entry.Lines...)
+		return name
+	}
 	line := fmt.Sprintf("  %s = alloca %%%s, align %d", name, info.gl.typeName, max(info.gl.align, info.lay.Align, 1))
 	entry.Lines = append([]string{line}, entry.Lines...)
 	return name
@@ -146,6 +176,10 @@ func (l *lowerer) blockAlloca(info *inlineInfo) string {
 // emitBlockCopy copies the payload of the cell struct of info from src to
 // dst (two addresses of that struct that do not overlap).
 func (l *lowerer) emitBlockCopy(info *inlineInfo, dst, src string) {
+	if info.un != nil {
+		l.unionBlockCopy(info.un, dst, src)
+		return
+	}
 	size := l.emitSizeof(info.gl.typeName)
 	l.ensureLLVMDecl("@llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
 	l.b.Emit("call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", dst, src, size)
@@ -156,6 +190,9 @@ func (l *lowerer) emitBlockCopy(info *inlineInfo, dst, src string) {
 // the block's reference, if any, becomes the cell's. The caller gives up
 // the block's reference (it nulls the slot that owns it).
 func (l *lowerer) boxBlock(info *inlineInfo, block string) string {
+	if info.un != nil {
+		return l.boxUnion(info.un, block)
+	}
 	cell := l.allocObject(info.gl)
 	l.emitBlockCopy(info, cell, block)
 	return cell
@@ -164,6 +201,10 @@ func (l *lowerer) boxBlock(info *inlineInfo, block string) string {
 // unboxBlock copies the value of cell into block and retains its
 // reference: the cell keeps its own.
 func (l *lowerer) unboxBlock(info *inlineInfo, block, cell string) {
+	if info.un != nil {
+		l.unboxUnion(info.un, block, cell)
+		return
+	}
 	l.emitBlockCopy(info, block, cell)
 	l.dupRef(info, block)
 }
@@ -188,6 +229,10 @@ func (l *lowerer) dropRefClear(info *inlineInfo, block string) {
 // for k = 0): the block's ownership of its reference ended, because it was
 // released, or moved into another block or a cell.
 func (l *lowerer) storeNullRef(info *inlineInfo, block string) {
+	if info.un != nil {
+		l.unionStoreNone(info.un, block)
+		return
+	}
 	if info.lay.Refs == 0 {
 		return
 	}
@@ -209,6 +254,10 @@ func (l *lowerer) copyBlock(info *inlineInfo, dst, src string) {
 // dupRef retains the reference the value at block holds (nothing for k =
 // 0), when it is there.
 func (l *lowerer) dupRef(info *inlineInfo, block string) {
+	if info.un != nil {
+		l.unionDupRef(info.un, block)
+		return
+	}
 	l.withRef(info.lay, block, func(r string) {
 		l.walkHeld("retain", value{reg: r, ty: "ptr"}, info.refTI)
 	})
@@ -217,6 +266,10 @@ func (l *lowerer) dupRef(info *inlineInfo, block string) {
 // dropRef releases the reference the value at block holds (nothing for k
 // = 0), when it is there.
 func (l *lowerer) dropRef(info *inlineInfo, block string) {
+	if info.un != nil {
+		l.unionDropRef(info.un, block)
+		return
+	}
 	l.withRef(info.lay, block, func(r string) {
 		l.walkHeld("release", value{reg: r, ty: "ptr"}, info.refTI)
 	})
@@ -312,7 +365,7 @@ func (l *lowerer) byValueGroup(ti *check.TypeInfo) (*inlineInfo, bool) {
 // writes the layout bytes into a block the caller provides, in place of a
 // cell (sretEligible).
 func (l *lowerer) vretInfo(rt *check.TypeInfo) (*inlineInfo, bool) {
-	return l.byValueGroup(rt)
+	return l.heldVar(rt) // (a data union too, and an optional of either, at level 3: sub-step 7.6)
 }
 
 // sameCellLayout reports whether two types are held in the same cell
@@ -329,4 +382,23 @@ func (l *lowerer) sameCellLayout(a, b *check.TypeInfo) bool {
 func (l *lowerer) vretByValue(rt *check.TypeInfo) bool {
 	_, ok := l.vretInfo(rt)
 	return ok
+}
+
+// byValueVar is the by-value form of a variable's type: a group's
+// (byValueGroup) or, at level 3 of the knob, a data union's (byValueUnion,
+// inline_value_union.go).
+func (l *lowerer) byValueVar(ti *check.TypeInfo) (*inlineInfo, bool) {
+	if unionLike(ti) {
+		return l.byValueUnion(ti)
+	}
+	return l.byValueGroup(ti)
+}
+
+// sameInlineType reports whether two by-value variables hold one type: the
+// same cell struct for a group, the same union.
+func (l *lowerer) sameInlineType(a, b *check.TypeInfo) bool {
+	if unionLike(a) {
+		return sameUnionType(a, b) || l.sameResultInst(a, b)
+	}
+	return l.sameCellLayout(a, b)
 }

@@ -362,8 +362,9 @@ func (d *debugInfo) cloneFunction(from, to *ir.Function) {
 	refs := map[string]string{from.DebugScope: to.DebugScope}
 	var clone func(string) string
 	clone = func(ref string) string {
-		if ref == "" {
-			return ""
+		if ref == "" || ref == "null" {
+			// no scope (a node whose scope is null) has nothing to clone
+			return ref
 		}
 		if id, ok := refs[ref]; ok {
 			return id

@@ -12,5 +12,29 @@ Conformance fixtures for rule `R-02-CONV-7`, defined in [its specification chapt
 | [`neg_delta_to_int.brava`](neg_delta_to_int.brava) | Is rejected (checks R-02-CONV-7). |
 | [`neg_float_narrow.brava`](neg_float_narrow.brava) | Is rejected (checks R-02-CONV-7). |
 | [`neg_float_to_int.brava`](neg_float_to_int.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_argument.brava`](neg_generic_argument.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_binding.brava`](neg_generic_binding.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_class_field.brava`](neg_generic_class_field.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_conditional.brava`](neg_generic_conditional.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_delta.brava`](neg_generic_delta.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_element.brava`](neg_generic_element.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_enqueue_element.brava`](neg_generic_enqueue_element.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_err.brava`](neg_generic_err.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_group_field.brava`](neg_generic_group_field.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_list_constructor.brava`](neg_generic_list_constructor.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_map_key.brava`](neg_generic_map_key.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_map_value.brava`](neg_generic_map_value.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_mutable_parameter.brava`](neg_generic_mutable_parameter.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_ok.brava`](neg_generic_ok.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_put_list_element.brava`](neg_generic_put_list_element.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_return.brava`](neg_generic_return.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_send_value.brava`](neg_generic_send_value.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_set_element.brava`](neg_generic_set_element.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_subscript_store.brava`](neg_generic_subscript_store.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_user_fill.brava`](neg_generic_user_fill.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_user_store_all.brava`](neg_generic_user_store_all.brava) | Is rejected (checks R-02-CONV-7). |
+| [`neg_generic_yield.brava`](neg_generic_yield.brava) | Is rejected (checks R-02-CONV-7). |
+| [`pos_generic_rounded_stores.brava`](pos_generic_rounded_stores.brava) | Compiles (checks R-02-CONV-7). |
+| [`pos_generic_user_append_not_u.brava`](pos_generic_user_append_not_u.brava) | Compiles (checks R-02-CONV-7). |
 | [`pos_round_to.brava`](pos_round_to.brava) | Compiles and runs to the expected output (checks R-02-CONV-7). |
 | [`run_round_wide.brava`](run_round_wide.brava) | Compiles and runs to the expected output (checks R-02-CONV-7, R-02-DELTA-1, R-02-CONV-8). |

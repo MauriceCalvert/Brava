@@ -822,7 +822,8 @@ end shout
 <!-- R-11-TYPEPARAM-5, robust, E_UNIT_MISMATCH -->
 **Units of type parameters.** A type parameter has a unit (§2.14),
 fixed and unknown throughout the declaration that introduces it; in a
-unit expression a type parameter denotes its unit. Where the
+unit expression a type parameter denotes its unit, and in an expression
+`U'unit` is the quantity one of it (R-02-UNIT-12). Where the
 parameter's contract is written (R-11-TYPEPARAM-3), the contract may be
 followed by `unit U`, which requires the unit of the type argument to
 be `U`; `U` is a unit expression (R-02-UNIT-4) and may name type
@@ -1541,6 +1542,40 @@ Any possible ambiguity is a compile error. This includes:
   types, whether free or public in any of its classes (R-07-STRUCT-8).
 - Subtype relationships creating overlap.
 - Any call site where the compiler cannot select exactly one overload.
+
+<!-- R-11-OVERLOAD-3, robust, E_NAME_AMBIGUOUS -->
+**Contracts tell overloads apart.** Two functions of one name whose
+parameter lists are the same except that corresponding placeholders
+(`x: T: C`, or `to: type U: C`, R-11-TYPEPARAM-1) have different contracts,
+or one has none, are overloads exactly when no type satisfies both
+contracts. `Approximate`, `Exact` and `Discrete` are pairwise disjoint: a
+type is a `digits` type, a `delta` type or a discrete type and nothing
+else, and each of the three contracts is satisfied by one of those kinds
+(R-06-STD-3). Every other contract overlaps another (`Numeric` holds for
+all three kinds' members, `Modular`, `Cyclic`, `Equatable`, `Comparable`,
+`Formattable` and every user contract for types of any kind), and a
+placeholder without a contract overlaps every contract. Two overloads
+whose contracts can all hold together are `E_NAME_AMBIGUOUS` at the later
+declaration, whatever a call would pass; another parameter of a different
+type already tells them apart (R-11-OVERLOAD-1). A call takes the one
+overload whose contracts the argument types, or the type named by `to =`,
+satisfy; when none does it is `E_CONTRACT_MISSING` (R-07-PARAM-3). In a
+generic body the type named is a type parameter: it satisfies its own
+contract and the contracts that contract implies (`Approximate`, `Exact`
+and `Discrete` each imply `Numeric`; `Comparable` implies `Equatable`), so
+`pick(to = U)` with `U: Approximate` takes the `Approximate` overload at
+every instance, and a body whose contract implies none on offer
+(`U: Equatable`) is `E_CONTRACT_MISSING` at the call. No call is resolved
+by the order of declarations.
+
+```brava
+function kind(value: T: Approximate) return String ...   # a digits type
+function kind(value: T: Exact) return String ...         # a delta type: distinct
+function kind(value: T: Numeric) return String ...       # compile error: E_NAME_AMBIGUOUS,
+                                                         # a digits type satisfies both
+function pick(to: type U: Approximate) return String ... # distinct from the Exact one
+function pick(to: type U: Exact) return String ...       # pick(to = Altitude) takes it
+```
 
 ## 11.10 Return and panic on all paths
 

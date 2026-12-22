@@ -291,6 +291,7 @@ func interfaceUnit(iface *pkgiface.Interface, bravaiPath, cacheKey, dir, stem st
 		isStdlib:      true,
 		publicSymbols: extractPublicSymbols(scope, cr),
 		fromInterface: true,
+		refs:          iface.Refs,
 	}, nil
 }
 

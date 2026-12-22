@@ -308,4 +308,4 @@ end OsName
 File paths and directory entries (§17.11), command-line arguments
 (§17.13) and environment-variable names and values (§17.17) are
 `OsName`s. `Args` and `Environment` name the type `File.OsName`; its
-home stays `File` until the library places it elsewhere.
+home is `File`.

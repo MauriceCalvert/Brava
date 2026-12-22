@@ -7,7 +7,7 @@ One row per normative rule `R-14-*` of the specification, in document order. The
 - **Fixtures** are the files in the rule's directory. By convention `pos.brava` must be accepted and `neg.brava` must be rejected; each file's `#@` header states exactly what is expected of it. A trailing `/` marks a directory of packages or data the fixtures use.
 - **Rule** is the first sentence of the rule's text; the specification is authoritative.
 
-44 rules; 29 have a fixture directory here.
+44 rules; 30 have a fixture directory here.
 
 | Rule | Category | Diagnostic | Fixtures | Rule text |
 |---|---|---|---|---|
@@ -41,7 +41,7 @@ One row per normative rule `R-14-*` of the specification, in document order. The
 | R-14-MANIFEST-24 | normal | — | — | `callback_values` is the most callback values (§16.4) the program constructs over its whole run, default 0, which declares none. |
 | R-14-MANIFEST-25 | robust | `E_MEMORY_REGION_UNDECLARED` | — | `memory_region` is the size in bytes of the program's memory region (R-16-REGION-1), `0` to `2**40`, default 0, which declares none. |
 | [R-14-MANIFEST-20](R-14-MANIFEST-20/README.md) | normal | — | `many/`, `one/`, `range/` | `workers` is the most OS threads the task scheduler runs on (R-13-SCHED-1), which starts them on demand. |
-| R-14-REACH-1 | normal | — | — | **Exactly what is reachable.** An executable contains exactly the functions and constants reachable from its entry point, and nothing else. |
+| [R-14-REACH-1](R-14-REACH-1/README.md) | normal | — | `run_sqrt_only/` | **Exactly what is reachable.** An executable contains exactly the functions and constants reachable from its entry point, and nothing else. |
 | R-14-REACH-2 | normal | — | — | **Roots and references.** The roots are the entry point (`main`, §14.1) and the runtime's **fixed roots** — the start-up stub, the task scheduler, the panic machinery and the floor sink selected by the manifest … |
 | R-14-REACH-3 | normal | — | — | **The report is certification evidence.** The reachability report traces every symbol of the executable to the source unit that defines it and to a chain of references from a root. |
 | R-14-NOALLOC-1 | normal | — | — | **Declared per program, in the manifest.** The build manifest's `memory_discipline` field (§17.31) is `Unrestricted` (the default) or `Static(steady_state_function = "name")`, naming a top-level function of the program. |

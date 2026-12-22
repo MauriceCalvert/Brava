@@ -69,7 +69,7 @@ const reuseCountParam = "%__reuse"
 
 // reuseName is the symbol of the in-place variant of the template
 // constructor symbol sym.
-func reuseName(sym string) string { return p6SymSuffix(sym, "$reuse") }
+func reuseName(sym string) string { return p6SymSuffix(sym, SuffixReuse) }
 
 // reuseEligible reports whether the template constructor fd (its
 // parameter types ps, its result rt) has an in-place variant: a class's
@@ -251,6 +251,41 @@ func (e *oirEmitter) groupRebindInPlace(in *oir.Instr, gl groupLayout, ti *check
 		return false
 	}
 	return true
+}
+
+// groupRebindCount is the hidden count operand of groupRebindInPlace's
+// in-place branch: "1" for a template its binding alone holds; for a
+// template that is an element read from its container and rebuilt into the
+// same slot (elemRebindAfter, `tasks[k] = Task(from tasks[k], …)`), 2 (the
+// container's slot and the template's binding) when the container is its
+// value's sole holder, else -1, which no count equals (the construction
+// copies). ok is false when the construction is not rebuilt in place.
+func (e *oirEmitter) groupRebindCount(b *oir.Block, ii int, in *oir.Instr, gl groupLayout, ti *check.TypeInfo, tv int) (string, bool) {
+	if !e.groupRebindInPlace(in, gl, ti, tv) {
+		return "", false
+	}
+	rb := e.elemRebindAfter(b, ii, tv, in.T[0])
+	if rb == nil {
+		return "1", true
+	}
+	l := e.l
+	l.ensureStoreHelpers()
+	u := e.reg()
+	e.emit("%s = call i1 @brava_store_unique(ptr %s)", u, e.load(rb.base).reg)
+	n := e.reg()
+	e.emit("%s = select i1 %s, i64 2, i64 -1", n, u)
+	return n, true
+}
+
+// groupRebindReuse emits groupRebindInPlace's in-place branch when it
+// applies (groupRebindCount's count), returning the label the copying
+// branch must join; "" when it does not apply.
+func (e *oirEmitter) groupRebindReuse(b *oir.Block, ii int, in *oir.Instr, gl groupLayout, ti *check.TypeInfo, tv int, tmpl value, over map[int]value, fieldType func(string) *check.TypeInfo) string {
+	cnt, ok := e.groupRebindCount(b, ii, in, gl, ti, tv)
+	if !ok {
+		return ""
+	}
+	return e.reuseInPlace(in, gl, tmpl, over, fieldType, cnt)
 }
 
 // reuseInPlace emits the in-place branch of a closing construction: when

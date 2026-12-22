@@ -434,9 +434,11 @@ Whether a function keeps one of its parameters (returns it, stores it, hands it
 to a channel, callback, `respond` or task argument pack, or builds a holder of it)
 is decided once from the body when the declaring unit compiles, and recorded as
 `retains` in the unit's `.bravai` beside the panic set and purity. A caller in
-another unit checks against that record. The decision is conservative: a callee in
-a recursion cycle counts as retaining, because a fixed point over an unfinished
-cycle would assume what it must prove. Retention is an aliasing fact, not an
-ownership one; every callee still borrows its arguments for the call. The cost of
-conservatism is a rare extra `E_MUTABLE_ESCAPE` that moving the value solves; the
-gain is that a borrowed `mutable` collection is never silently shared (R-00-MUTABLE-22).
+another unit checks against that record. A recursion cycle is solved as the least
+fixpoint: every function in it starts at "retains nothing", and the cycle is
+recomputed until no fact grows. That is sound because retention is a may-property —
+a parameter is retained when some finite chain of calls ends in a store, return or
+send of it, and growing from "nothing" finds every such chain; only a must-property
+would need the greatest fixpoint, which assumes what it must prove. Retention is an
+aliasing fact, not an ownership one; every callee still borrows its arguments for
+the call, and a borrowed `mutable` collection is never silently shared (R-00-MUTABLE-22).

@@ -412,3 +412,35 @@ func TestAllocCountDirective(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateExpectImageNot: `expect-image-not` names a symbol (brava_...),
+// and only a compile-and-run fixture that passes may carry it (the runner
+// checks it there and nowhere else).
+func TestValidateExpectImageNot(t *testing.T) {
+	head := `#@test_id: T-1
+#@spec: R-14-REACH-1
+#@kind: rule
+#@category: normal
+#@layer: core
+`
+	for _, c := range []struct {
+		name, tail, want string // want: "" valid, else a substring of the error
+	}{
+		{"valid", "#@mode: compile-and-run\n#@expect: run-pass\n#@expect-image-not: brava_Math_cos\n", ""},
+		{"not a symbol", "#@mode: compile-and-run\n#@expect: run-pass\n#@expect-image-not: Math.cos\n", "is not a symbol"},
+		{"blank in the name", "#@mode: compile-and-run\n#@expect: run-pass\n#@expect-image-not: brava_a b\n", "is not a symbol"},
+		{"compile only", "#@mode: compile-only\n#@expect: compile-pass\n#@expect-image-not: brava_Math_cos\n", "expect-image-not"},
+		{"run fail", "#@mode: compile-and-run\n#@expect: run-fail\n#@expect-exit: 1\n#@expect-image-not: brava_Math_cos\n", "expect-image-not"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, err := ParseFile(write(t, head+c.tail))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := errorsString(h.Validate())
+			if c.want == "" && got != "" || c.want != "" && !strings.Contains(got, c.want) {
+				t.Errorf("errors %q, want %q", got, c.want)
+			}
+		})
+	}
+}

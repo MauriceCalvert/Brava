@@ -30,7 +30,7 @@ func TestIRIsDeterministic(t *testing.T) {
 			t.Fatalf("abs %s: %v", rel, err)
 		}
 		if _, err := os.Stat(src); err != nil {
-			t.Skipf("fixture not found: %s", src)
+			t.Fatalf("fixture not found: %s", src)
 		}
 		var first map[string][]byte
 		for i := 0; i < runs; i++ {

@@ -1,6 +1,7 @@
 package oir
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -104,6 +105,7 @@ func (b *fbuild) ruleT() {
 			b.takeVar(x, cands[x])
 		}
 	}
+	b.keepUnchanged()
 }
 
 // plainRead reports, for a plain field read `%r = op get:field:f %x` of an
@@ -647,6 +649,113 @@ func (b *fbuild) takeVar(x int, ti *check.TypeInfo) {
 			}
 		}
 	}
+}
+
+// keepUnchanged marks on each take and its rebuilds the fields every
+// rebuild puts back unchanged: the field's taken result, or a copy of it,
+// is used nowhere but as that field's operand of the token's rebuilds. On
+// the sole holder's path such a field stays in the cell, untouched, and no
+// rebuild writes it: an unchanged field is neither loaded, cleared nor
+// written back, and its value is not checked again (it is a value of the
+// field's own type). The value a rebuild would write is the cell's own,
+// so a plain constructor's rebuild (T4) keeps it as a template's does.
+func (b *fbuild) keepUnchanged() {
+	u := takeUses(b.f)
+	for _, take := range u.takes {
+		tok := take.T[len(take.T)-1]
+		rebuilds := u.rebuilds[tok]
+		if len(rebuilds) == 0 {
+			continue
+		}
+		var kept []string
+		for i, n := range take.Fields {
+			if u.unchanged(take.T[i], n, rebuilds) {
+				kept = append(kept, n)
+			}
+		}
+		take.Kept = kept
+		for _, rb := range rebuilds {
+			rb.Kept = kept
+		}
+	}
+}
+
+// takeUse is one use of a variable: the instruction (nil: a terminator)
+// and the operand's index.
+type takeUse struct {
+	in *Instr
+	k  int
+}
+
+// takeUseMap is a function's takes, their tokens' rebuilds, and every
+// variable's uses and definitions.
+type takeUseMap struct {
+	takes    []*Instr
+	rebuilds map[int][]*Instr
+	uses     map[int][]takeUse
+	defs     map[int]int
+}
+
+func takeUses(f *Func) *takeUseMap {
+	u := &takeUseMap{rebuilds: map[int][]*Instr{}, uses: map[int][]takeUse{}, defs: map[int]int{}}
+	for _, bb := range f.Blocks {
+		for _, in := range bb.Instrs {
+			for k, a := range in.Args {
+				u.uses[a.V] = append(u.uses[a.V], takeUse{in, k})
+			}
+			for _, t := range in.T {
+				u.defs[t]++
+			}
+			switch {
+			case in.Class == CGet && in.What == "take-apart" && len(in.T) == len(in.Fields)+1:
+				u.takes = append(u.takes, in)
+			case in.Class == CNew && in.What == "reuse" && len(in.Args) > 0:
+				u.rebuilds[in.Args[0].V] = append(u.rebuilds[in.Args[0].V], in)
+			}
+		}
+		for _, x := range append(append([]int(nil), bb.Term.Xs...), bb.Term.X) {
+			u.uses[x] = append(u.uses[x], takeUse{nil, -1})
+		}
+	}
+	return u
+}
+
+// fills reports whether v's uses are all field n's operand of one of the
+// rebuilds.
+func (u *takeUseMap) fills(v int, n string, rebuilds []*Instr) bool {
+	for _, x := range u.uses[v] {
+		if x.in == nil || x.k == 0 || !slices.Contains(rebuilds, x.in) || x.in.Fields[x.k-1] != n {
+			return false
+		}
+	}
+	return true
+}
+
+// unchanged reports whether the take's result r of field n goes, itself or
+// through copies of it used nowhere else, into field n of every rebuild
+// and nowhere else.
+func (u *takeUseMap) unchanged(r int, n string, rebuilds []*Instr) bool {
+	via := map[int]bool{r: true}
+	for _, x := range u.uses[r] {
+		switch {
+		case x.in != nil && slices.Contains(rebuilds, x.in):
+			if x.k == 0 || x.in.Fields[x.k-1] != n {
+				return false
+			}
+		case x.in != nil && (x.in.Op == ICopy || x.in.Op == IMove) && len(x.in.T) == 1 &&
+			u.defs[x.in.T[0]] == 1 && u.fills(x.in.T[0], n, rebuilds):
+			via[x.in.T[0]] = true
+		default:
+			return false
+		}
+	}
+	for _, rb := range rebuilds {
+		k := slices.Index(rb.Fields, n)
+		if k < 0 || !via[rb.Args[k+1].V] {
+			return false
+		}
+	}
+	return true
 }
 
 // plainCtorOf is ctorFor's description of a plain constructor call.

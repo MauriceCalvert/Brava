@@ -65,19 +65,21 @@ also the clearest — reach for them before writing the long form by hand.
   bound a range type already enforces, or unrolling a loop goes.
 - **Query chain before manual loop.** Where one fits, a query operator states
   intent in one line that a hand-written accumulate-in-a-loop restates at a lower
-  level. The operators that lower today (§9.5): `where`, `select`, `any`, `all`,
-  `sum`, `average`, `min_by`, `max_by`, `order_by`(`_descending`), `take`,
-  `single`, `to_list`, and `count()`. The rest of the Query library (`group_by`,
-  `reduce`, `distinct`, `first`, `flat_map`, `zip`, …) is not available yet —
-  count *all* keys with a `Map(T, Count)`, not `group_by`. Count one
-  value's occurrences with `xs.where(…).count()`; sum or project a collection with
+  level. The Query library (§17.2) has the operators: `where`, `select`, `any`,
+  `all`, `sum`, `average`, `min_by`, `max_by`, `order_by`(`_descending`), `take`,
+  `single`, `first`, `distinct`, `reduce`, `flat_map`, `zip`, `group_by`,
+  `to_list`, `count()` and the rest of §17.2. Partition by key with `group_by`;
+  count *all* keys with a keyed map (`Map(T, Tally)`, `Tally` a range type of
+  your own). Count one value's occurrences with `xs.where(…).count()`; sum or project a collection with
   `sum` / `select` — never a `for` that tallies or rebuilds the result by hand.
   Drop to an explicit loop only when no available operator fits.
 - **Let the type do the checking.** A range type narrows on assignment and panics
-  on overflow — do not re-check a bound it already guards. Narrow `@T` with `?` and
-  use `value_or` rather than an `if`-NONE-`else`; trust a `require` instead of
-  re-validating its condition in the body.
-- **Standard vocabulary.** Counting → `Map(T, Count)` (there is no Bag); optional →
+  on overflow — do not re-check a bound it already guards. Narrow `@T` with `?`,
+  the one mechanism for absent values (§8.4): a default is the plain value
+  overwritten under an `if x?`; trust a `require` instead of re-validating its
+  condition in the body.
+- **Standard vocabulary.** Counting → a keyed map `Map(T, Tally)` with a range
+  type of your own for the tally (there is no Bag); optional →
   `@T`, fallible → `Result`; resource → `with`; variant dispatch → `case`;
   formatting → f-string; universal constant → named number. Hand-rolling a stdlib
   operation is the tell you have not grepped for it.
@@ -119,7 +121,7 @@ also the clearest — reach for them before writing the long form by hand.
   `g1c, g2c, …`), an `if k == 1 … elsif k == 2 … else` chain dispatching on the
   *values* of a bounded type, or N near-identical blocks where N tracks the type's
   cardinality — that is data, not control flow. Count with a keyed map (there is
-  no Bag — `Map(T, Count)`); index or `case` to dispatch; replace a value→value
+  no Bag — `Map(T, Tally)`, `Tally` a range type of your own); index or `case` to dispatch; replace a value→value
   `if`-chain with a lookup table (`List`/`Map` keyed by the type). One loop over
   the collection then replaces the unrolled copies. (This governs branching over a
   type's *values*; `case` over union *variants* with genuinely distinct logic is

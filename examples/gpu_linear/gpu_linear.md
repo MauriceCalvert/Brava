@@ -107,8 +107,7 @@ fraction prints as `.000`.
 ## Porting notes
 
 - `random_flat` draws with `next_count(g, DRAWS)` and scales the integer
-  into `[-1, 1)`; `next_real` currently returns `0.0` on every call
-  (library bug), which would make every tensor zero.
+  into `[-1, 1)`.
 - The weight bound is computed in a wide real type (`FanScale`) and
   narrowed with a checked conversion; values are narrowed from binary64
   to `Single` with `round(x, to = Single, mode = HalfEven)` (a conversion

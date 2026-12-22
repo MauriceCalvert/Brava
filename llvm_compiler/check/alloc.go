@@ -114,6 +114,10 @@ type EffectTable struct {
 	// ConstCR maps each package constant of a checked unit to that unit's
 	// CheckResult (a constant of one package read by another's initialiser).
 	ConstCR map[*parse.ConstDecl]*CheckResult
+	// DeclPkg is the package qualifier of each function and constant a
+	// checked unit declares (not the nested functions): the name a
+	// reference list gives a target (references.go).
+	DeclPkg map[parse.Node]string
 }
 
 // NewEffectTable returns an empty table.
@@ -181,6 +185,12 @@ func (t *EffectTable) Merge(o *EffectTable) {
 	for cd, cr := range o.ConstCR {
 		t.ConstCR[cd] = cr
 	}
+	if len(o.DeclPkg) > 0 && t.DeclPkg == nil {
+		t.DeclPkg = map[parse.Node]string{}
+	}
+	for n, pkg := range o.DeclPkg {
+		t.DeclPkg[n] = pkg
+	}
 	for pkg, byName := range o.PackageFuncs {
 		if t.PackageFuncs == nil {
 			t.PackageFuncs = map[string]map[string][]*parse.FunctionDecl{}
@@ -231,6 +241,16 @@ func (c *checker) registerFuncOwners() {
 		}
 	}
 	pkg := c.packageQualifier()
+	if t.DeclPkg == nil {
+		t.DeclPkg = map[parse.Node]string{}
+	}
+	refPkg := c.referenceQualifier()
+	for _, fd := range topFunctions(c.file) {
+		t.DeclPkg[fd] = refPkg
+	}
+	for _, cd := range fileConstants(c.file) {
+		t.DeclPkg[cd] = refPkg
+	}
 	byName := t.PackageFuncs[pkg]
 	if byName == nil {
 		byName = map[string][]*parse.FunctionDecl{}
@@ -1071,13 +1091,26 @@ func (c *checker) mayBeReal(e parse.Expr) bool {
 	return false
 }
 
+// unitStripped: e without the unit operand erasure left in it (`x / T'unit` is `x * 1`, ErasedQuantity). A value of
+// a placeholder T is in [T] and a computed power takes plain operands (R-02-UNIT-7, R-11-TYPEPARAM-5), so
+// the operand of a generic power is written `x / T'unit`: the placeholder's value with its unit taken off.
+func unitStripped(e parse.Expr) parse.Expr {
+	for {
+		n, ok := ErasedQuantity(e)
+		if !ok {
+			return e
+		}
+		e = n
+	}
+}
+
 // restsOnLibraryAxiom: x is an operation whose proof rests on a library
 // axiom (R-14-NOAXIOM-2): a power `x ** y` on an approximate base whose
 // exponent is of an approximate type and not the literal `0.0` — the proof
 // layer bounds it only by the margin of R-17-MATH-11, from the axioms of
 // `ln` and `**` (R-17-MATH-15).
 func (c *checker) restsOnLibraryAxiom(x *parse.BinaryExpr) bool {
-	if x.Op != scan.STARSTAR || !c.mayBeReal(x.Left) || !c.mayBeReal(x.Right) {
+	if x.Op != scan.STARSTAR || !c.mayBeReal(unitStripped(x.Left)) || !c.mayBeReal(unitStripped(x.Right)) {
 		return false
 	}
 	if lit, ok := x.Right.(*parse.RealLiteral); ok {

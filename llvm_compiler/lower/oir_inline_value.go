@@ -56,6 +56,7 @@ package lower
 // convention of sub-step 7.5 to be passed as the block itself.
 
 import (
+	"strconv"
 	"strings"
 
 	"bravac/check"
@@ -66,15 +67,67 @@ import (
 // inlineValues picks the by-value group variables of the function (e.fgroup
 // entries with inl set). Off (testInlineValues 0) it does nothing.
 func (e *oirEmitter) inlineValues() {
-	l := e.l
-	if l.testInlineValues <= 0 || e.fd.Yields || e.coro || e.nest != nil {
+	if e.l.testInlineValues <= 0 || e.fd.Yields || e.coro || e.nest != nil {
+		e.vpFallback(nil)
 		return
 	}
-	cand := map[int]*inlineInfo{}
+	p := &inlPass{e: e, cand: map[int]*inlineInfo{}, isVP: map[int]bool{}, isMP: map[int]bool{}, opt: map[int]bool{}}
+	p.candidates()
+	if len(p.cand) == 0 {
+		e.vpFallback(p.cand)
+		return
+	}
+	p.collectSites()
+	for {
+		p.changed = false
+		p.round()
+		if !p.changed {
+			break
+		}
+	}
+	e.vpFallback(p.cand)
+	p.install()
+}
+
+// inlSite is one instruction or terminator of the function.
+type inlSite struct {
+	bi int
+	in *oir.Instr
+	t  *oir.Term
+}
+
+// inlPass is the choice of by-value variables (inlineValues): the candidates,
+// narrowed round by round until no use rules one out.
+type inlPass struct {
+	e       *oirEmitter
+	cand    map[int]*inlineInfo
+	opt     map[int]bool // the `@T` variables held by value (inline_value_opt.go)
+	isVP    map[int]bool // the payload-pointer parameters of a by-value-parameter variant (sub-step 7.5)
+	isMP    map[int]bool // the writable ones, the `mutable` parameters: the caller's block, in and out (sub-step 7.7)
+	sites   []inlSite
+	changed bool
+	boxes   map[int]int   // the boxing uses of each variable
+	boxAt   map[int][]int // their blocks
+	defAt   map[int][]int // the blocks of its definitions
+	callDef map[int]bool  // the variables a call defines (sub-step 7.4)
+}
+
+// drop takes v out of the candidates.
+func (p *inlPass) drop(v int) {
+	if _, ok := p.cand[v]; ok {
+		delete(p.cand, v)
+		p.changed = true
+	}
+}
+
+// candidates fills cand and isVP with the group and union variables that may
+// be held by value.
+func (p *inlPass) candidates() {
+	e := p.e
 	captured := map[string]bool{}
 	oir.Walk(e.fd, func(n parse.Node) bool {
 		if ns, ok := n.(*parse.NestedFuncStmt); ok {
-			for _, name := range l.oirBuilder().Captures(ns.Decl) {
+			for _, name := range e.l.oirBuilder().Captures(ns.Decl) {
 				captured[name] = true
 			}
 			return false
@@ -83,172 +136,293 @@ func (e *oirEmitter) inlineValues() {
 	})
 	for v, vr := range e.f.Vars {
 		ti := e.ti[v]
-		if ti == nil || ti.Kind != check.TkGroup || !e.used[v] || e.ll[v] != "ptr" || e.frame[v] != nil || e.linear[v] ||
+		if ti == nil || (ti.Kind != check.TkGroup && !unionLike(ti) && optionalElem(ti) == nil) || !e.used[v] || e.ll[v] != "ptr" || e.frame[v] != nil || e.linear[v] ||
 			e.fieldLit[v] != nil || e.token[v] || e.iter[v] != nil || captured[vr.Name] {
 			continue
 		}
-		if _, isParam := e.params[v]; isParam {
-			continue
+		if pi, isParam := e.params[v]; isParam {
+			// a parameter is a block only where it is a payload pointer
+			// (the variant of sub-step 7.5) and the function does not own it;
+			// a `mutable` one is the caller's block, written in place (7.7)
+			if _, vp := e.vpParamIndex(v); !vp || e.f.Params[pi].Own {
+				continue
+			}
+			if e.f.Params[pi].Loan {
+				p.isMP[v] = true
+			} else {
+				p.isVP[v] = true
+			}
 		}
-		info, ok := l.byValueGroup(ti)
-		if !ok {
-			continue
+		if info, opt, ok := p.candInfo(ti); ok {
+			p.cand[v] = info
+			p.opt[v] = opt
 		}
-		cand[v] = info
 	}
-	if len(cand) == 0 {
+}
+
+// collectSites lists every instruction and terminator, reachable or not (a
+// landing may hold a use).
+func (p *inlPass) collectSites() {
+	for bi, b := range p.e.f.Blocks {
+		for _, in := range b.Instrs {
+			p.sites = append(p.sites, inlSite{bi: bi, in: in})
+		}
+		p.sites = append(p.sites, inlSite{bi: bi, t: &p.e.f.Blocks[bi].Term})
+	}
+}
+
+func (p *inlPass) sameType(a, b int) bool {
+	return p.e.l.sameInlineType(unopt(p.e.ti[a]), unopt(p.e.ti[b]))
+}
+
+// ctorDef reports whether in constructs a by-value variable in place: a group
+// literal or copy with changes, a variant of a union (`V(f = x)`,
+// constructVariant) or a bare nullary one (nullaryVariant), written into the
+// block.
+func (p *inlPass) ctorDef(in *oir.Instr) bool {
+	e := p.e
+	if in.Op == oir.IOp && len(in.T) == 1 && unionLike(e.ti[in.T[0]]) {
+		switch {
+		case in.Class == oir.CNew && in.What == "construct":
+			call, ok := in.Src.(*parse.CallExpr)
+			return ok && !call.CtorTemplate
+		case in.Class == oir.CPrim && strings.HasPrefix(in.What, "constant:"):
+			return true
+		case in.Class == oir.CNew && in.What == "inject":
+			return true // a member of a union `A | B`, written into the block (sub-step 7.6)
+		case in.Class == oir.CCall:
+			call, ok := in.Src.(*parse.CallExpr)
+			return ok && resultInst(e.ti[in.T[0]]) && check.ResultCtorTag(e.l.cr, call) >= 0
+		}
+		return false
+	}
+	if in.Op != oir.IOp || len(in.T) != 1 || !(in.Class == oir.CNew || in.Class == oir.CUpdate && in.What == "copy-with-changes") {
+		return false
+	}
+	call, ok := in.Src.(*parse.CallExpr)
+	return ok && !call.CtorTemplate
+}
+
+// round classifies every use of every candidate once, then settles the
+// boxing uses against the definitions.
+func (p *inlPass) round() {
+	p.boxes, p.boxAt, p.defAt, p.callDef = map[int]int{}, map[int][]int{}, map[int][]int{}, map[int]bool{}
+	for _, s := range p.sites {
+		if s.t != nil {
+			p.term(s)
+			continue
+		}
+		p.defs(s)
+		seen := map[int]bool{}
+		for i, a := range s.in.Args {
+			if _, ok := p.cand[a.V]; ok {
+				p.use(s, i, a, seen)
+			}
+		}
+	}
+	p.settle()
+}
+
+// term is a terminator's use: a returned variable is boxed (or copied into
+// the caller's block by a result-slot variant), a panicked one stays by
+// reference.
+func (p *inlPass) term(s inlSite) {
+	e, l := p.e, p.e.l
+	switch s.t.Tag {
+	case oir.TRet:
+		for _, x := range s.t.Xs {
+			if _, ok := p.cand[x]; !ok {
+				continue
+			}
+			if len(s.t.Xs) != 1 || s.t.InTry || e.retMade[x] || p.isVP[x] || p.isMP[x] {
+				p.drop(x) // (a payload-pointer parameter is the caller's: a result is a copy of it)
+				continue
+			}
+			if l.curSret != "" {
+				// the result-slot variant of a function whose result is
+				// held by value (sub-step 7.4) copies the block into the
+				// caller's: native, no box; any other variant keeps the
+				// variable by reference
+				if rt := returnType(l.cr, e.fd); !l.vretByValue(rt) || !l.sameHeld(e.ti[x], rt) {
+					p.drop(x)
+				}
+				continue
+			}
+			p.boxes[x]++
+			p.boxAt[x] = append(p.boxAt[x], s.bi)
+		}
+	case oir.TPanic:
+		p.drop(s.t.X)
+	}
+}
+
+// defs is the definitions an instruction makes of candidates: a construction,
+// a call whose callee writes its result into the block, or a move or copy
+// from another by-value variable; any other definition keeps the variable by
+// reference.
+func (p *inlPass) defs(s inlSite) {
+	e, l, in := p.e, p.e.l, s.in
+	for _, t := range in.T {
+		if _, ok := p.cand[t]; !ok {
+			continue
+		}
+		if p.isVP[t] {
+			p.drop(t) // a parameter is defined once, by the caller: its block is not written
+			continue
+		}
+		switch {
+		case p.opt[t]:
+			if !p.optDef(in) && !p.optCallDef(in, t) && !(isMoveLike(in) && in.Args[0].V != t && p.moveOK(t, in.Args[0].V)) {
+				p.drop(t)
+				continue
+			}
+		case p.ctorDef(in):
+		case e.vretDef(in) != nil && l.sameInlineType(e.ti[t], returnType(l.cr, e.vretDef(in))):
+			// a call whose callee writes its result into the block
+			p.callDef[t] = true
+		case isMoveLike(in) && in.Args[0].V != t && p.moveOK(t, in.Args[0].V):
+		default:
+			p.drop(t)
+			continue
+		}
+		p.defAt[t] = append(p.defAt[t], s.bi)
+	}
+}
+
+// use classifies operand i (a, a candidate) of the instruction: a native use
+// reads the block in place, a boxing use takes a heap copy at a raising
+// consumer, any other drops the candidate.
+func (p *inlPass) use(s inlSite, i int, a oir.Arg, seen map[int]bool) {
+	e, in := p.e, s.in
+	if isMoveLike(in) {
+		if d := in.T[0]; d != a.V && p.moveOK(d, a.V) {
+			if p.isVP[a.V] && in.Op != oir.ICopy {
+				p.drop(a.V) // a move out of the caller's block would take its reference
+			}
+			return // by value into by value: a memcpy
+		}
+		p.drop(a.V) // into a by-reference variable: a move has no panic edge for a heap copy
 		return
 	}
-	// every instruction and terminator, reachable or not (a landing may
-	// hold a use)
-	type site struct {
-		bi int
-		in *oir.Instr
-		t  *oir.Term
+	if p.isMP[a.V] && p.readsRef(in, a) {
+		p.drop(a.V) // a read of a loan's reference is a retain where the take of a local is a move (design 15)
+		return
 	}
-	var sites []site
-	for bi, b := range e.f.Blocks {
-		for _, in := range b.Instrs {
-			sites = append(sites, site{bi: bi, in: in})
+	if p.native(in, i, a) {
+		return
+	}
+	if p.isVP[a.V] && in.Op == oir.IOp && in.Class == oir.CUpdate && in.What == "copy-with-changes" {
+		p.drop(a.V) // the update would give back the template's reference, which is the caller's
+		return
+	}
+	if in.Op != oir.IOp || !in.Raise || a.M != oir.Val || seen[a.V] || !e.inlBoxable(in) || len(in.Rets) > 0 || inlConsumes(in) {
+		p.drop(a.V)
+		return
+	}
+	seen[a.V] = true
+	p.boxes[a.V]++
+	p.boxAt[a.V] = append(p.boxAt[a.V], s.bi)
+}
+
+// native reports whether operand i of in reads the candidate a in place.
+func (p *inlPass) native(in *oir.Instr, i int, a oir.Arg) bool {
+	e := p.e
+	un := p.cand[a.V].un != nil
+	switch {
+	case in.Op == oir.IDrop:
+		return true
+	case in.Op == oir.IOp && in.Class == oir.CGet && a.M == oir.Val && strings.HasPrefix(in.What, "field:") && len(in.Args) == 1 && (!un || e.unionFieldRead(in)):
+		return true
+	case p.opt[a.V] && i == 0 && in.Op == oir.IOp && in.Class == oir.CPrim && in.What == "exists":
+		return true // the presence test reads the slot
+	case un && (e.unionCaseSubject(in, i) || e.unionNarrowRead(in, i)):
+		return true // the tag of a union value tested by a `case` arm, or the member it narrowed it to (sub-step 7.6)
+	case !un && in.Op == oir.IOp && in.Class == oir.CPrim && in.What == "binary" && isGroupEquality(in):
+		return true
+	case in.Op == oir.IOp && in.Class == oir.CUpdate && in.What == "copy-with-changes" && i == 0 && !p.isVP[a.V]:
+		return true
+	}
+	// a payload-pointer argument of a call through the variant (sub-step 7.5),
+	// whose writable positions are all by-value variables (7.7)
+	return e.vpNative(in, a.V) && p.mutArgsHeld(in)
+}
+
+// mutArgsHeld reports whether every operand at a writable position of the
+// callee of in is a candidate: a call through the variant lends the blocks of
+// those, and an operand kept by reference has none (sub-step 7.7).
+func (p *inlPass) mutArgsHeld(in *oir.Instr) bool {
+	fd := p.e.vpDef(in)
+	return fd != nil && p.e.vpMutHeld(in, fd, func(v int) bool { return p.cand[v] != nil })
+}
+
+// readsRef reports whether in reads the reference field of the group a: the
+// take of 7.3 moves that read out of a local, and a loan is given back whole.
+func (p *inlPass) readsRef(in *oir.Instr, a oir.Arg) bool {
+	info := p.cand[a.V]
+	if info == nil || info.lay == nil || info.refTI == nil {
+		return false
+	}
+	if in.Op != oir.IOp || in.Class != oir.CGet || a.M != oir.Val || !strings.HasPrefix(in.What, "field:") {
+		return false
+	}
+	for _, c := range info.lay.Components {
+		if c.Ref && in.What == "field:"+c.Name {
+			return true
 		}
-		sites = append(sites, site{bi: bi, t: &e.f.Blocks[bi].Term})
 	}
-	sameType := func(a, b int) bool {
-		ga, ok1 := l.layoutForTypeInfo(e.ti[a])
-		gb, ok2 := l.layoutForTypeInfo(e.ti[b])
-		return ok1 && ok2 && ga.typeName == gb.typeName
-	}
-	ctorDef := func(in *oir.Instr) bool {
-		if in.Op != oir.IOp || len(in.T) != 1 || !(in.Class == oir.CNew || in.Class == oir.CUpdate && in.What == "copy-with-changes") {
-			return false
+	return false
+}
+
+// settle drops the candidates whose boxing uses do not fit their
+// definitions: a call's result that is only boxed again, more than one box,
+// a box in a loop its definition is not in.
+func (p *inlPass) settle() {
+	e := p.e
+	for v := range p.cand {
+		if p.callDef[v] && p.boxes[v] > 0 {
+			// a call's result that is only boxed again would cost a
+			// copy where the callee's cell was handed on
+			p.drop(v)
+			continue
 		}
-		call, ok := in.Src.(*parse.CallExpr)
-		return ok && !call.CtorTemplate
-	}
-	for {
-		changed := false
-		drop := func(v int) {
-			if _, ok := cand[v]; ok {
-				delete(cand, v)
-				changed = true
-			}
+		if p.boxes[v] > 1 {
+			p.drop(v)
+			continue
 		}
-		boxes := map[int]int{}     // the boxing uses of each variable
-		boxAt := map[int][]int{}   // their blocks
-		defAt := map[int][]int{}   // the blocks of its definitions
-		callDef := map[int]bool{} // the variables a call defines (sub-step 7.4)
-		for _, s := range sites {
-			if s.t != nil {
-				switch s.t.Tag {
-				case oir.TRet:
-					for _, x := range s.t.Xs {
-						if _, ok := cand[x]; !ok {
-							continue
-						}
-						if len(s.t.Xs) != 1 || s.t.InTry || e.retMade[x] {
-							drop(x)
-							continue
-						}
-						if l.curSret != "" {
-							// the result-slot variant of a function whose result is
-							// held by value (sub-step 7.4) copies the block into the
-							// caller's: native, no box; any other variant keeps the
-							// variable by reference
-							if rt := returnType(l.cr, e.fd); !l.vretByValue(rt) || !l.sameCellLayout(e.ti[x], rt) {
-								drop(x)
-							}
-							continue
-						}
-						boxes[x]++
-						boxAt[x] = append(boxAt[x], s.bi)
-					}
-				case oir.TPanic:
-					drop(s.t.X)
-				}
+		for _, bu := range p.boxAt[v] {
+			if (p.isVP[v] || p.isMP[v]) && e.reachesBlock(bu, bu) {
+				p.drop(v) // a copy per iteration where one at the entry would do
 				continue
 			}
-			in := s.in
-			for _, t := range in.T {
-				if _, ok := cand[t]; !ok {
-					continue
-				}
-				switch {
-				case ctorDef(in):
-				case e.vretDef(in) != nil && l.sameCellLayout(e.ti[t], returnType(l.cr, e.vretDef(in))):
-					// a call whose callee writes its result into the block
-					callDef[t] = true
-				case isMoveLike(in) && in.Args[0].V != t &&
-					cand[in.Args[0].V] != nil && sameType(t, in.Args[0].V):
-				default:
-					drop(t)
-					continue
-				}
-				defAt[t] = append(defAt[t], s.bi)
-			}
-			seen := map[int]bool{}
-			for i, a := range in.Args {
-				if _, ok := cand[a.V]; !ok {
-					continue
-				}
-				if isMoveLike(in) {
-					if d := in.T[0]; cand[d] != nil && sameType(d, a.V) && d != a.V {
-						continue // by value into by value: a memcpy
-					}
-					drop(a.V) // into a by-reference variable: a move has no panic edge for a heap copy
-					continue
-				}
-				switch {
-				case in.Op == oir.IDrop:
-					continue
-				case in.Op == oir.IOp && in.Class == oir.CGet && a.M == oir.Val && strings.HasPrefix(in.What, "field:") && len(in.Args) == 1:
-					continue
-				case in.Op == oir.IOp && in.Class == oir.CPrim && in.What == "binary" && isGroupEquality(in):
-					continue
-				case in.Op == oir.IOp && in.Class == oir.CUpdate && in.What == "copy-with-changes" && i == 0:
-					continue
-				}
-				if in.Op != oir.IOp || !in.Raise || a.M != oir.Val || seen[a.V] || !e.inlBoxable(in) || len(in.Rets) > 0 || inlConsumes(in) {
-					drop(a.V)
-					continue
-				}
-				seen[a.V] = true
-				boxes[a.V]++
-				boxAt[a.V] = append(boxAt[a.V], s.bi)
-			}
-		}
-		for v := range cand {
-			if callDef[v] && boxes[v] > 0 {
-				// a call's result that is only boxed again would cost a
-				// copy where the callee's cell was handed on
-				drop(v)
-				continue
-			}
-			if boxes[v] > 1 {
-				drop(v)
-				continue
-			}
-			for _, bu := range boxAt[v] {
-				if e.reachesBlock(bu, bu) {
-					for _, bd := range defAt[v] {
-						if !e.reachesBlock(bd, bu) || !e.reachesBlock(bu, bd) {
-							drop(v)
-						}
+			if e.reachesBlock(bu, bu) {
+				for _, bd := range p.defAt[v] {
+					if !e.reachesBlock(bd, bu) || !e.reachesBlock(bu, bd) {
+						p.drop(v)
 					}
 				}
 			}
 		}
-		if !changed {
-			break
-		}
 	}
-	for v, info := range cand {
+}
+
+// install makes the surviving candidates by-value variables of the function.
+func (p *inlPass) install() {
+	e := p.e
+	for v, info := range p.cand {
 		if e.fgroup == nil {
 			e.fgroup = map[int]*frameGroup{}
 		}
-		e.fgroup[v] = &frameGroup{gl: info.gl, inl: info}
-		if info.lay.Refs == 1 {
+		e.fgroup[v] = &frameGroup{gl: info.gl, inl: info, opt: p.opt[v]}
+		if p.isVP[v] || p.isMP[v] {
+			// the caller's block: read in place, its reference the caller's
+			// (no take); a writable one (7.7) is written in place too, the
+			// caller's variable being a by-value variable of the same type
+			e.fgroup[v].value = paramReg(e.fd.Params[e.params[v]].Name.Name)
+			continue
+		}
+		if info.un == nil && info.lay.Refs == 1 {
 			e.inlineTake(v, info, func(f func(bi int, in *oir.Instr, t *oir.Term)) {
-				for _, s := range sites {
+				for _, s := range p.sites {
 					f(s.bi, s.in, s.t)
 				}
 			})
@@ -425,7 +599,7 @@ func (e *oirEmitter) inlEscapes(in *oir.Instr) (after func()) {
 		if e.escape == nil {
 			e.escape = map[int]value{}
 		}
-		box := value{reg: e.l.boxBlockCopy(fg.inl, fg.value), ty: "ptr"}
+		box := value{reg: e.boxVar(a.V, fg, true), ty: "ptr"}
 		e.escape[a.V] = box
 		boxed = append(boxed, a.V)
 		if e.escapeDrop == nil {
@@ -498,15 +672,53 @@ func (e *oirEmitter) inlBoxable(in *oir.Instr) bool {
 // block in place (the native uses of inlineValues).
 func (e *oirEmitter) inlNative(in *oir.Instr, k int) bool {
 	a := in.Args[k]
+	un := false
+	if fg := e.fgroup[a.V]; fg != nil && fg.inl != nil {
+		un = fg.inl.un != nil
+	}
 	switch {
-	case in.Class == oir.CGet && a.M == oir.Val && strings.HasPrefix(in.What, "field:") && len(in.Args) == 1:
+	case k == 0 && in.Class == oir.CPrim && in.What == "exists" && e.fgroup[a.V] != nil && e.fgroup[a.V].opt:
 		return true
+	case in.Class == oir.CGet && a.M == oir.Val && strings.HasPrefix(in.What, "field:") && len(in.Args) == 1:
+		return !un || e.unionFieldRead(in)
+	case e.vpNative(in, a.V):
+		return true // (a payload pointer of a call through the variant, sub-step 7.5)
+	case un:
+		return e.unionCaseSubject(in, k) || e.unionNarrowRead(in, k)
 	case in.Class == oir.CPrim && in.What == "binary" && isGroupEquality(in):
 		return true
 	case in.Class == oir.CUpdate && in.What == "copy-with-changes" && k == 0:
 		return true
 	}
 	return false
+}
+
+// vpFallback refuses the emission of a by-value-parameter variant whose
+// payload-pointer parameters are not all kept as blocks (cand): the ones
+// that are not are boxed once at the entry and owned from there, which the
+// builder needs to know (oirEmitOne builds again, vpForce). Nothing for a
+// function that is not a variant.
+func (e *oirEmitter) vpFallback(cand map[int]*inlineInfo) {
+	if e.l.curVP == nil {
+		return
+	}
+	var fb, mut []string
+	for pi, p := range e.f.Params {
+		if _, vp := e.vpParamIndex(p.V); !vp || !e.used[p.V] || p.Own || cand[p.V] != nil {
+			continue
+		}
+		if p.Loan {
+			mut = append(mut, strconv.Itoa(pi)) // (a loan cannot be boxed at the entry: the variant loses it, 7.7)
+			continue
+		}
+		fb = append(fb, strconv.Itoa(pi))
+	}
+	if len(mut) > 0 {
+		e.refuse("vp-mutable:%s", strings.Join(mut, ","))
+	}
+	if len(fb) > 0 {
+		e.refuse("vp-fallback:%s", strings.Join(fb, ","))
+	}
 }
 
 // inlMove is a move or copy out of a by-value variable: into another
@@ -525,14 +737,14 @@ func (e *oirEmitter) inlMove(in *oir.Instr, src *frameGroup) {
 			e.l.emitBlockCopy(dst.inl, dst.value, src.value)
 			e.l.storeNullRef(src.inl, src.value)
 		}
-		e.store(t, value{reg: dst.value, ty: "ptr"})
+		e.store(t, e.presentIn(t, dst, in.Args[0].V, src))
 		return
 	}
 	if copied {
-		e.store(t, value{reg: e.l.boxBlockCopy(src.inl, src.value), ty: "ptr"})
+		e.store(t, value{reg: e.boxVar(in.Args[0].V, src, true), ty: "ptr"})
 		return
 	}
-	cell := e.l.boxBlock(src.inl, src.value)
+	cell := e.boxVar(in.Args[0].V, src, false)
 	e.l.storeNullRef(src.inl, src.value)
 	e.store(t, value{reg: cell, ty: "ptr"})
 }
@@ -606,21 +818,23 @@ func (e *oirEmitter) vretDef(in *oir.Instr) *parse.FunctionDecl {
 // reference retained) and released.
 func (e *oirEmitter) retByValue(x int, sret string, info *inlineInfo) {
 	l := e.l
-	xt := e.ti[x]
-	if xt != nil && xt.Kind == check.TkRef && xt.Elem != nil {
-		xt = xt.Elem // a narrowed `@T` (`if r? return r`): the same cell
-	}
-	if !l.sameCellLayout(xt, e.retTI) {
+	// (a narrowed `@T`, `if r? return r`, is the same cell; an `@T` result takes
+	// an optional or a value, and is null where the result is absent)
+	if !l.sameHeld(e.ti[x], e.retTI) {
 		panic("lower: the result variable's layout is not the result's (value-representation step 7.4)")
 	}
 	if fg := e.fgroup[x]; fg != nil && fg.inl != nil {
 		l.emitBlockCopy(info, sret, fg.value)
-		e.emit("ret ptr %s", sret)
+		e.emit("ret ptr %s", e.retPresent(x, fg, sret))
 		return
 	}
 	v := e.load(x)
 	if v.ty != "ptr" || e.frame[x] != nil || e.linear[x] {
 		panic("lower: a by-value result that is not a cell pointer (value-representation step 7.4)")
+	}
+	if optionalElem(e.retTI) != nil {
+		e.retOptCell(x, v, sret, info)
+		return
 	}
 	l.unboxBlock(info, sret, v.reg)
 	e.drop(v, e.ti[x])
@@ -635,8 +849,7 @@ func (e *oirEmitter) inlAdopt(v int, fg *frameGroup, x value) {
 	if x.ty != "ptr" {
 		panic("lower: a by-value call result that is not a pointer (value-representation step 7.4)")
 	}
-	e.l.unboxBlock(fg.inl, fg.value, x.reg)
-	e.drop(x, e.ti[v])
+	e.adoptCell(v, fg, x)
 }
 
 // inlConsumes reports whether in consumes an operand. The heap copy of a
@@ -653,4 +866,39 @@ func inlConsumes(in *oir.Instr) bool {
 		}
 	}
 	return false
+}
+
+// callGuards arms the two checks of a call that crosses a by-value boundary
+// and returns the one that closes them (deferred by instr): a by-value
+// argument read in place by the callee's variant must be written through it
+// by emitCall (sub-step 7.5), and a call defining a by-value variable must
+// store its result in the block or adopt it (sub-step 7.4); a lowerer defect
+// of either kind is loud, never a dangling pointer or a lost result. A panic
+// already in flight (a refusal) passes through.
+func (e *oirEmitter) callGuards(in *oir.Instr) func() {
+	vp := e.vpDef(in) != nil && e.vpUseNative(in)
+	if vp {
+		e.vpExpect = in
+	}
+	def := false
+	if in.Op == oir.IOp && in.Class == oir.CCall && len(in.T) == 1 {
+		if fg := e.fgroup[in.T[0]]; fg != nil && fg.inl != nil {
+			e.inlDefOn, e.inlDefV, e.inlStored = true, in.T[0], false
+			def = true
+		}
+	}
+	return func() {
+		if r := recover(); r != nil {
+			panic(r)
+		}
+		if vp && e.vpExpect == in {
+			panic("lower: a by-value argument was not passed through the by-value-parameter variant (value-representation step 7.5): " + calleeNameOf(in.Src.(*parse.CallExpr)))
+		}
+		if def {
+			if !e.inlStored {
+				panic("lower: a call defining a by-value variable did not store its result (value-representation step 7.4): " + calleeNameOf(in.Src.(*parse.CallExpr)))
+			}
+			e.inlDefOn = false
+		}
+	}
 }

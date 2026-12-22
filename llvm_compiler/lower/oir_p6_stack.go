@@ -367,10 +367,7 @@ func (l *lowerer) twinFrameEntry(sym string, tw *ir.Function) bool {
 		l.staticStrs[l.stringIdx[label]] = true
 		name = staticStringRef(str[len("@.str."):])
 	}
-	g := fmt.Sprintf("@brava_ft.t%d", len(l.ftEntries))
-	l.b.Mod.AddGlobal(fmt.Sprintf("%s = internal constant { ptr, ptr } { ptr %s, ptr %s }, section %q, align 8",
-		g, tw.Sig.Name, name, l.frameTableSection()))
-	l.usedGlobals = append(l.usedGlobals, "ptr "+g)
+	l.b.Mod.AddGlobal(l.frameEntryDef(tw.Sig.Name, name))
 	l.ftEntries = append(l.ftEntries, ftEntry{sym: tw.Sig.Name, label: label})
 	return true
 }
@@ -437,9 +434,9 @@ func p6RaiseReserve(fn *ir.Function, extra int64) {
 // ABI and no check of its own (finding #2335).
 func p6TwinSym(sym string, raises bool) string {
 	if raises {
-		return p6SymSuffix(sym, ".leaf")
+		return p6SymSuffix(sym, SuffixLeaf)
 	}
-	return p6SymSuffix(sym, ".nr")
+	return p6SymSuffix(sym, SuffixNR)
 }
 
 // p6SymSuffix is sym with suffix appended to its name (inside the quotes
@@ -460,9 +457,9 @@ func (l *lowerer) p6Twin(fn *ir.Function, sym string, raises bool) *ir.Function 
 	sig := fn.Sig.Clone()
 	sig.Linkage = []string{"internal"}
 	sig.Name = p6TwinSym(sym, raises)
-	suffix := ".nr"
+	suffix := SuffixNR
 	if raises {
-		suffix = ".leaf"
+		suffix = SuffixLeaf
 	}
 	tw := &ir.Function{Name: fn.Name + suffix, Sig: sig}
 	for _, b := range fn.Blocks {

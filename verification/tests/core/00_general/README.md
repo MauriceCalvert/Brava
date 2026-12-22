@@ -49,6 +49,7 @@ Up: [`verification/tests/core/`](../README.md) · [Repository README](../../../.
 | [`R-00-PURITY-6/`](R-00-PURITY-6/README.md) | Fixtures for rule R-00-PURITY-6. |
 | [`R-00-REALPOW-1/`](R-00-REALPOW-1/README.md) | Fixtures for rule R-00-REALPOW-1. |
 | [`R-00-REALPOW-2/`](R-00-REALPOW-2/README.md) | Fixtures for rule R-00-REALPOW-2. |
+| [`R-00-REPR-1/`](R-00-REPR-1/README.md) | Fixtures for rule R-00-REPR-1. |
 | [`R-00-REPR-2/`](R-00-REPR-2/README.md) | Fixtures for rule R-00-REPR-2. |
 | [`R-00-SEM_ARITH-1/`](R-00-SEM_ARITH-1/README.md) | Fixtures for rule R-00-SEM_ARITH-1. |
 | [`R-00-SEM_BOOL-1/`](R-00-SEM_BOOL-1/README.md) | Fixtures for rule R-00-SEM_BOOL-1. |

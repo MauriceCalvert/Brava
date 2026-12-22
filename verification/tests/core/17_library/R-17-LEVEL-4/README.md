@@ -10,3 +10,4 @@ Conformance fixtures for rule `R-17-LEVEL-4`, defined in [its specification chap
 |---|---|
 | [`neg_level.brava`](neg_level.brava) | Is rejected (checks R-17-LEVEL-4). |
 | [`run_inverse.brava`](run_inverse.brava) | Compiles and runs to the expected output (checks R-17-LEVEL-4). |
+| [`run_inverse_single.brava`](run_inverse_single.brava) | Compiles and runs to the expected output (checks R-17-LEVEL-4). |

@@ -7,8 +7,11 @@ Up: [`verification/`](../README.md) · [Repository README](../../README.md)
 | Name | Description |
 |---|---|
 | [`cache.go`](cache.go) |  |
+| [`coreseed.go`](coreseed.go) |  |
+| [`coreseed_test.go`](coreseed_test.go) |  |
 | [`guard.go`](guard.go) |  |
 | [`guard_test.go`](guard_test.go) |  |
+| [`guard_windows_test.go`](guard_windows_test.go) |  |
 | [`heaplive_test.go`](heaplive_test.go) |  |
 | [`main.go`](main.go) |  |
 | [`main_test.go`](main_test.go) |  |

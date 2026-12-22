@@ -47,7 +47,7 @@ func BuildUniverse() *Scope {
 	// the name and kind during resolution. Signatures will be filled
 	// in when the checker is extended.
 	for _, name := range builtinFunctions {
-		u.Define(&Symbol{Name: name, Kind: SymFunction, Visibility: Public})
+		u.Define(&Symbol{Name: name, Kind: SymFunction, Visibility: Public, Sigs: builtinSignatures(name)})
 	}
 
 	// Standard contract names.
@@ -309,8 +309,12 @@ func buildPreludeUniverse(u *Scope) {
 	// (ChannelDirection: Send, Receive) share the names, and a bare
 	// `Panic.Send` could not say which it meant (finding #1930).
 	defineIn(panicMembers, &Symbol{Name: "DeadlockCall", Kind: SymType, Type: typeDeadlockCall})
-	defineIn(panicMembers, &Symbol{Name: "SinkResult", Kind: SymType, Type: typeSinkResult})
-	defineIn(panicMembers, &Symbol{Name: "SinkOptions", Kind: SymType, Type: typeSinkOptions})
+	for _, st := range []struct {
+		name string
+		ti   *TypeInfo
+	}{{"SinkResult", typeSinkResult}, {"SinkOptions", typeSinkOptions}, {"SinkPriority", typeSinkPriority}} {
+		defineIn(panicMembers, &Symbol{Name: st.name, Kind: SymType, Type: st.ti})
+	}
 	soSym := &Symbol{Name: "SinkOutcome", Kind: SymType, Type: sinkOutcome}
 	defineIn(panicMembers, soSym)
 	for _, vn := range []string{"Continue", "Stop", "StopSuppressPropagation"} {
@@ -442,9 +446,13 @@ var (
 	// ExitCode is Core's standard range `type ExitCode is 0..255`
 	// (R-12-PRELUDE-2, §14.1 R-14-MAIN-3): main's exit code (#1263).
 	typeExitCode = &TypeInfo{Kind: TkRange, Named: true, Low: 0, High: 255, BoundsExact: true}
-	typeList     = &TypeInfo{Kind: TkSequence}
-	typeMap      = &TypeInfo{Kind: TkCollection}
-	typeSet      = &TypeInfo{Kind: TkSet}
+
+	// typeSinkPriority is Panic.SinkPriority, `-1_000..1_000` (R-15-REG-2,
+	// R-15-REG-6): the type of SinkOptions.priority.
+	typeSinkPriority = &TypeInfo{Kind: TkRange, Named: true, Low: -1000, High: 1000, BoundsExact: true}
+	typeList         = &TypeInfo{Kind: TkSequence}
+	typeMap          = &TypeInfo{Kind: TkCollection}
+	typeSet          = &TypeInfo{Kind: TkSet}
 	// The bounded collections' names as values (`BoundedList()`, the
 	// empty literal, finding #530); the types resolve through
 	// resolveBoundedType.
@@ -547,7 +555,7 @@ func init() {
 		{Name: "suppressed", Type: &TypeInfo{Kind: TkSequence, Elem: typePanicInfo}},
 	}
 	typeSinkOptions.Fields = []Field{
-		{Name: "priority", Type: typeCountable},
+		{Name: "priority", Type: typeSinkPriority},
 		{Name: "budget", Type: typeSinkBudget},
 	}
 	typeSinkResult.Fields = []Field{

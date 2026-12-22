@@ -9,6 +9,7 @@ Conformance fixtures for rule `R-15-INFO-1`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-15-INFO-1). |
+| [`run_info_parts_outlive_handler.brava`](run_info_parts_outlive_handler.brava) | Compiles and runs to the expected output (checks R-15-INFO-1, R-00-MUTABLE-17). |
 | [`run_info_site.brava`](run_info_site.brava) | Compiles and runs to the expected output (checks R-15-INFO-1, R-15-SINK-20). |
 | [`run_info_stack.brava`](run_info_stack.brava) | Compiles and runs to the expected output (checks R-15-INFO-1, R-15-SINK-20). |
 | [`run_info_utc_microseconds.brava`](run_info_utc_microseconds.brava) | Compiles and runs to the expected output (checks R-15-INFO-1, R-15-SINK-20). |

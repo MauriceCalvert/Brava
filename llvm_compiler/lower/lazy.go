@@ -945,7 +945,7 @@ func (l *lowerer) lowerLazyGenerator(fd *parse.FunctionDecl, name string, sig ir
 	if em == nil {
 		return refuse("lazy-capture-"+reason, false)
 	}
-	coroName := name + "$coro"
+	coroName := name + SuffixCoro
 	coroSig := ir.MustSignature("internal void " + coroName + "(ptr %gen.inst, ptr %gen.stream)")
 	bl.Lazy, l.lazyBody = oir.LazyCoroutine, true
 	ce, reason := l.oirEmitOne(fd, nil, coroName, coroSig, nil)
@@ -954,7 +954,7 @@ func (l *lowerer) lowerLazyGenerator(fd *parse.FunctionDecl, name string, sig ir
 		return refuse("lazy-body-"+reason, false)
 	}
 	l.oirCommit(fd, em, rec)
-	l.oirCommit(fd, ce, &AutoRecord{Func: fd.Name.Name + "$coro"})
+	l.oirCommit(fd, ce, &AutoRecord{Func: fd.Name.Name + SuffixCoro})
 	l.lazyCoros = append(l.lazyCoros, lazyCoro{fn: ce.ir, capture: name})
 	return true
 }

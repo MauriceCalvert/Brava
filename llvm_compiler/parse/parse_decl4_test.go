@@ -70,21 +70,14 @@ end P
 }
 
 func TestParseClassSimple(t *testing.T) {
-	// 05r §5.3: parked. Fixture puts `private` before `public`, but
-	// the class-body rule now requires public-then-private order
-	// (E_FUNCTION_FORM: "class body has at most one private zone
-	// after the public zone"). Swapping the zones would change what
-	// this test asserts. Reactivate when a successor brief refreshes
-	// the fixture.
-	t.Skip("05r: fixture violates public-then-private class-zone rule")
 	src := `class Stack is
-private
-    items: List(Integer)
 public
     function push(s: Stack, x: Integer) is
 
         return
     end push
+private
+    items: List(Integer)
 end Stack
 `
 	f := mustParse(t, src)
@@ -113,14 +106,9 @@ end Tree
 	}
 }
 
-func TestParseClassPublicPrivateAlternation(t *testing.T) {
-	// 05r §5.3: parked. Fixture alternates public→private→public,
-	// which the class-body rule now forbids (E_FUNCTION_FORM:
-	// "public may not follow private"). The test name is itself a
-	// statement that this alternation is meant to be legal —
-	// resolving requires a design choice that's out of scope for
-	// 05r. Reactivate after a successor brief decides.
-	t.Skip("05r: parser now forbids public-after-private; test fixture predates the rule")
+// A class body is its public zone, then at most one private zone: a public
+// zone after a private one is E_FUNCTION_FORM.
+func TestParseClassRejectsPublicAfterPrivate(t *testing.T) {
 	src := `class C is
 public
     function a() is
@@ -134,11 +122,13 @@ public
     end b
 end C
 `
-	f := mustParse(t, src)
-	c := f.Decls[0].(*ClassDecl)
-	if len(c.Public) != 2 || len(c.Private) != 1 {
-		t.Errorf("priv=%d pub=%d", len(c.Private), len(c.Public))
+	_, diags := Parse([]byte(src), "t.brava")
+	for _, d := range diags {
+		if d.Code == "E_FUNCTION_FORM" && strings.Contains(d.Message, "`public` may not follow `private`") {
+			return
+		}
 	}
+	t.Errorf("want E_FUNCTION_FORM public-after-private, got %d diagnostics: %v", len(diags), diags)
 }
 
 func TestParseContract(t *testing.T) {
@@ -751,25 +741,12 @@ end T
 }
 
 func TestParseRealisticBinaryTreeFragment(t *testing.T) {
-	// 05r §5.3: parked. Fixture starts with `private`, then `public`,
-	// triggering the new public-then-private zone-order rule
-	// (E_FUNCTION_FORM). Reactivate when a successor brief refreshes
-	// the fixture or relaxes the zone-order rule.
-	t.Skip("05r: fixture violates public-then-private class-zone rule")
 	// A reduced piece of binary_tree.brava — exercises class with
 	// implements, parameterised class with constraint, nested group,
-	// public/private alternation, multiple functions with various
+	// the public and private zones, multiple functions with various
 	// signatures.
 	src := strings.Join([]string{
 		`class Tree(Element: Comparable) is Iterable, Formattable`,
-		`private`,
-		`    root: @Node`,
-		`    group Node is`,
-		`        value: Element`,
-		`        left: @Node`,
-		`        right: @Node`,
-		`        ht: range 0..999`,
-		`    end Node`,
 		`public`,
 		`    function tree() return Tree(Element) is`,
 		`        return Tree(root = none)`,
@@ -777,6 +754,14 @@ func TestParseRealisticBinaryTreeFragment(t *testing.T) {
 		`    function is_empty(t: Tree(Element)) return Boolean is`,
 		`        return not t.root?`,
 		`    end is_empty`,
+		`private`,
+		`    root: @Node`,
+		`    group Node is`,
+		`        value: Element`,
+		`        left: @Node`,
+		`        right: @Node`,
+		`        ht: Integer`,
+		`    end Node`,
 		`end Tree`,
 		``,
 	}, "\n")

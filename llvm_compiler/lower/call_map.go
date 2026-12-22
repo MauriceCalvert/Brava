@@ -1440,9 +1440,9 @@ func (l *lowerer) lowerCollFill(x *parse.CallExpr) (value, bool) {
 	// String)`): `fill` is unknown to the checker, so the call's own
 	// TypeOf is TkBad — but the receiver type instantiation is fully
 	// resolved and carries the element / key-value shape.
-	recvTy, ok := l.cr.TypeOf[me.Object]
-	recvTy = check.AsList(recvTy) // a String is a List(CodePoint)
-	if !ok || recvTy == nil {
+	recvTy := l.fillReceiver(me.Object) // `List(T)` of a generic body's instance included
+	recvTy = check.AsList(recvTy)       // a String is a List(CodePoint)
+	if recvTy == nil {
 		return value{}, false
 	}
 	switch recvTy.Kind {

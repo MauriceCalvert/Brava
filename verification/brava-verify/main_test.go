@@ -141,7 +141,7 @@ func TestSingleAndLayerBuildSameCommand(t *testing.T) {
 	}
 	layerTests := gatherTests(repo, "core")
 	if len(layerTests) == 0 {
-		t.Skip("no core fixtures found")
+		t.Fatalf("no core fixtures found under %s", repo)
 	}
 	wd, _ := os.Getwd()
 	defer os.Chdir(wd)
@@ -245,5 +245,47 @@ func TestBackstopHoldsManifestRegion(t *testing.T) {
 	}
 	if got, want := backstopMemoryLimit(limit, 0), 4*limit+64<<20; got != want {
 		t.Errorf("backstop without a region %d, want %d", got, want)
+	}
+}
+
+// TestImageHoldsNot: `#@expect-image-not` reads the linker's map beside the
+// image. A symbol, or a variant of it (`.leaf`, `.nr`, a clone), in the map's
+// text fails the fixture; a longer name it is a prefix of does not; a map
+// that is missing, or that does not name `brava_main`, fails it too, so the
+// check cannot pass for want of evidence.
+func TestImageHoldsNot(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "out.exe")
+	mapText := "  Address         Publics by Value              Rva+Base               Lib:Object\n\n" +
+		" 0001:000000e0       brava_main                 00000001400010e0     out.exe.lto.obj\n" +
+		" 0001:000001e0       brava_Math_sqrt.leaf       00000001400011e0     out.exe.lto.obj\n" +
+		" 0001:000002e0       brava_Math_cosine          00000001400012e0     out.exe.lto.obj\n"
+	header := func(want ...string) *headerparse.Header {
+		h := &headerparse.Header{}
+		for _, w := range want {
+			h.Directives = append(h.Directives, headerparse.Directive{Key: "expect-image-not", Value: w})
+		}
+		return h
+	}
+	if got := imageHoldsNot(header(), exe); got != "" {
+		t.Errorf("no directive: %q", got)
+	}
+	if got := imageHoldsNot(header("brava_Math_cos"), exe); !strings.Contains(got, "no linker map") {
+		t.Errorf("no map: %q", got)
+	}
+	if err := os.WriteFile(strings.TrimSuffix(exe, ".exe")+".map", []byte(mapText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := imageHoldsNot(header("brava_Math_cos"), exe); got != "" {
+		t.Errorf("a longer name is not the symbol: %q", got)
+	}
+	if got := imageHoldsNot(header("brava_Math_sqrt", "brava_Math_cos"), exe); !strings.Contains(got, "brava_Math_sqrt.leaf") {
+		t.Errorf("a variant of the symbol is in the image: %q", got)
+	}
+	if err := os.WriteFile(strings.TrimSuffix(exe, ".exe")+".map", []byte("nothing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := imageHoldsNot(header("brava_Math_cos"), exe); !strings.Contains(got, "does not name brava_main") {
+		t.Errorf("a map without the entry: %q", got)
 	}
 }

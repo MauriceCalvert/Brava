@@ -211,8 +211,8 @@ that bound and gives it two limits with defined outcomes:
 Earley chart parser meets the bound with a stack depth that does not
 depend on the text. Leo's optimisation would make it linear on every
 deterministic grammar, right recursion included; the engine does not
-apply it yet (a known, recorded performance gap), so a long
-right-recursive chain costs quadratic time. A grammar written in W3C
+apply it (finding #3125), so a long right-recursive chain costs
+quadratic time. A grammar written in W3C
 EBNF loses most of that cost when `examples/ebnfparse` translates it,
 since it rewrites tail right recursion into repetition. A program that
 needs a linear bound for every input keeps its parser rule-free.

@@ -278,7 +278,7 @@ func (l *lowerer) lowerExprV(e parse.Expr) value {
 // lowerExprValue lowers e without a union injection (lowerExprV).
 func (l *lowerer) lowerExprValue(e parse.Expr) value {
 	if e == nil {
-		return vZero
+		panic("lower: lowerExprValue of an absent expression")
 	}
 	if f, ok := l.cr.SingleFolds[e]; ok {
 		return value{reg: staticDouble(f), ty: "double"}
@@ -528,10 +528,8 @@ func (l *lowerer) lowerExprValue(e parse.Expr) value {
 // Unrecognised attribute / operand combinations return vZero (the
 // check pass should have rejected them earlier per rule_attr.go).
 func (l *lowerer) lowerAttrExpr(x *parse.AttrExpr) value {
-	if x.Attr.Name == "name" {
-		if name := check.InlineVariantName(l.cr, x.X); name != "" {
-			return l.staticString(name)
-		}
+	if v, ok := l.staticTextAttr(x); ok {
+		return v
 	}
 	// Finding #426: `f'result` inside an ensure being checked at a return.
 	if x.Attr.Name == "result" && l.curResult != nil {
@@ -652,7 +650,7 @@ func (l *lowerer) lowerAttrExpr(x *parse.AttrExpr) value {
 		}
 	case "count":
 		if ti == nil {
-			return vZero
+			panic(fmt.Sprintf("lower: attribute 'count of %s has no recorded type", sym.Name))
 		}
 		if lo, hi, ok := check.ExactBounds(ti); ok {
 			// A word or wide range (findings #506, #514): exactly, at
@@ -724,17 +722,8 @@ func (l *lowerer) lowerAttrExpr(x *parse.AttrExpr) value {
 			}
 		}
 	case "digits":
-		if td, ok := sym.Decl.(*parse.TypeDecl); ok {
-			switch b := td.Body.(type) {
-			case *parse.ExactType:
-				if lit, ok := b.Digits.(*parse.IntLiteral); ok {
-					return value{reg: normaliseIntLiteral(lit.Text), ty: "i64"}
-				}
-			case *parse.ApproxType:
-				if lit, ok := b.Digits.(*parse.IntLiteral); ok {
-					return value{reg: normaliseIntLiteral(lit.Text), ty: "i64"}
-				}
-			}
+		if v, ok := l.lowerDigitsAttr(sym, ti); ok {
+			return v
 		}
 	}
 	// An attribute no arm above lowers read as 0 (finding #1075's
@@ -747,6 +736,31 @@ func (l *lowerer) lowerAttrExpr(x *parse.AttrExpr) value {
 		return vZero
 	}
 	panic(fmt.Sprintf("lower: attribute '%s of %s is not lowered (finding #1075)", x.Attr.Name, sym.Name))
+}
+
+// lowerDigitsAttr is `T'digits`: the declared digit count of a `digits` or
+// `Exact` type, and in an instance (`U'digits`, U a type parameter) the
+// digits of the type argument (R-17-NUMBER-9 reads a single at its own
+// width). ok is false for any other operand.
+func (l *lowerer) lowerDigitsAttr(sym *check.Symbol, ti *check.TypeInfo) (value, bool) {
+	if sym.Kind == check.SymTypeParam && ti != nil && ti.Kind == check.TkReal && ti.FloatDigits > 0 {
+		return value{reg: fmt.Sprintf("%d", ti.FloatDigits), ty: "i64"}, true
+	}
+	td, ok := sym.Decl.(*parse.TypeDecl)
+	if !ok {
+		return value{}, false
+	}
+	switch b := td.Body.(type) {
+	case *parse.ExactType:
+		if lit, ok := b.Digits.(*parse.IntLiteral); ok {
+			return value{reg: normaliseIntLiteral(lit.Text), ty: "i64"}, true
+		}
+	case *parse.ApproxType:
+		if lit, ok := b.Digits.(*parse.IntLiteral); ok {
+			return value{reg: normaliseIntLiteral(lit.Text), ty: "i64"}, true
+		}
+	}
+	return value{}, false
 }
 
 // slotEncode reinterprets a Brava value as the i64 cell used by the
@@ -1292,4 +1306,34 @@ func (l *lowerer) gatherV(arrTy *check.TypeInfo, arrReg string, idx value) value
 	r := l.b.FreshReg()
 	l.emitRTCallAssign(r, "ptr @brava_rt_seq_gather(ptr %s, ptr %s)", arrReg, idxReg)
 	return value{reg: r, ty: "ptr"}
+}
+
+// staticTextAttr is the static String of `V'name` on an enumeration variant
+// literal and of `U'symbol` (see lowerSymbolAttr); ok is false for any other
+// attribute.
+func (l *lowerer) staticTextAttr(x *parse.AttrExpr) (value, bool) {
+	switch x.Attr.Name {
+	case "symbol":
+		return l.lowerSymbolAttr(x), true
+	case "name":
+		if name := check.InlineVariantName(l.cr, x.X); name != "" {
+			return l.staticString(name), true
+		}
+	}
+	return value{}, false
+}
+
+// lowerSymbolAttr is `U'symbol` (R-17-NUMBER-9): the text a formatted
+// quantity of the type argument of U ends with (R-17-FORMAT-6), a static
+// String of the instance. It exists only in an instance, where U is bound.
+func (l *lowerer) lowerSymbolAttr(x *parse.AttrExpr) value {
+	id, ok := x.X.(*parse.IdentExpr)
+	if !ok {
+		panic("lower: 'symbol on a name that is no type parameter")
+	}
+	sym := l.cr.Refs[id]
+	if sym == nil || sym.Kind != check.SymTypeParam || l.instSubst == nil || l.instSubst[sym.Name] == nil {
+		panic(fmt.Sprintf("lower: %s'symbol outside an instance that binds %s", id.Name.Name, id.Name.Name))
+	}
+	return l.staticString(check.TypeFormatSuffix(l.instSubst[sym.Name]))
 }

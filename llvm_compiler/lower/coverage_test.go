@@ -180,19 +180,25 @@ end func_f
 }
 
 func TestLowerMemberAndSafeNav(t *testing.T) {
-	// 05r §5.3: parked. The fixture uses `?.` on an `Integer` operand,
-	// but R-08-NONE-1 / safe-nav now correctly requires an `@T`
-	// operand. Updating the fixture (`p: @Integer` plus a member
-	// definition) is out of scope. Reactivate when a successor brief
-	// refreshes the fixture.
-	t.Skip("05r: fixture uses ?. on non-ref; updated diagnostic now flags it")
-	out := compileSource(t, `function func_f(p: Integer) is
-    value_x: Integer = p.field
-    value_y: Integer = p?.field
+	// a member of a reference is read behind a `?` guard (R-08-ONE-1);
+	// `?.` is a removed operator
+	out := compileSource(t, `use Memory
 
+type Num is -(2 ** 63) .. 2 ** 63 - 1
+group Point is
+    field: Num
+end Point
+
+function func_f(p: @Point) return Num is
+    if p?
+        return p.field
+    end if
+    return 0
 end func_f
 `)
-	_ = out
+	if !strings.Contains(out, "define") || !strings.Contains(out, "func_f") {
+		t.Errorf("func_f not lowered:\n%s", out)
+	}
 }
 
 func TestLowerAssertAndExitNext(t *testing.T) {
@@ -264,30 +270,28 @@ end func_f
 }
 
 func TestLowerMultiReturn(t *testing.T) {
-	// 05r §5.3: parked. The fixture uses integer `/`, which R-09-DIV-5
-	// (§9.7) now correctly rejects. Updating the fixture to call
-	// `Math.quotient` is out of scope for the lowering coverage test
-	// (which is asserting seq_new / seq_append on multi-return, not
-	// arithmetic). Reactivate when a successor brief refreshes.
-	t.Skip("05r: fixture uses integer / which is no longer valid (R-09-DIV-5)")
-	out := compileSource(t, `function divmod(a: Integer, b: Integer) return Integer, Integer is
+	out := compileSource(t, `type Num is -(2 ** 63) .. 2 ** 63 - 1
 
-    return a / b, a - (a / b) * b
+function divmod(a: Num, b: Num) return Num, Num is
+
+    return a + b, a - b
 end divmod
 
 function main() is
 
-    q, r = divmod(17, 5)
+    q: Num, r: Num = divmod(17, 5)
 end main
 `)
-	if !strings.Contains(out, "call ptr @brava_rt_seq_new_raw") {
-		t.Errorf("missing seq_new:\n%s", out)
-	}
-	if !strings.Contains(out, "call void @brava_rt_seq_append") {
-		t.Errorf("missing seq_append:\n%s", out)
-	}
-	if !strings.Contains(out, "call i64 @brava_rt_seq_at") {
-		t.Errorf("missing seq_at for destructure:\n%s", out)
+	// scalar results come back as one aggregate, built at the return and
+	// taken apart by the destructuring call site
+	for _, want := range []string{
+		"define noundef {i64, i64} @brava_divmod",
+		"insertvalue {i64, i64} zeroinitializer",
+		"extractvalue {i64, i64}",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -653,10 +657,12 @@ func TestLowerRefType(t *testing.T) {
 	// foreign signature is E_EXTERNAL_NOT_TOTAL (finding #1005).
 	out := compileRuntimeSource(t, `use Memory
 gateway Mem is
-    function get_process_heap() return @Byte is external "kernel32.dll" "GetProcessHeap"
+    function get_command_line() return @Byte is external "kernel32.dll" "GetCommandLineW"
 end Mem
 `)
-	_ = out
+	if !strings.Contains(out, "GetCommandLineW") {
+		t.Errorf("the foreign function returning a raw address is not declared:\n%s", out)
+	}
 }
 
 func TestLowerTryStmt(t *testing.T) {

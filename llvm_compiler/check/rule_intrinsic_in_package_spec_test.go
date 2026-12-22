@@ -17,7 +17,7 @@ import (
 func TestRuntimeOnlyIntrinsicsMatchSpec(t *testing.T) {
 	b, err := os.ReadFile("../../docs/spec/16_gateways.md")
 	if err != nil {
-		t.Skipf("spec not found: %v", err)
+		t.Fatalf("spec not found: %v", err)
 	}
 	s := string(b)
 	i := strings.Index(s, "<!-- R-16-INTR-16")

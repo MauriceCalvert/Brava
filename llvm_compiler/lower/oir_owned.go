@@ -135,7 +135,7 @@ func (l *lowerer) declareOwnEntry(sym, ret string, args []string) {
 // result-slot or in-place variant, a nested function: emitted under their
 // one symbol, as for a plain function).
 func (l *lowerer) instanceOwnedSplit(fd, enc *parse.FunctionDecl, nest *oirNest, fn *oir.Func, m []bool) []bool {
-	if m == nil || enc != nil || nest != nil || l.curSret != "" || l.curReuse || l.curSole != nil || (l.instSubst == nil && l.foreignInstCR == nil) {
+	if m == nil || enc != nil || nest != nil || l.curSret != "" || l.curReuse || l.curSole != nil || l.curBor || l.curVP != nil || (l.instSubst == nil && l.foreignInstCR == nil) {
 		return nil
 	}
 	if len(fn.Params) < len(fd.Params) || len(m) != len(fd.Params) {

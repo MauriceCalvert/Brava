@@ -37,6 +37,50 @@ func (l *lowerer) noteFrameEntry(sym string, fd *parse.FunctionDecl) {
 	l.ftEntries = append(l.ftEntries, ftEntry{sym: sym, label: label})
 }
 
+// FrameEntryPrefix starts the symbol of every function-table entry: the entry
+// of the function `fn` of the unit `U` is `brava_ft.<U>.<fn>` (U is the
+// unit's package name with every character outside [A-Za-z0-9_] as `_`: no
+// dot, so the first dot after the prefix ends it). An entry is an external symbol no
+// code refers to and @llvm.used does not list, so it keeps its function only
+// where the link names it: the binder (cmd/bravac reach.go) writes
+// `/include:brava_ft.<U>.<fn>` (ELF: `-u`) for each function it reports as
+// reachable, and every other function and its entry are removed with their
+// unit's unreached code (R-14-REACH-1, #2961).
+const FrameEntryPrefix = "brava_ft."
+
+// symbolComponent is s with every character outside [A-Za-z0-9_] as `_`.
+func symbolComponent(s string) string {
+	return strings.Map(func(c rune) rune {
+		if c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			return c
+		}
+		return '_'
+	}, s)
+}
+
+// frameEntrySym is the symbol (with its `@`) of the entry of the function
+// whose symbol is fn (with its `@`).
+func (l *lowerer) frameEntrySym(fn string) string {
+	name := FrameEntryPrefix + l.unitTag + "." + strings.Trim(fn[1:], `"`)
+	for _, c := range name {
+		if !(c == '_' || c == '.' || c == '$' || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return `@"` + name + `"`
+		}
+	}
+	return "@" + name
+}
+
+// frameEntryDef is the definition of an entry: an external constant of the
+// function-table section (hidden on ELF, which has no export of its own).
+func (l *lowerer) frameEntryDef(fn, name string) string {
+	vis := ""
+	if l.isLinux() {
+		vis = "hidden "
+	}
+	return fmt.Sprintf("%s = %sconstant { ptr, ptr } { ptr %s, ptr %s }, section %q, align 8",
+		l.frameEntrySym(fn), vis, fn, name, l.frameTableSection())
+}
+
 // emitFrameTable emits the unit's function table: one { start, name } pair per
 // function in the linker section ".bravaft$m". The linker merges the sections of
 // every unit between the runtime's ".bravaft$a" and ".bravaft$z" markers, so the
@@ -51,8 +95,7 @@ func (l *lowerer) emitFrameTable() {
 	if l.staticStrs == nil {
 		l.staticStrs = make(map[int]bool)
 	}
-	var used []string
-	for i, e := range l.ftEntries {
+	for _, e := range l.ftEntries {
 		name := "null"
 		if e.label != "" {
 			sym, _ := l.internString(e.label)
@@ -60,12 +103,8 @@ func (l *lowerer) emitFrameTable() {
 			l.staticStrs[idx] = true
 			name = staticStringRef(sym[len("@.str."):])
 		}
-		g := fmt.Sprintf("@brava_ft.%d", i)
-		l.b.Mod.AddGlobal(fmt.Sprintf("%s = internal constant { ptr, ptr } { ptr %s, ptr %s }, section %q, align 8",
-			g, e.sym, name, l.frameTableSection()))
-		used = append(used, "ptr "+g)
+		l.b.Mod.AddGlobal(l.frameEntryDef(e.sym, name))
 	}
-	l.usedGlobals = append(l.usedGlobals, used...)
 }
 
 // keepEntry is one name of the whole-program link's closed keep list
@@ -160,12 +199,12 @@ func KeepList(elf bool) []string {
 	return out
 }
 
-// emitUsed emits the module's one @llvm.used (6.2): the function table's
-// entries (emitFrameTable) and the names of the keep list this module
-// defines, so neither the unit's optimisation nor the whole-program link
-// removes them.
+// emitUsed emits the module's one @llvm.used (6.2): the names of the keep
+// list this module defines, so neither the unit's optimisation nor the
+// whole-program link removes them. The function table's entries are not
+// listed (FrameEntryPrefix).
 func (l *lowerer) emitUsed() {
-	used := append([]string(nil), l.usedGlobals...)
+	var used []string
 	for _, e := range keepList {
 		if e.elf != l.isLinux() {
 			continue
@@ -178,6 +217,11 @@ func (l *lowerer) emitUsed() {
 	}
 	if l.runtime {
 		used = append(used, l.keepStackRoots()...)
+	}
+	for _, name := range strings.Split(l.testKeep, ",") {
+		if name != "" && l.definesSymbol("@"+name) {
+			used = append(used, "ptr @"+name)
+		}
 	}
 	if len(used) == 0 {
 		return
@@ -201,8 +245,8 @@ func (l *lowerer) frameTableSection() string {
 // list yet (a thunk, a `.nr` variant, a text-defined helper, a naked
 // start-up routine) a nameless entry: the lookup takes the greatest entry
 // at or below a return address, so a function without one would be
-// reported as the listed function before it. The entries are kept by
-// @llvm.compiler.used beside the main table's @llvm.used.
+// reported as the listed function before it. The entries follow the main
+// table's rule (FrameEntryPrefix).
 func (l *lowerer) emitFrameTableRemainder() {
 	if !l.isLinux() {
 		return
@@ -211,7 +255,6 @@ func (l *lowerer) emitFrameTableRemainder() {
 	for _, e := range l.ftEntries {
 		listed[e.sym] = true
 	}
-	var used []string
 	text := l.b.Mod.String()
 	for _, line := range strings.Split(text, "\n") {
 		if !strings.HasPrefix(line, "define ") {
@@ -225,14 +268,7 @@ func (l *lowerer) emitFrameTableRemainder() {
 			continue // an internal function nothing refers to: left to be removed, not kept alive by an entry
 		}
 		listed[m[1]] = true
-		g := fmt.Sprintf("@brava_ft.x%d", len(used))
-		l.b.Mod.AddGlobal(fmt.Sprintf("%s = internal constant { ptr, ptr } { ptr %s, ptr null }, section %q, align 8",
-			g, m[1], l.frameTableSection()))
-		used = append(used, "ptr "+g)
-	}
-	if len(used) > 0 {
-		l.b.Mod.AddGlobal(fmt.Sprintf("@llvm.compiler.used = appending global [%d x ptr] [%s], section \"llvm.metadata\"",
-			len(used), strings.Join(used, ", ")))
+		l.b.Mod.AddGlobal(l.frameEntryDef(m[1], "null"))
 	}
 }
 

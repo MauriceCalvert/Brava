@@ -352,19 +352,35 @@ function stored(count: Index) return List(Task) require none ensure none is
     return List(first, second)
 end stored
 
+function keep(task: Task) return Task require none ensure none is
+    return task
+end keep
+
+function kept(count: Index) return Index require none ensure none is
+    mutable current: Task = Task(running = true, held = false, count = Index(0))
+    for step in 1..count
+        current = Task(from current, held = not current.held)
+    end for
+    return keep(current).count
+end kept
+
 function main() require none ensure none is
     _ = through(Index(3))
     _ = stored(Index(4))
+    _ = kept(Index(3))
 end main
 `
 
-// TestInlineBoxAtCall: a by-value group handed to a function the unit
-// declares is boxed once, for the call, and the box is released after it;
-// a group an element store consumes stays by reference, allocating as it
-// did.
+// TestInlineBoxAtCall: a by-value group handed to a function that only
+// reads its parameter is passed by address (sub-step 7.5, the callee's .vp
+// variant): no box, no acquisition. Handed to a function the variant cannot
+// serve (here one that returns its parameter, which owns it, so the plain
+// symbol is called) it is boxed once, for the call, and the box is released
+// after it. A group an element store consumes stays by reference,
+// allocating as it did.
 func TestInlineBoxAtCall(t *testing.T) {
 	src := inlineBoxSource
-	run := func(level int) (through, stored string) {
+	run := func(level int) (through, stored, kept string) {
 		f, pdiags := parse.Parse([]byte(src), "t.brava")
 		if diag.HasErrors(pdiags) {
 			t.Fatalf("parse errors:\n%s", diag.Report(pdiags, []byte(src)))
@@ -378,23 +394,35 @@ func TestInlineBoxAtCall(t *testing.T) {
 			t.Fatalf("check errors:\n%s", diag.Report(cd, []byte(src)))
 		}
 		_, errs := LowerWithOptions(parse.ProgramUnitPackage(f, "", "t"), cr, nil, "", Options{TestInlineValues: level, testAfterBodies: func(l *lowerer) {
-			through, stored = functionIR(t, l, "through"), functionIR(t, l, "stored")
+			through, stored, kept = functionIR(t, l, "through"), functionIR(t, l, "stored"), functionIR(t, l, "kept")
 		}})
 		if len(errs) != 0 {
 			t.Fatalf("lowering errors: %q", errs)
 		}
 		return
 	}
-	through0, stored0 := run(0)
-	through1, stored1 := run(1)
-	if n := strings.Count(through1, "@brava_rt_acquire"); n != 1 {
-		t.Errorf("knob on: through acquires %d cells, want one (the box for the call):\n%s", n, through1)
+	through0, stored0, kept0 := run(0)
+	through1, stored1, kept1 := run(1)
+	if n := strings.Count(through1, "@brava_rt_acquire"); n != 0 {
+		t.Errorf("knob on: through acquires %d cells, want none (read takes the block's address):\n%s", n, through1)
+	}
+	if !strings.Contains(through1, "read.vp") {
+		t.Errorf("knob on: through does not call the by-value-parameter variant of read:\n%s", through1)
 	}
 	if n0, n1 := strings.Count(through0, "@brava_rt_acquire"), strings.Count(through1, "@brava_rt_acquire"); n1 >= n0 {
 		t.Errorf("knob on: through acquires %d cells, off %d: no gain", n1, n0)
 	}
-	if !strings.Contains(through1, "release") {
-		t.Errorf("knob on: through never releases its box:\n%s", through1)
+	if strings.Contains(kept1, "keep.vp") {
+		t.Errorf("knob on: kept calls a variant of keep, which owns its parameter:\n%s", kept1)
+	}
+	if n := strings.Count(kept1, "@brava_rt_acquire"); n < 1 {
+		t.Errorf("knob on: kept acquires %d cells, want at least one (the box for the call):\n%s", n, kept1)
+	}
+	if n0, n1 := strings.Count(kept0, "@brava_rt_acquire"), strings.Count(kept1, "@brava_rt_acquire"); n1 > n0 {
+		t.Errorf("knob on: kept acquires %d cells, off %d: worse than off", n1, n0)
+	}
+	if !strings.Contains(kept1, "release") {
+		t.Errorf("knob on: kept never releases its box:\n%s", kept1)
 	}
 	if n0, n1 := strings.Count(stored0, "@brava_rt_acquire"), strings.Count(stored1, "@brava_rt_acquire"); n1 < n0 {
 		t.Errorf("knob on: stored acquires %d cells, off %d: an element store took a block", n1, n0)

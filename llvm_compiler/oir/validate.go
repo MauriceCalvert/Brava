@@ -1,6 +1,9 @@
 package oir
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Validate is the independent ownership checker of a function's OIR
 // (docs/implement/rc_migration_plan.md 2.6, W4 of docs/spec/design/rc_reliability.md 3). It is the Go port
@@ -30,7 +33,33 @@ import "fmt"
 // function is accepted; otherwise the first violation of each block.
 func Validate(u *Unit, f *Func) []Violation {
 	v := &validator{u: u, f: f, n: len(f.Vars)}
-	return v.run()
+	return append(keptAgree(f), v.run()...)
+}
+
+// keptAgree checks that a take and every rebuild of its token name the
+// same kept fields (Instr.Kept): the take leaves exactly the fields in the
+// cell that the rebuild does not write.
+func keptAgree(f *Func) []Violation {
+	kept := map[int]string{}
+	for _, bb := range f.Blocks {
+		for _, in := range bb.Instrs {
+			if in.Class == CGet && in.What == "take-apart" && len(in.T) > 0 {
+				kept[in.T[len(in.T)-1]] = strings.Join(in.Kept, ",")
+			}
+		}
+	}
+	var out []Violation
+	for bi, bb := range f.Blocks {
+		for ii, in := range bb.Instrs {
+			if in.Class != CNew || in.What != "reuse" || len(in.Args) == 0 {
+				continue
+			}
+			if k, ok := kept[in.Args[0].V]; !ok && len(in.Kept) > 0 || ok && k != strings.Join(in.Kept, ",") {
+				out = append(out, Violation{bi, ii, "a rebuild's kept fields differ from its take's"})
+			}
+		}
+	}
+	return out
 }
 
 // Violation locates a rejection like Lean's `whyNot`: Instr is the index in

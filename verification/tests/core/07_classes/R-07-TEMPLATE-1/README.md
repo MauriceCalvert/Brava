@@ -10,4 +10,6 @@ Conformance fixtures for rule `R-07-TEMPLATE-1`, defined in [its specification c
 |---|---|
 | [`neg_none.brava`](neg_none.brava) | Is rejected (checks R-07-TEMPLATE-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-07-TEMPLATE-1). |
+| [`run_template_changed_field_range_checked.brava`](run_template_changed_field_range_checked.brava) | Compiles and panics at run time (checks R-07-TEMPLATE-1, R-00-MUTABLE-18, R-02-ARITH-4). |
 | [`run_template_ctor_noleak.brava`](run_template_ctor_noleak.brava) | Compiles and runs to the expected output (checks R-07-TEMPLATE-1, R-14-NOALLOC-3). |
+| [`run_template_require_reads_unchanged_field.brava`](run_template_require_reads_unchanged_field.brava) | Compiles and panics at run time (checks R-07-TEMPLATE-1, R-00-MUTABLE-18, R-11-REQUIRE-2). |

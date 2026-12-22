@@ -73,6 +73,16 @@ square is a power); the function's name states which. A level passed
 where another scale is expected is `E_SCALE_MISMATCH`, and a gain, an
 amount, `E_POINT_MISMATCH`.
 
+**Accuracy.** An inverse computes `exp` of the level times a binary64
+constant, scales it, and rounds the result once to `Q` with
+`round(x, to = Q, mode = HalfEven)` (R-02-CONV-8). For a `digits 15` type
+that is the binary64 value of the computation, within a few units in the
+last place of the exact quantity; for a `digits 1..6` type it is that
+binary64 value rounded once to binary32, which is not always the binary32
+nearest the exact quantity. R-02-FLOAT-REPRO-2 binds each elementary
+function of §17.4 alone, not a composition of them, and `Level` promises
+no more than this.
+
 <!-- R-17-LEVEL-5, normal -->
 **Gains.** `power_gain(output, input)` is `10 * log10(output / input)` and
 `amplitude_gain(output, input)` is `20 * log10(output / input)`, both in

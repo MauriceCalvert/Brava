@@ -13,6 +13,8 @@ Package pkg implements the .bravai interface-file reader and writer.
 | [`manifest_test.go`](manifest_test.go) |  |
 | [`pkg.go`](pkg.go) |  |
 | [`pkg_test.go`](pkg_test.go) |  |
+| [`references.go`](references.go) |  |
+| [`references_test.go`](references_test.go) |  |
 | [`source.go`](source.go) |  |
 | [`source_test.go`](source_test.go) |  |
 | [`static_literal_test.go`](static_literal_test.go) |  |

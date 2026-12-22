@@ -10,3 +10,6 @@ Conformance fixtures for rule `R-15-WITH-14`, defined in [its specification chap
 |---|---|
 | [`pos.brava`](pos.brava) | Is rejected (checks R-15-WITH-14). |
 | [`pos_suppressed.brava`](pos_suppressed.brava) | Compiles and runs to the expected output (checks R-15-WITH-14). |
+| [`run_suppressed_info_kept.brava`](run_suppressed_info_kept.brava) | Compiles and runs to the expected output (checks R-15-WITH-14). |
+| [`run_suppressed_nested_handler_panic.brava`](run_suppressed_nested_handler_panic.brava) | Compiles and runs to the expected output (checks R-15-WITH-14). |
+| [`run_suppressed_read_twice.brava`](run_suppressed_read_twice.brava) | Compiles and runs to the expected output (checks R-15-WITH-14). |

@@ -9,6 +9,7 @@ Conformance fixtures for rule `R-15-SINK-20`, defined in [its specification chap
 | Name | Description |
 |---|---|
 | [`run_handler_info_is_a_value.brava`](run_handler_info_is_a_value.brava) | Compiles and runs to the expected output (checks R-15-SINK-20, R-00-MUTABLE-17). |
+| [`run_inlined_passthrough_raiser.brava`](run_inlined_passthrough_raiser.brava) | Compiles and runs to the expected output (checks R-15-SINK-20, R-15-INFO-1). |
 | [`run_inlined_raiser_heads_chain.brava`](run_inlined_raiser_heads_chain.brava) | Compiles and runs to the expected output (checks R-15-SINK-20, R-15-INFO-1). |
 | [`run_inlined_raiser_implicit_chain.brava`](run_inlined_raiser_implicit_chain.brava) | Compiles and panics at run time (checks R-15-SINK-20, R-15-INFO-1). |
 | [`run_payload_image.brava`](run_payload_image.brava) | Compiles and panics at run time (checks R-15-SINK-20, R-15-SINK-5, R-15-FLOOR-2). |

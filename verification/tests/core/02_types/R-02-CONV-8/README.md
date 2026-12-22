@@ -8,4 +8,6 @@ Conformance fixtures for rule `R-02-CONV-8`, defined in [its specification chapt
 
 | Name | Description |
 |---|---|
+| [`neg_round_to_user_contract_named_builtin.brava`](neg_round_to_user_contract_named_builtin.brava) | Is rejected (checks R-02-CONV-8). |
 | [`run_round_step_literal.brava`](run_round_step_literal.brava) | Compiles and runs to the expected output (checks R-02-CONV-8). |
+| [`run_round_to_type_parameter.brava`](run_round_to_type_parameter.brava) | Compiles and runs to the expected output (checks R-02-CONV-8). |

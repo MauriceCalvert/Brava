@@ -246,8 +246,8 @@ second_node: Node = Node(name = "b", next = first_node)      # fine
 third_node: Node = Node(name = "a", next = second_node)  # a different value; first_node unchanged
 ```
 
-The cycle A→B→A exists in neither `a` nor `a2` nor `b`; all three are
-acyclic trees.
+The cycle a→b→a exists in none of `first_node`, `second_node` and
+`third_node`; all three are acyclic trees.
 
 See §8.6.1.
 

@@ -14,9 +14,18 @@ import (
 // FunctionDecl. Functions without a body (signature-only and
 // `is external` declarations) are emitted as `declare` externs.
 func (l *lowerer) lowerFunction(fd *parse.FunctionDecl, pkg string) {
+	l.checkRuntimeBoundary(fd)
 	l.lowerFunctionNamed(fd, pkg, "")
 	if e, ok := l.funcByDecl[fd]; ok && (l.sretEligible(fd) || l.vretEligible(fd) || l.tupEligible(fd)) {
 		l.lowerSretVariant(fd, pkg, e.mangled) // finding #839
+	}
+	if e, ok := l.funcByDecl[fd]; ok && l.curVP == nil && l.vpEligible(fd) {
+		// by-value parameters (sub-step 7.5): the payload-pointer variant,
+		// and its result-slot form when the result is held by value too
+		l.lowerVPVariant(fd, pkg, e.mangled, false)
+		if l.vretEligible(fd) {
+			l.lowerVPVariant(fd, pkg, e.mangled, true)
+		}
 	}
 	if e, ok := l.funcByDecl[fd]; ok && fd.Body != nil && l.reuseEligibleDecl(fd) {
 		l.lowerReuseVariant(fd, pkg, e.mangled) // finding #2256
@@ -191,7 +200,7 @@ func (l *lowerer) lowerFunctionNamed(fd *parse.FunctionDecl, pkg string, instanc
 
 	// If this function was previously added as a declare (forward reference
 	// or interface stub), remove the declare before emitting the define.
-	l.b.Mod.RemoveExtern(name)
+	l.removeDeclare(name)
 
 	// an open generic call that is an argument of another generic call
 	// takes its destination from the outer call's instance (finding #977)
@@ -407,7 +416,7 @@ func (l *lowerer) functionSig(fd *parse.FunctionDecl, llvmName string) ir.Signat
 // one's panic exit returns zeroinitializer (L5), a null pointer.
 func (l *lowerer) boxResultPromises() {
 	for _, fn := range l.b.Mod.Funcs {
-		if fn.Sig.Ret != "ptr" || !l.boxResults[strings.TrimSuffix(fn.Sig.Name, ".nr")] {
+		if fn.Sig.Ret != "ptr" || !l.boxResults[strings.TrimSuffix(fn.Sig.Name, SuffixNR)] {
 			continue
 		}
 		if len(fn.Sig.Params) > 0 && fn.Sig.Params[0].Name == "%p6.st" {

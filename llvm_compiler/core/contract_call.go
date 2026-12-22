@@ -65,6 +65,33 @@ func (t *translator) contractImpl(sym *check.Symbol, c *parse.CallExpr) *check.S
 	return found
 }
 
+// proofContractOp is the one contract function of ms (a function the contract declares without a
+// body, over the contract type) that a call c of a generic body names; nil when none or several.
+//
+// It is a resolution beside the checker's, on purpose: the checker records a callee (cr.Overload)
+// only for a call whose function is a bare identifier (resolveOverload takes the IdentExpr), so a
+// package-qualified call `Shapes.sides(s)` has no recorded resolution to read, and the bare call
+// proves only because that record exists. Recording qualified calls there would change the callee
+// every later pass sees for every qualified call (lowering included), a checker change of its own.
+// The choice here is the contract's own signature, which an implementation's `ensure` can only
+// strengthen, so assuming it is sound.
+func (t *translator) proofContractOp(ms []*check.Symbol, c *parse.CallExpr) *check.Symbol {
+	var found *check.Symbol
+	for _, m := range ms {
+		fd := declFn(m)
+		if m == nil || m.Kind != check.SymFunction || fd == nil || fd.Body != nil || fd.IsExternal || fd.IsSeparate ||
+			fd.IntrinsicName != "" || len(c.Args) != len(fd.Params) || m.Type == nil || m.Type.Kind != check.TkFunc ||
+			len(m.Type.Params) == 0 || m.Type.Params[0] == nil || m.Type.Params[0].Kind != check.TkContract {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = m
+	}
+	return found
+}
+
 // callResultHint: the type the checker recorded for the call c, else the type of the binding the
 // call initialises (`total: Score = items.sum(it)`); nil when neither is known. It reads the
 // recorded types directly, so it is safe inside the call's own callee resolution.

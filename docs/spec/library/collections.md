@@ -230,10 +230,18 @@ to `@Integral` (R-11-POSPARAM-1).
 logic panic): unproven, `E_UNPROVEN`.
 
 <!-- R-17-LIST-5, normal -->
-Equality compares element by element. Two empty sequences are equal.
-For Lists of scalar elements and Lists of those Lists, comparison
-reads every pair at each level of equal length. The position of a
-differing element does not affect the time (R-00-INPUT-7).
+`==` on two Lists is decided in this order: Lists of different count
+are unequal, and no element is read; Lists of the same count are equal
+when every pair of elements at the same index is equal by the element
+type's own `==`, and unequal otherwise. Two empty Lists are equal, and
+an empty List is unequal to every non-empty one. A List of Lists is
+equal by this rule applied at each level, so the inner Lists are
+compared by count and then by element. `<>` is `not (a == b)`
+(R-00-SEM_EQ-2). Requires `T: Equatable`. The compiler provides `==` and
+`<>`; no Brava body is written for them (R-06-HASH-5). For Lists of
+scalar elements and Lists of those Lists, comparison reads every pair
+at each level of equal length. The position of a differing element does
+not affect the time (R-00-INPUT-7).
 
 <!-- R-17-LIST-6, normal -->
 `a & b` on two Lists is concatenation — a fresh List of every
@@ -260,7 +268,10 @@ FALSE otherwise, by element equality (code-point equality for
 elements: compare element-wise from index 1; the first unequal pair
 decides; if one List is a proper prefix of the other, the shorter is
 less; two equal Lists satisfy neither `a < b` nor `b < a`. The empty
-List is less than every non-empty List. `>`, `<=`, `>=` derive from `<`
+List is less than every non-empty List. A List of Lists orders by this
+rule at each level: the inner Lists are compared with `<`, an equal
+pair passes to the next index. The compiler provides `<` (R-06-HASH-5);
+no Brava body is written for it. `>`, `<=`, `>=` derive from `<`
 (§0.3). Requires `T: Comparable` (code-point order for `String`
 elements, R-03-CLASS-9); `<` on a List whose element is not Comparable is a compile
 error (`E_CONTRACT_MISSING`).
@@ -329,12 +340,13 @@ List(String) = split(text, ",")`. A `return append(s, e)` of a list variable
 `s` gives the same length to the function's own `ensure` over `count(result)`
 (`ensure count(result) <= count(s) + 1`). `Parse.split` has a Brava body and proves
 its clause under `bravac --prove-stdlib`; the other operations are bodyless
-library entries whose clause is part of their contract. (The prover does not yet read `join_all`'s clause: the checker leaves the element type of a `List(Task(T))` argument unresolved.) The lazy filters
+library entries whose clause is part of their contract. The lazy filters
 `where`, `take`, `skip`, `take_while`, `skip_while` and `distinct` yield a
 number of elements that depends on the elements or on `n`, and state no
-length: a result of one is indexed after a `count` check. A callee's
-`mutable` parameter has no length contract either (a result length would be
-stated as `count(p) == count(p'old)`, which the prover does not yet read).
+length: a result of one is indexed after a `count` check. The operations
+with a `mutable` parameter state no length contract. The prover reads a
+`count(p) == count(p'old)` clause at a call site, and cannot prove one in a
+body: `p'old` starts unrelated to `p` (finding #3123).
 
 ### 17.1.2 Set
 
@@ -422,8 +434,12 @@ contents, never on insertion history. `merge`, `intersect` and
 `a` not in `b`.
 
 <!-- R-17-SET-5, normal -->
-Equality is set equality: same elements regardless of
-insertion order.
+Equality is set equality: two Sets are equal when they have the same
+count and every element of one is a member of the other, whatever order
+the elements were added in (iteration order depends only on the contents,
+R-17-SET-3). Elements are compared by the element type's own `==`.
+`<>` is `not (a == b)` (R-00-SEM_EQ-2). The compiler provides `==` and
+`<>` (R-06-HASH-5). A Set has no `<`.
 
 <!-- R-17-SET-6, normal -->
 `contains(s, e)` is TRUE when `e` is a member of `s` and
@@ -591,8 +607,14 @@ ascending key order (R-07-COLL-4); `for key, value in m` destructures
 each entry into its `key` and `value`.
 
 <!-- R-17-MAP-6, normal -->
-Equality: same keys, same values per key, regardless of
-insertion order.
+Equality is equality of entries: two Maps are equal when they have the
+same count and, for every key of one, the other holds an equal key
+(`==` on `K`; byte content for `String` keys) whose value is equal by
+`V`'s own `==`; insertion order does not matter. Keys equal but not
+identical (two Strings built differently with the same code points) are
+the same key. Requires `V: Equatable`. `<>` is `not (a == b)`
+(R-00-SEM_EQ-2). The compiler provides `==` and `<>` (R-06-HASH-5). A
+Map has no `<`.
 
 <!-- R-17-MAP-7, normal -->
 `contains_key(m, k)` is TRUE when `k` is a key of `m` and FALSE

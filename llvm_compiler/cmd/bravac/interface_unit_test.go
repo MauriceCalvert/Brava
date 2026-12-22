@@ -23,7 +23,7 @@ public
         require x < N'last
         ensure none
     is
-        return N(x + STEP)
+        return N(x + N'unit * STEP)
     end bumped
 
     function halved(x: Byte) return Byte
@@ -131,8 +131,8 @@ func TestInterfaceUnitProvesGenericInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(b)
-	for _, want := range []string{"bravai 4\n", "\nproved ", "\nuse Unit\n", "require x >= 2", "is x < y", "body ",
-		"|         return N(x + STEP)", "private ", "|     STEP = 1"} {
+	for _, want := range []string{"bravai 5\n", "\nproved ", "\nuse Unit\n", "require x >= 2", "is x < y", "body ",
+		"|         return N(x + N'unit * STEP)", "private ", "|     STEP = 1"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("interface lacks %q:\n%s", want, text)
 		}
@@ -258,7 +258,7 @@ func TestInterfaceVersion1RecompilesFromSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bravai, []byte(strings.Replace(string(b), "bravai 4\n", "bravai 1\n", 1)), 0o644); err != nil {
+	if err := os.WriteFile(bravai, []byte(strings.Replace(string(b), "bravai 5\n", "bravai 1\n", 1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	stepsLL := filepath.Join(out, "stdlib", "steps.ll")
@@ -271,8 +271,8 @@ func TestInterfaceVersion1RecompilesFromSource(t *testing.T) {
 	if _, err := os.Stat(stepsLL); err != nil {
 		t.Errorf("a version-1 interface was read: steps.ll was not recreated (%v)", err)
 	}
-	if b, _ := os.ReadFile(bravai); !strings.HasPrefix(string(b), "bravai 4\n") {
-		t.Errorf("the recompile did not rewrite the interface as version 4")
+	if b, _ := os.ReadFile(bravai); !strings.HasPrefix(string(b), "bravai 5\n") {
+		t.Errorf("the recompile did not rewrite the interface as version 5")
 	}
 }
 
@@ -531,7 +531,7 @@ func TestInterfaceUnitChecksLayouts(t *testing.T) {
 	}
 	text := string(b)
 	point := "layout Point inline size=6 align=2 k=0 ref=none niche=label@4=2 eb=i64 fields=xp:0:u16,yp:2:u16,label:4:u8\n"
-	for _, want := range []string{"bravai 4\n", point,
+	for _, want := range []string{"bravai 5\n", point,
 		"layout Coord inline size=2 align=2 k=0 ref=none niche=@0=501 eb=i64\n",
 		"layout Mark inline size=16 align=16 k=1 ref=8?tag@0/1:0 niche=$tag@0=2 eb=i64,i64\n"} {
 		if !strings.Contains(text, want) {

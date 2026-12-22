@@ -38,7 +38,9 @@ import (
 // So the word is 0 only when all of these hold:
 //
 //   - no linked module defines a foreign entry (a C export, a callback's
-//     trampoline: ir.ForeignEntryAttr) or a dllexport function;
+//     trampoline: ir.ForeignEntryAttr) or a dllexport function; the entry
+//     of a task's fiber has the attribute but is entered only by the
+//     runtime's own switch, so it counts when reached (fiberEntry);
 //   - the code the program can reach (below) reaches no task start,
 //     channel creation or channel send (shareEntries: the chapter-13
 //     operations count by name, whatever their implementation calls), no
@@ -91,8 +93,11 @@ const multitaskModuleSuffix = "_multitask"
 // documentation of each; extend only with that review.
 var threadSafeImports = map[string]bool{
 	// memory
-	"GetProcessHeap": true, "HeapAlloc": true, "HeapFree": true, "VirtualAlloc": true,
+	"GetProcessHeap": true, "HeapAlloc": true, "HeapFree": true, "VirtualAlloc": true, "VirtualFree": true,
 	"RtlMoveMemory": true,
+	// the process's working-set limits and pages held in memory (the region's
+	// start, R-16-REGION-9): synchronous, on the caller's thread
+	"SetProcessWorkingSetSize": true, "VirtualLock": true,
 	// locks: the caller's own thread waits; nothing is started
 	"AcquireSRWLockExclusive": true, "ReleaseSRWLockExclusive": true,
 	// stack walking and unwind data (panic chains)
@@ -131,10 +136,20 @@ var threadSafeImports = map[string]bool{
 	"RegisterEventSourceW": true, "ReportEventW": true, "DeregisterEventSource": true,
 }
 
+// fiberEntry is the first code of a task's fiber (lower.ensureFiberEntry). It
+// carries ir.ForeignEntryAttr for its SEH scope, but nothing outside the
+// program enters it: the runtime writes its address into a stack it prepares
+// (Kernel32.fiber_prepare), and every Windows runtime defines it. So its
+// definition says nothing, and reaching it means a fiber can be made: it is a
+// share entry. Judged as a foreign entry it set the word in every program
+// (finding #3381).
+const fiberEntry = "brava_fiber_entry"
+
 // shareEntries are the runtime's chapter-13 operations (Runtime/tasks.brava,
-// channels.brava): reaching one sets the word whatever it calls.
+// channels.brava) and the entry of a fiber: reaching one sets the word
+// whatever it calls.
 var shareEntries = []string{
-	"brava_rt_task_start", "brava_rt_chan_new", "brava_rt_chan_send",
+	"brava_rt_task_start", "brava_rt_chan_new", "brava_rt_chan_send", fiberEntry,
 }
 
 // threadStartImports start a thread or a pool callback that runs a code
@@ -197,13 +212,33 @@ type mtGraph struct {
 	declaredFn map[string]bool // functions declared and (maybe) defined nowhere
 	exported   []string        // functions defined dllexport
 	roots      []string
+	used       []string        // the symbols @llvm.used and @llvm.compiler.used list
 	asm        map[string]bool // functions with an inline system call
+	// the binder's view (reach.go): the module that defines a symbol, and
+	// which defined symbols are functions
+	module map[string]string
+	isFn   map[string]bool
+	cur    string // the module being read
 }
 
 func unquoteSym(s string) string { return strings.Trim(s, `"`) }
 
+// define records which module defines sym and whether it is a function.
+func (g *mtGraph) define(sym string, fn bool) {
+	if g.module == nil {
+		g.module, g.isFn = map[string]string{}, map[string]bool{}
+	}
+	g.module[sym] = g.cur
+	g.isFn[sym] = fn
+}
+
 // add reads one module's text into the graph.
-func (g *mtGraph) add(text string) {
+func (g *mtGraph) add(text string) { g.addNamed("", text) }
+
+// addNamed reads the module called name; the binder reports a symbol under
+// the module that defines it.
+func (g *mtGraph) addNamed(name, text string) {
+	g.cur = name
 	fn := ""
 	var body []string
 	for _, raw := range strings.Split(text, "\n") {
@@ -234,10 +269,11 @@ func (g *mtGraph) add(text string) {
 			}
 			fn = unquoteSym(m[1])
 			g.defined[fn] = true
+			g.define(fn, true)
 			// a C export or a callback's trampoline (lower.foreignEntry),
 			// or a symbol the image exports: foreign code enters here
 			if strings.Contains(line[:strings.Index(line, "@")], "dllexport") ||
-				strings.Contains(line, ir.ForeignEntryAttr) {
+				strings.Contains(line, ir.ForeignEntryAttr) && fn != fiberEntry {
 				g.exported = append(g.exported, fn)
 			}
 			if !strings.HasSuffix(strings.TrimSpace(line), "{") {
@@ -257,6 +293,7 @@ func (g *mtGraph) add(text string) {
 				continue // foreign data: reaching it is judged in multitaskReason
 			}
 			g.defined[name] = true
+			g.define(name, false)
 			var refs []string
 			for _, r := range mtRefRe.FindAllStringSubmatch(rest, -1) {
 				if s := unquoteSym(r[1]); s != name {
@@ -268,7 +305,7 @@ func (g *mtGraph) add(text string) {
 			case "llvm.used", "llvm.compiler.used":
 				for _, r := range refs {
 					if !notEdge(r) {
-						g.roots = append(g.roots, r)
+						g.used = append(g.used, r)
 					}
 				}
 				continue
@@ -379,7 +416,7 @@ func (g *mtGraph) multitaskReason(entries []string) (string, []string) {
 			starts0 = append(starts0, e)
 		}
 	}
-	why, seen, foreign := g.reach(append(starts0, g.roots...), false)
+	why, seen, foreign := g.reach(append(append(starts0, g.roots...), g.used...), false)
 	sort.Strings(foreign)
 	if why != "" {
 		return why, foreign
@@ -412,7 +449,7 @@ func multitaskOf(inputs []string, entries []string, elf bool) (string, []string)
 	if elf {
 		return "a Linux image: its runtime's threads are not analysed", nil
 	}
-	g := &mtGraph{refs: map[string][]string{}, defined: map[string]bool{}, declaredFn: map[string]bool{}, asm: map[string]bool{}}
+	g := newMtGraph()
 	for _, in := range inputs {
 		data, err := os.ReadFile(sealedModuleOf(in))
 		if err != nil {

@@ -180,3 +180,83 @@ func TestStackSidecarPath(t *testing.T) {
 		t.Errorf("debug sidecar = %q", got)
 	}
 }
+
+// steadyProfile is a profile whose main calls each of the named symbols, with
+// the frames given.
+func steadyProfile(frames map[string]int64) *stackProfile {
+	p := newStackProfile()
+	p.frame["brava_main"] = 40
+	p.calls["brava_main"] = map[string]bool{}
+	for sym, f := range frames {
+		p.frame[sym] = f
+		p.calls["brava_main"][sym] = true
+	}
+	return p
+}
+
+func rootsOf(t *testing.T, p *stackProfile) ([]stackRoot, *stackGraph, error) {
+	t.Helper()
+	g := buildStackGraph(p, true, true)
+	roots, err := steadyRoots(p, g, buildStackGraph(p, false, false), "steady")
+	return roots, g, err
+}
+
+// The steady-state function's root is every symbol of the image that is the
+// function or one of its variants (lower.SymbolTail): the owned entry, the
+// stack-check twins, `.vp`, `.sret`, `.frame`, `$reuse`, the optimiser's numeric
+// tails and their combinations.
+func TestSteadyRootsTakeEveryVariant(t *testing.T) {
+	for _, sym := range []string{
+		"brava_steady", "brava_steady$own", "brava_steady.leaf", "brava_steady.nr", "brava_steady.vp",
+		"brava_steady.sret", "brava_steady.frame", "brava_steady$reuse", "brava_steady.nr.625",
+		"brava_steady.vp.sret", "brava_steady$sole.0.leaf", "brava_steady.llvm.7",
+	} {
+		roots, g, err := rootsOf(t, steadyProfile(map[string]int64{sym: 100}))
+		if err != nil {
+			t.Errorf("%s: %v", sym, err)
+			continue
+		}
+		if len(roots) != 1 || roots[0].name != sym {
+			t.Errorf("%s: roots = %v, want one root named it", sym, roots)
+			continue
+		}
+		if got := g.cost(sym).bytes; got != int64(100+retAddr) {
+			t.Errorf("%s: bound = %d, want its own frame %d", sym, got, 100+retAddr)
+		}
+	}
+}
+
+// Two variants survive together: both are roots, so the larger bounds the
+// function whichever comes first in name order.
+func TestSteadyRootsTwoVariantsTheLargerSecond(t *testing.T) {
+	p := steadyProfile(map[string]int64{"brava_steady": 100, "brava_steady.vp": threadStackBytes})
+	roots, g, err := rootsOf(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 2 || roots[0].name != "brava_steady" || roots[1].name != "brava_steady.vp" {
+		t.Fatalf("roots = %v, want both variants in name order", roots)
+	}
+	found := g.boundRoots(roots)
+	if len(found) != 1 || found[0].root.name != "brava_steady.vp" {
+		t.Errorf("findings = %v, want the larger variant alone over its limit", found)
+	}
+}
+
+// A symbol that starts like the function with a tail no table knows is not a
+// variant the bound can take: with no known variant beside it, the profile is
+// refused by name; a function that was folded away is the case with no such
+// symbol at all.
+func TestSteadyRootsUnknownSuffixRefusedAndFolded(t *testing.T) {
+	_, _, err := rootsOf(t, steadyProfile(map[string]int64{"brava_steady.wat": 100}))
+	if err == nil || !strings.Contains(err.Error(), "brava_steady.wat") {
+		t.Errorf("unknown suffix alone: err = %v, want an error naming brava_steady.wat", err)
+	}
+	roots, _, err := rootsOf(t, steadyProfile(map[string]int64{"brava_steady2": 100, "brava_other.nr": 50}))
+	if err != nil {
+		t.Fatalf("folded away: %v", err)
+	}
+	if len(roots) != 1 || roots[0].name != "brava_steady" || roots[0].prefix != osEntryBytes+40 {
+		t.Errorf("folded away: roots = %v, want one root costing main's frame", roots)
+	}
+}

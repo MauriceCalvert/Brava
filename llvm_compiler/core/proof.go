@@ -3934,14 +3934,22 @@ func (t *translator) collectionTypeExpr(e parse.Expr) *check.TypeInfo {
 		return nil
 	}
 	as := t.cr.Refs[a]
-	if as == nil || as.Kind != check.SymType || as.Type == nil {
+	if as == nil || as.Type == nil {
+		return nil
+	}
+	elem := as.Type
+	switch {
+	case as.Kind == check.SymType:
+	case as.Kind == check.SymTypeParam && t.subst != nil && t.subst[a.Name.Name] != nil:
+		elem = t.subst[a.Name.Name] // `List(T)` in an instance of a generic body
+	default:
 		return nil
 	}
 	kind := check.TkSequence
 	if f.Name.Name == "Set" {
 		kind = check.TkSet
 	}
-	return &check.TypeInfo{Kind: kind, Elem: as.Type}
+	return &check.TypeInfo{Kind: kind, Elem: elem}
 }
 
 // sameTypeResult: the type of a sub-collection operation's result, the
@@ -3960,6 +3968,9 @@ func (t *translator) sameTypeResult(c *parse.CallExpr, sym *check.Symbol, sigTy 
 		rt := t.collectionTypeExpr(m.Object)
 		if rt == nil {
 			rt = t.typeOf(m.Object)
+		}
+		if rt != nil && t.subst != nil && hasTypeParam(rt, map[*check.TypeInfo]bool{}) {
+			rt = check.SubstituteInstance(t.cr, rt, t.subst) // `List(T)` of a generic body's instance
 		}
 		if rt != nil && !hasTypeParam(rt, map[*check.TypeInfo]bool{}) {
 			switch rt.Kind {

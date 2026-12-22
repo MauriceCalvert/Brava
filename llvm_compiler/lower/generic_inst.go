@@ -44,6 +44,8 @@ type genericInstance struct {
 	// sole: a sole variant's owned parameters (sole.go, finding #2285);
 	// nil for an ordinary instance
 	sole []bool
+	// bor: a projection's borrowing variant (borrow_result.go)
+	bor bool
 }
 
 // externCRFor returns the CheckResult of the extern package declaring
@@ -540,7 +542,7 @@ func (l *lowerer) instanceTypeName(ti *check.TypeInfo) string {
 	if name, ok := l.instCopyNames[ti]; ok {
 		return name
 	}
-	name := check.DisplayName(l.cr, ti)
+	name := l.instanceBaseName(ti)
 	aggregate := ti.Kind == check.TkGroup || ti.Kind == check.TkClass || ti.Kind == check.TkUnion
 	if aggregate && len(ti.Params) == 0 {
 		// a type this unit does not name itself (a consumed package's
@@ -584,6 +586,23 @@ func (l *lowerer) instanceTypeName(ti *check.TypeInfo) string {
 		// ordered its elements by the shallower comparison; finding #1620)
 		for _, p := range ti.Params {
 			name += "_" + l.instanceTypeName(p)
+		}
+	}
+	return name
+}
+
+// instanceBaseName is the name instanceTypeName starts from: DisplayName's,
+// except that a variable, parameter, field or constant declared with ti's
+// TypeInfo does not name it. Every use of List(Index) in a unit shares one
+// TypeInfo, so one `mutable gathered: List(Index)` made every instance over
+// it `gathered_Index` where the same type another unit spells is `List_Index`
+// (finding #3261). A type this unit only holds is named by the package that
+// declares it.
+func (l *lowerer) instanceBaseName(ti *check.TypeInfo) string {
+	name, bound := check.DisplayNameDeclared(l.cr, ti)
+	if bound {
+		if declared := l.externDeclaredName(ti); declared != "" {
+			return declared
 		}
 	}
 	return name
@@ -662,6 +681,10 @@ func (l *lowerer) drainGenericInstances() {
 			l.lowerSoleVariant(inst) // finding #2285
 			continue
 		}
+		if inst.bor {
+			l.lowerBorVariant(inst)
+			continue
+		}
 		l.lowerGenericInstance(inst)
 	}
 }
@@ -714,7 +737,7 @@ func (l *lowerer) lowerGenericInstanceBody(inst genericInstance, name string) {
 	l.pkg, l.instSubst, l.curInstFd = inst.pkg, inst.subst, inst.fd
 	defer func() { l.curInstFd = savedInstFd }()
 	l.lowerFunctionNamed(inst.fd, inst.pkg, name)
-	if name == inst.mangled && !l.curReuse && l.curSole == nil && l.reuseEligibleInst(inst.fd) {
+	if name == inst.mangled && !l.curReuse && l.curSole == nil && !l.curBor && l.reuseEligibleInst(inst.fd) {
 		// a generic template constructor's instance: its in-place variant
 		// beside it (rebind.go, rebindsTemplate's instCall)
 		l.lowerReuseVariant(inst.fd, inst.pkg, inst.mangled)

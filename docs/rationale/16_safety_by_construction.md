@@ -248,13 +248,13 @@ class is, naïvely, a 12-field copy. In the dead-value pattern (§4),
 the source is dead immediately after the call:
 
 ```brava
-account = Account(account, balance = ...)
+account = Account(from account, balance = ...)
 ```
 
 The compiler's dead-value analysis (Chapter 03 §4) recognises
 this and emits in-place field update. The same machinery that turns
 `names = append(names, x)` into in-place append turns
-`account = Account(account, balance = ...)` into in-place field
+`account = Account(from account, balance = ...)` into in-place field
 assignment. The functional spelling reads as a copy; the generated
 code is a single-field write. No new optimiser pass is required.
 

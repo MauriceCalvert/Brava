@@ -892,7 +892,7 @@ func (s *p6Status) nrAdapter(sym string) string {
 	name := sym
 	if s.defs[sym] == nil {
 		// another unit's no-raise function: a local status entry of its own
-		name = p6SymSuffix(sym, ".sa")
+		name = p6SymSuffix(sym, SuffixStatusEntry)
 	}
 	if s.nrValue[sym] != nil {
 		return name
@@ -937,10 +937,10 @@ func (s *p6Status) sigOf(sym string) (string, []string) {
 // p6NRSym is the no-raise symbol of sym (a stack-check twin is one
 // already).
 func p6NRSym(sym string) string {
-	if strings.HasSuffix(strings.TrimSuffix(sym, `"`), ".nr") {
+	if strings.HasSuffix(strings.TrimSuffix(sym, `"`), SuffixNR) {
 		return sym
 	}
-	return p6SymSuffix(sym, ".nr")
+	return p6SymSuffix(sym, SuffixNR)
 }
 
 // p6ReplaceCallee replaces a call's callee.

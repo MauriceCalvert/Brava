@@ -278,6 +278,12 @@ type CheckResult struct {
 	// the method form to the free form.
 	CoreMethodOverload map[*parse.CallExpr]*Symbol
 
+	// References: for each function and package constant the unit declares,
+	// the functions and constants it references (R-12-MULTIFILE-13;
+	// computeReferences). A nested function's belong to its enclosing
+	// function.
+	References map[parse.Node][]Ref
+
 	// Pass 5b: purity — true if the function is known pure.
 	PurityOf map[*parse.FunctionDecl]bool
 
@@ -452,7 +458,18 @@ func (cr *CheckResult) SymbolForType(ti *TypeInfo) *Symbol {
 	// picks one by a fixed order, so the answer (and every name or IR
 	// string derived from it) does not depend on map iteration order
 	// (finding #940).
-	var decl, fallback *Symbol
+	decl, fallback := cr.symbolsForType(ti)
+	if decl != nil {
+		return decl
+	}
+	return fallback
+}
+
+// symbolsForType is the one walk over cr.Symbols behind SymbolForType,
+// DeclaringSymbolForType and DisplayNameDeclared: the symbol that declares ti
+// and the symbol that merely holds a value of it (a variable, parameter,
+// field or constant), each the first in symbolPrecedes order.
+func (cr *CheckResult) symbolsForType(ti *TypeInfo) (decl, fallback *Symbol) {
 	for _, sym := range cr.Symbols {
 		if sym == nil || sym.Type != ti {
 			continue
@@ -467,10 +484,7 @@ func (cr *CheckResult) SymbolForType(ti *TypeInfo) *Symbol {
 			fallback = sym
 		}
 	}
-	if decl != nil {
-		return decl
-	}
-	return fallback
+	return decl, fallback
 }
 
 // isDeclaringKind reports whether a symbol of kind k declares the type
@@ -524,15 +538,7 @@ func (cr *CheckResult) DeclaringSymbolForType(ti *TypeInfo) *Symbol {
 	if ti == nil {
 		return nil
 	}
-	var decl *Symbol
-	for _, sym := range cr.Symbols {
-		if sym == nil || sym.Type != ti || !isDeclaringKind(sym.Kind) {
-			continue
-		}
-		if decl == nil || symbolPrecedes(sym, decl) {
-			decl = sym
-		}
-	}
+	decl, _ := cr.symbolsForType(ti)
 	return decl
 }
 

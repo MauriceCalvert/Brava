@@ -38,8 +38,9 @@ expression and not an expression (R-02-UNIT-9): `a + b to U` converts
 the sum, `U` extends over every `*`, `/` and `**` that follows, and
 arithmetic continues only in parentheses, `(a to U) + c`.
 
-*Non-normative status note.* The TO tier is specified with §2.14 and
-not yet implemented.
+*Non-normative status note.* The TO tier is implemented with §2.14, in
+an expression and in a unit or named-number definition (fixtures
+R-02-UNIT-9, R-02-UNIT-10, R-02-SCALE-4).
 
 <!-- R-09-PREC-2, normal -->
 Parentheses override precedence as usual.

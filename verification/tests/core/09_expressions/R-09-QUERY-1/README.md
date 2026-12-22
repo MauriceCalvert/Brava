@@ -12,4 +12,5 @@ Conformance fixtures for rule `R-09-QUERY-1`, defined in [its specification chap
 | [`neg_chain_without_query.brava`](neg_chain_without_query.brava) | Is rejected (checks R-09-QUERY-1, R-12-PRELUDE-3). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-09-QUERY-1). |
 | [`range_source.brava`](range_source.brava) | Compiles and runs to the expected output (checks R-09-QUERY-1). |
+| [`run_iterable_binder_generic_calls.brava`](run_iterable_binder_generic_calls.brava) | Compiles and runs to the expected output (checks R-09-QUERY-1, R-09-QUERY-3). |
 | [`scalar_where_bare_element.brava`](scalar_where_bare_element.brava) | Compiles and runs to the expected output (checks R-09-QUERY-1). |

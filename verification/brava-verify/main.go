@@ -111,6 +111,8 @@ func main() {
 	flag.BoolVar(&proveMode, "prove", false, "pass --prove to every bravac compile: the proof layer reports undischarged logic-panic obligations as E_UNPROVEN (finding #427 phase 1; off by default)")
 	incremental := flag.Bool("incremental", false, "skip fixtures whose inputs are unchanged since the last run (opt-in; sound only with --workers 1)")
 	flag.BoolVar(&debugHeapAll, "debug-heap", false, "link every compile-and-run fixture with the guarded debug runtime (W7 of docs/spec/design/rc_reliability.md): a debug-heap violation fails the fixture, and the live blocks at exit are summed")
+	coreSeed := flag.Bool("core-seed", true, "start each fixture build with the Core units earlier builds compiled (runs/_core-seed): bravac reuses a copied unit only when its own freshness check passes. Fixtures whose build reads a library of its own (a --stdlib-path, manifest roots, package directories beside the source) and --bravac-flag runs never use it; --core-seed=false compiles every fixture's Core units afresh")
+	separateCompile := flag.Bool("separate-compile", false, "run a compile-and-run fixture's front end in a separate bravac run before its build (the order before the build-first change); by default the build runs first and the separate compile is made only when the build fails or says anything")
 	subset := flag.String("subset", "", "run only the fixtures under the directories this file lists, one path per line relative to verification/tests/<layer>/ (# comments)")
 	flag.Func("bravac-flag", "pass this flag to every bravac invocation (repeatable; e.g. --bravac-flag=-oir=slice for the ownership-IR differential run)", func(v string) error {
 		extraBravacFlags = append(extraBravacFlags, v)
@@ -176,7 +178,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "verify:", err)
 			os.Exit(exitcodes.Internal)
 		}
+		if *coreSeed && *backend == "llvm" && len(extraBravacFlags) == 0 {
+			if err := setupCoreSeed(repo, bravac); err != nil {
+				fmt.Fprintln(os.Stderr, "verify: core seed:", err)
+				os.Exit(exitcodes.Internal)
+			}
+		}
 	}
+	buildFirst = !*separateCompile
 
 	var cache *verifyCache
 	if *incremental {
@@ -301,6 +310,9 @@ func main() {
 		allRefs = append(allRefs, refs...)
 	}
 
+	if line := frontEndSummary(); line != "" {
+		fmt.Println(line)
+	}
 	if cache != nil {
 		if err := cache.save(); err != nil {
 			fmt.Fprintln(os.Stderr, "verify: cache save:", err)
@@ -638,8 +650,8 @@ func relTo(base, p string) string {
 
 // runOne executes a single test file through its @mode and classifies
 // the outcome per §8.
-func runOne(path, bravac, backend string, tolerant bool) testResult {
-	r := testResult{Path: path}
+func runOne(path, bravac, backend string, tolerant bool) (r testResult) {
+	r = testResult{Path: path}
 	started := time.Now()
 	defer func() { r.DurationMS = time.Since(started).Milliseconds() }()
 
@@ -700,18 +712,38 @@ func runOne(path, bravac, backend string, tolerant bool) testResult {
 	stdlibPath := resolveStdlibPath(h, path)
 	cteStepLimit, _ := h.First("cte-step-limit")
 	proveHdr, _ := h.First("prove")
-	goSrc, bravaStderr, bravaExit := compileBrava(bravac, path, profile, stdlibPath, cteStepLimit, proveHdr)
-	r.Stderr = bravaStderr
-	r.EmittedDiags = parseEmittedDiagnostics(bravaStderr)
+	var goSrc, bravaStderr string
+	var bravaExit int
+	// frontEnd is the separate bravac run whose stdout is the emitted IR and
+	// whose stderr and exit are the front end's verdict.
+	frontEnd := func() {
+		goSrc, bravaStderr, bravaExit = compileBrava(bravac, path, profile, stdlibPath, cteStepLimit, proveHdr)
+		r.Stderr = bravaStderr
+		r.EmittedDiags = parseEmittedDiagnostics(bravaStderr)
+	}
 
 	switch r.Mode {
 	case "compile-only":
+		// A fixture that expects to compile is first compiled from the Core
+		// seed (compileCleanSeeded); whatever that does not call clean is
+		// decided by the separate run as before.
+		if expect != "compile-pass" || !compileCleanSeeded(bravac, path, profile, stdlibPath, cteStepLimit, proveHdr) {
+			frontEnd()
+		}
 		classifyCompileOnly(&r, expect, expectedDiags, bravaExit, bravaStderr)
 	case "compile-and-check-ir":
+		frontEnd()
 		classifyIRCheck(&r, h, goSrc, bravaExit, bravaStderr)
 	case "compile-and-run":
+		if backend == "llvm" && buildFirst {
+			classifyRunBuildFirst(&r, h, expect, bravac, backend, path, stdlibPath, profile, cteStepLimit, proveHdr)
+			break
+		}
+		frontEnd()
 		classifyRun(&r, h, expect, expectedDiags, goSrc, bravaExit, bravaStderr, bravac, backend, path, stdlibPath)
 	case "link-fail":
+		// the build below is the whole verdict: it replaces the front end's
+		// stderr and diagnostics outright
 		classifyLinkFail(&r, expectedDiags, bravac, path, stdlibPath, proveHdr)
 	default:
 		// headerparse.Validate has rejected anything else already.
@@ -907,8 +939,12 @@ func classifyRun(r *testResult, h *headerparse.Header, expect string, expected [
 		r.Message = firstLine(bravaStderr)
 		return
 	}
-	var exe, buildStderr string
-	var buildErr error
+	exe, buildStderr, buildErr := buildForRun(h, backend, goSrc, bravac, srcPath, stdlibPath)
+	runBuilt(r, h, expect, bravac, backend, srcPath, stdlibPath, exe, buildStderr, buildErr)
+}
+
+// buildForRun builds a compile-and-run fixture's program.
+func buildForRun(h *headerparse.Header, backend, goSrc, bravac, srcPath, stdlibPath string) (exe, buildStderr string, buildErr error) {
 	switch backend {
 	case "llvm":
 		proveHdr, _ := h.First("prove")
@@ -921,6 +957,46 @@ func classifyRun(r *testResult, h *headerparse.Header, expect string, expected [
 	default:
 		exe, buildStderr, buildErr = buildGo(goSrc)
 	}
+	return exe, buildStderr, buildErr
+}
+
+// buildFirst makes the build a compile-and-run fixture's front end
+// (classifyRunBuildFirst); --separate-compile clears it.
+var buildFirst bool
+
+// classifyRunBuildFirst builds the fixture's program before anything else:
+// the build's own front end is the front end, so a program that builds
+// cleanly is not compiled a second time by a separate bravac run. A build
+// that fails, or says anything on stderr, is judged by the separate run
+// (compileBrava) exactly as it was when that run came first: a front end
+// that fails or speaks fails the fixture as compiled_fail_unexpected, a
+// clean one leaves the build's own failure to the build's reporting.
+func classifyRunBuildFirst(r *testResult, h *headerparse.Header, expect, bravac, backend, srcPath, stdlibPath, profile, cteStepLimit, proveHdr string) {
+	exe, buildStderr, buildErr := buildForRun(h, backend, "", bravac, srcPath, stdlibPath)
+	if buildErr == nil && strings.TrimSpace(buildStderr) == "" {
+		separateCompiles.clean.Add(1)
+		runBuilt(r, h, expect, bravac, backend, srcPath, stdlibPath, exe, buildStderr, buildErr)
+		return
+	}
+	separateCompiles.judged.Add(1)
+	_, bravaStderr, bravaExit := compileBrava(bravac, srcPath, profile, stdlibPath, cteStepLimit, proveHdr)
+	r.Stderr = bravaStderr
+	r.EmittedDiags = parseEmittedDiagnostics(bravaStderr)
+	if bravaExit != 0 || bravaStderr != "" {
+		if exe != "" {
+			os.Remove(exe)
+			os.RemoveAll(filepath.Dir(exe))
+		}
+		r.Outcome = OutcomeCompiledFailUnexpected
+		r.Message = firstLine(bravaStderr)
+		return
+	}
+	runBuilt(r, h, expect, bravac, backend, srcPath, stdlibPath, exe, buildStderr, buildErr)
+}
+
+// runBuilt runs a built compile-and-run fixture and classifies the outcome;
+// a failed build is a harness error.
+func runBuilt(r *testResult, h *headerparse.Header, expect, bravac, backend, srcPath, stdlibPath, exe, buildStderr string, buildErr error) {
 	if buildErr != nil {
 		r.Outcome = OutcomeHarnessError
 		r.Message = "build failed: " + firstLine(buildStderr)
@@ -932,6 +1008,11 @@ func classifyRun(r *testResult, h *headerparse.Header, expect string, expected [
 	}
 	defer os.Remove(exe)
 	defer os.RemoveAll(filepath.Dir(exe))
+	if msg := imageHoldsNot(h, exe); msg != "" {
+		r.Outcome = OutcomeRanFailUnexpected
+		r.Message = msg
+		return
+	}
 
 	var runStdout, runStderr bytes.Buffer
 	// 07 omnibus stage A4 — `@argv:` and `@stdin:` plumbing.
@@ -1481,8 +1562,11 @@ const (
 	// busy host, most of it opt and llc over Core: the bound catches a
 	// wedged build, not a slow one.
 	buildTimeout = 180 * time.Second // bravac --link, go build
-	toolTimeout  = 45 * time.Second  // each opt/llc/lld-link inside bravac --link
-	runTimeout   = 15 * time.Second  // the built test program
+	// The three Display fixtures link in 32 s alone (one thread, 227 inputs)
+	// and in 42 s at 12 workers: the bound catches a wedged tool, so it
+	// leaves twice the slowest link's time.
+	toolTimeout = 90 * time.Second // each opt/llc/lld-link inside bravac --link
+	runTimeout  = 15 * time.Second // the built test program
 )
 
 // buildLLVMArgs returns the argument list buildLLVM passes to bravac.
@@ -1545,7 +1629,13 @@ func buildLLVM(bravac, srcPath, stdlibPath, proveHdr string, debugHeap bool, ext
 	if err != nil {
 		return "", "", err
 	}
-	return buildLLVMIn(dir, nil, bravac, srcPath, stdlibPath, proveHdr, debugHeap, extra...)
+	seed := newCoreSeed(srcPath, stdlibPath, proveHdr, debugHeap, extra)
+	seed.seedInto(dir)
+	exe, stderr, err := buildLLVMIn(dir, nil, bravac, srcPath, stdlibPath, proveHdr, debugHeap, extra...)
+	if err == nil {
+		seed.publish(dir)
+	}
+	return exe, stderr, err
 }
 
 // buildLLVMTwice is the `#@build-twice: TRUE` build (finding #1352): the
@@ -1573,18 +1663,26 @@ func buildLLVMTwice(bravac, srcPath, stdlibPath, proveHdr string, debugHeap bool
 	return exe, stderr2, nil
 }
 
-// buildLLVMIn is buildLLVM into the existing directory dir; on failure it
-// removes dir.
-func buildLLVMIn(dir string, env []string, bravac, srcPath, stdlibPath, proveHdr string, debugHeap bool, extra ...string) (string, string, error) {
+// runtimeObjectFor is the runtime object a build with bravac links, and the
+// environment the build takes on this host (the Linux host builds for its
+// own target).
+func runtimeObjectFor(bravac string) (string, []string) {
 	bravacDir := filepath.Dir(filepath.Dir(bravac))
 	runtimeObj := filepath.Join(bravacDir, "runtime", "runtime.obj")
-	exeName := "out"
 	var cmdEnv []string
 	if runtime.GOOS == "linux" {
 		// the Linux target's runtime (llvm_compiler/rt.sh)
 		runtimeObj = filepath.Join(bravacDir, "Runtime", "linux-x86_64", "runtime.obj")
 		cmdEnv = append(cmdEnv, "BRAVAC_FORCE_TARGET=x86_64-unknown-linux-gnu")
 	}
+	return runtimeObj, cmdEnv
+}
+
+// buildLLVMIn is buildLLVM into the existing directory dir; on failure it
+// removes dir.
+func buildLLVMIn(dir string, env []string, bravac, srcPath, stdlibPath, proveHdr string, debugHeap bool, extra ...string) (string, string, error) {
+	runtimeObj, cmdEnv := runtimeObjectFor(bravac)
+	exeName := "out"
 	pre := proveArgs(proveHdr)
 	if debugHeap {
 		// `#@heap-live-max:` links the guarded debug runtime, whose
@@ -1615,6 +1713,45 @@ func buildLLVMIn(dir string, env []string, bravac, srcPath, stdlibPath, proveHdr
 		return "", stderr.String(), fmt.Errorf("bravac --link produced no exe: %w", ferr)
 	}
 	return exe, stderr.String(), nil
+}
+
+// imageHoldsNot checks `#@expect-image-not:` (R-14-REACH-1): the linker's
+// map of the image, written beside it, names no function of a listed
+// symbol, nor a variant of one (`.leaf`, `.nr`, a clone `.<n>`). A map that
+// is missing, or that does not name the entry, fails the check, so it cannot
+// pass for want of evidence. It returns why the image fails, or "".
+func imageHoldsNot(h *headerparse.Header, exe string) string {
+	not := h.All("expect-image-not")
+	if len(not) == 0 {
+		return ""
+	}
+	data, err := os.ReadFile(strings.TrimSuffix(exe, filepath.Ext(exe)) + ".map")
+	if err != nil {
+		return "expect-image-not: the image has no linker map: " + err.Error()
+	}
+	syms := map[string]bool{}
+	for _, ln := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(ln); len(f) >= 4 && strings.HasPrefix(f[1], "brava_") {
+			syms[f[1]] = true
+		}
+	}
+	if !syms["brava_main"] {
+		return "expect-image-not: the linker map does not name brava_main"
+	}
+	var held []string
+	for _, want := range not {
+		want = strings.TrimSpace(want)
+		for s := range syms {
+			if s == want || strings.HasPrefix(s, want+".") {
+				held = append(held, s)
+			}
+		}
+	}
+	if len(held) == 0 {
+		return ""
+	}
+	sort.Strings(held)
+	return "expect-image-not: the image holds " + strings.Join(held, ", ")
 }
 
 // debugHeapAll is --debug-heap: every compile-and-run fixture links the

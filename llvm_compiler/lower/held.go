@@ -1163,7 +1163,7 @@ func (l *lowerer) panicRecordTree(ti *check.TypeInfo) bool {
 		return false
 	}
 	switch gl.typeName {
-	case "PanicRecord", "PanicRecordInfo", "PanicSuppressed":
+	case "PanicRecord", "PanicRecordInfo", "PanicSuppressed", "PanicInfo":
 		return true
 	}
 	return false

@@ -256,15 +256,35 @@ public
     -- takes its own reference to v, and v, moved in, gives its back.
     function seq_fill_desc(desc: Count, n: Count, v: Count) return @Byte is
         result: @Byte = seq_new_cap(desc, n)
-        i: Count = 0
-        while i < n
-            seq_append(result, v)
-            i = i + 1
-        end while
+        seq_fill_slots(result, n, v)
         seq_dup_all(result)
         seq_drop_slot(result, 0, v)
         return result
     end seq_fill_desc
+
+    -- seq_fill_slots(s, n, v): the seq s, empty with room for n slots, holds
+    -- n slots of v: the first stored, then the written run doubled by block
+    -- copies (a fill costs the memory traffic of its result, whatever the
+    -- slot width). The slots take no reference; the caller gives them theirs.
+    function seq_fill_slots(s: @Byte, n: Count, v: Count) is
+        if n <= 0
+            return
+        end if
+        tag:  Count = raw_shift_right(load_i64(ptr_add(s, 8)), SEQ_TAG_SHIFT)
+        sh:   Count = seq_slot_shift(tag)
+        data: @Byte = load_ptr(ptr_add(s, 16))
+        slot_store(data, 0, tag, v)
+        mutable filled: Count = 1
+        while filled < n
+            run: Count = filled
+            if raw_add(filled, run) > n
+                run = raw_sub(n, filled)
+            end if
+            Kernel32.rtl_move_memory(ptr_add(data, raw_shift_left(filled, sh)), data, raw_shift_left(run, sh))
+            filled = raw_add(filled, run)
+        end while
+        store_i64(s, n)
+    end seq_fill_slots
 
     -- seq_new_cap(desc, cap): an empty seq as seq_new_desc, with room for
     -- cap slots, so cap appends allocate nothing. The header and the room
@@ -685,7 +705,15 @@ public
     -- bounds are checked before s is touched, and nothing after raises.
     function seq_slice_inplace(s: @Byte, lo: Count, hi: Count) is
         len: Count = load_i64(s)
-        if lo < 1 or hi > len or lo > hi
+        -- An empty range (lo > hi) keeps nothing and never panics (R-09-IDX-12,
+        -- as seq_slice): the run 1..0 is the empty one, whatever lo and hi were.
+        first: Count = lo
+        last:  Count = hi
+        if lo > hi
+            first = 1
+            last = 0
+        end if
+        if first < 1 or last > len
             panic_index_out_of_range()
         end if
         tag: Count = seq_tag(s)
@@ -693,19 +721,19 @@ public
         if owns
             i: Count = 0
             while i < len
-                if i < lo - 1 or i >= hi
+                if i < first - 1 or i >= last
                     seq_drop_slot(s, i, seq_slot(s, i))
                 end if
                 i = raw_add(i, 1)
             end while
         end if
-        if lo > 1
+        if first > 1
             sh: Count = seq_slot_shift(tag)
             data: @Byte = load_ptr(ptr_add(s, 16))
-            -- (raw: lo - 1 + (hi - lo + 1) <= len, the moved run is in s)
-            seq_copy_bytes(data, ptr_add(data, raw_shift_left(lo - 1, sh)), raw_shift_left(hi - lo + 1, sh))
+            -- (raw: first - 1 + (last + 1 - first) <= len, the moved run is in s)
+            seq_copy_bytes(data, ptr_add(data, raw_shift_left(first - 1, sh)), raw_shift_left(last + 1 - first, sh))
         end if
-        store_i64(s, hi - lo + 1)
+        store_i64(s, last + 1 - first)
     end seq_slice_inplace
 
     -- Finding #47 M8e (2026-05-21) — short-circuit `take(n)`. Returns

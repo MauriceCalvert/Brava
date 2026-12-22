@@ -22,7 +22,7 @@ import "bravac/parse"
 //
 // Each is E_TYPE.
 func (c *checker) ruleLoanHandles(fd *parse.FunctionDecl) {
-	if fd == nil || fd.Body == nil || c.isStdlib || c.inRuntimeUnit() {
+	if fd == nil || fd.Body == nil || c.inRuntimeUnit() { // (Core too, #3471)
 		return
 	}
 	var bodies []parse.Span // `try` bodies of fd

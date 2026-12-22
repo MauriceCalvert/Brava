@@ -24,7 +24,9 @@ import (
 //   - R-11-YIELD-9 (E_TYPE): a query-chain predicate or element expression
 //     may not capture a `mutable` local.
 func (c *checker) ruleMutableLoans(fd *parse.FunctionDecl) {
-	if fd == nil || c.isStdlib || c.inRuntimeUnit() {
+	// Core is held to these rules as user code is (finding #3470); the
+	// runtime's units are not.
+	if fd == nil || c.inRuntimeUnit() {
 		return
 	}
 	if fd.Yields {
@@ -106,8 +108,8 @@ func (c *checker) mutableParamMoves(fd *parse.FunctionDecl) {
 // lazy query over it), store such a part in a group, class or
 // collection, assign it to a field or element, panic with it, or pass it
 // to a parameter that retains. A local bound from such a part is an
-// alias. Conservative: a callee in a recursion cycle is assumed to
-// retain.
+// alias. A recursion cycle is solved as a least fixpoint
+// (retentionFixpoint).
 func (c *checker) parameterRetains(fd *parse.FunctionDecl, i int) bool {
 	return c.parameterRetention(fd, i).possible()
 }
@@ -119,6 +121,21 @@ type retentionFact struct {
 
 func (f retentionFact) possible() bool {
 	return f.always || len(f.dependencies) != 0
+}
+
+func (f retentionFact) equal(g retentionFact) bool {
+	if f.always || g.always {
+		return f.always == g.always
+	}
+	if len(f.dependencies) != len(g.dependencies) {
+		return false
+	}
+	for _, dep := range g.dependencies {
+		if !slices.Contains(f.dependencies, dep) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *retentionFact) add(g retentionFact) {
@@ -184,14 +201,87 @@ func (c *checker) parameterRetention(fd *parse.FunctionDecl, i int) retentionFac
 	if fact, ok := c.retainMemo[key]; ok {
 		return fact
 	}
-	// A call in a recursion cycle conservatively retains.
-	c.retainMemo[key] = retentionFact{always: true}
-	var fact retentionFact
-	if param := c.paramSymbol(fd, i); param != nil {
-		fact = c.bodyRetention(fd, map[*Symbol]bool{param: true})
+	if at, open := c.retainCycle.open[key]; open {
+		// A recursion cycle: read the cycle's current approximation.
+		c.retainCycle.low = min(c.retainCycle.low, at)
+		return c.retainCycle.guess[key]
 	}
-	c.retainMemo[key] = fact
-	return fact
+	return c.retentionFixpoint(fd, i, key)
+}
+
+// retentionCycle is the state of the retention fixpoint over recursion
+// cycles: the keys being computed with their stack depth, each key's
+// current approximation, the lowest depth whose approximation the
+// computation in progress has read, the members whose fact rests on an
+// approximation, and whether an approximation grew this round.
+type retentionCycle struct {
+	open    map[retainKey]int
+	guess   map[retainKey]retentionFact
+	low     int
+	members []retainMember
+	grew    bool
+}
+
+type retainMember struct {
+	key   retainKey
+	depth int
+}
+
+// retentionFact of fd's i-th parameter as a least fixpoint: retention is
+// a may-property, so a function in a recursion cycle starts at "retains
+// nothing" and the cycle's head recomputes the cycle until no fact in it
+// grows; only then are the cycle's facts recorded. A function outside any
+// cycle is computed once.
+func (c *checker) retentionFixpoint(fd *parse.FunctionDecl, i int, key retainKey) retentionFact {
+	cy := &c.retainCycle
+	if cy.open == nil {
+		cy.open = map[retainKey]int{}
+		cy.guess = map[retainKey]retentionFact{}
+	}
+	depth := len(cy.open)
+	cy.open[key] = depth
+	saved, savedGrew := cy.low, cy.grew
+	defer delete(cy.open, key)
+	for {
+		cy.low, cy.grew = depth+1, false
+		fact := cy.guess[key]
+		if param := c.paramSymbol(fd, i); param != nil {
+			fact.add(c.bodyRetention(fd, map[*Symbol]bool{param: true}))
+		}
+		low, grew := cy.low, cy.grew || !fact.equal(cy.guess[key])
+		switch {
+		case low > depth: // no cycle through here
+			c.retainMemo[key] = fact
+			cy.low, cy.grew = saved, savedGrew
+			return fact
+		case low < depth: // a member of a cycle headed lower
+			cy.guess[key] = fact
+			cy.members = append(cy.members, retainMember{key, depth})
+			cy.low, cy.grew = min(saved, low), savedGrew || grew
+			return fact
+		}
+		// The head of a cycle.
+		cy.guess[key] = fact
+		if grew {
+			continue
+		}
+		c.retainMemo[key] = fact
+		delete(cy.guess, key)
+		kept := cy.members[:0]
+		for _, m := range cy.members {
+			if m.depth > depth {
+				if g, ok := cy.guess[m.key]; ok {
+					c.retainMemo[m.key] = g
+					delete(cy.guess, m.key)
+				}
+				continue
+			}
+			kept = append(kept, m)
+		}
+		cy.members = kept
+		cy.low, cy.grew = saved, savedGrew
+		return fact
+	}
 }
 
 // callParameterRetention substitutes the supplied callback for each
@@ -565,14 +655,53 @@ func (c *checker) retainedPart(e parse.Expr, aliases map[*Symbol]bool) bool {
 		// were invisible, the callee having no body.
 		if rt := c.cr.TypeOf[x]; rt != nil && holdsReference(rt.Kind) && c.userCallee(x) == nil &&
 			(growsInPlace[calleeName(x.Func)] || c.collectionLiteral(x)) {
-			for _, a := range x.Args {
-				if c.retainedPart(a.Value, aliases) {
-					return true
-				}
-			}
+			return c.grownCollectionHolds(x, rt, aliases)
 		}
 	}
 	return false
+}
+
+// grownCollectionHolds reports whether a collection built by x from an
+// alias holds it: a collection literal holds every argument; the grown
+// result of a runtime update (`append(xs, p)`, `put`, ...) holds an
+// element argument that is an alias, and holds its receiver only through
+// elements that are themselves collections or classes: a borrowed
+// receiver is copied, so the elements of a list of scalars are copied
+// with it and nothing is shared. The member form `xs.append(p)` cannot
+// tell the receiver from a package qualifier and keeps every argument.
+func (c *checker) grownCollectionHolds(x *parse.CallExpr, result *TypeInfo, aliases map[*Symbol]bool) bool {
+	_, free := x.Func.(*parse.IdentExpr)
+	copiedReceiver := free && !c.collectionLiteral(x) && !elementsHoldReference(result)
+	for i, a := range x.Args {
+		if i == 0 && copiedReceiver {
+			continue
+		}
+		if c.retainedPart(a.Value, aliases) {
+			return true
+		}
+	}
+	return false
+}
+
+// elementsHoldReference reports whether the elements of a collection type
+// hold a collection or class (R-00-MUTABLE-21): a List's element, a Set's
+// member, a Map's key or value. A type whose elements are not known counts
+// as holding one.
+func elementsHoldReference(ti *TypeInfo) bool {
+	if ti == nil {
+		return true
+	}
+	known := false
+	for _, el := range append([]*TypeInfo{seqElementType(ti)}, ti.Params...) {
+		if el == nil {
+			continue
+		}
+		known = true
+		if partHoldsReference(el, map[*TypeInfo]bool{}) {
+			return true
+		}
+	}
+	return !known
 }
 
 // handsOver reports whether the call hands its arguments to another
@@ -771,6 +900,18 @@ func (c *checker) callsOwnFunction(call *parse.CallExpr) bool {
 type panicLoanWalk struct {
 	c  *checker
 	fd *parse.FunctionDecl
+	// loops: the enclosing loops, innermost last, each gathering the dead
+	// sets at its `next`s and `exit`s
+	loops []*loanLoop
+	// quiet: a loop head's fixpoint is being computed; nothing is reported
+	quiet bool
+}
+
+// loanLoop is a loop being walked: its label and the bindings that may be
+// dead at a `next` (the head) and at an `exit` (after the loop).
+type loanLoop struct {
+	label        string
+	nexts, exits map[*Symbol]bool
 }
 
 func loanCopy(m map[*Symbol]bool) map[*Symbol]bool {
@@ -811,7 +952,7 @@ func (w *panicLoanWalk) reads(e parse.Node, dead map[*Symbol]bool) {
 		if !ok {
 			return
 		}
-		if sym := w.c.cr.Refs[id]; sym != nil && dead[sym] {
+		if sym := w.c.cr.Refs[id]; sym != nil && dead[sym] && !w.quiet {
 			// The enclosing expression's span: an identifier inside an
 			// f-string carries a span relative to its snippet.
 			w.c.errorf(parse.NodeSpan(e), "E_MUTABLE_READ_AFTER_PANIC",
@@ -871,6 +1012,7 @@ func (w *panicLoanWalk) stmt(s parse.Stmt, dead map[*Symbol]bool) map[*Symbol]bo
 			w.reads(v, dead)
 		}
 		w.checkParamsLive(st.Span, dead)
+		return map[*Symbol]bool{} // (no path goes on: the empty set, a join's identity)
 	case *parse.YieldStmt:
 		w.reads(st.Value, dead)
 	case *parse.PanicStmt:
@@ -879,9 +1021,9 @@ func (w *panicLoanWalk) stmt(s parse.Stmt, dead map[*Symbol]bool) map[*Symbol]bo
 		w.reads(st.Cond, dead)
 		w.reads(st.Message, dead)
 	case *parse.ExitWhenStmt:
-		w.reads(st.Cond, dead)
+		return w.jump(st.Label.Name, st.Cond, false, dead)
 	case *parse.NextWhenStmt:
-		w.reads(st.Cond, dead)
+		return w.jump("", st.Cond, true, dead)
 	case *parse.IfStmt:
 		w.reads(st.Cond, dead)
 		out := w.block(st.Then, loanCopy(dead))
@@ -903,19 +1045,12 @@ func (w *panicLoanWalk) stmt(s parse.Stmt, dead map[*Symbol]bool) map[*Symbol]bo
 		}
 		return out
 	case *parse.WhileStmt:
-		w.reads(st.Cond, dead)
-		out := w.block(st.Body, loanCopy(dead))
-		loanUnion(out, dead)
-		return out
+		return w.loop(st.Label.Name, st.Cond, st.Body, dead)
 	case *parse.ForStmt:
 		w.reads(st.Iter, dead)
-		out := w.block(st.Body, loanCopy(dead))
-		loanUnion(out, dead)
-		return out
+		return w.loop(st.Label.Name, nil, st.Body, dead)
 	case *parse.LoopStmt:
-		out := w.block(st.Body, loanCopy(dead))
-		loanUnion(out, dead)
-		return out
+		return w.loop(st.Label.Name, nil, st.Body, dead)
 	case *parse.TryStmt:
 		lent := w.lentIn(st.Body)
 		body := w.block(st.Body, loanCopy(dead))
@@ -949,6 +1084,74 @@ func (w *panicLoanWalk) stmt(s parse.Stmt, dead map[*Symbol]bool) map[*Symbol]bo
 	return dead
 }
 
+// loop walks a loop: cond (a `while`'s, nil for none), read at the head,
+// and body. A binding dead at a loop-back (the body's end or a `next`) is
+// dead at the head, so in the next round, until reassigned: the head's
+// dead set is the least fixpoint from the loop's entry, found with nothing
+// reported, then the body is walked once more from it, reporting. After
+// the loop the dead set is the head's and those at its `exit`s. This is
+// the Lean model's `deadStmt` on a loop and `loopFix`
+// (lean/featherweight/Featherweight/Check.lean, finding #482): Go and Lean
+// agree (finding #3440).
+func (w *panicLoanWalk) loop(label string, cond parse.Expr, body *parse.Block, entry map[*Symbol]bool) map[*Symbol]bool {
+	head := loanCopy(entry)
+	quiet := w.quiet
+	w.quiet = true
+	for {
+		lp := w.walkRound(label, cond, body, head)
+		grown := loanCopy(head)
+		loanUnion(grown, lp.nexts)
+		if len(grown) == len(head) {
+			break
+		}
+		head = grown
+	}
+	w.quiet = quiet
+	lp := w.walkRound(label, cond, body, loanCopy(head))
+	out := loanCopy(head)
+	loanUnion(out, lp.exits)
+	return out
+}
+
+// walkRound walks one round of a loop from head: the condition, then the
+// body; the body's end is a loop-back, gathered with the `next`s.
+func (w *panicLoanWalk) walkRound(label string, cond parse.Expr, body *parse.Block, head map[*Symbol]bool) *loanLoop {
+	lp := &loanLoop{label: label, nexts: map[*Symbol]bool{}, exits: map[*Symbol]bool{}}
+	w.reads(cond, head)
+	w.loops = append(w.loops, lp)
+	end := w.block(body, loanCopy(head))
+	w.loops = w.loops[:len(w.loops)-1]
+	loanUnion(lp.nexts, end)
+	return lp
+}
+
+// jump is an `exit` (next false) or a `next` of the loop label names, taken
+// when cond holds (nil: always): the dead set goes to that loop's exits or
+// head; the path goes on only when the jump is conditional.
+func (w *panicLoanWalk) jump(label string, cond parse.Expr, next bool, dead map[*Symbol]bool) map[*Symbol]bool {
+	w.reads(cond, dead)
+	if lp := w.loopOf(label); lp != nil && next {
+		loanUnion(lp.nexts, dead)
+	} else if lp != nil {
+		loanUnion(lp.exits, dead)
+	}
+	if cond == nil {
+		return map[*Symbol]bool{} // (no path goes on: the empty set, a join's identity)
+	}
+	return dead
+}
+
+// loopOf is the loop a `next` (label "") or an `exit` names: the innermost
+// one, or the one labelled so; nil outside a loop.
+func (w *panicLoanWalk) loopOf(label string) *loanLoop {
+	for i := len(w.loops) - 1; i >= 0; i-- {
+		if label == "" || w.loops[i].label == label {
+			return w.loops[i]
+		}
+	}
+	return nil
+}
+
 // withPaths is the body of a `with` and its `when panic` handler.
 func (w *panicLoanWalk) withPaths(st *parse.WithStmt, dead map[*Symbol]bool) map[*Symbol]bool {
 	if st.Handler == nil {
@@ -968,6 +1171,9 @@ func (w *panicLoanWalk) withPaths(st *parse.WithStmt, dead map[*Symbol]bool) map
 // checkParamsLive reports a dead `mutable` parameter at a return: its
 // value goes back to the caller, so it must have been reassigned.
 func (w *panicLoanWalk) checkParamsLive(at parse.Span, dead map[*Symbol]bool) {
+	if w.quiet {
+		return
+	}
 	for sym := range dead {
 		if sym.Kind == SymParameter && sym.Mutable {
 			w.c.errorf(at, "E_MUTABLE_READ_AFTER_PANIC",

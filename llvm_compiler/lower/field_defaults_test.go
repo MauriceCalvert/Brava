@@ -170,19 +170,16 @@ end main
 	if !strings.Contains(out, "store i64 2025, ptr") {
 		t.Errorf("missing year=2025 store:\n%s", out)
 	}
-	// Three i64 stores expected: year supplied + month default + day
-	// default. Count `store i64 ` lines (trailing space rules out
-	// `store i64*` style).
-	storeCount := strings.Count(out, "store i64 ")
-	if storeCount < 3 {
-		t.Errorf("expected >=3 i64 stores (year + month default + day default), got %d:\n%s",
-			storeCount, out)
+	// The fields are cell words at their own widths (value-representation
+	// step 4): year as i16, month and day as i8. Year is supplied; month and
+	// day are the integer literal 1, truncated to their word and stored.
+	for _, want := range []string{"store i16 ", "store i8 "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q field store:\n%s", want, out)
+		}
 	}
-	// Defaults are integer literal 1 — two such stores expected
-	// (month and day each get one).
-	defaultStores := strings.Count(out, "store i64 1, ptr")
-	if defaultStores < 2 {
-		t.Errorf("expected >=2 default `store i64 1` lines for month/day, got %d:\n%s",
+	if defaultStores := strings.Count(out, "trunc i64 1 to i8"); defaultStores < 2 {
+		t.Errorf("expected >=2 default `trunc i64 1 to i8` words for month/day, got %d:\n%s",
 			defaultStores, out)
 	}
 }

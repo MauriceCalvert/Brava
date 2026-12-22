@@ -533,8 +533,9 @@ the return value of its callback invocation.
 callback must be followed by exactly one `respond` before
 the next `receive`. Calling `respond` more than once per
 request, or calling `receive` again before `respond`, is a
-logic error. The compiler does not enforce this in Phase 2;
-it is a programming discipline requirement.
+logic error. The compiler does not check it: it is a
+programming discipline requirement, and a check or a defined
+run-time outcome is finding #3124.
 
 <!-- R-16-CB-9, normal -->
 **Purity.** `respond` is impure — it crosses the gateway

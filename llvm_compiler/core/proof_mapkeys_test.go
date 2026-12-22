@@ -14,6 +14,10 @@ func TestProveMapKeyMembership(t *testing.T) {
 use Memory
 type Small is 0..1000
 
+function keep_older(key: Small, older: Small, newer: Small) return Small require none ensure none is
+    return older
+end keep_older
+
 function main() require none ensure none is
 ` + body + `
 end main
@@ -54,7 +58,7 @@ end main
     value_x: Small = value_m[value_k]`,
 		`    value_a: Map(Small, Small) = Map(1 = 10)
     value_b: Map(Small, Small) = Map(2 = 20)
-    value_m: Map(Small, Small) = merge(value_a, value_b)
+    value_m: Map(Small, Small) = merge(value_a, value_b, resolve = keep_older)
     value_x: Small = value_m[Small(1)]`,
 	} {
 		got := strings.Join(proveSrc(t, src(body)), " | ")

@@ -11,10 +11,18 @@ Conformance fixtures for rule `R-00-MUTABLE-21`, defined in [its specification c
 | [`neg_append_return.brava`](neg_append_return.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`neg_audit.brava`](neg_audit.brava) | Is rejected (checks R-00-MUTABLE-21). |
 | [`neg_group_with_list_part.brava`](neg_group_with_list_part.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`neg_grown_element_alias.brava`](neg_grown_element_alias.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`neg_grown_nested_receiver.brava`](neg_grown_nested_receiver.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`neg_literal_return.brava`](neg_literal_return.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`neg_mutual_recursion_one_retains.brava`](neg_mutual_recursion_one_retains.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`neg_recursion_through_callback.brava`](neg_recursion_through_callback.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`neg_recursion_through_function_value.brava`](neg_recursion_through_function_value.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`neg_send_free.brava`](neg_send_free.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`neg_slice.brava`](neg_slice.brava) | Is rejected (checks R-00-MUTABLE-21). |
 | [`neg_store.brava`](neg_store.brava) | Is rejected (checks R-00-MUTABLE-21). |
 | [`neg_task_pack.brava`](neg_task_pack.brava) | Is rejected (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-21). |
+| [`pos_grown_scalar_copy.brava`](pos_grown_scalar_copy.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`pos_mutual_recursion_reader.brava`](pos_mutual_recursion_reader.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
+| [`pos_recursion_through_callback.brava`](pos_recursion_through_callback.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |
 | [`pos_scalar_group_part.brava`](pos_scalar_group_part.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-21, R-00-MUTABLE-22). |

@@ -179,7 +179,7 @@ func (a *loopAnalysis) body() string {
 				case x.Class == CCheck:
 					return "check:" + x.What
 				default:
-					return fmtCode(x)
+					return a.refusal(x)
 				}
 			}
 			if x.Raise && !chained[x] && !p.noCheck[x] && x != lp.Next && !(x.Class == CPrim && x.What == "preempt") {
@@ -233,6 +233,15 @@ func (a *loopAnalysis) body() string {
 		return "nothing-to-do" // a list walk with no check to discharge
 	}
 	return ""
+}
+
+// refusal is the code of an instruction the pass does not model: its class and
+// operation, and for a call the leaf note of its callee (-loop-report).
+func (a *loopAnalysis) refusal(x *Instr) string {
+	if call, ok := x.Src.(*parse.CallExpr); ok && x.Class == CCall {
+		return fmtCode(x) + a.bl.leafNote(call)
+	}
+	return fmtCode(x)
 }
 
 func fmtCode(x *Instr) string { return x.Class.String() + ":" + x.What }

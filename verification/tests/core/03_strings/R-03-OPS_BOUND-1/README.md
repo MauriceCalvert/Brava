@@ -10,3 +10,7 @@ Conformance fixtures for rule `R-03-OPS_BOUND-1`, defined in [its specification 
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1). |
 | [`run_produced_limit.brava`](run_produced_limit.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1, R-00-INPUT-3). |
+| [`run_repeat_elements_hold_references.brava`](run_repeat_elements_hold_references.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1, R-07-FILL-1). |
+| [`run_repeat_empty_and_nonpositive.brava`](run_repeat_empty_and_nonpositive.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1). |
+| [`run_repeat_one_element_acquires_once.brava`](run_repeat_one_element_acquires_once.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1). |
+| [`run_repeat_wide_and_optional_elements.brava`](run_repeat_wide_and_optional_elements.brava) | Compiles and runs to the expected output (checks R-03-OPS_BOUND-1, R-07-FILL-1). |

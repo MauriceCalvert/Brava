@@ -94,8 +94,7 @@ func (l *lowerer) p6Infer(pkg *parse.Package) {
 		return !ext[c] && l.p6ExternKind(c) == p6KStatus
 	}
 	p6RaiseFixedPoint(order, raises, mayRaise)
-	l.p6Raises = raises                // (the status pass's signatures, oir_p6_status.go)
-	l.keepRaiserFrames(defs, mayRaise) // (panic_frame.go)
+	l.p6Raises = raises // (the status pass's signatures, oir_p6_status.go)
 	l.p6Why = map[string]string{}
 	for _, d := range order {
 		if raises[d.sym] {

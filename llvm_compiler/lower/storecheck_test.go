@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -226,5 +227,20 @@ func TestReferencedSymbolsMatchesSearch(t *testing.T) {
 				t.Errorf("line %q, name %s: referencedSymbols says %v, the search %v", ln, n, got[n], want)
 			}
 		}
+	}
+}
+
+// A unit built with --debug-heap counts every count update of its own code by kind (the debug heap's
+// exit report line `debug-heap counts`): the retain and release primitives each call brava_rt_store_tally
+// on their plain and their atomic path, and a production unit emits none.
+func TestStoreHelpersTally(t *testing.T) {
+	debug := storeHelpers("call void @brava_rt_store_check(ptr %v)", "")
+	for code := 0; code < 4; code++ {
+		if n := strings.Count(debug, fmt.Sprintf("call void @brava_rt_store_tally(i64 %d)", code)); n != 1 {
+			t.Errorf("the debug helpers call brava_rt_store_tally(i64 %d) %d times, want once", code, n)
+		}
+	}
+	if prod := storeHelpers("", ""); strings.Contains(prod, "store_tally") || strings.Contains(prod, "TALLY") {
+		t.Error("the production helpers mention the tally")
 	}
 }

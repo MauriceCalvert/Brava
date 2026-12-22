@@ -23,6 +23,11 @@ Conformance fixtures for rule `R-00-MUTABLE-18`, defined in [its specification c
 | [`run_rebind_generic_class_template.brava`](run_rebind_generic_class_template.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1, R-11-TYPEPARAM-3). |
 | [`run_rebind_generic_class_template_shared.brava`](run_rebind_generic_class_template_shared.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1, R-00-MUTABLE-17). |
 | [`run_rebind_generic_owned_parameter.brava`](run_rebind_generic_owned_parameter.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
+| [`run_rebind_group_element_container_shared.brava`](run_rebind_group_element_container_shared.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
+| [`run_rebind_group_element_loop.brava`](run_rebind_group_element_loop.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
+| [`run_rebind_group_element_old_kept.brava`](run_rebind_group_element_old_kept.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
+| [`run_rebind_group_element_other_key.brava`](run_rebind_group_element_other_key.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
+| [`run_rebind_group_element_two_positions.brava`](run_rebind_group_element_two_positions.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
 | [`run_rebind_group_large_template_loop.brava`](run_rebind_group_large_template_loop.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
 | [`run_rebind_group_shared_keeps_old.brava`](run_rebind_group_shared_keeps_old.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-00-MUTABLE-13, R-04-TEMPLATE-1). |
 | [`run_rebind_group_template_loop.brava`](run_rebind_group_template_loop.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-04-TEMPLATE-1). |
@@ -58,6 +63,13 @@ Conformance fixtures for rule `R-00-MUTABLE-18`, defined in [its specification c
 | [`run_rebind_user_function_shared.brava`](run_rebind_user_function_shared.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
 | [`run_rebind_user_function_template.brava`](run_rebind_user_function_template.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_sole_fact_store_chain.brava`](run_sole_fact_store_chain.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-00-MUTABLE-20). |
+| [`run_take_changed_field_released_once.brava`](run_take_changed_field_released_once.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_take_field_lent.brava`](run_take_field_lent.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
+| [`run_take_kept_field_old_held.brava`](run_take_kept_field_old_held.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
+| [`run_take_kept_field_panic.brava`](run_take_kept_field_panic.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1, R-00-MUTABLE-20). |
+| [`run_take_kept_field_reads_carried_list.brava`](run_take_kept_field_reads_carried_list.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
+| [`run_take_mutable_alias.brava`](run_take_mutable_alias.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1, R-00-MUTABLE-7). |
+| [`run_take_passthrough_fields.brava`](run_take_passthrough_fields.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_take_plain_constructor.brava`](run_take_plain_constructor.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18). |
+| [`run_take_template_field_local.brava`](run_take_template_field_local.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |
 | [`run_template_rebind_matrix.brava`](run_template_rebind_matrix.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-18, R-07-TEMPLATE-1). |

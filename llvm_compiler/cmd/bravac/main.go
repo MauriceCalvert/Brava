@@ -147,6 +147,8 @@ type flags struct {
 	testCellAlign int
 	// testInlineValues: lower.Options.TestInlineValues (-test-inline-values)
 	testInlineValues int
+	// testKeep: lower.Options.TestKeep (-test-keep)
+	testKeep string
 	// rcFree: the kinds whose storage is freed at the last drop
 	// (-rc-free, docs/implement/rc_migration_plan.md 3.1): "counted,wide" (the default)
 	// or "counted" (128-bit collection element boxes kept, P3's revert).
@@ -323,6 +325,11 @@ func lowerErrorLines(modPath string, diags []string) []string {
 // other mode reads the disk.
 var readSourceFile = os.ReadFile
 
+// defaultInlineValues is the level of -test-inline-values a build gets when
+// the flag is not given (value-representation step 7.8): everything the
+// by-value passes hold. The flag keeps its name; 0 is the by-reference form.
+const defaultInlineValues = 3
+
 func run(args []string) error {
 	var f flags
 	fs := flag.NewFlagSet("bravac", flag.ContinueOnError)
@@ -380,8 +387,8 @@ func run(args []string) error {
 	fs.DurationVar(&f.toolTimeout, "tool-timeout", defaultToolTimeout, "kill an external tool (opt, llc, lld-link, llvm-dlltool) and its process tree after this long, failing the build (0 = no limit)")
 	fs.StringVar(&f.promises, "promises", "normal", "what bravac promises LLVM: \"normal\" (every promise of its section 3), \"none\" (only the irreducible ones) or \"check\" (every promise, the checkable ones asserted)")
 	fs.StringVar(&f.rcFree, "rc-free", "counted,wide", "the kinds freed at their last drop: \"counted,wide\" (default) or \"counted\" (the heap boxes of 128-bit collection elements are kept, a fallback setting)")
-	fs.IntVar(&f.testCellAlign, "test-cell-align", 0, "testing knob: acquire every class, group and variant cell on at least this boundary (16, 32 or 64), exercising the Store's aligned acquire")
-	fs.IntVar(&f.testInlineValues, "test-inline-values", 0, "testing knob: hold inline values by value up to this level (0 off; the helpers only, no behaviour yet)")
+	fs.IntVar(&f.testInlineValues, "test-inline-values", defaultInlineValues, "hold inline values by value up to this level (default 3: groups with no reference, groups with one reference, data unions, Result, member unions, optionals, mutable parameters; 2 stops before the unions; 1 before the groups with a reference; 0 holds every value by reference)")
+	registerTestKnobs(fs, &f)
 	fs.BoolVar(&f.debugHeap, "debug-heap", false, "link the guarded debug runtime (runtime_debug.obj) for heap over-read/overflow detection (off by default)")
 	fs.BoolVar(&f.runtimeUnit, "runtime-unit", false, "the entry unit is the language runtime (rt.bat, rt_debug.bat): it gets the runtime's checker carve-outs, the runtime-only intrinsics (R-16-INTR-16) and the brava_rt_ symbol prefix")
 	fs.Int64Var(&f.schedSeed, "sched-seed", 0, "test-only: run the program on one worker and pick among ready tasks pseudo-randomly from this seed (permuted schedules for the Core determinism fixtures, R-13-DET-1); 0 keeps the production scheduling order")
@@ -539,6 +546,10 @@ type compiledFile struct {
 	// fromInterface: the unit was read from its interface (no function
 	// bodies; tryCacheHitSkip)
 	fromInterface bool
+	// refs is the reference list of a unit read from its interface
+	// (R-12-MULTIFILE-13); a unit compiled from source has it from its
+	// CheckResult (referenceList)
+	refs []pkgiface.RefDef
 }
 
 // compileContext is the per-invocation cache + flags shared by the
@@ -1266,8 +1277,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	lopts.DebugOptimized = f.optLevel != "0"
 	lopts.DebugHeap = f.debugHeap
 	if !f.runtimeUnit {
-		lopts.TestCellAlign = f.testCellAlign
-		lopts.TestInlineValues = f.testInlineValues
+		lopts.TestCellAlign, lopts.TestInlineValues, lopts.TestKeep = f.testCellAlign, f.testInlineValues, f.testKeep
 	}
 	lopts.Runtime = f.runtimeUnit && (!isStdlib || ctx.runtimeUnitAt(cacheKey))
 	lopts.RuntimeEntry = f.runtimeUnit && !isStdlib
@@ -1905,10 +1915,11 @@ func linkAll(user *compiledFile, ctx *compileContext, f flags) error {
 	if err != nil {
 		return err
 	}
-	if err := checkCallbackValues(ctx, inputs, rtObj); err != nil {
+	exePath := filepath.Join(f.out, exe+".exe")
+	reachArgs, err := reachLinkArgs(ctx, user, inputs, rtObj, exePath, false)
+	if err != nil {
 		return err
 	}
-	exePath := filepath.Join(f.out, exe+".exe")
 	linkArgs := []string{
 		"/out:" + exePath,
 		"/subsystem:console",
@@ -1932,11 +1943,12 @@ func linkAll(user *compiledFile, ctx *compileContext, f flags) error {
 		// 2026-11-18). On one thread every allocation happens on the
 		// main thread and an abort exits cleanly.
 		"/threads:1",
+		// the symbols the image holds, for the reachability check
+		// (reach.go checkReachSymbols)
+		"/map:" + reachMapPath(exePath),
 	}
 	linkArgs = append(linkArgs, f.ltoLinkFlags(false)...)
-	for _, sym := range linkKeepList(false) {
-		linkArgs = append(linkArgs, "/include:"+sym)
-	}
+	linkArgs = append(linkArgs, reachArgs...)
 	if f.debugInfo {
 		linkArgs = append(linkArgs, "/DEBUG:DWARF")
 	}
@@ -1963,7 +1975,7 @@ func linkAll(user *compiledFile, ctx *compileContext, f flags) error {
 	if err != nil {
 		return err
 	}
-	if err := checkLinkedImports(user, ctx, f, linker, exePath); err != nil {
+	if err := checkLinkedImage(user, ctx, f, linker, exePath); err != nil {
 		return err
 	}
 	if steady {
@@ -2305,7 +2317,8 @@ func linkAllLinux(user *compiledFile, ctx *compileContext, f flags, exe string) 
 	if err != nil {
 		return err
 	}
-	if err := checkCallbackValues(ctx, inputs, rtObj); err != nil {
+	reachArgs, err := reachLinkArgs(ctx, user, inputs, rtObj, filepath.Join(f.out, exe), true)
+	if err != nil {
 		return err
 	}
 	linkArgs := []string{
@@ -2315,9 +2328,7 @@ func linkAllLinux(user *compiledFile, ctx *compileContext, f flags, exe string) 
 		"-z", "noexecstack",
 	}
 	linkArgs = append(linkArgs, f.ltoLinkFlags(true)...)
-	for _, sym := range linkKeepList(true) {
-		linkArgs = append(linkArgs, "-u", sym)
-	}
+	linkArgs = append(linkArgs, reachArgs...)
 	steady := steadyBound(ctx, f)
 	image := filepath.Join(f.out, exe)
 	if steady {
@@ -3033,6 +3044,9 @@ func writeObjectConfig(hash io.Writer, ctx *compileContext) {
 	}
 	if f.testInlineValues != 0 {
 		fmt.Fprintf(hash, "\x00test-inline-values:%d", f.testInlineValues)
+	}
+	if f.testKeep != "" {
+		fmt.Fprintf(hash, "\x00test-keep:%s", f.testKeep)
 	}
 	if f.debugHeap {
 		fmt.Fprint(hash, "\x00debug-heap")
@@ -3937,4 +3951,11 @@ func dumpLayouts(stem string, cr *check.CheckResult) {
 	for _, e := range types {
 		fmt.Printf("LAYOUT %s.%s %s\n", stem, e.name, lz.LayoutOf(e.ti))
 	}
+}
+
+// registerTestKnobs registers the testing knobs: options the fixtures and
+// tests use to exercise a path no ordinary build takes.
+func registerTestKnobs(fs *flag.FlagSet, f *flags) {
+	fs.IntVar(&f.testCellAlign, "test-cell-align", 0, "testing knob: acquire every class, group and variant cell on at least this boundary (16, 32 or 64), exercising the Store's aligned acquire")
+	fs.StringVar(&f.testKeep, "test-keep", "", "testing knob: list these functions (symbols, comma separated) of the unit in its @llvm.used, so the reachability gate must refuse the image (R-14-REACH-1)")
 }

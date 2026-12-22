@@ -42,12 +42,19 @@ type Options struct {
 	// the Store's aligned acquire and its free (value-representation plan
 	// step 6) run under fixtures before any layout needs more than 16.
 	TestCellAlign int
-	// TestInlineValues (bravac -test-inline-values, a testing knob): the
-	// level to which inline values are held by value (value-representation
-	// plan step 7, inline_value.go): 0 off, 1 types holding no reference
-	// (k = 0), 2 also those holding one (k = 1). Sub-step 7.1 adds the
-	// helpers only; nothing consumes them yet.
+	// TestInlineValues (bravac -test-inline-values, which defaults to 3; the
+	// zero value here is 0): the level to which inline values are held by
+	// value (value-representation plan step 7, inline_value.go): 0 off, 1
+	// types holding no reference (k = 0), 2 also those holding one (k = 1),
+	// 3 also data unions, Result, member unions, optionals and mutable
+	// parameters (sub-steps 7.6 and 7.7, inline_value_union.go).
 	TestInlineValues int
+	// TestKeep (bravac -test-keep, a testing knob): the symbols of the
+	// unit's functions, comma separated, that its @llvm.used lists. The
+	// reachability gate (R-14-REACH-1) must fail the build of an image that
+	// holds such a function the report does not reach: the knob is that
+	// gate's mutation.
+	TestKeep string
 	// testAfterBodies is a test hook, run once the bodies are lowered.
 	testAfterBodies func(l *lowerer)
 	// KeepWideBoxes: -rc-free=counted, the heap boxes of 128-bit

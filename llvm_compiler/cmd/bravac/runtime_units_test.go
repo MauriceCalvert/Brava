@@ -75,3 +75,28 @@ func TestDebugRuntimeAssembly(t *testing.T) {
 		}
 	}
 }
+
+// TestRuntimeDirNameCase: the runtime's directory must carry the name of its
+// package. A directory an older build created as `runtime` makes every
+// `Runtime.Rt<Leaf>` package unfindable, so the build says so and names the
+// rename instead of reporting each package as not found.
+func TestRuntimeDirNameCase(t *testing.T) {
+	parent := t.TempDir()
+	if err := os.Mkdir(filepath.Join(parent, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := checkRuntimeDirName(filepath.Join(parent, "Runtime"))
+	if err == nil || !strings.Contains(err.Error(), `named "runtime" on disk`) || !strings.Contains(err.Error(), "rename it to") {
+		t.Fatalf("a runtime directory named runtime: got %v; want the rename to be asked for", err)
+	}
+	good := t.TempDir()
+	if err := os.Mkdir(filepath.Join(good, "Runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRuntimeDirName(filepath.Join(good, "Runtime")); err != nil {
+		t.Fatalf("a runtime directory named Runtime: got %v; want none", err)
+	}
+	if err := checkRuntimeDirName(filepath.Join(t.TempDir(), "Runtime")); err != nil {
+		t.Fatalf("no runtime directory: got %v; want none", err)
+	}
+}

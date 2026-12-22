@@ -372,7 +372,7 @@ func (e *oirEmitter) typeCancelCall(in *oir.Instr, call *parse.CallExpr, name st
 	switch name {
 	case "cancel_token":
 		ct := e.l.cr.TypeOf[call]
-		if ct == nil || ct.Kind != check.TkClass || !e.fieldless(ct) {
+		if ct == nil || ct.Kind != check.TkClass || !e.l.externalClass(ct) {
 			e.refuse("cancel-token-type")
 		}
 		set(in.T[0], ct)
@@ -383,9 +383,9 @@ func (e *oirEmitter) typeCancelCall(in *oir.Instr, call *parse.CallExpr, name st
 	}
 }
 
-// cancelOp is the old path's: the token is a one-word cell outside the
-// counts (a class of no fields, as on the old path, which never frees
-// it), set and read sequentially consistent.
+// cancelOp: the token is a one-word Store object (`class CancelToken is
+// external`: counted in its header, released at its last holder's drop),
+// set and read sequentially consistent.
 func (e *oirEmitter) cancelOp(in *oir.Instr, name string) {
 	l := e.l
 	switch name {
@@ -393,10 +393,7 @@ func (e *oirEmitter) cancelOp(in *oir.Instr, name string) {
 		if len(in.T) != 1 || e.ll[in.T[0]] != "ptr" {
 			e.refuse("cancel-token-form")
 		}
-		cell := e.reg()
-		l.emitRTCallAssign(cell, "ptr @brava_rt_alloc(i64 8)")
-		e.emit("store atomic i64 0, ptr %s seq_cst, "+pAl8+"", cell)
-		e.store(in.T[0], value{reg: cell, ty: "ptr"})
+		e.store(in.T[0], value{reg: l.cancelTokenAlloc(), ty: "ptr"})
 	case "cancel":
 		if len(in.Pos) != 1 {
 			e.refuse("cancel-form")

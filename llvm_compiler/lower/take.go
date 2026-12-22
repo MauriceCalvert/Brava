@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"slices"
+
 	"bravac/check"
 	"bravac/oir"
 )
@@ -94,6 +96,14 @@ func (e *oirEmitter) typeTake(in *oir.Instr) bool {
 			e.token = map[int]bool{}
 		}
 		e.token[tok] = true
+		for _, name := range in.Kept {
+			if ft := e.fieldTI(ot, name); ft != nil && e.countedTI(ft) {
+				if e.tokenHeld == nil {
+					e.tokenHeld = map[int]bool{}
+				}
+				e.tokenHeld[tok] = true
+			}
+		}
 		if e.setType(tok, ot) {
 			changed = true
 		}
@@ -132,65 +142,103 @@ func (e *oirEmitter) takeApart(in *oir.Instr) {
 	l.ensureStoreHelpers()
 	obj := e.load(x)
 	u := e.reg()
+	// The count test is sound only for a counted x: the template of a
+	// copy-with-changes is never a borrowed local (borrows() elides a
+	// borrowed binding's count, so an object with two real holders would
+	// look sole and be changed in place). e.borrowed[x] is refused above;
+	// borrows() keeps a take's operand counted (a take consumes it).
 	e.emit("%s = call i1 @brava_store_unique(ptr %s)", u, obj.reg)
 	soleL, cpL, jn := l.b.FreshLabel("o.take.sole"), l.b.FreshLabel("o.take.copy"), l.b.FreshLabel("o.take.done")
 	e.emit("br i1 %s, label %%%s, label %%%s", u, soleL, cpL)
-	field := func(j int, name string) (value, string, *check.TypeInfo) {
-		fp := l.fieldGEP(gl, obj.reg, j)
-		ft := e.fieldTI(ot, name)
-		r := l.loadField(gl, fp, j, ft)
-		return value{reg: r, ty: gl.fieldTypes[j]}, fp, ft
-	}
-	result := func(r int, v value) {
-		want := e.ll[r]
-		if v.ty == "ptr" && want != "ptr" && slotWord(want) {
-			v = value{reg: coerce(l.b, v, want), ty: want}
-		}
-		if v.ty != want {
-			e.refuse("take-result-%s-%s", v.ty, want)
-		}
-		e.store(r, v)
-	}
-	// the sole holder: the fields move out of the cell, which becomes the
-	// token
+	tp := &takeParts{e: e, gl: gl, ot: ot, obj: obj, want: want}
 	l.b.StartBlock(soleL)
-	for j, name := range gl.fieldNames {
-		r, wanted := want[name]
-		counted := gl.fieldTypes[j] == "ptr" && e.countedTI(e.fieldTI(ot, name))
-		if !wanted && !counted {
+	e.takeSole(tp, in.Kept, tok, x)
+	e.emit("br label %%%s", jn)
+	l.b.StartBlock(cpL)
+	e.takeCopy(tp, tok, x)
+	e.emit("br label %%%s", jn)
+	l.b.StartBlock(jn)
+}
+
+// takeParts is a take being emitted: the class's layout and type, the
+// object, and the result of each field the take gives.
+type takeParts struct {
+	e    *oirEmitter
+	gl   groupLayout
+	ot   *check.TypeInfo
+	obj  value
+	want map[string]int
+}
+
+// field loads field j of the object: its value, address and type.
+func (tp *takeParts) field(j int, name string) (value, string, *check.TypeInfo) {
+	l := tp.e.l
+	fp := l.fieldGEP(tp.gl, tp.obj.reg, j)
+	ft := tp.e.fieldTI(tp.ot, name)
+	r := l.loadField(tp.gl, fp, j, ft)
+	return value{reg: r, ty: tp.gl.fieldTypes[j]}, fp, ft
+}
+
+// result stores a field's value into its result r.
+func (tp *takeParts) result(r int, v value) {
+	e := tp.e
+	want := e.ll[r]
+	if v.ty == "ptr" && want != "ptr" && slotWord(want) {
+		v = value{reg: coerce(e.l.b, v, want), ty: want}
+	}
+	if v.ty != want {
+		e.refuse("take-result-%s-%s", v.ty, want)
+	}
+	e.store(r, v)
+}
+
+// takeSole is the sole holder's path: the fields move out of the cell,
+// which becomes the token; a kept field stays in it (its result is null,
+// or a word no one reads on this path).
+func (e *oirEmitter) takeSole(tp *takeParts, keptNames []string, tok, x int) {
+	for j, name := range tp.gl.fieldNames {
+		r, wanted := tp.want[name]
+		counted := tp.gl.fieldTypes[j] == "ptr" && e.countedTI(e.fieldTI(tp.ot, name))
+		switch {
+		case slices.Contains(keptNames, name):
+			if counted {
+				e.emit("store ptr null, ptr %s", e.slot[r])
+			}
+			continue
+		case !wanted && !counted:
 			continue
 		}
-		v, fp, ft := field(j, name)
+		v, fp, ft := tp.field(j, name)
 		if counted {
 			e.emit("store ptr null, ptr %s", fp)
 		}
 		if wanted {
-			result(r, v)
+			tp.result(r, v)
 		} else {
 			e.drop(v, ft)
 		}
 	}
-	e.store(tok, obj)
+	e.store(tok, tp.obj)
 	e.emit("store ptr null, ptr %s", e.slot[x])
-	e.emit("br label %%%s", jn)
-	// another holder: copies of the fields, x's reference given back
-	l.b.StartBlock(cpL)
-	for j, name := range gl.fieldNames {
-		r, wanted := want[name]
+}
+
+// takeCopy is another holder's path: copies of the fields, x's reference
+// given back, the token null.
+func (e *oirEmitter) takeCopy(tp *takeParts, tok, x int) {
+	for j, name := range tp.gl.fieldNames {
+		r, wanted := tp.want[name]
 		if !wanted {
 			continue
 		}
-		v, _, ft := field(j, name)
-		if gl.fieldTypes[j] == "ptr" {
+		v, _, ft := tp.field(j, name)
+		if tp.gl.fieldTypes[j] == "ptr" {
 			e.dup(v, ft)
 		}
-		result(r, v)
+		tp.result(r, v)
 	}
-	e.drop(obj, ot)
+	e.drop(tp.obj, tp.ot)
 	e.emit("store ptr null, ptr %s", e.slot[x])
 	e.emit("store ptr null, ptr %s", e.slot[tok])
-	e.emit("br label %%%s", jn)
-	l.b.StartBlock(jn)
 }
 
 // rebuild emits `%y = op new:reuse consume %tok, …`.
@@ -203,7 +251,8 @@ func (e *oirEmitter) rebuild(in *oir.Instr) {
 		e.ll[t] != "ptr" || e.slot[tok] == "" || e.fgroup[t] != nil {
 		e.refuse("reuse-operand")
 	}
-	vals := make([]value, len(gl.fieldNames))
+	rp := &rebuildParts{e: e, gl: gl, ti: ti, vals: make([]value, len(gl.fieldNames)),
+		kept: make([]bool, len(gl.fieldNames)), operand: make([]int, len(gl.fieldNames))}
 	set := make([]bool, len(gl.fieldNames))
 	for k, name := range in.Fields {
 		j, found := gl.fieldIndex(name)
@@ -212,20 +261,15 @@ func (e *oirEmitter) rebuild(in *oir.Instr) {
 		}
 		set[j] = true
 		a := in.Args[k+1].V
-		ft := e.fieldTI(ti, name)
-		if ft == nil || e.ti[a] == nil {
+		if e.fieldTI(ti, name) == nil || e.ti[a] == nil {
 			e.refuse("reuse-field-type")
 		}
-		v := e.load(a)
-		if slot := gl.fieldTypes[j]; slot == "ptr" && slotWord(e.llOf(ft)) {
-			x := e.bindStore(a, v, ft, e.llOf(ft))
-			if !slotWord(x.ty) {
-				e.refuse("reuse-param-slot-%s", x.ty)
-			}
-			vals[j] = value{reg: coerce(l.b, x, "ptr"), ty: "ptr"}
+		rp.operand[j] = a
+		if slices.Contains(in.Kept, name) {
+			rp.kept[j] = true // (written only into a new object)
 			continue
 		}
-		vals[j] = e.bindStore(a, v, ft, gl.fieldTypes[j])
+		rp.vals[j] = rp.val(j)
 	}
 	tk := e.load(tok)
 	isNull := e.reg()
@@ -233,22 +277,96 @@ func (e *oirEmitter) rebuild(in *oir.Instr) {
 	reuseL, allocL, jn := l.b.FreshLabel("o.reuse.cell"), l.b.FreshLabel("o.reuse.alloc"), l.b.FreshLabel("o.reuse.done")
 	e.emit("br i1 %s, label %%%s, label %%%s", isNull, allocL, reuseL)
 	l.b.StartBlock(reuseL)
-	e.store(t, tk)
-	e.emit("store ptr null, ptr %s", e.slot[tok])
+	e.rebuildReuse(rp, t, tk, tok)
 	e.emit("br label %%%s", jn)
 	l.b.StartBlock(allocL)
-	obj := l.allocObject(gl) // (its raise leaves the token to the landing)
-	e.freeToken(tk)          // (null: nothing)
-	e.store(t, value{reg: obj, ty: "ptr"})
+	e.rebuildAlloc(rp, t, tk)
 	e.emit("br label %%%s", jn)
 	l.b.StartBlock(jn)
-	o := e.load(t)
-	for j, v := range vals {
-		if v.ty != gl.fieldTypes[j] {
-			e.refuse("reuse-store-%s", v.ty)
+	rp.store(e.load(t).reg, false)
+}
+
+// rebuildParts is a rebuild being emitted: the class's layout and type,
+// each field's operand, whether it is kept, and the value of each field
+// the rebuild writes into a reused cell.
+type rebuildParts struct {
+	e       *oirEmitter
+	gl      groupLayout
+	ti      *check.TypeInfo
+	vals    []value
+	kept    []bool
+	operand []int
+}
+
+// val is field j's operand as the field stores it (checked to the field's
+// type).
+func (rp *rebuildParts) val(j int) value {
+	e, a := rp.e, rp.operand[j]
+	ft := e.fieldTI(rp.ti, rp.gl.fieldNames[j])
+	v := e.load(a)
+	if slot := rp.gl.fieldTypes[j]; slot == "ptr" && slotWord(e.llOf(ft)) {
+		x := e.bindStore(a, v, ft, e.llOf(ft))
+		if !slotWord(x.ty) {
+			e.refuse("reuse-param-slot-%s", x.ty)
 		}
-		l.storeField(gl, l.fieldGEP(gl, o.reg, j), j, v.reg)
+		return value{reg: coerce(e.l.b, x, "ptr"), ty: "ptr"}
 	}
+	return e.bindStore(a, v, ft, rp.gl.fieldTypes[j])
+}
+
+// store writes the fields into obj: the kept ones (a new object) or the
+// others.
+func (rp *rebuildParts) store(obj string, kept bool) {
+	l := rp.e.l
+	for j, v := range rp.vals {
+		if rp.kept[j] != kept {
+			continue
+		}
+		if v.ty != rp.gl.fieldTypes[j] {
+			rp.e.refuse("reuse-store-%s", v.ty)
+		}
+		l.storeField(rp.gl, l.fieldGEP(rp.gl, obj, j), j, v.reg)
+	}
+}
+
+// rebuildReuse is the path that builds into the token's cell, which still
+// holds the kept fields: a kept counted field's operand is null here (the
+// take left the field in the cell), so its drop is nothing.
+func (e *oirEmitter) rebuildReuse(rp *rebuildParts, t int, tk value, tok int) {
+	e.store(t, tk)
+	e.emit("store ptr null, ptr %s", e.slot[tok])
+	for j, name := range rp.gl.fieldNames {
+		if ft := e.fieldTI(rp.ti, name); rp.kept[j] && rp.gl.fieldTypes[j] == "ptr" && e.countedTI(ft) {
+			e.drop(e.load(rp.operand[j]), ft)
+		}
+	}
+}
+
+// rebuildAlloc is the path that builds a new object (the take copied): a
+// kept field takes the copy the take made, read before the allocation
+// while the token is still held, as every other field's is before the
+// branch.
+func (e *oirEmitter) rebuildAlloc(rp *rebuildParts, t int, tk value) {
+	for j := range rp.gl.fieldNames {
+		if rp.kept[j] {
+			rp.vals[j] = rp.val(j)
+		}
+	}
+	obj := e.l.allocObject(rp.gl) // (its raise leaves the token to the landing)
+	e.freeToken(tk)               // (null: nothing)
+	e.store(t, value{reg: obj, ty: "ptr"})
+	rp.store(obj, true)
+}
+
+// dropToken drops a take's token a: the cell alone, its fields moved out;
+// or, when the cell keeps a counted field (Instr.Kept), the object, whose
+// taken fields are null (a release skips them). Null when the take copied.
+func (e *oirEmitter) dropToken(a int, x value) {
+	if e.tokenHeld[a] {
+		e.drop(x, e.ti[a])
+		return
+	}
+	e.freeToken(x)
 }
 
 // freeToken frees a token's cell: its fields were moved out, so the cell

@@ -167,10 +167,10 @@ func (e *oirEmitter) hwOperandNarrow(pos int, arg parse.Expr, v value) value {
 // collection type its receiver instantiates.
 func (e *oirEmitter) fillOf(call *parse.CallExpr) *check.TypeInfo {
 	me, ok := call.Func.(*parse.MemberExpr)
-	if !ok || me.Member.Name != "fill" || !oir.TypeInstantiation(e.l.cr, me.Object) {
+	if !ok || me.Member.Name != "fill" || !oir.TypeInstantiationIn(e.l.cr, me.Object, e.l.instSubst != nil) {
 		return nil
 	}
-	rt := e.l.cr.TypeOf[me.Object]
+	rt := e.l.fillReceiver(me.Object)
 	if rt == nil || !isCollKind(rt.Kind) {
 		return nil
 	}
@@ -179,10 +179,7 @@ func (e *oirEmitter) fillOf(call *parse.CallExpr) *check.TypeInfo {
 		if i >= len(rc.Args) {
 			return nil
 		}
-		if ts := oir.TypeNamed(e.l.cr, rc.Args[i].Value); ts != nil {
-			return ts.Type
-		}
-		return nil
+		return e.l.fillTypeArg(rc.Args[i].Value)
 	}
 	switch rt.Kind {
 	case check.TkSequence, check.TkSet:
@@ -195,6 +192,67 @@ func (e *oirEmitter) fillOf(call *parse.CallExpr) *check.TypeInfo {
 		}
 	}
 	return e.l.builtinCollection(rt)
+}
+
+// fillTypeArg is the type a `List(...)` / `Map(...)` instantiation's
+// argument names: a type's, or in an instance of a generic body a type
+// parameter's through the instance's substitution.
+func (l *lowerer) fillTypeArg(a parse.Expr) *check.TypeInfo {
+	if ts := oir.TypeNamed(l.cr, a); ts != nil {
+		return ts.Type
+	}
+	if id, ok := a.(*parse.IdentExpr); ok && l.instSubst != nil {
+		if sym := l.cr.Refs[id]; sym != nil && sym.Kind == check.SymTypeParam && sym.Type != nil {
+			return l.substInstance(sym.Type, l.instSubst, 0)
+		}
+	}
+	return nil
+}
+
+// fillReceiver is the collection type the receiver of a `.fill` call
+// instantiates (`List(Score)`, `List(T)` in an instance of a generic body,
+// where the checker leaves the receiver untyped and the written arguments
+// give it).
+func (l *lowerer) fillReceiver(obj parse.Expr) *check.TypeInfo {
+	rt := l.cr.TypeOf[obj]
+	if l.instSubst == nil {
+		return rt
+	}
+	if rt != nil && hasTypeParam(rt) {
+		rt = l.substInstance(rt, l.instSubst, 0)
+	}
+	if rt != nil && isCollKind(rt.Kind) {
+		return rt
+	}
+	rc, ok := obj.(*parse.CallExpr)
+	if !ok {
+		return rt
+	}
+	id, ok := rc.Func.(*parse.IdentExpr)
+	if !ok {
+		return rt
+	}
+	arg := func(i int) *check.TypeInfo {
+		if i >= len(rc.Args) {
+			return nil
+		}
+		return l.fillTypeArg(rc.Args[i].Value)
+	}
+	switch id.Name.Name {
+	case "List":
+		if el := arg(0); el != nil {
+			return &check.TypeInfo{Kind: check.TkSequence, Elem: el}
+		}
+	case "Set":
+		if el := arg(0); el != nil {
+			return &check.TypeInfo{Kind: check.TkSet, Elem: el}
+		}
+	case "Map":
+		if k, v := arg(0), arg(1); k != nil && v != nil {
+			return &check.TypeInfo{Kind: check.TkCollection, Key: k, Value: v}
+		}
+	}
+	return rt
 }
 
 // fillCall emits a fill by lowerCollFill on the OIR's operands, for
@@ -211,7 +269,14 @@ func (e *oirEmitter) fillCall(in *oir.Instr, call *parse.CallExpr) {
 	ft := e.fillOf(call)
 	for i, a := range call.Args {
 		v, vt := e.plain(in.Pos[i])
-		if strings.HasPrefix(v.ty, "{") || v.ty == "i128" {
+		if t := e.ti[in.Pos[i]]; t != nil && t.Kind == check.TkRef {
+			// an optional scalar element keeps its present flag: the slot
+			// holds the option's box (slotEncode), a NONE its absent one
+			if raw := e.load(in.Pos[i]); isInlineOpt(raw.ty) {
+				v = raw
+			}
+		}
+		if strings.HasPrefix(v.ty, "{") && !isInlineOpt(v.ty) {
 			e.refuse("fill-counted")
 		}
 		if e.countedTI(vt) {

@@ -229,10 +229,8 @@ For typical application code — counting, aggregating, formatting,
 single arithmetic expressions — the cost is invisible. Modern CPUs
 execute strict FP at full speed; the strictness costs performance
 only when the *compiler* would otherwise have done something
-faster. The added NaN check per FP op is a single FP-class
-instruction on x86 (`vfpclassps`) and ARM equivalents; on
-hardware that lacks the dedicated instruction it folds into the
-range check that approximate types already require.
+faster. NaN and ±∞ add no run-time work: they are proven absent at
+compile time (§4).
 
 For numerically-intensive kernels — matrix multiplication, FFT,
 convolution, ODE solvers — the cost is real:

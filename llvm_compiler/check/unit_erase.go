@@ -101,6 +101,49 @@ func (r *resolver) noteUnitRef(x parse.Expr, sym *Symbol) {
 	r.unitRefs[x] = sym
 }
 
+// noteParamUnit records x when it is `U'unit` (R-02-UNIT-12), U a type
+// parameter of the enclosing function that states no unit of its own: the
+// unit operand of U, the quantity one in U's symbolic unit [U]
+// (R-11-TYPEPARAM-5). Any other `'unit` is left to the attribute check.
+func (r *resolver) noteParamUnit(x *parse.AttrExpr) {
+	if x.Attr.Name != "unit" {
+		return
+	}
+	id, ok := x.X.(*parse.IdentExpr)
+	if !ok {
+		return
+	}
+	sym := r.scope.Lookup(id.Name.Name)
+	if sym == nil || sym.Kind != SymTypeParam {
+		return
+	}
+	for s := r.scope; s != nil; s = s.Parent {
+		fd, ok := s.Owner.(*parse.FunctionDecl)
+		if !ok || s.Kind != ScopeFunction {
+			continue
+		}
+		if r.statesUnitClause(fd, id.Name.Name) {
+			return // the clause names the unit: write it (`Watt`), `U'unit` would be a second spelling
+		}
+		if r.paramUnitRefs == nil {
+			r.paramUnitRefs = map[parse.Expr]*Unit{}
+		}
+		r.paramUnitRefs[x] = typeParamUnit(fd, id.Name.Name)
+		return
+	}
+}
+
+// statesUnitClause reports whether fd's type parameter name is declared
+// with a `unit` clause (R-11-TYPEPARAM-5).
+func (r *resolver) statesUnitClause(fd *parse.FunctionDecl, name string) bool {
+	for _, p := range fd.Params {
+		if p.TypeParam != nil && p.TypeParam.Name.Name == name && p.TypeParam.Unit != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // unitEraser rewrites one package's syntax tree.
 type unitEraser struct {
 	r    *resolver
@@ -111,7 +154,7 @@ type unitEraser struct {
 
 // eraseUnits removes the unit operands of f's expressions (see above).
 func (r *resolver) eraseUnits(f *parse.File) {
-	if len(r.unitRefs) == 0 && len(r.toInfos) == 0 || f == nil {
+	if len(r.unitRefs) == 0 && len(r.paramUnitRefs) == 0 && len(r.toInfos) == 0 || f == nil {
 		return
 	}
 	// a named quantity keeps its written initialiser for the evaluator
@@ -132,7 +175,7 @@ func (r *resolver) eraseUnits(f *parse.File) {
 func (r *resolver) mentionsUnit(e parse.Expr) bool {
 	found := false
 	parse.Walk(e, func(n parse.Node) {
-		if x, ok := n.(parse.Expr); ok && r.unitRefs[x] != nil {
+		if x, ok := n.(parse.Expr); ok && (r.unitRefs[x] != nil || r.paramUnitRefs[x] != nil) {
 			found = true
 		}
 	})
@@ -412,6 +455,8 @@ func (ue *unitEraser) operand(e parse.Expr) (*Unit, bool) {
 	}
 	var u *Unit
 	switch x := e.(type) {
+	case *parse.AttrExpr:
+		u = ue.r.paramUnitRefs[x] // `U'unit` (R-02-UNIT-12)
 	case *parse.IdentExpr, *parse.MemberExpr:
 		if sym := ue.r.unitRefs[e]; sym != nil && !isScaleSym(sym) {
 			if u = UnitOfSymbol(sym); u == nil {

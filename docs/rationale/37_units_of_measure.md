@@ -5,7 +5,11 @@ the type declaration, and why the conversion factor is the compiler's
 business and nobody else's. The rules are §2.14, with R-11-TYPEPARAM-5,
 R-17-MATH-16, R-17-FORMAT-6 and the catalogue pages §17.51 to §17.53.
 This chapter is the reasoning in short; the full design study, with its
-sources and an executable model of every rule, is not yet published. The facility is specified and not yet implemented.
+sources, is the units design study, and its executable
+model of every rule is the units model script. The checker,
+the lowerer and the Core packages `Si`, `Level`, `Number` and
+`Codata2022` implement the facility; the open pieces are the findings
+#2361, #2420, #2492, #2720 and #2730.
 
 ## The problem
 

@@ -1,6 +1,7 @@
 package check
 
 import (
+	"fmt"
 	"math"
 	"math/big"
 
@@ -12,6 +13,7 @@ import (
 // step"); on any other value it is E_TYPE — a float rounds to an integer
 // with round(x, mode) or to a coarser real with round(x, to = T, ...).
 func (c *checker) ruleRoundStep(x *parse.CallExpr) {
+	c.ruleGenericCallArgs(x) // R-02-CONV-7 (#3496): each argument enters the type its callee requires
 	if len(x.Args) != 3 || !c.isMathRound(x) {
 		return
 	}
@@ -95,12 +97,15 @@ func (c *checker) roundToTarget(x *parse.CallExpr) *TypeInfo {
 			}
 		}
 	}
-	if sym == nil || sym.Kind != SymType || sym.Type == nil {
+	if sym == nil || (sym.Kind != SymType && sym.Kind != SymTypeParam) || sym.Type == nil {
 		c.errorf(parse.NodeSpan(toE), "E_TYPE",
 			"round(x, to = T, mode = m): `to` names the destination type")
 		return BadType
 	}
 	t := sym.Type
+	if t.Kind == TkTypeParam {
+		return c.roundToTypeParam(x, toE, t) // #3101
+	}
 	if t.Kind != TkDecimal && !IsApproximate(t) {
 		c.errorf(parse.NodeSpan(x), "E_TYPE",
 			"round(x, to = T, mode = m) rounds to the precision of a real (delta or digits) type, and %s is not one; use round(x, mode) for an integer result",
@@ -253,4 +258,72 @@ func RoundRatToFloat(r *big.Rat, single bool, mode int) (float64, bool) {
 		out = 0
 	}
 	return out, true
+}
+
+// roundToTypeParam types `round(x, to = U, mode = m)` with U a type
+// parameter of the enclosing function (finding #3101, #3496): the rounding
+// the body writes where it stores a real value in U. U's contract must be
+// Approximate or Exact so the target is a digits or a delta type in every
+// instance; the call is lowered per instance, like `U'first`.
+func (c *checker) roundToTypeParam(x *parse.CallExpr, toE parse.Expr, t *TypeInfo) *TypeInfo {
+	contract := c.typeParamContract(t.ParamName)
+	if contract != "Approximate" && contract != "Exact" {
+		c.errorf(parse.NodeSpan(toE), "E_TYPE",
+			"round(x, to = %s, mode = m) rounds to a digits or a delta type: declare %s with the contract Approximate or Exact",
+			t.ParamName, t.ParamName)
+		return BadType
+	}
+	if len(x.Args) != 3 {
+		c.errorf(parse.NodeSpan(x), "E_TYPE",
+			"round(x, to = T, mode = m) takes the value, the destination type and a named mode")
+		return t
+	}
+	for i, a := range x.Args {
+		if a.Name.Name != "x" && !(a.Name.Name == "" && i == 0) {
+			continue
+		}
+		src := c.cr.TypeOf[a.Value]
+		if src != nil && ((src.Kind == TkDecimal && contract == "Approximate") || (IsApproximate(src) && contract == "Exact")) {
+			c.errorf(parse.NodeSpan(x), "E_CONVERSION",
+				"no direct crossing between a delta and a digits value: round to a named integer type first (R-02-FLOAT-DELTA-CONV-2)")
+		}
+	}
+	return t
+}
+
+// typeParamContract is the contract the current function declares for the
+// type parameter name ("" when none).
+func (c *checker) typeParamContract(name string) string {
+	if c.currentFn == nil {
+		return ""
+	}
+	for _, p := range c.currentFn.Params {
+		if p.TypeParam != nil && p.TypeParam.Name.Name == name {
+			return builtinContract(c.scope, constraintName(p.TypeParam.Constraint))
+		}
+	}
+	return builtinContract(c.scope, placeholderContracts(c.currentFn)[name])
+}
+
+// builtinContract is the name of the universe contract that name denotes
+// from scope, resolved through the symbol: a contract a package declares under
+// the same name (its own `Approximate`) is not the built-in one and is returned
+// with its package, so no decision on the built-in applies to it.
+func builtinContract(scope *Scope, name string) string {
+	if name == "" || scope == nil {
+		return name
+	}
+	sym := scope.Lookup(name)
+	if sym == nil || sym.Scope == nil || sym.Scope.Kind == ScopeUniverse {
+		return name
+	}
+	return fmt.Sprintf("%s#%p", name, sym)
+}
+
+// constraintName is the last name of a contract written as a type expression.
+func constraintName(te parse.TypeExpr) string {
+	if nt, ok := te.(*parse.NamedType); ok && len(nt.Name) > 0 {
+		return nt.Name[len(nt.Name)-1].Name
+	}
+	return ""
 }

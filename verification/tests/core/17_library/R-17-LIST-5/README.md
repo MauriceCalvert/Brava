@@ -12,4 +12,5 @@ Conformance fixtures for rule `R-17-LIST-5`, defined in [its specification chapt
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-17-LIST-5). |
 | [`run_equality_every_position.brava`](run_equality_every_position.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-HASH-5). |
 | [`run_nested_collection_equality.brava`](run_nested_collection_equality.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6). |
+| [`run_reference_agreement.brava`](run_reference_agreement.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-LIST-9, R-17-SET-5, R-17-MAP-6, R-06-HASH-5). |
 | [`subscript_operand_equality.brava`](subscript_operand_equality.brava) | Compiles and runs to the expected output (checks R-17-LIST-5). |

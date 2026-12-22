@@ -327,7 +327,7 @@ func frameGuard(fn *ir.Function, reserve int64, check func(int64, string) []stri
 		guardSig.Params[i].Name = a
 		args = append(args, ir.Param{Type: prm.Type, Attrs: prm.Attrs, Name: a}.String())
 	}
-	body := name + ".frame"
+	body := name + SuffixFrame
 	fn.Sig.Linkage = []string{"internal"}
 	fn.Sig.Name = body
 	fn.Sig.AddAttr("noinline")

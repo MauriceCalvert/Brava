@@ -10,3 +10,4 @@ Conformance fixtures for rule `R-13-SELECT-3`, defined in [its specification cha
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles (checks R-13-SELECT-3). |
 | [`pos_cancel_token_flag.brava`](pos_cancel_token_flag.brava) | Compiles and runs to the expected output (checks R-13-SELECT-3). |
+| [`run_cancel_token_copies_released.brava`](run_cancel_token_copies_released.brava) | Compiles and runs to the expected output (checks R-13-SELECT-3). |

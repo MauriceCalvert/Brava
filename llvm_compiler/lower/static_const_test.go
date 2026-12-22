@@ -24,7 +24,8 @@ function main() require none ensure none is
     Io.print_line(f"{count(PRIMES)} {age} {UNIT.width}")
 end main
 `)
-	for _, want := range []string{"[3 x i64] [i64 3, i64 5, i64 7]", "%Dim { i64 1, ptr", "i64 2 }"} {
+	// the cell: the pointers first, then scale (i16, default 2) and width (i8, 1)
+	for _, want := range []string{"[3 x i64] [i64 3, i64 5, i64 7]", "%Dim { ptr getelementptr", "i16 2, i8 1 }"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing static data %q in:\n%s", want, out)
 		}

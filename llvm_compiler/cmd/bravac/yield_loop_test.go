@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 )
 
@@ -100,7 +101,12 @@ func TestDriverLazyGeneratorCoroutine(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"$coro(ptr %gen.inst, ptr %gen.stream) presplitcoroutine",
+			// the function's attributes are a shared group (`#N`), the marker among them
+			if !regexp.MustCompile(`(?m)^define [^\n]*\$coro\(ptr %gen\.inst, ptr %gen\.stream\) #(\d+)`).Match(ll) ||
+				!regexp.MustCompile(`(?m)^attributes #\d+ = \{[^\n]*presplitcoroutine`).Match(ll) {
+				t.Fatal("the lazy generator's body is not marked presplitcoroutine")
+			}
+			for _, want := range []string{
 				"call i8 @llvm.coro.suspend(token none, i1 false)", "call ptr @llvm.coro.begin(", "@brava.gen_start(ptr"} {
 				if !bytes.Contains(ll, []byte(want)) {
 					t.Fatalf("the lazy generator's IR lacks %q", want)

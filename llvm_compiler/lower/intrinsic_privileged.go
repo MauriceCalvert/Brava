@@ -162,7 +162,7 @@ func (l *lowerer) taskSlotID(x *parse.CallExpr) (int64, bool) {
 func (l *lowerer) lowerTaskSlotGet(x *parse.CallExpr) value {
 	slot, ok := l.taskSlotID(x)
 	if !ok {
-		return vNull
+		return vNull // law: BL-4 taskSlotID reported the error
 	}
 	return l.emitTaskSlotGet(slot)
 }
@@ -175,9 +175,14 @@ func (l *lowerer) emitTaskSlotGet(slot int64) value {
 
 func (l *lowerer) lowerTaskSlotSet(x *parse.CallExpr) value {
 	slot, ok := l.taskSlotID(x)
-	if ok && len(x.Args) == 2 {
-		l.emitTaskSlotSet(slot, l.lowerExprV(x.Args[1].Value))
+	if !ok {
+		return vZero // law: BL-4 taskSlotID reported the error
 	}
+	if len(x.Args) != 2 {
+		l.errorf("task_slot_set: expected 2 args, got %d", len(x.Args))
+		return vZero
+	}
+	l.emitTaskSlotSet(slot, l.lowerExprV(x.Args[1].Value))
 	return vZero
 }
 
@@ -205,7 +210,7 @@ func (l *lowerer) lowerMethodAddress(x *parse.CallExpr) value {
 	}
 	mangled, ok := l.resolveMethodPointer(x.Args[0].Value, x.Args[1].Value)
 	if !ok {
-		return vNull
+		return vNull // law: BL-4 resolveMethodPointer reported the error
 	}
 	l.ensureExtern(mangled)
 	return value{reg: mangled, ty: "ptr"}
@@ -393,7 +398,7 @@ func (l *lowerer) objectSinkV(sinkPtr, typeName string, pri, budget *value, owne
 	//       symbol Type is a TkClass.
 	deliverMangled, ok := l.resolveMethodNameOnly("deliver", typeName)
 	if !ok {
-		return vNull
+		return vNull // law: BL-4 resolveMethodNameOnly reported the error
 	}
 	l.ensureExtern(deliverMangled)
 	// A deliver that returns a SinkResult (R-15-SINK-4) is registered through

@@ -180,9 +180,9 @@ internal
         _ = receive(activation)
         mutable state: TlsRecordState = TlsRecordState(receiving = decided.session.receiving,
                                                        sending = decided.session.sending, updates = 0)
-        mutable queued: List(Byte) = List()
+        queued: List(Byte) = List()
         mutable pending_plain: Count = 0
-        mutable inbox: List(Byte) = List()
+        inbox: List(Byte) = List()
         mutable accepted: ByteCount = 0
         mutable progress_pending: Boolean = FALSE
         mutable closing: Boolean = FALSE
@@ -227,14 +227,13 @@ internal
                         case sent is
                             when Ok
                                 if sent.value > 0 and sent.value <= count(queued)
-                                    queued = right(queued, count(queued) - sent.value)
+                                    # Computed apart, then moved in: queued is never rebuilt
+                                    # from itself, so a kill inside `right` leaves it whole
+                                    # for the handler (R-00-MUTABLE-20).
+                                    unsent: List(Byte) = right(queued, count(queued) - sent.value)
+                                    queued = unsent
                                     if count(queued) == 0 and pending_plain > 0
-                                        sum: @ByteCount = ByteCount'try(accepted + pending_plain * Octet)
-                                        if sum?
-                                            accepted = sum
-                                        else
-                                            accepted = ByteCount'last
-                                        end if
+                                        accepted = accepted_after(accepted, pending_plain)
                                         pending_plain = 0
                                         progress_pending = TRUE
                                         tcp_output_sent(input)
@@ -279,7 +278,9 @@ internal
                                 end if
                             when RecordUpdate
                                 state = outcome.state
-                                queued = queued & outcome.reply
+                                # (computed apart, as unsent above)
+                                extended: List(Byte) = queued & outcome.reply
+                                queued = extended
                             when RecordClosed
                                 state = outcome.state
                                 _ = publish_tcp_event(output, PeerFinished)
@@ -356,6 +357,16 @@ internal
 
     # `plain` as application records of at most MAX_TLS_FRAGMENT octets,
     # with a KeyUpdate first when the sending key is near its limit.
+    # The byte total after count more application bytes went out: the sum,
+    # held at ByteCount'last when it would pass it.
+    function accepted_after(total: ByteCount, more: Count) return ByteCount require none ensure none is
+        sum: @ByteCount = ByteCount'try(total + more * Octet)
+        if sum?
+            return sum
+        end if
+        return ByteCount'last
+    end accepted_after
+
     function seal_records(initial: TlsRecordState, plain: List(Byte)) return @TlsSealed require none ensure none is
         state: TlsRecordState = initial
         wire: List(Byte) = List()

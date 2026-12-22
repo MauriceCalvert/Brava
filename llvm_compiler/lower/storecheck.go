@@ -133,6 +133,7 @@ var storeFunctions = map[string]bool{
 	"brava_rt_heap_exit_report":       true,
 	"brava_rt_with_release":           true,
 	"brava_rt_store_check":            true,
+	"brava_rt_store_tally":            true,
 	"brava_rt_store_descriptor":       true,
 	"brava_rt_store_queued":           true,
 	// Runtime/release.brava (the release queue reads and writes a dead
@@ -187,6 +188,7 @@ var storeFunctions = map[string]bool{
 	"brava_rt_dbg_acquired_named":   true,
 	"brava_rt_dbg_named_before":     true,
 	"brava_rt_dbg_report_types":     true,
+	"brava_rt_dbg_report_tally":     true,
 	// lower/store.go
 	"brava_store_dup":        true,
 	"brava_store_drop":       true,
@@ -382,7 +384,7 @@ func CheckStore(ll string, runtime bool) []string {
 		}
 		// (a Store function's no-raise form `@f.nr` is the same function
 		// under the status ABI's symbol, docs/spec/design/p6_status_abi.md section 3)
-		if storeFunctions[strings.TrimSuffix(fn, ".nr")] {
+		if storeFunctions[strings.TrimSuffix(fn, SuffixNR)] {
 			continue
 		}
 		if strings.HasPrefix(fn, "brava_ext_") {
@@ -400,7 +402,7 @@ func CheckStore(ll string, runtime bool) []string {
 				out = append(out, fmt.Sprintf("W1: @%s calls the platform allocator @%s outside the Store", fn, sym))
 			}
 		}
-		if runtime && len(refs) > 0 && !memoryDoor[strings.TrimSuffix(fn, ".nr")] && !strings.HasPrefix(fn, "brava_Kernel32_") {
+		if runtime && len(refs) > 0 && !memoryDoor[strings.TrimSuffix(fn, SuffixNR)] && !strings.HasPrefix(fn, "brava_Kernel32_") {
 			for _, sym := range refs {
 				for range platformStacksNames[sym] {
 					out = append(out, fmt.Sprintf("W1: @%s takes memory from the platform through @%s outside the Store and the memory door", fn, sym))

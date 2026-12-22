@@ -2089,3 +2089,13 @@ func (l *lowerer) lyResult(c lyCtx, x *parse.CallExpr, v value, ti *check.TypeIn
 func (l *lowerer) lyPathText(path string) (string, int) {
 	return l.staticString(path).reg, 0
 }
+
+// lyAllocaAlign is lyAlloca with an alignment of its own (a block whose
+// payload is aligned beyond its type's, inline_value_union.go).
+func (l *lowerer) lyAllocaAlign(ty string, align int) string {
+	l.layoutSlots++
+	name := fmt.Sprintf("%%ly.slot%d", l.layoutSlots)
+	entry := l.b.Fn.Blocks[0]
+	entry.Lines = append([]string{fmt.Sprintf("  %s = alloca %s, align %d", name, ty, align)}, entry.Lines...)
+	return name
+}

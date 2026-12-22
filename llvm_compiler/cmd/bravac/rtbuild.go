@@ -113,6 +113,28 @@ func canonicalRuntimeRoot() string {
 	return root
 }
 
+// checkRuntimeDirName holds the runtime's directory to the name its packages
+// are written under. A package's directory is named as the package
+// (R-12-DISK-6), and the runtime is package `Runtime`: on a case-insensitive
+// disk a directory created as `runtime` by an older build still opens as
+// `Runtime`, but the build then finds none of the `Runtime.Rt<Leaf>`
+// packages and says each one is not found. Say what is wrong instead.
+func checkRuntimeDirName(root string) error {
+	parent := filepath.Dir(root)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return nil
+	}
+	want := filepath.Base(root)
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), want) && e.Name() != want {
+			return fmt.Errorf("bravac: the runtime directory %s is named %q on disk, and a package's directory is named as the package (R-12-DISK-6): rename it to %q (a case-only rename, through a temporary name on Windows)",
+				root, e.Name(), want)
+		}
+	}
+	return nil
+}
+
 func samePath(a, b string) bool {
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
@@ -138,6 +160,9 @@ func ensureRuntimeAt(f flags, rtObj string) error {
 	root := canonicalRuntimeRoot()
 	if root == "" {
 		return nil
+	}
+	if err := checkRuntimeDirName(root); err != nil {
+		return err
 	}
 	abs, err := filepath.Abs(rtObj)
 	if err != nil {
@@ -733,6 +758,9 @@ func buildRuntimeCommand(f flags, name string) error {
 	root := canonicalRuntimeRoot()
 	if root == "" {
 		return fmt.Errorf("bravac --build-runtime: no runtime source tree beside this bravac (bin\\..\\Runtime)")
+	}
+	if err := checkRuntimeDirName(root); err != nil {
+		return err
 	}
 	switch name {
 	case "all":

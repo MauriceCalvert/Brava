@@ -9,3 +9,4 @@ Conformance fixtures for rule `R-15-PANIC-3`, defined in [its specification chap
 | Name | Description |
 |---|---|
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-15-PANIC-3). |
+| [`run_string_payload_text_on_stderr.brava`](run_string_payload_text_on_stderr.brava) | Compiles and panics at run time (checks R-15-PANIC-3). |

@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 
 	"bravac/check"
@@ -146,20 +148,40 @@ type frameGroup struct {
 	gl    groupLayout
 	value string
 	inl   *inlineInfo // set for a variable held by value (oir_inline_value.go)
+	opt   bool        // an `@T` held by value: its slot is the block's address or null (inline_value_opt.go)
 }
 
 // frameGroupBlocks allocates the frame groups' blocks in the entry, each
 // with its immortal header (emitBody).
 func (e *oirEmitter) frameGroupBlocks() {
 	l := e.l
-	for v, fg := range e.fgroup {
+	// (the blocks in the order of their variables: a map's iteration order would
+	// make the emitted code differ from one run to the next)
+	ids := make([]int, 0, len(e.fgroup))
+	for v := range e.fgroup {
+		ids = append(ids, v)
+	}
+	slices.Sort(ids)
+	for _, v := range ids {
+		fg := e.fgroup[v]
 		delete(e.counted, e.slot[v]) // the block owns no reference (W3)
 		if fg.value != "" {
 			continue // (one block for the construction and its moves)
 		}
-		base := l.lyAlloca("{ [2 x i64], %" + fg.gl.typeName + " }")
+		var base, desc string
+		if fg.inl != nil && fg.inl.un != nil {
+			// a union (sub-step 7.6): the header, then a byte area as large as
+			// its largest member's cell; the descriptor of its first member
+			// stands for it (an immortal block is never released through it)
+			un := fg.inl.un
+			base = l.lyAllocaAlign(fmt.Sprintf("{ [2 x i64], [%d x i8] }", un.size), max(8, un.align))
+			desc = l.variantDescriptor(un.members[0])
+		} else {
+			base = l.lyAlloca("{ [2 x i64], %" + fg.gl.typeName + " }")
+			desc = l.objectDescriptor(fg.gl)
+		}
 		d := e.reg()
-		e.emit("%s = ptrtoint ptr %s to i64", d, l.objectDescriptor(fg.gl))
+		e.emit("%s = ptrtoint ptr %s to i64", d, desc)
 		l.emitImmortalHeader(base, d)
 		fg.value = e.reg()
 		e.emit("%s = getelementptr "+pInb+" i8, ptr %s, i64 16", fg.value, base)

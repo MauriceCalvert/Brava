@@ -622,13 +622,20 @@ theorem conc_join_left : ∀ {a : AVal} {v : Val} (b : AVal), Conc a v → Conc 
           split
           · exact opaqueUnionConc h (by assumption) (fun _ hx => List.mem_append_left _ hx)
           · exact .top _
+      | num i => cases t <;> simp only [AVal.join] <;> first | exact .top _ | (cases h; exact .int (Itv.mem_top _))
       | _ => simp only [AVal.join] <;> (try split) <;> first | exact .top _ | exact .ofTy h
   | _, _, b, .int hm => by
-      cases b <;> simp only [AVal.join] <;> first | exact .top _ | exact .int hm | exact .int (Itv.join_mem_left hm)
+      cases b with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .int (Itv.mem_top _)
+      | _ => simp only [AVal.join] <;> first | exact .top _ | exact .int hm | exact .int (Itv.join_mem_left hm)
   | _, _, b, .dec p hm => by
-      cases b <;> simp only [AVal.join] <;> first | exact .top _ | exact .dec p hm | exact .dec p (Itv.join_mem_left hm)
+      cases b with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .dec p (Itv.mem_top _)
+      | _ => simp only [AVal.join] <;> first | exact .top _ | exact .dec p hm | exact .dec p (Itv.join_mem_left hm)
   | _, _, b, .flt f x h1 h2 => by
-      cases b <;> simp only [AVal.join] <;>
+      cases b with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .flt f x rfl rfl
+      | _ => simp only [AVal.join] <;>
         (first | exact .top _ | exact .flt f x h1 h2 | exact .flt f x (Itv.join_lo_none h1) (Itv.join_hi_none h2))
   | _, _, b, .bool v => by
       cases b <;> simp only [AVal.join] <;> (try split) <;> first | exact .top _ | exact .bool v
@@ -751,13 +758,20 @@ theorem conc_join_right : ∀ (a : AVal) {b : AVal} {v : Val}, Conc b v → Conc
           split
           · exact opaqueUnionConc h (by assumption) (fun _ hx => List.mem_append_right _ hx)
           · exact .top _
+      | num i => cases t <;> simp only [AVal.join] <;> first | exact .top _ | (cases h; exact .int (Itv.mem_top _))
       | _ => simp only [AVal.join] <;> (try split) <;> first | exact .top _ | exact .ofTy h
   | a, _, _, .int hm => by
-      cases a <;> simp only [AVal.join] <;> (first | exact .top _ | exact .int hm | exact .int (Itv.join_mem_right hm))
+      cases a with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .int (Itv.mem_top _)
+      | _ => simp only [AVal.join] <;> (first | exact .top _ | exact .int hm | exact .int (Itv.join_mem_right hm))
   | a, _, _, .dec p hm => by
-      cases a <;> simp only [AVal.join] <;> (first | exact .top _ | exact .dec p hm | exact .dec p (Itv.join_mem_right hm))
+      cases a with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .dec p (Itv.mem_top _)
+      | _ => simp only [AVal.join] <;> (first | exact .top _ | exact .dec p hm | exact .dec p (Itv.join_mem_right hm))
   | a, _, _, .flt f x h1 h2 => by
-      cases a <;> simp only [AVal.join] <;>
+      cases a with
+      | ofTy t => cases t <;> simp only [AVal.join] <;> first | exact .top _ | exact .flt f x rfl rfl
+      | _ => simp only [AVal.join] <;>
         (first | exact .top _ | exact .flt f x h1 h2 | exact .flt f x (Itv.join_lo_none' h1) (Itv.join_hi_none' h2))
   | a, _, _, .fltv hk => by
       obtain ⟨hn, h1, h2⟩ := hk

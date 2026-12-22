@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
+	"os"
 	"sort"
 	"strconv"
 	"testing"
@@ -102,7 +103,6 @@ func TestFormatFloat64(t *testing.T) {
 }
 
 func TestFormatFloatRandom(t *testing.T) {
-	t.Skip("disabled because of Go bug: https://github.com/golang/go/issues/29491")
 	for i := 0; i < 1e6; i++ {
 		f := math.Float64frombits(rand.Uint64())
 
@@ -252,7 +252,9 @@ func BenchmarkStrconvAppendFloat64(b *testing.B) {
 // This is a test (not benchmark) because it uses a slightly different strategy
 // than normal Go benchmarks.
 func TestRandomBenchmark(t *testing.T) {
-	t.Skip("unskip to run long benchmark test")
+	if os.Getenv("BRAVA_RYU_BENCH") == "" {
+		t.Skip("set BRAVA_RYU_BENCH=1 to run the long benchmark test")
+	}
 	var ryuDist, stdlibDist dist
 	const n = 50e3
 	stdlibAppend := func(b []byte, f float64) []byte {

@@ -14,6 +14,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`annotation_omitted_bind_test.go`](annotation_omitted_bind_test.go) |  |
 | [`bind_store_test.go`](bind_store_test.go) |  |
 | [`bits_widen_test.go`](bits_widen_test.go) |  |
+| [`borrow_result.go`](borrow_result.go) |  |
 | [`bounded.go`](bounded.go) |  |
 | [`bounded_inline.go`](bounded_inline.go) |  |
 | [`bounded_inline_group.go`](bounded_inline_group.go) |  |
@@ -86,9 +87,18 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`index_store.go`](index_store.go) |  |
 | [`inline_value.go`](inline_value.go) |  |
 | [`inline_value_k1_test.go`](inline_value_k1_test.go) |  |
+| [`inline_value_opt.go`](inline_value_opt.go) |  |
+| [`inline_value_proj_test.go`](inline_value_proj_test.go) |  |
 | [`inline_value_ret_test.go`](inline_value_ret_test.go) |  |
 | [`inline_value_test.go`](inline_value_test.go) |  |
+| [`inline_value_union.go`](inline_value_union.go) |  |
+| [`inline_value_union_test.go`](inline_value_union_test.go) |  |
+| [`inline_value_vp.go`](inline_value_vp.go) |  |
+| [`inline_value_vp_mut.go`](inline_value_vp_mut.go) |  |
+| [`inline_value_vp_mut_test.go`](inline_value_vp_mut_test.go) |  |
+| [`inline_value_vp_test.go`](inline_value_vp_test.go) |  |
 | [`inst_layout.go`](inst_layout.go) |  |
+| [`instance_name_test.go`](instance_name_test.go) |  |
 | [`intermediates.go`](intermediates.go) |  |
 | [`intrinsic_privileged.go`](intrinsic_privileged.go) |  |
 | [`iterable_bind.go`](iterable_bind.go) |  |
@@ -174,6 +184,8 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`rt_accessors_test.go`](rt_accessors_test.go) |  |
 | [`rt_test.go`](rt_test.go) |  |
 | [`runtime_record.go`](runtime_record.go) |  |
+| [`runtime_records.go`](runtime_records.go) |  |
+| [`runtime_records_test.go`](runtime_records_test.go) |  |
 | [`ryu_tables.go`](ryu_tables.go) |  |
 | [`seal.go`](seal.go) |  |
 | [`seal_test.go`](seal_test.go) |  |
@@ -198,6 +210,7 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`storecheck_test.go`](storecheck_test.go) |  |
 | [`strings.go`](strings.go) |  |
 | [`take.go`](take.go) |  |
+| [`take_kept_test.go`](take_kept_test.go) |  |
 | [`template_form_test.go`](template_form_test.go) |  |
 | [`text_list.go`](text_list.go) |  |
 | [`typed_collections.go`](typed_collections.go) |  |
@@ -206,6 +219,8 @@ Package lower implements Pass 6 of the Brava LLVM compiler: AST-to- LLVM-IR lowe
 | [`unit_convert.go`](unit_convert.go) |  |
 | [`unit_guard_test.go`](unit_guard_test.go) |  |
 | [`variant_upcast_test.go`](variant_upcast_test.go) |  |
+| [`variants.go`](variants.go) |  |
+| [`variants_test.go`](variants_test.go) |  |
 | [`w5_test.go`](w5_test.go) |  |
 | [`wide_builtins.go`](wide_builtins.go) |  |
 | [`wide_unsigned.go`](wide_unsigned.go) |  |

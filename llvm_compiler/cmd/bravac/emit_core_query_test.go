@@ -173,7 +173,8 @@ end main
 	}
 }
 
-// An f-string of a class value is rejected: a class has no default text in the core.
+// An f-string of a class value is rejected: a class has no default text; the checker
+// requires the class to declare Formattable (R-03-FSTR-2).
 func TestEmitCoreRejectsClassFString(t *testing.T) {
 	err := emitCoreSource(t, `use Io
 
@@ -195,7 +196,7 @@ function main() require none ensure none is
     Io.print_line(f"{crate}")
 end main
 `)
-	if err == nil || !strings.Contains(err.Error(), "an f-string interpolating a value of the class type") {
+	if err == nil || !strings.Contains(err.Error(), "does not declare Formattable") {
 		t.Fatalf("want the class f-string rejection, got %v", err)
 	}
 }
@@ -206,7 +207,7 @@ func TestEmitCoreTranslatesClassFStringWithToString(t *testing.T) {
 
 type Dim is 0..1000
 
-class Box is
+class Box is Formattable
 public
     constructor Box(w: Dim)
         require none

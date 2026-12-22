@@ -505,7 +505,7 @@ it admits Boolean. A comparison (`n <> 0`) states the intent.
 - `'` — type attribute enquiry.
 - `to` — conversion of a quantity to another unit, or of a point to
   another scale (R-02-UNIT-9, R-02-SCALE-4); a contextual word
-  (R-01-CONTEXTUAL-1), specified with §2.14 and not yet implemented.
+  (R-01-CONTEXTUAL-1).
 
 ### 1.5.7 Bitwise operations: package `Bits`
 

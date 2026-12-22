@@ -652,12 +652,19 @@ end route
    - stored in a group, class or collection;
    - sent through a channel;
    - copied to another variable — an assignment from it is a move
-     (rule 6);
-   - <!-- R-00-MUTABLE-7, robust, E_MUTABLE_ESCAPE -->
-     returned directly from the function. Move it to a plain local
-     first (rule 6) and return that. A `mutable` `with` binding, which
-     no plain local can receive, is the exception: `return` moves it out
-     under R-15-WITH-4.
+     (rule 6).
+
+<!-- R-00-MUTABLE-7, robust, E_MUTABLE_ESCAPE -->
+   **Returning.** `return x` of a `mutable` local `x` hands it to the
+   caller: a move (rule 6), and the binding's last use, so nothing can
+   change the value afterwards. Each returned value of a multiple return
+   moves the same way, so `return x, x` uses `x` after its move. The
+   local must be live: one moved before, or dead after a panic during a
+   loan (rule 10), cannot be returned. The value returned is the local
+   itself; `return Bag(items = x)` stores it, which rule 4 governs
+   wherever it appears, so move `x` to a plain local first
+   (`kept: List(Small) = x`) and store that. A `mutable` parameter is
+   not returned: the caller still owns it (rule 8). A `mutable` `with` binding is returned under R-15-WITH-4.
 
 <!-- R-00-MUTABLE-21, robust, E_MUTABLE_ESCAPE -->
 5. **Reading.** A `mutable` binding may be read like any other: in
@@ -685,15 +692,22 @@ end route
    directly (returning or storing it or a part of it, handing it to
    another holder: a channel or callback message, `send`, `try_send` or
    `respond`, or a task's argument pack, `Task.start` / `Task.detach`;
-   or building a collection that holds it and returning or storing that),
+   or building a collection that holds it and returning or storing that;
+   the grown copy of a borrowed collection, `append(items, x)`, holds
+   `items` only when its elements are themselves collections or classes,
+   since a list of scalars is copied with its elements and shares no
+   storage with its source),
    or by passing it to a parameter that retains — by the
    checker, once, when the unit that declares the function is compiled.
    Retention is part of the function's interface, like its panic set and
    purity: the unit's `.bravai` records, for each function, the
    parameters it retains (R-12-MULTIFILE-9), and a caller in another
    unit is checked against that record, whether the unit is read from
-   its source or from its interface. A callee in a recursion cycle
-   counts as retaining. Retention is an aliasing fact, not an ownership
+   its source or from its interface. Functions that call one another
+   in a cycle retain a parameter exactly when some path through the
+   cycle reaches a retaining use of it: the least solution, found by
+   starting from "retains nothing" and growing until nothing changes.
+   Retention is an aliasing fact, not an ownership
    one: the callee still borrows its arguments for the call (every
    callable borrows its arguments and returns its result owned), and
    what it keeps it keeps as a shared reference. A

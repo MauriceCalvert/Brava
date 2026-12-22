@@ -2391,6 +2391,10 @@ func (t *translator) calleeSym(c *parse.CallExpr) (*check.Symbol, string) {
 					// `G.f(x)` of a gateway or package with one f: that function,
 					// so its contract and result type apply (R-00-VERIFY-5)
 					return ms[0], pkg.Name.Name + "." + f.Member.Name
+				} else if op := t.proofContractOp(ms, c); t.proof && op != nil {
+					// `Shapes.sides(s)` where the package also holds a class's `sides`: the call of a
+					// generic body is the contract's function, as the bare `sides(s)` is (R-06-COMPOSE-1)
+					return op, pkg.Name.Name + "." + f.Member.Name
 				}
 			}
 			if ps := t.cr.Refs[pkg]; !t.proof && ps != nil && ps.Kind == check.SymPackage && ps.Members != nil && len(c.Args) > 0 {

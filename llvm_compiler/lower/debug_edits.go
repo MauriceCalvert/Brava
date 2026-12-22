@@ -1189,7 +1189,7 @@ func (l *lowerer) emitDebugInvariantChecks(file *parse.File) {
 		}
 		var call string
 		switch {
-		case defined[entry.mangled+".nr"]:
+		case defined[entry.mangled+SuffixNR]:
 			call = "  %holds = call i1 " + entry.mangled + ".nr(ptr %value)\n"
 		case defined[entry.mangled]:
 			call = "  %holds = call i1 " + entry.mangled + "(ptr %status, ptr %value)\n"

@@ -10,6 +10,9 @@ func (c *checker) queryReceiverElem(recv parse.Expr) *TypeInfo {
 	if t == nil || t.Kind == TkBad {
 		t = c.cr.ExprTypes[recv] // a step of a chain: the previous step's List
 	}
+	if t == nil || t.Kind == TkBad {
+		t = c.chainSourceType(recv) // a chain over an Iterable value: its source's
+	}
 	el := iterableElemType(t)
 	if el == nil || el.Kind == TkBad || el.Kind == TkTypeParam {
 		return nil
@@ -78,5 +81,26 @@ func (c *checker) typeQueryBinder(call *parse.CallExpr) {
 			}
 			c.elemFieldIdents[id] = el
 		})
+	}
+}
+
+// chainSourceType is the type of the source a chain of element-preserving
+// steps starts from (`src.from(x).where(...)`: src's), nil when recv is no
+// such chain. The checker records no type for the `from` step of a source
+// that is an Iterable value, so the binder takes the source's element.
+func (c *checker) chainSourceType(recv parse.Expr) *TypeInfo {
+	for x := recv; ; {
+		ce, ok := x.(*parse.CallExpr)
+		if !ok {
+			return nil
+		}
+		cm, ok := ce.Func.(*parse.MemberExpr)
+		if !ok || !isElementPreservingDSL(cm.Member.Name) {
+			return nil
+		}
+		if cm.Member.Name == "from" {
+			return c.cr.TypeOf[cm.Object]
+		}
+		x = cm.Object
 	}
 }

@@ -33,7 +33,6 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`interface_unit.go`](interface_unit.go) |  |
 | [`interface_unit_test.go`](interface_unit_test.go) |  |
 | [`ir_determinism_test.go`](ir_determinism_test.go) |  |
-| [`ir_test.go`](ir_test.go) |  |
 | [`linux_linker_test.go`](linux_linker_test.go) |  |
 | [`load_config_test.go`](load_config_test.go) |  |
 | [`lower_warn_test.go`](lower_warn_test.go) |  |
@@ -49,6 +48,8 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`procjob_windows.go`](procjob_windows.go) |  |
 | [`proof_cache.go`](proof_cache.go) |  |
 | [`proof_cache_test.go`](proof_cache_test.go) |  |
+| [`proof_set.go`](proof_set.go) |  |
+| [`proof_set_test.go`](proof_set_test.go) |  |
 | [`prove.go`](prove.go) |  |
 | [`prove_2292_test.go`](prove_2292_test.go) |  |
 | [`prove_bounded_test.go`](prove_bounded_test.go) |  |
@@ -59,6 +60,8 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`prove_optional_union_test.go`](prove_optional_union_test.go) |  |
 | [`prove_recursive_union_test.go`](prove_recursive_union_test.go) |  |
 | [`prove_statement_arguments_test.go`](prove_statement_arguments_test.go) |  |
+| [`reach.go`](reach.go) |  |
+| [`reach_test.go`](reach_test.go) |  |
 | [`roots.go`](roots.go) |  |
 | [`roots_test.go`](roots_test.go) |  |
 | [`rtbuild.go`](rtbuild.go) |  |

@@ -10,7 +10,7 @@
 // The format is the spec-shape format defined in
 // docs/notes/compiler_notes_17_packages.md. Concretely:
 //
-//	bravai 4
+//	bravai 5
 //	package Math
 //	proved v2.9
 //	use Bits
@@ -99,6 +99,24 @@
 // consumer reading the unit from its interface recomputes each layout from
 // the restated declarations and refuses the build on a difference.
 //
+// Format version 5 records the reference list (R-12-MULTIFILE-13): for every
+// function and constant the unit declares, public or not, the functions and
+// constants it references,
+//
+//	refs function Math.sqrt(Real64)
+//	    call Math.newton_step(Real64, Real64)
+//	    contract call Math.is_finite(Real64)
+//	    const Math.EPSILON
+//	refs constant Math.TABLE
+//	    call Math.make_table()
+//
+// each named by package, name and parameter types as written (a constant by
+// package and name), by what names it (`call`, `value` for a function taken
+// as a value, `const`) and, behind `contract`, when the name stands in a
+// `require` or `ensure`. The binder and the proof walk compute what a program
+// reaches from these lists alone, so a unit read from its interface need not
+// be read as source to know what its functions call.
+//
 // A function that takes parameters by move states them in an optional
 // `owns` line after `retains` (finding #1277); absent, every parameter is
 // borrowed. The line is additive: the format version stays 2.
@@ -127,7 +145,7 @@ import (
 
 // FormatVersion is the version emitted in the `bravai <N>` header line,
 // and the only one Read accepts.
-const FormatVersion = 4
+const FormatVersion = 5
 
 // Interface is the in-memory representation of one .bravai file.
 type Interface struct {
@@ -165,6 +183,10 @@ type Interface struct {
 	// Layouts are the layouts of the types a public signature names
 	// (format version 4), in the order they were reached.
 	Layouts []LayoutDef
+	// Refs is the reference list (format version 5): each function and
+	// constant the unit declares and the ones it references, functions
+	// first, each group by name.
+	Refs []RefDef
 }
 
 // LayoutDef is the recorded layout of one type (format version 4; value
@@ -648,12 +670,7 @@ func Write(w io.Writer, iface *Interface) error {
 		fmt.Fprintln(bw)
 	}
 
-	for _, l := range iface.Layouts {
-		fmt.Fprintf(bw, "layout %s\n", l.Line())
-	}
-	if len(iface.Layouts) > 0 {
-		fmt.Fprintln(bw)
-	}
+	writeLayoutsAndRefs(bw, iface)
 
 	for _, p := range iface.Public {
 		fmt.Fprintf(bw, "public %s\n", p.Origin)
@@ -668,6 +685,17 @@ func Write(w io.Writer, iface *Interface) error {
 	}
 
 	return bw.Flush()
+}
+
+// writeLayoutsAndRefs writes the layout lines and the reference list.
+func writeLayoutsAndRefs(bw *bufio.Writer, iface *Interface) {
+	for _, l := range iface.Layouts {
+		fmt.Fprintf(bw, "layout %s\n", l.Line())
+	}
+	if len(iface.Layouts) > 0 {
+		fmt.Fprintln(bw)
+	}
+	writeRefs(bw, iface.Refs)
 }
 
 // writeSourceLines writes source lines as a block, each line behind
@@ -846,7 +874,7 @@ func formatPanics(ts []string) string {
 var ErrFormatVersion = fmt.Errorf("pkg: .bravai format version is not %d", FormatVersion)
 
 // Read parses a .bravai file from r into an Interface. It is strict: the
-// first line is `bravai 4`; an unknown top-level keyword or an unknown line
+// first line is `bravai 5`; an unknown top-level keyword or an unknown line
 // inside an entry is an error.
 func Read(r io.Reader) (*Interface, error) {
 	iface := &Interface{}
@@ -963,28 +991,8 @@ func Read(r io.Reader) (*Interface, error) {
 		case strings.HasPrefix(trim, "static "):
 			// the fact that a constant of the unit is static data; the
 			// constants precede these lines
-			rest := strings.TrimSpace(strings.TrimPrefix(trim, "static "))
-			name, digest, lit := rest, "", ""
-			if sp := strings.IndexAny(rest, " 	"); sp >= 0 {
-				name = rest[:sp]
-				tail := strings.TrimSpace(rest[sp:])
-				eq := strings.Index(tail, " = ")
-				if !strings.HasPrefix(tail, "sha256:") || eq < 0 {
-					return nil, fmt.Errorf("pkg: bad `static` line %d %q", i+1, trim)
-				}
-				digest, lit = strings.TrimPrefix(tail[:eq], "sha256:"), tail[eq+3:]
-			}
-			found := false
-			for k := range iface.Constants {
-				if iface.Constants[k].Name == name {
-					iface.Constants[k].Static = true
-					iface.Constants[k].Digest = digest
-					iface.Constants[k].Literal = lit
-					found = true
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("pkg: `static %s` at line %d names no constant", name, i+1)
+			if err := readStaticLine(iface, trim, i); err != nil {
+				return nil, err
 			}
 			i++
 		case strings.HasPrefix(trim, "instantiation "):
@@ -998,6 +1006,13 @@ func Read(r io.Reader) (*Interface, error) {
 			}
 			iface.Layouts = append(iface.Layouts, l)
 			i++
+		case strings.HasPrefix(trim, "refs "):
+			r, j, err := readRefs(lines, i)
+			if err != nil {
+				return nil, err
+			}
+			iface.Refs = append(iface.Refs, r)
+			i = j
 		case strings.HasPrefix(trim, "public "):
 			src, j := readSourceLines(lines, i+1, indentOf(line))
 			if len(src) == 0 {
@@ -1104,6 +1119,35 @@ func splitOnceSpace(s, sep string) (string, string) {
 		return strings.TrimSpace(s), ""
 	}
 	return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+len(sep):])
+}
+
+// readStaticLine reads the `static NAME [sha256:DIGEST = LITERAL]` line
+// trim, line i of the file, into the constant it names.
+func readStaticLine(iface *Interface, trim string, i int) error {
+	rest := strings.TrimSpace(strings.TrimPrefix(trim, "static "))
+	name, digest, lit := rest, "", ""
+	if sp := strings.IndexAny(rest, " 	"); sp >= 0 {
+		name = rest[:sp]
+		tail := strings.TrimSpace(rest[sp:])
+		eq := strings.Index(tail, " = ")
+		if !strings.HasPrefix(tail, "sha256:") || eq < 0 {
+			return fmt.Errorf("pkg: bad `static` line %d %q", i+1, trim)
+		}
+		digest, lit = strings.TrimPrefix(tail[:eq], "sha256:"), tail[eq+3:]
+	}
+	found := false
+	for k := range iface.Constants {
+		if iface.Constants[k].Name == name {
+			iface.Constants[k].Static = true
+			iface.Constants[k].Digest = digest
+			iface.Constants[k].Literal = lit
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("pkg: `static %s` at line %d names no constant", name, i+1)
+	}
+	return nil
 }
 
 // readGroup consumes a group block starting at line i. Returns the
@@ -1586,6 +1630,7 @@ func FromUnit(pkgName string, f *parse.File, cr *check.CheckResult, u *Unit) *In
 		collectInterface(d, w, iface)
 	}
 	recordLayouts(f, cr, iface)
+	recordReferences(cr, iface)
 	iface.Private = w.private
 	if !w.publicFailed {
 		iface.Public = w.public

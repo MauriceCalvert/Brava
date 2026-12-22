@@ -28,7 +28,7 @@ import (
 //     A for variable over xs'range is dead for the rest of the loop —
 //     every later iteration included — once the body may kill xs.
 func (c *checker) rulePositions(fd *parse.FunctionDecl) {
-	if fd == nil || c.isStdlib || c.inRuntimeUnit() {
+	if fd == nil || c.inRuntimeUnit() { // (Core too, #3471)
 		return
 	}
 	pw := &posWalk{c: c, fd: fd, listOf: map[*Symbol]*Symbol{}, reported: map[parse.Span]bool{}}
@@ -304,12 +304,31 @@ func (w *posWalk) collect() {
 				w.c.errorf(parse.NodeSpan(n), "E_TYPE",
 					"the argument of Position(...) must be the name of a List or String parameter or local, not %s; bind it to a local first (R-02-POS-1)",
 					typeExprText(arg))
-			} else if ps, ls := w.symbolNamed(name), w.symbolNamed(listName); ps != nil && ls != nil {
+			} else if ps, ls := w.declaredSymbol(n, name), w.symbolNamed(listName); ps != nil && ls != nil {
 				w.listOf[ps] = ls
 			}
 		}
 		locals[name] = te
 	})
+}
+
+// declaredSymbol is the symbol the declaration d introduces: the one a
+// reference named name resolves to whose Decl is d, not merely the first
+// binding of that name in the function (another `id` before it, a `for`
+// variable among them, is another binding); nil when nothing reads it.
+func (w *posWalk) declaredSymbol(d parse.Node, name string) *Symbol {
+	var found *Symbol
+	parse.Walk(w.fd.Body, func(n parse.Node) {
+		if found != nil {
+			return
+		}
+		if id, ok := n.(*parse.IdentExpr); ok && id.Name.Name == name {
+			if sym := w.c.cr.Refs[id]; sym != nil && sym.Decl == d {
+				found = sym
+			}
+		}
+	})
+	return found
 }
 
 func (w *posWalk) forVarSymbol(st *parse.ForStmt) *Symbol {
@@ -444,9 +463,9 @@ func (w *posWalk) checkBindings() {
 	parse.Walk(w.fd.Body, func(n parse.Node) {
 		switch x := n.(type) {
 		case *parse.TypedVarDecl:
-			bindsTo(w.symbolNamed(x.Name.Name), x.Init)
+			bindsTo(w.declaredSymbol(x, x.Name.Name), x.Init)
 		case *parse.MutableVarDecl:
-			bindsTo(w.symbolNamed(x.Name.Name), x.Init)
+			bindsTo(w.declaredSymbol(x, x.Name.Name), x.Init)
 		case *parse.NameBindStmt:
 			if id, ok := x.LHS.(*parse.IdentExpr); ok {
 				if sym := w.c.cr.Refs[id]; sym != nil {

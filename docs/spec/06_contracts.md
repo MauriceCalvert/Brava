@@ -369,7 +369,10 @@ with `E_HANDWRITTEN_OPERATOR`, whose message points to the derivation
 that supplies the operator. An ordering other than the declared field
 order is a `Comparable(field list)` naming the fields in the wanted
 order, or a class with an `order_key`. (Union types are covered by
-§5.7.)
+§5.7.) The built-in collection classes `List`, `Set` and `Map` are no
+exception: no Brava body is written for their `==`, `<>` or `<`; the
+compiler provides them and the library chapter states what they mean
+(R-17-LIST-5, R-17-LIST-9, R-17-SET-5, R-17-MAP-6).
 
 <!-- R-06-HASH-6, robust, E_KEY_INCONSISTENT -->
 **Consistency for keys.** A type used as a `Set` element or `Map` key
@@ -469,7 +472,9 @@ The standard contracts and their roles:
 definition and never declared: `Numeric` by every integer range type,
 `digits` type and `delta` type (arithmetic and comparison; no promise
 of `/`); `Approximate` by every `digits` type; `Exact` by every `delta`
-type. They are contracts, not types: they constrain type placeholders
+type; `Discrete` by every integer range type, enumeration, `Boolean` and
+glyph type. A type has one kind, so no type satisfies two of `Approximate`,
+`Exact` and `Discrete`; R-11-OVERLOAD-3 relies on it. They are contracts, not types: they constrain type placeholders
 only (`x: T: Approximate`, R-07-PARAM-4), and `x: Approximate` as a
 declaration is rejected, as `x: Comparable` is. They give no real
 supertype (R-02-SUBTYPE_ASSIGN-5): there is no run-time "any real".

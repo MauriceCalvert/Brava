@@ -8,5 +8,5 @@ Conformance fixtures for rule `R-13-DET-6`, defined in [its specification chapte
 
 | Name | Description |
 |---|---|
-| [`neg_select_core_receiver.brava`](neg_select_core_receiver.brava) | Is rejected (checks R-13-DET-6, R-13-DET-5). |
+| [`pos_select_core_receiver.brava`](pos_select_core_receiver.brava) | Compiles (checks R-13-DET-6, R-13-DET-5). |
 | [`run_shared_ends_two_senders.brava`](run_shared_ends_two_senders.brava) | Compiles and runs to the expected output (checks R-13-DET-6, R-13-DET-5, R-13-SEND-1). |

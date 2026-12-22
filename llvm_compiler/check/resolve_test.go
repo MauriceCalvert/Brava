@@ -1,9 +1,6 @@
 package check
 
 import (
-	"bytes"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -389,66 +386,6 @@ func fileName(f *parse.File) string {
 	return f.Name
 }
 
-func TestResolveCorpus(t *testing.T) {
-	// 05r §5.3: parked. Same as TestParseCorpus — looks for `lib/`
-	// next to `examples/`; standard library now at `standard_source/`.
-	t.Skip("05r: corpus walker looks for lib/ which was renamed to standard_source/ post-05o")
-	// Every example must name-resolve and type-check without errors.
-	// The test tolerates warnings. This is the check analogue of
-	// TestParseCorpus in the parse package.
-	root := corpusRoot(t)
-	for _, sub := range []string{"examples", "lib"} {
-		dir := filepath.Join(root, sub)
-		ents, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatalf("read %s: %v", dir, err)
-		}
-		for _, e := range ents {
-			if e.IsDir() || filepath.Ext(e.Name()) != ".brava" {
-				continue
-			}
-			path := filepath.Join(dir, e.Name())
-			t.Run(filepath.Join(sub, e.Name()), func(t *testing.T) {
-				src, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatalf("read: %v", err)
-				}
-				// Skip files with -- NOCHECK directive (aspirational examples).
-				if bytes.Contains(src, []byte("-- NOCHECK")) {
-					t.Skip("NOCHECK directive")
-				}
-				f, pdiags := parse.Parse(src, path)
-				if diag.HasErrors(pdiags) {
-					t.Fatalf("parse errors:\n%s",
-						diag.Report(pdiags, src))
-				}
-				cr := NewCheckResult()
-				pkg, rdiags := Resolve(parse.ProgramUnitPackage(f, "", ""), BuildUniverse(), cr)
-				report := func(diags []diag.Diagnostic) {
-					n := 0
-					for _, d := range diags {
-						if d.Severity == diag.Error {
-							t.Errorf("%s", d.Error(src))
-							n++
-							if n >= 3 {
-								break
-							}
-						}
-					}
-				}
-				if diag.HasErrors(rdiags) {
-					report(rdiags)
-					return
-				}
-				cdiags := Check(parse.ProgramUnitPackage(f, "", ""), pkg, cr)
-				if diag.HasErrors(cdiags) {
-					report(cdiags)
-				}
-			})
-		}
-	}
-}
-
 // TestResolveSymPackageMembers exercises brief 18 stage 2: a `use Pkg`
 // binds a SymPackage entry in the user's scope whose Members field
 // holds the loaded package's symbols, and qualified access
@@ -693,33 +630,6 @@ end Sibling
 	if got := sib.Members.Symbols["ping"]; len(got) == 0 || got[0] == nil {
 		t.Errorf("Sibling.Members missing ping; got %v", sib.Members.Symbols)
 	}
-}
-
-func corpusRoot(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	for i := 0; i < 6; i++ {
-		ex := filepath.Join(dir, "examples")
-		lb := filepath.Join(dir, "lib")
-		if isDir(ex) && isDir(lb) {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	t.Fatalf("could not locate examples/ and lib/ from %s", dir)
-	return ""
-}
-
-func isDir(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && st.IsDir()
 }
 
 // R-12-PRELUDE-5 (carried over from the #436 branch).

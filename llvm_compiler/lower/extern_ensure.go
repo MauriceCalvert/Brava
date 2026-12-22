@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"bravac/lower/ir"
@@ -81,4 +82,44 @@ func (l *lowerer) emitFatal(kind int, msg string) {
 	l.ensureExtern("@brava_rt_fatal")
 	l.b.Emit("call void @brava_rt_fatal(i64 %d, ptr %s)", kind, r)
 	l.b.Emit(pUnreachNoRet)
+}
+
+// ensureWrapperRef matches a reference to a checking wrapper
+// (`@brava_ens_<name>`) in a line of IR.
+var ensureWrapperRef = regexp.MustCompile(`@brava_ens_[A-Za-z0-9_.$]+`)
+
+// dropUnusedEnsureWrappers removes the checking wrappers of externals that
+// nothing in the module calls (finding #3310). A gateway's bindings are
+// declared, and their wrappers defined, whether or not a call uses them;
+// a wrapper is internal, so no other unit can, and one the lowerer never
+// calls (Task.join_all, whose calls oir_task.go lowers itself) would keep
+// its call of a symbol no runtime defines in an unoptimised build.
+func (l *lowerer) dropUnusedEnsureWrappers() {
+	m := l.b.Mod
+	used := map[string]bool{}
+	note := func(line, self string) {
+		for _, ref := range ensureWrapperRef.FindAllString(line, -1) {
+			if ref != self {
+				used[ref] = true
+			}
+		}
+	}
+	for _, g := range m.Globals {
+		note(g, "")
+	}
+	for _, fn := range m.Funcs {
+		for _, b := range fn.Blocks {
+			for _, ln := range b.Lines {
+				note(ln, fn.Sig.Name)
+			}
+		}
+	}
+	kept := m.Funcs[:0]
+	for _, fn := range m.Funcs {
+		if strings.HasPrefix(fn.Sig.Name, "@brava_ens_") && !used[fn.Sig.Name] {
+			continue
+		}
+		kept = append(kept, fn)
+	}
+	m.Funcs = kept
 }

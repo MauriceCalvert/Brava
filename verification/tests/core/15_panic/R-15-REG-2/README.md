@@ -9,9 +9,11 @@ Conformance fixtures for rule `R-15-REG-2`, defined in [its specification chapte
 | Name | Description |
 |---|---|
 | [`neg_budget_count.brava`](neg_budget_count.brava) | Is rejected (checks R-15-REG-2, R-15-SINK-15). |
+| [`neg_priority_out_of_range.brava`](neg_priority_out_of_range.brava) | Is rejected (checks R-15-REG-2, R-15-REG-6). |
 | [`neg_unknown_option.brava`](neg_unknown_option.brava) | Is rejected (checks R-15-REG-2). |
 | [`pos.brava`](pos.brava) | Is rejected (checks R-15-REG-2). |
 | [`run_budget_duration.brava`](run_budget_duration.brava) | Compiles and panics at run time (checks R-15-REG-2, R-15-SINK-15). |
 | [`run_function_sink.brava`](run_function_sink.brava) | Compiles and panics at run time (checks R-15-REG-2, R-15-SINK-4, R-15-TERM-2). |
 | [`run_function_sink_config_options.brava`](run_function_sink_config_options.brava) | Compiles and panics at run time (checks R-15-REG-2, R-15-SINK-19, R-15-REG-6). |
+| [`run_options_reach_runtime_in_own_fields.brava`](run_options_reach_runtime_in_own_fields.brava) | Compiles and panics at run time (checks R-15-REG-2, R-15-SINK-15). |
 | [`run_sink_options_values.brava`](run_sink_options_values.brava) | Compiles and runs to the expected output (checks R-15-REG-2, R-15-SINK-15). |

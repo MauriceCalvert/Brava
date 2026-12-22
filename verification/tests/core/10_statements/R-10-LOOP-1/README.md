@@ -22,6 +22,7 @@ Conformance fixtures for rule `R-10-LOOP-1`, defined in [its specification chapt
 | [`run_for_over_collection_call.brava`](run_for_over_collection_call.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-17-LIST-13). |
 | [`run_for_over_narrowed_ref.brava`](run_for_over_narrowed_ref.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-08-DEF-1). |
 | [`run_for_over_set_algebra_call.brava`](run_for_over_set_algebra_call.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-17-SET-4). |
+| [`run_interval_abs_boundary.brava`](run_interval_abs_boundary.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1). |
 | [`run_interval_abs_fails_same_panic.brava`](run_interval_abs_fails_same_panic.brava) | Compiles and panics at run time (checks R-10-LOOP-1, R-02-ARITH-4). |
 | [`run_interval_abs_fails_same_result.brava`](run_interval_abs_fails_same_result.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-02-ARITH-4). |
 | [`run_interval_abs_holds.brava`](run_interval_abs_holds.brava) | Compiles and runs to the expected output (checks R-10-LOOP-1, R-02-ARITH-4). |

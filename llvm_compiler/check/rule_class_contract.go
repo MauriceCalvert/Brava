@@ -166,7 +166,7 @@ func (c *checker) markHandwrittenSeen(fd *parse.FunctionDecl) {
 // derived field-wise (`Equatable`, `Comparable(field list)`) and a
 // class's from its key projections (finding #627).
 func (c *checker) ruleHandwrittenFreeComparison(fd *parse.FunctionDecl) {
-	if fd == nil || c.isStdlib || fd.KeyDerived || c.handwrittenSeen[fd] {
+	if fd == nil || fd.KeyDerived || c.handwrittenSeen[fd] { // (Core too, #3471)
 		return
 	}
 	name := fd.Name.Name

@@ -90,8 +90,8 @@ end Hash
   code the backend emits is not verified for it. The cost is linear: a
   digest of `n` bytes takes `O(n)` time and space, and no input of any
   length or content panics. The `Crypto` primitives state the same rule
-  in R-17-CRYPTO-1 and are declarations only until the verified
-  implementations land.
+  in R-17-CRYPTO-1; the assurance of their implementations is tracked in
+  the crypto qualification record (End-to-end assurance).
 <!-- R-17-HASH-SHA1-1, normal -->
 - `sha_1(data)` is the SHA-1 digest of FIPS 180-4: 20 bytes, pure, for
   every input of any length. SHA-1 is broken for collision resistance:

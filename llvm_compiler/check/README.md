@@ -96,6 +96,8 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`query_source.go`](query_source.go) |  |
 | [`range_value.go`](range_value.go) |  |
 | [`recursive_group_test.go`](recursive_group_test.go) |  |
+| [`references.go`](references.go) |  |
+| [`references_test.go`](references_test.go) |  |
 | [`resolve.go`](resolve.go) |  |
 | [`resolve_test.go`](resolve_test.go) |  |
 | [`result.go`](result.go) |  |
@@ -129,6 +131,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_constructor_args.go`](rule_constructor_args.go) |  |
 | [`rule_constructor_args_test.go`](rule_constructor_args_test.go) |  |
 | [`rule_conversion.go`](rule_conversion.go) |  |
+| [`rule_core_gates_test.go`](rule_core_gates_test.go) |  |
 | [`rule_count.go`](rule_count.go) |  |
 | [`rule_default_scope.go`](rule_default_scope.go) |  |
 | [`rule_delta_binary.go`](rule_delta_binary.go) |  |
@@ -146,6 +149,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_gateway.go`](rule_gateway.go) |  |
 | [`rule_generic_contract.go`](rule_generic_contract.go) |  |
 | [`rule_generic_contract_modular_test.go`](rule_generic_contract_modular_test.go) |  |
+| [`rule_generic_narrowing.go`](rule_generic_narrowing.go) |  |
 | [`rule_group_ctor.go`](rule_group_ctor.go) |  |
 | [`rule_group_derives.go`](rule_group_derives.go) |  |
 | [`rule_group_releasable.go`](rule_group_releasable.go) |  |
@@ -177,12 +181,15 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_math_approximate.go`](rule_math_approximate.go) |  |
 | [`rule_mutable_discipline.go`](rule_mutable_discipline.go) |  |
 | [`rule_mutable_loans.go`](rule_mutable_loans.go) |  |
+| [`rule_mutable_loans_core_test.go`](rule_mutable_loans_core_test.go) |  |
 | [`rule_named_number.go`](rule_named_number.go) |  |
 | [`rule_named_number_exact.go`](rule_named_number_exact.go) |  |
 | [`rule_nested.go`](rule_nested.go) |  |
 | [`rule_none_context.go`](rule_none_context.go) |  |
 | [`rule_numlit_group.go`](rule_numlit_group.go) |  |
 | [`rule_overload_ambiguous.go`](rule_overload_ambiguous.go) |  |
+| [`rule_overload_contracts.go`](rule_overload_contracts.go) |  |
+| [`rule_overload_typearg.go`](rule_overload_typearg.go) |  |
 | [`rule_owned.go`](rule_owned.go) |  |
 | [`rule_owned_fixpoint_test.go`](rule_owned_fixpoint_test.go) |  |
 | [`rule_owning_union.go`](rule_owning_union.go) |  |
@@ -234,6 +241,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_subscript_store.go`](rule_subscript_store.go) |  |
 | [`rule_try_attr.go`](rule_try_attr.go) |  |
 | [`rule_type_conv.go`](rule_type_conv.go) |  |
+| [`rule_type_param_attr.go`](rule_type_param_attr.go) |  |
 | [`rule_union_op.go`](rule_union_op.go) |  |
 | [`rule_use_memory.go`](rule_use_memory.go) |  |
 | [`rule_wire_encodable_test.go`](rule_wire_encodable_test.go) |  |
@@ -269,5 +277,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`unit_point_test.go`](unit_point_test.go) |  |
 | [`unit_test.go`](unit_test.go) |  |
 | [`universe.go`](universe.go) |  |
+| [`universe_sigs.go`](universe_sigs.go) |  |
+| [`universe_sigs_test.go`](universe_sigs_test.go) |  |
 | [`walk.go`](walk.go) |  |
 | [`word_range_test.go`](word_range_test.go) |  |

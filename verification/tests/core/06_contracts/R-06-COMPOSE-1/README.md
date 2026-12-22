@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-06-COMPOSE-1`, defined in [its specification ch
 
 | Name | Description |
 |---|---|
+| [`neg_imported_contract_result_wider/`](neg_imported_contract_result_wider/README.md) |  |
 | [`pos_composed_class_run/`](pos_composed_class_run/README.md) |  |
 | [`pos_imported_class_run/`](pos_imported_class_run/README.md) |  |
 | [`pos_imported_composed_run/`](pos_imported_composed_run/README.md) |  |

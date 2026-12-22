@@ -8,5 +8,12 @@ Conformance fixtures for rule `R-00-MUTABLE-7`, defined in [its specification ch
 
 | Name | Description |
 |---|---|
-| [`neg.brava`](neg.brava) | Is rejected (checks R-00-MUTABLE-7). |
+| [`neg_returned_after_move.brava`](neg_returned_after_move.brava) | Is rejected (checks R-00-MUTABLE-7). |
+| [`neg_returned_captured.brava`](neg_returned_captured.brava) | Is rejected (checks R-11-NEST-7). |
+| [`neg_returned_dead_after_panic.brava`](neg_returned_dead_after_panic.brava) | Is rejected (checks R-00-MUTABLE-20). |
+| [`neg_returned_held_by_with.brava`](neg_returned_held_by_with.brava) | Is rejected (checks R-00-MUTABLE-4). |
+| [`neg_returned_parameter.brava`](neg_returned_parameter.brava) | Is rejected (checks R-00-MUTABLE-19). |
+| [`neg_returned_twice.brava`](neg_returned_twice.brava) | Is rejected (checks R-00-MUTABLE-7). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-7). |
+| [`pos_return_local.brava`](pos_return_local.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-7). |
+| [`run_return_early.brava`](run_return_early.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-7). |

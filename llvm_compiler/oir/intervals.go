@@ -890,6 +890,26 @@ func (r *region) stepOp(st state, x *Instr, setAll func()) {
 	}
 }
 
+// stepConvertReal: `T(c)` of a Real literal c to a plain binary64 Real type
+// T is c, within one ulp (the conversion may round it) and inside T's bounds;
+// without it the converted constant is as wide as its type (`scale * Wide(3.0)`
+// would bound the product by `scale`'s range times the type's, lr-abs's j
+// settling at -1, #3010). False for any other conversion.
+func (r *region) stepConvertReal(st state, x *Instr) bool {
+	if len(x.T) != 1 || len(x.Args) != 1 || r.fn.Vars[x.T[0]].Kind.Ref {
+		return false
+	}
+	ti := r.resultType(x)
+	a := r.get(st, x.Args[0].V)
+	decl, ok := ivalOfType(ti)
+	if !ok || !decl.real || ti.Kind != check.TkReal || check.IsSingle(ti) || ti.HardwareName != "" || check.IsExact(ti) ||
+		!a.real || a.flo != a.fhi || math.IsInf(a.flo, 0) || math.IsNaN(a.flo) {
+		return false
+	}
+	st[x.T[0]] = meetIv(realIv(down(a.flo), up(a.fhi)), decl)
+	return true
+}
+
 // stepPrim is stepOp of a primitive; false when the region does not model it.
 func (r *region) stepPrim(st state, x *Instr) bool {
 	fn := r.fn
@@ -928,6 +948,8 @@ func (r *region) stepPrim(st state, x *Instr) bool {
 			st[x.T[0]] = intIv(big.NewInt(0), big.NewInt(1))
 			return true
 		}
+	case "convert":
+		return r.stepConvertReal(st, x)
 	case "range":
 		// lo..hi as a value: its hull is what an iterator over it yields
 		if len(x.T) == 1 && len(x.Args) == 2 {

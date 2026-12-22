@@ -658,6 +658,7 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-NUMBER-6/`](R-17-NUMBER-6/README.md) | Fixtures for rule R-17-NUMBER-6. |
 | [`R-17-NUMBER-7/`](R-17-NUMBER-7/README.md) | Fixtures for rule R-17-NUMBER-7. |
 | [`R-17-NUMBER-8/`](R-17-NUMBER-8/README.md) | Fixtures for rule R-17-NUMBER-8. |
+| [`R-17-NUMBER-9/`](R-17-NUMBER-9/README.md) | Fixtures for rule R-17-NUMBER-9. |
 | [`R-17-PANIC-1/`](R-17-PANIC-1/README.md) | Fixtures for rule R-17-PANIC-1. |
 | [`R-17-PANIC-2/`](R-17-PANIC-2/README.md) | Fixtures for rule R-17-PANIC-2. |
 | [`R-17-PANIC-3/`](R-17-PANIC-3/README.md) | Fixtures for rule R-17-PANIC-3. |
@@ -877,6 +878,7 @@ One row per normative rule R-17-* of the specification, in document order.
 | [`R-17-TESTING-1/`](R-17-TESTING-1/README.md) | Fixtures for rule R-17-TESTING-1. |
 | [`R-17-TESTING-2/`](R-17-TESTING-2/README.md) | Fixtures for rule R-17-TESTING-2. |
 | [`R-17-TESTING-3/`](R-17-TESTING-3/README.md) | Fixtures for rule R-17-TESTING-3. |
+| [`R-17-TRACE-1/`](R-17-TRACE-1/README.md) | Fixtures for rule R-17-TRACE-1. |
 | [`R-17-TZ-1/`](R-17-TZ-1/README.md) | Fixtures for rule R-17-TZ-1. |
 | [`R-17-TZ-2/`](R-17-TZ-2/README.md) | Fixtures for rule R-17-TZ-2. |
 | [`R-17-TZ-3/`](R-17-TZ-3/README.md) | Fixtures for rule R-17-TZ-3. |

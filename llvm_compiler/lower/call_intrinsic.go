@@ -2063,6 +2063,15 @@ func (l *lowerer) lowerIntrinsicCall(name, retType string, args []value) value {
 	return l.lowerIntrinsicCallTI(name, retType, nil, args)
 }
 
+// genericBitOpStub is a bit operation over a type parameter, in the body of
+// a generic that only its instances run: it panics if ever run (the instance
+// site lowers the real operation).
+func (l *lowerer) genericBitOpStub(name string) value {
+	l.emitPanicStub("AssertError: bit operation '" + name + "' over a type parameter is lowered at its instances")
+	l.b.StartBlock(l.b.FreshLabel("after_panic"))
+	return vZero
+}
+
 // lowerIntrinsicCallTI is lowerIntrinsicCall with the call-site result
 // TypeInfo threaded through so the Bits arms (finding #46) can compute
 // T'bits = bit_length('last). retTI may be nil, in which case the bit
@@ -2502,7 +2511,7 @@ func (l *lowerer) lowerIntrinsicCallTI(name, retType string, retTI *check.TypeIn
 		// preserves the pre-#46 fold for that case — the concrete
 		// instantiation site lowers the real op.
 		if !isIntType(retType) {
-			return vZero
+			return l.genericBitOpStub(name)
 		}
 	}
 	bitW := l.bitsLogicalWidth(retTI, retType)

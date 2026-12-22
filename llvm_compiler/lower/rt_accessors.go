@@ -52,7 +52,7 @@ func deniedAccessors() map[string]string {
 	out := make(map[string]string, 2*len(runtimeAccessors))
 	for name, what := range runtimeAccessors {
 		out["@brava_rt_"+name] = what
-		out["@brava_rt_"+name+".nr"] = what
+		out["@brava_rt_"+name+SuffixNR] = what
 	}
 	return out
 }

@@ -700,7 +700,7 @@ func (w *w3) block(bi int, st *w3State) []w3Out {
 			// itself, and a status slot argument is no operand;
 			// oir_p6_status.go; so is its unchecked twin `.leaf`,
 			// p6StackTwins)
-			callee := strings.TrimSuffix(strings.TrimSuffix(w3Callee(body), ".nr"), ".leaf")
+			callee := strings.TrimSuffix(strings.TrimSuffix(w3Callee(body), SuffixNR), SuffixLeaf)
 			args := w3Args(body)
 			if len(args) > 0 && (strings.HasPrefix(args[0], "%p6.sa") || args[0] == "%p6.st") {
 				args = args[1:]
@@ -922,7 +922,9 @@ func (w *w3) block(bi int, st *w3State) []w3Out {
 			for _, r := range args {
 				w.live(st, r, at(i))
 			}
-			if res != "" && strings.HasPrefix(body, "call ptr ") {
+			if res != "" && strings.HasPrefix(body, "call ptr ") && !strings.Contains(callee, SuffixBor) {
+				// (a projection's borrowing variant returns a reference its
+				// argument's object holds: no one owns it, borrow_result.go)
 				st.regs[res] = &w3Reg{owned: true}
 				if w3IsClone(callee) {
 					// a copy is fresh storage of count one: it stays its

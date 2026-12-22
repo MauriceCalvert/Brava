@@ -1,7 +1,7 @@
 package parse
 
 import (
-	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,67 +9,48 @@ import (
 	"bravac/diag"
 )
 
-// TestParseCorpus parses every .brava file under examples/ and lib/ in
-// the project tree. The set is the corpus the LLVM compiler must
-// eventually compile, so the parser is required to handle all of it
-// without errors. New examples are picked up automatically.
-//
-// The test resolves the corpus directory relative to the parse package
-// (which lives at llvm_compiler/parse/). examples/ and lib/ are two
-// directories above.
+// TestParseCorpus parses every .brava file under examples/ and
+// standard_source/ without errors. New programs and packages are picked up
+// automatically.
 func TestParseCorpus(t *testing.T) {
-	// 05r §5.3: parked. The corpus walker looks for `lib/` next to
-	// `examples/`, but the standard library lives at
-	// `standard_source/` (post-05o layout). Updating the test means
-	// both renaming the search and walking a different subtree; not
-	// in scope for 05r. Reactivate when a successor brief refreshes
-	// the corpus walker.
-	t.Skip("05r: corpus walker looks for lib/ which was renamed to standard_source/ post-05o")
 	root := corpusRoot(t)
-	for _, sub := range []string{"examples", "lib"} {
-		dir := filepath.Join(root, sub)
-		ents, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatalf("read %s: %v", dir, err)
-		}
-		for _, e := range ents {
-			if e.IsDir() || filepath.Ext(e.Name()) != ".brava" {
-				continue
+	n := 0
+	for _, sub := range []string{"examples", "standard_source"} {
+		err := filepath.WalkDir(filepath.Join(root, sub), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || filepath.Ext(path) != ".brava" {
+				return err
 			}
-			path := filepath.Join(dir, e.Name())
-			t.Run(filepath.Join(sub, e.Name()), func(t *testing.T) {
+			n++
+			rel, _ := filepath.Rel(root, path)
+			t.Run(filepath.ToSlash(rel), func(t *testing.T) {
 				src, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatalf("read %s: %v", path, err)
 				}
-				if bytes.Contains(src, []byte("-- NOCHECK")) {
-					t.Skip("NOCHECK directive")
-				}
 				_, diags := Parse(src, path)
-				if diag.HasErrors(diags) {
-					// Report at most three errors so the test
-					// log is readable.
-					var errs []diag.Diagnostic
-					for _, d := range diags {
-						if d.Severity == diag.Error {
-							errs = append(errs, d)
-							if len(errs) >= 3 {
-								break
-							}
-						}
-					}
-					for _, d := range errs {
+				// at most three errors, so the log stays readable
+				shown := 0
+				for _, d := range diags {
+					if d.Severity == diag.Error && shown < 3 {
 						t.Errorf("%s", d.Error(src))
+						shown++
 					}
 				}
 			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", sub, err)
 		}
+	}
+	if n == 0 {
+		t.Fatalf("no .brava file under examples/ or standard_source/ in %s", root)
 	}
 }
 
 // corpusRoot returns the absolute path of the project root (the directory
-// containing examples/ and lib/). The function walks up from the current
-// working directory until it finds a directory that has both subfolders.
+// containing examples/ and standard_source/). The function walks up from the
+// current working directory until it finds a directory that has both.
 func corpusRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()
@@ -78,7 +59,7 @@ func corpusRoot(t *testing.T) string {
 	}
 	for i := 0; i < 6; i++ {
 		ex := filepath.Join(dir, "examples")
-		lb := filepath.Join(dir, "lib")
+		lb := filepath.Join(dir, "standard_source")
 		if isDir(ex) && isDir(lb) {
 			return dir
 		}
@@ -88,7 +69,7 @@ func corpusRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
-	t.Fatalf("could not locate examples/ and lib/ from %s", dir)
+	t.Fatalf("could not locate examples/ and standard_source/ from %s", dir)
 	return ""
 }
 

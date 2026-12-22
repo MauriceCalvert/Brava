@@ -9,17 +9,23 @@ import (
 	"testing"
 )
 
-// countedExe locates the Lean validator's executable (`lake build counted`
-// in lean/featherweight), or "" when it is not built.
-func countedExe() string {
+// countedExe locates the Lean validator's executable, a build product of the
+// Lean toolchain (`lake build counted` in lean/featherweight): a host without
+// that toolchain has nothing to compare with and skips; a host that has it
+// and no product fails, naming the build step (BL-4, #3382).
+func countedExe(t *testing.T) string {
+	t.Helper()
 	if p := os.Getenv("COUNTED_EXE"); p != "" {
 		return p
 	}
-	p, _ := filepath.Abs("../../lean/featherweight/.lake/build/bin/counted.exe")
-	if _, err := os.Stat(p); err == nil {
-		return p
+	if _, err := exec.LookPath("lake"); err != nil {
+		t.Skip("the Lean toolchain (lake) is not installed on this host")
 	}
-	return ""
+	p, _ := filepath.Abs("../../lean/featherweight/.lake/build/bin/counted.exe")
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("counted.exe is not built: run `lake build counted` in lean/featherweight (or set COUNTED_EXE): %v", err)
+	}
+	return p
 }
 
 func leanVerdict(t *testing.T, exe string, prog []byte) string {
@@ -73,10 +79,7 @@ func TestExportShape(t *testing.T) {
 // the hand-built functions and on every mutant of them (W4 of
 // docs/spec/design/rc_reliability.md 3; the corpus run is workflow/tools/oir_p4/w4.py).
 func TestW4Agreement(t *testing.T) {
-	exe := countedExe()
-	if exe == "" {
-		t.Skip("counted.exe not built (lake build counted in lean/featherweight, or COUNTED_EXE)")
-	}
+	exe := countedExe(t)
 	u := testUnit()
 	var fs []*Func
 	for _, mk := range []func() *Func{straight, loop, loan} {

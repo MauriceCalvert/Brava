@@ -107,6 +107,12 @@ func TestMultitaskDecision(t *testing.T) {
 		{"unknown foreign function", "gateway_call", "", "foreign function gateway_call"},
 		{"foreign entry", "brava_rt_print",
 			"define void @cb(ptr %p) \"brava-foreign-entry\" {\nentry:\n  ret void\n}\n", "foreign code can enter at cb"},
+		// every Windows runtime defines the fiber entry: it counts only when reached (#3381)
+		{"fiber entry, unreached", "brava_rt_print",
+			"define linkonce_odr void @brava_fiber_entry(ptr %f) \"brava-foreign-entry\" {\nentry:\n  ret void\n}\n", ""},
+		{"fiber entry, reached", "brava_rt_print",
+			"define linkonce_odr void @brava_fiber_entry(ptr %f) \"brava-foreign-entry\" {\nentry:\n  ret void\n}\n" +
+				"@tab = internal constant ptr @brava_fiber_entry, section \".CRT$XLB\"\n", "task or channel operation"},
 		{"address taken in data", "brava_rt_print",
 			"@tab = internal constant ptr @brava_rt_task_start, section \".CRT$XLB\"\n", "task or channel operation"},
 	} {
@@ -169,11 +175,14 @@ func TestMultitaskDormantGuards(t *testing.T) {
 		}
 	}
 	for _, s := range shareEntries {
-		name := strings.TrimPrefix(s, "brava_rt_")
+		want := "function " + strings.TrimPrefix(s, "brava_rt_") + "("
+		if s == fiberEntry { // the compiler's own (lower.ensureFiberEntry), read through an intrinsic
+			want = `is intrinsic "brava.fiber_entry"`
+		}
 		found := false
 		for _, f := range files {
 			data, _ := os.ReadFile(f)
-			found = found || strings.Contains(string(data), "function "+name+"(")
+			found = found || strings.Contains(string(data), want)
 		}
 		if !found {
 			t.Errorf("share entry %s names no runtime function", s)
@@ -263,16 +272,9 @@ end main
 // first keeps no atomic access to a count word, the second keeps them, and
 // both run correctly.
 func TestMultitaskImage(t *testing.T) {
-	for _, tool := range []string{optPath, llcPath, lldPath} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
+	requireLLVM(t)
 	root := e2eModuleRoot(t)
-	rtObj := filepath.Join(root, "Runtime", "runtime.obj")
-	if _, err := os.Stat(rtObj); err != nil {
-		t.Skipf("runtime.obj not found at %s", rtObj)
-	}
+	rtObj := requireRuntime(t)
 	for _, c := range []struct {
 		name, src, out string
 		multi          bool

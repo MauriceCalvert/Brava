@@ -931,6 +931,9 @@ func (c *checker) checkBinding(e parse.Expr, to *TypeInfo, what string) {
 	}
 	c.checkStaticRange(e, to, what) // #785, R-02-ARITH-4
 	from := c.cr.TypeOf[e]
+	if c.genericNarrowing(e, from, to, what) || c.entersViaCall(e, to) { // R-02-CONV-7, #3496
+		return
+	}
 	if c.checkBoundedBinding(e, from, to, what) { // R-17-BOUNDED-2/3 (#530)
 		return
 	}

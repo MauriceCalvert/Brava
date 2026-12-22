@@ -661,7 +661,7 @@ func (l *lowerer) lowerIdentStorage(x *parse.IdentExpr) value {
 				return vFalse
 			}
 			if sym.Name == "NONE" || sym.Name == "none" {
-				return vNull
+				return vNull // law: BL-4 NONE is the null pointer
 			}
 			// A named member of CodePoint (`Tab`, R-02-CODE-2) is its scalar.
 			if check.IsCodePointMember(sym) {

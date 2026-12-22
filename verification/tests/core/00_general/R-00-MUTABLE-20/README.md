@@ -10,10 +10,19 @@ Conformance fixtures for rule `R-00-MUTABLE-20`, defined in [its specification c
 |---|---|
 | [`neg_after.brava`](neg_after.brava) | Is rejected (checks R-00-MUTABLE-20). |
 | [`neg_handler.brava`](neg_handler.brava) | Is rejected (checks R-00-MUTABLE-20). |
+| [`neg_loop_for_relend.brava`](neg_loop_for_relend.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_nested_outer.brava`](neg_loop_nested_outer.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_next.brava`](neg_loop_next.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_one_path.brava`](neg_loop_one_path.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_plain_read.brava`](neg_loop_plain_read.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_while.brava`](neg_loop_while.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`neg_loop_while_cond.brava`](neg_loop_while_cond.brava) | Is rejected (checks R-00-MUTABLE-20, R-10-LOOP-4). |
 | [`neg_param.brava`](neg_param.brava) | Is rejected (checks R-00-MUTABLE-20). |
 | [`neg_rebind_after.brava`](neg_rebind_after.brava) | Is rejected (checks R-00-MUTABLE-20, R-00-MUTABLE-18). |
 | [`neg_rebind_handler.brava`](neg_rebind_handler.brava) | Is rejected (checks R-00-MUTABLE-20, R-00-MUTABLE-18). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20). |
+| [`pos_loop_handler_reassigns.brava`](pos_loop_handler_reassigns.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20, R-10-LOOP-4). |
+| [`pos_loop_top_reassigns.brava`](pos_loop_top_reassigns.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20, R-10-LOOP-4). |
 | [`run_rebind_loan_panic_exit.brava`](run_rebind_loan_panic_exit.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20, R-00-MUTABLE-18). |
 | [`run_rebind_panic_in_callee.brava`](run_rebind_panic_in_callee.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20, R-00-MUTABLE-18). |
 | [`run_take_panic.brava`](run_take_panic.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-20, R-00-MUTABLE-18). |

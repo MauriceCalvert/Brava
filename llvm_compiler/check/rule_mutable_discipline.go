@@ -166,16 +166,7 @@ func (c *checker) mutWalkStmt(s parse.Stmt, moved map[*Symbol]bool) {
 	case *parse.YieldStmt:
 		c.mutWalkExpr(st.Value, moved)
 	case *parse.ReturnStmt:
-		for _, v := range st.Values {
-			if src, ok := c.mutableLocalOf(v); ok {
-				c.errorf(st.Span, "E_MUTABLE_ESCAPE",
-					"`mutable` variable %q cannot be returned directly "+
-						"(§0.3.1 R-00-MUTABLE-7); move it to a regular variable first",
-					src.Name)
-				continue
-			}
-			c.mutWalkExpr(v, moved)
-		}
+		c.mutWalkReturn(st, moved)
 	case *parse.IfStmt:
 		c.mutWalkExpr(st.Cond, moved)
 		c.mutWalkBranch(st.Then, moved)
@@ -230,8 +221,22 @@ func (c *checker) mutCheckLiveUse(sym *Symbol, span parse.Span, moved map[*Symbo
 	}
 }
 
+// mutWalkReturn handles `return`: a `mutable` local returned hands it over,
+// a move (R-00-MUTABLE-7, rule 6); a value returned twice, or one moved
+// before, is a use after the move.
+func (c *checker) mutWalkReturn(st *parse.ReturnStmt, moved map[*Symbol]bool) {
+	for _, v := range st.Values {
+		if src, ok := c.mutableLocalOf(v); ok {
+			c.mutCheckLiveUse(src, parse.NodeSpan(v), moved)
+			moved[src] = true
+			continue
+		}
+		c.mutWalkExpr(v, moved)
+	}
+}
+
 // mutWalkExpr walks an expression, applying the call-site rules
-// (MUTABLE-7 / MUTABLE-11) and the dead-use rule (MUTABLE-10).
+// (MUTABLE-5 / MUTABLE-21) and the dead-use rule (MUTABLE-6).
 func (c *checker) mutWalkExpr(e parse.Expr, moved map[*Symbol]bool) {
 	if e == nil {
 		return
@@ -280,12 +285,12 @@ func (c *checker) mutWalkExpr(e parse.Expr, moved map[*Symbol]bool) {
 // collection ops (`append(mutable s, e)`, …) are grandfathered (userFn
 // is false for them) until the 241-4 collapse removes them; their bare
 // call sites keep working. The pre-existing loan discipline
-// (MUTABLE-7 / -10 / -11, all E_MUTABLE_ESCAPE) is retained for the
+// (MUTABLE-6 / -21, E_MUTABLE_ESCAPE) is retained for the
 // non-`mutable`-keyword arguments.
 func (c *checker) mutCheckCall(call *parse.CallExpr, moved map[*Symbol]bool) {
 	// Resolve the callee's parameter list (mutability per position) and
 	// whether the callee is a user-package function (only those carry the
-	// loan and trigger MUTABLE-7/15 — stdlib/universe collection ops like
+	// loan and trigger MUTABLE-21 — stdlib/universe collection ops like
 	// count/append/put are the sanctioned in-place operations, exempt by
 	// §0.3 MUTABLE-2/3).
 	params, userFn := c.calleeParams(call)
@@ -474,7 +479,7 @@ func (c *checker) callRetainsArg(call *parse.CallExpr, value parse.Expr) bool {
 // whether the callee is a user-package function (its Decl is a key in this
 // package's Symbols — imported stdlib / universe callees are not). When the
 // callee cannot be resolved to a FunctionDecl, returns (nil, false) so no
-// MUTABLE-7 fires (conservative — the sanctioned collection ops land here).
+// borrow rule fires (conservative — the sanctioned collection ops land here).
 //
 // The mask is the one of the overload the type checker picked
 // (cr.Overload), not of the name's first declaration: two overloads may
@@ -493,7 +498,7 @@ func (c *checker) calleeParams(call *parse.CallExpr) (mut []bool, userFn bool) {
 	if c.isFunctionValueCall(call) {
 		return make([]bool, len(call.Args)), true
 	}
-	// Bare-identifier callees — the user functions a MUTABLE-7 violation
+	// Bare-identifier callees — the user functions a borrow violation
 	// targets (`size_of(...)`, `transfer(...)`) — and method-style calls of
 	// user functions are resolved here. Other qualified / member calls
 	// (typically stdlib) return exempt.

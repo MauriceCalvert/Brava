@@ -64,6 +64,7 @@ func (c *checker) checkOverloadSignatures() {
 					break
 				}
 			}
+			c.checkContractOverlaps(n, fns, syms, seen) // R-11-OVERLOAD-3
 		}
 	}
 }
@@ -84,6 +85,9 @@ func paramSignature(fd *parse.FunctionDecl) string {
 	parts := make([]string, len(fd.Params))
 	for i, p := range fd.Params {
 		t := renderTypeExpr(p.Typ)
+		if p.TypeParam != nil { // `to: type U: Approximate`: the contract tells overloads apart
+			t = "type " + p.TypeParam.Name.Name + ": " + constraintName(p.TypeParam.Constraint)
+		}
 		if p.Mutable {
 			t = "mutable " + t
 		}

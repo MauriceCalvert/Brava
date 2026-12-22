@@ -784,6 +784,20 @@ variables, R-12-PUBCONT-2; constants are compile-time values,
 §12.9), so importing a package costs nothing until something in it is
 referenced.
 
+*Non-normative status note.* The current compiler writes the reference
+list into every `.bravai` (format version 5): per function and constant,
+including the non-public ones, a line for each `call`, `value` (a
+function taken as a value) and `const` reference, marked `contract` when
+the name stands in a `require` or `ensure`. A call of an operation the
+compiler provides (`enqueue` of a priority queue) is recorded by the
+operation's name and the head of its first argument's type, and reaches
+every library function that answers to both. A provider's functions are
+listed under the consumer's name, so a call of a slot reaches the
+provider's function. From these lists and `main` the compiler computes
+the set of functions the proof of R-00-VERIFY-9 covers, and writes it beside
+the image (`<image>.proof`); the binder's report is computed from the
+sealed modules of the link (§14.4).
+
 ### 12.11.7 Source roots and disk layout
 
 The namespace is the source tree: a package is a directory, its

@@ -137,8 +137,9 @@ next_frontier: List(UserId) = neighbours(graph, frontier)
 ```
 
 `neighbours` is the hand-written form of the query chain
-`ids.from(fid).flat_map(graph.adjacency[fid])`; the current bravac
-does not yet resolve a `.from` binder inside a `flat_map` projection.
+`ids.from(fid).flat_map(graph.adjacency[fid])`, which says the same
+and also compiles; the yield function adds a named panic for an id with
+no adjacency list.
 
 The final `graph.users.at(fof_ids)` fetches User records only for IDs
 that survive the filter. On a 10-million-user graph, the BFS never
@@ -161,8 +162,8 @@ not a copy of all revenues. (`slice(revenue, lo..i)` would copy the
 run eagerly.)
 
 The per-day figures travel as a `DayFigures` group; the §11.8.1
-multi-value yield `yield Day, Revenue, Revenue` is the natural
-signature, which the current bravac parser does not yet accept.
+multi-value yield `yield Day, Revenue, Revenue` is the other spelling,
+with the three values bound by `for day, raw, avg in …`.
 
 `shops.at(shop_ids)` in `weekly_report` means the function only touches the
 requested shops. A 3-shop analytics query on a 200-shop system never reads

@@ -20,6 +20,8 @@ A typed A-normal form of each Brava function over numbered variables and basic b
 | [`loops.go`](loops.go) |  |
 | [`loops_apply.go`](loops_apply.go) |  |
 | [`loops_chunk.go`](loops_chunk.go) |  |
+| [`loops_chunk_test.go`](loops_chunk_test.go) |  |
+| [`loops_leaf.go`](loops_leaf.go) |  |
 | [`loops_shapes.go`](loops_shapes.go) |  |
 | [`loops_test.go`](loops_test.go) |  |
 | [`modular.go`](modular.go) |  |

@@ -737,6 +737,7 @@ var runtimeExterns = map[string]string{
 	"@brava_rt_release_object_now":       `void @brava_rt_release_object_now(ptr, ptr)`,
 	"@brava_rt_release_drain_all":        `void @brava_rt_release_drain_all()`,
 	"@brava_rt_store_check":              `void @brava_rt_store_check(ptr)`,
+	"@brava_rt_store_tally":              `void @brava_rt_store_tally(i64)`,
 	// Finding #442: `digits ** digits` (runtime/realpow.brava).
 	"@brava_rt_real_pow": `double @brava_rt_real_pow(double, double)`,
 	// Finding #617: correctly rounded binary32 maths (runtime/realmath32.brava).
@@ -1089,7 +1090,7 @@ var runtimeExterns = map[string]string{
 	"@brava_rt_panic_merge_annotations": `void @brava_rt_panic_merge_annotations(ptr, ptr)`,
 	"@brava_rt_panic_get_value":         `ptr @brava_rt_panic_get_value()`,
 	"@brava_rt_panic_get_info":          `ptr @brava_rt_panic_get_info()`,
-	"@brava_rt_panic_info_copy":         `void @brava_rt_panic_info_copy(ptr, ptr)`,
+	"@brava_rt_panic_info_copy":         `ptr @brava_rt_panic_info_copy(ptr, ptr)`,
 	"@brava_rt_panic_info_clone":        `ptr @brava_rt_panic_info_clone()`,
 	// Stage 4 (06a) — three more catalogue panic helpers. Each writes
 	// the catalogue type name to stderr and unwinds (or exits 134)

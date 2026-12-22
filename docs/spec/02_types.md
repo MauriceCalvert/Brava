@@ -1148,7 +1148,9 @@ Nine type attributes are defined: `'first`, `'last`, `'range`,
 `'code` on `code` enumerations (R-02-CODE-3). A member's place in its declaration is `'ordinal` and the
 next or previous value is `Discrete.succ` / `Discrete.pred` (§17.6); there is
 no `'pos` and no `'succ`. One further type attribute,
-`'try`, is a run-time narrowing, not a query (R-02-ATTR-12). Two further attributes are
+`'try`, is a run-time narrowing, not a query (R-02-ATTR-12). Two attributes exist on a type
+parameter only, in the body of its function: `U'unit`, the unit operand of `U` (R-02-UNIT-12),
+and `U'symbol`, the text a formatted quantity of `U` ends with (R-17-NUMBER-9). Two further attributes are
 not type attributes but contract attributes, legal only in `ensure`
 clauses: `f'result` (the function's result) and `p'old` (a `mutable`
 parameter's entry value), §11.1.4.
@@ -1386,6 +1388,16 @@ integer to float beyond the exact range, float narrowing — is rejected
 with `E_CONVERSION_INEXACT`, directing the programmer to `round`. Any
 loss of precision is written as a rounding with a named mode.
 
+In a generic body the same holds for a value stored in a type parameter
+`U` (R-11-TYPEPARAM-1): a value of a `delta` type, or of a `digits` type of
+more than 6 digits, that is bound, returned, passed, stored in a field or an
+element, or wrapped in `Ok(...)` where `U` is required is a conversion into a
+type the body does not know, which may be a narrower format or a coarser
+step. It is `E_CONVERSION_INEXACT` once, at that line of the body, whoever
+calls it; the body writes `round(x, to = U, mode = m)` (R-02-CONV-8). A
+number literal is judged by its value, and a value already of type `U`
+needs nothing.
+
 <!-- R-02-CONV-8, normal -->
 **Rounding is named.** `round` (§17.4) has three forms, each with a
 mandatory mode and no default:
@@ -1395,6 +1407,9 @@ mandatory mode and no default:
   check (`slot: Index = round(x, Floor)`).
 - `round(x, to = T, mode = m)` — to the precision of the real type `T`
   (`price: Currency = round(a * b, to = Currency, mode = HalfEven)`).
+  `T` may be a type parameter of the enclosing function whose contract is
+  `Approximate` or `Exact`: the rounding is to the precision of the instance's
+  type (`round(value * U'unit, to = U, mode = HalfEven)`).
 - `round(x, step = s, mode = m)` — a delta value to a multiple of `s`
   of the same type (`p: ChfCash = round(total, step = 0.05, mode =
   HalfUp)`).
@@ -1542,9 +1557,8 @@ SPEED_LIMIT      = 50.0 * Kilometre / Hour to Metre / Second    # 125/9 m/s, exa
 ABSOLUTE_ZERO    = -273.15 * Celsius                             # a point, and a cold one
 ```
 
-*Non-normative status note.* Named quantities are implemented, `to` in
-a definition among them, except points (§2.14), which come with
-scales.
+*Non-normative status note.* Named quantities and named points
+(R-02-SCALE-2) are implemented, `to` in a definition among them.
 
 ## 2.13 Position types
 
@@ -1834,6 +1848,26 @@ runway: Metres = 2_400.0 * Metre
 bare:   Number = runway / Metre              # 2400.0, a plain number
 wrong:  Number = runway / Foot               # compile error: E_UNIT_MISMATCH (metres per foot is not one)
 tally:  Tally  = size / Octet                # an integer quantity gives its integer, undivided
+```
+
+<!-- R-02-UNIT-12, robust, E_ATTR -->
+**The unit operand of a type parameter.** In the body of a function, `U'unit`,
+for a type parameter `U` declared without a `unit` clause (R-11-TYPEPARAM-5), is
+a unit operand like a unit name: the quantity one of `U`'s unit. `n * U'unit` is the plain
+number `n` as a quantity of `U`, `q / U'unit` is the number of a quantity `q` of
+`U`, and both leave the number unchanged (R-02-UNIT-5, R-02-UNIT-11). It is the way a generic
+body writes a number into the unit of a type its caller names, where
+no unit name stands (`Number.parse`, R-17-NUMBER-9). `'unit` on any
+other operand, a type name or a type parameter whose clause states the unit (there the
+unit is named), is `E_ATTR`.
+
+```brava
+function fits(n: Reading, to: type U: Approximate) return Boolean
+    require none
+    ensure  none
+is
+    return n * U'unit >= U'first and n * U'unit <= U'last    # n as a U, against U's own range
+end fits
 ```
 
 <!-- R-02-UNIT-6, robust, E_UNIT_MISMATCH -->

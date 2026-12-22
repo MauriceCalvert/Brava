@@ -236,6 +236,8 @@ func LowerWithOptions(pkg *parse.Package, cr *check.CheckResult, externs []Exter
 		stringIdx:       make(map[string]int),
 		targetTriple:    targetTriple,
 		externs:         externs,
+		unitTag:         symbolComponent(pkg.Name),
+		testKeep:        opts.TestKeep,
 	}
 	if opts.DebugInfo {
 		l.debug = newDebugInfo(m, pkg, externs, opts)
@@ -307,10 +309,7 @@ func LowerWithOptions(pkg *parse.Package, cr *check.CheckResult, externs []Exter
 	if v := CheckMemorySyscalls(pkg.Files); len(v) > 0 {
 		panic("lower: " + strings.Join(v, "; "))
 	}
-	l.walkPackage(pkg, func(l *lowerer, d parse.Node, p string) {
-		l.curFile = declFile[d]
-		l.lowerDecl(d, p)
-	})
+	l.lowerBodies(pkg, declFile)
 	if l.debug != nil {
 		l.prepareDebugQueueEdits(pkg)
 	}
@@ -344,11 +343,9 @@ func LowerWithOptions(pkg *parse.Package, cr *check.CheckResult, externs []Exter
 	if l.runtime {
 		l.emitRuntimeImageData()
 	}
-	if l.programUnit && !l.isLinux() && l.mangledExists("@brava_main") {
-		// A PE32+ IMAGE_LOAD_CONFIG_DIRECTORY64 prefix through
-		// DependentLoadFlags. lld writes that field at link time.
-		l.b.Mod.AddGlobal("@_load_config_used = constant { i32, [76 x i8] } { i32 80, [76 x i8] zeroinitializer }, align 8")
-	}
+	l.emitLoadConfig()
+	// (every function is emitted; before the status pass reads the calls)
+	l.dropUnusedEnsureWrappers()
 	l.emitCodeAddresses() // (before the status pass, which reads them)
 	l.emitStackChecks()
 	l.orderNumberedRegs() // (LLVM numbers unnamed values in definition order: stack_check.go)
@@ -586,7 +583,27 @@ type lowerer struct {
 	// variants queued or emitted; instByName the generic instances by
 	// symbol
 	curSole    []bool
+	// curBor: the function being emitted is a projection's borrowing
+	// variant `<symbol>$bor` (borrow_result.go); borQueued names the ones
+	// queued or emitted
+	curBor    bool
+	borQueued map[string]bool
 	soleQueued map[string]bool
+	// curVP: the function being emitted is a by-value-parameter variant
+	// `<symbol>.vp` (inline_value_vp.go, sub-step 7.5); vpCache memoises
+	// vpParams per declaration
+	curVP   *vpState
+	vpCache map[*parse.FunctionDecl][]bool
+	// the `mutable` parameters of the by-value-parameter variants
+	// (inline_value_vp_mut.go, sub-step 7.7): vpInfos memoises vpParams0 per
+	// declaration, vpMutOK says which functions keep their writable
+	// parameters (decided by dry emissions before any body is emitted),
+	// vpMutResolving that the decision is under way (vpParams is then not
+	// memoised), vpDry that a variant is being emitted only to be thrown away
+	vpInfos        map[*parse.FunctionDecl]*vpInfo
+	vpMutOK        map[*parse.FunctionDecl]bool
+	vpMutResolving bool
+	vpDry          *vpDryRun
 	// tokenFree: brava_token_free, the free of a take's token (take.go), is
 	// in the module
 	tokenFree  bool
@@ -737,6 +754,10 @@ type lowerer struct {
 	// #240). Keyed by the loop variable's name; saved/restored around
 	// the body so nested and sequential loops do not leak bindings.
 	loopVarLayouts map[string]groupLayout
+	// unitTag is the unit's package name as a symbol component: it qualifies
+	// the unit's function-table entries (frameEntrySym), since a generic
+	// instance one unit defines internally has its twin in other units.
+	unitTag string
 	// pkg is the name of the currently-surrounding package (empty at
 	// top level). It is used to mangle nested function names.
 	pkg string
@@ -820,9 +841,10 @@ type lowerer struct {
 	seqSlotPut        bool // @brava_seq_slot_put is defined (rt_accessors.go)
 	// seqCap: a List literal of seqCap elements is being made: the seq is
 	// made with room for them (seq_new_cap); seqCapUsed: it was so made
-	seqCap       int
-	seqCapUsed   bool
-	iterCellType bool // %brava.itercell declared (iterator.go)
+	seqCap          int
+	seqCapUsed      bool
+	iterCellType    bool // %brava.itercell declared (iterator.go)
+	cancelTokenType bool // %brava.canceltoken declared (cancel_token.go)
 	// partFns: the collection part functions emitted (store.go partFn).
 	partFns map[string]bool
 	// keepWideBoxes: -rc-free=counted, the boxes of 128-bit collection
@@ -838,6 +860,8 @@ type lowerer struct {
 	storeDescs map[string]string
 	// debugHeap: the unit links the guarded debug runtime (Options).
 	debugHeap bool
+	// testKeep: Options.TestKeep (emitUsed)
+	testKeep string
 	// testCellAlign: Options.TestCellAlign (emitAcquireAligned)
 	testCellAlign int
 	// testInlineValues: Options.TestInlineValues (inlineHeld)
@@ -929,7 +953,6 @@ type lowerer struct {
 	panicFmtKeys map[string]string
 	sinkAdapters map[string]string // deliver symbol -> its SinkResult adapter
 	ftEntries    []ftEntry         // the unit's function table (frame_table.go)
-	usedGlobals  []string          // the function table's entries for @llvm.used (emitUsed)
 	curSig       string            // the signature of the function being defined
 	// siteFn is the symbol of the function being defined when it holds a
 	// `panic` statement the function table names, else "": the head of the
@@ -938,10 +961,6 @@ type lowerer struct {
 	// emitPanicSite
 	siteFn    string
 	siteNoted bool
-	// raiserSyms: the functions that hold a `panic` statement, emitted
-	// without noinline; p6Infer keeps out of line those a raise can pass
-	// through (panic_frame.go keepRaiserFrames)
-	raiserSyms map[string]bool
 	// panicArmTypes: inside `when Level` (a scalar type) of a handler's `case`, the
 	// panic variable's narrowed type, which the checker does not record per use.
 	panicArmTypes map[string]*check.TypeInfo
@@ -1450,4 +1469,13 @@ func (l *lowerer) emitLinuxStart() {
 	l.b.Mod.AddGlobal("define void @ExitProcess(i64 %code) " + pNoReturnForeign + " " + pNoUnwind + " {\n" +
 		"  %r = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},~{rcx},~{r11},~{memory}\"(i64 231, i64 %code)\n" +
 		"  " + pUnreachExit + "\n}")
+}
+
+// emitLoadConfig gives a Windows program unit its PE32+
+// IMAGE_LOAD_CONFIG_DIRECTORY64 prefix through DependentLoadFlags; lld
+// writes that field at link time.
+func (l *lowerer) emitLoadConfig() {
+	if l.programUnit && !l.isLinux() && l.mangledExists("@brava_main") {
+		l.b.Mod.AddGlobal("@_load_config_used = constant { i32, [76 x i8] } { i32 80, [76 x i8] zeroinitializer }, align 8")
+	}
 }

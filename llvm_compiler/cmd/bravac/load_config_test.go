@@ -3,7 +3,6 @@ package main
 import (
 	"debug/pe"
 	"encoding/binary"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -15,16 +14,9 @@ func TestDriverWindowsSystemImportConfig(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("requires Windows execution")
 	}
-	for _, tool := range []string{optPath, llcPath, lldPath} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
+	requireLLVM(t)
 	root := e2eModuleRoot(t)
-	rtObj := filepath.Join(root, "runtime", "runtime.obj")
-	if _, err := os.Stat(rtObj); err != nil {
-		t.Skipf("runtime object not found: %s", rtObj)
-	}
+	rtObj := requireRuntime(t)
 	dir := t.TempDir()
 	source := filepath.Join(dir, "load_config.brava")
 	writeFile(t, source, `use Io

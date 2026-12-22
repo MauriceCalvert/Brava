@@ -154,22 +154,6 @@ func (c *checker) ruleReleasableOwnership(fd *parse.FunctionDecl) {
 	if fd == nil || fd.Body == nil || c.inRuntimeUnit() {
 		return
 	}
-	if c.isStdlib {
-		// A fallible factory or composite release needs move metadata
-		// even in the standard library.
-		scope := c.cr.Scopes[fd]
-		if scope == nil {
-			scope = c.scope
-		}
-		ownsResult := false
-		if len(fd.Returns) == 1 {
-			ownsResult, _ = c.writtenOwning(scope, fd.Returns[0])
-		}
-		fields, _ := c.classReleaseFields(fd)
-		if !ownsResult && len(fields) == 0 {
-			return
-		}
-	}
 	w := &relWalker{
 		c:           c,
 		owners:      map[*Symbol]*relOwner{},
@@ -1842,7 +1826,7 @@ func (c *checker) resourceGenCallSeen(e parse.Expr, seen map[*parse.FunctionDecl
 // ruleReleasableConst rejects a package constant whose type is or
 // contains a Releasable type: no `with` could ever consume it.
 func (c *checker) ruleReleasableConst(d *parse.ConstDecl) {
-	if d == nil || c.isStdlib {
+	if d == nil { // (Core too, #3471)
 		return
 	}
 	if c.containsRelTypeIn(c.scope, d.Typ) ||

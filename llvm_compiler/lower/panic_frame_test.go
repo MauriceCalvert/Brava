@@ -1,46 +1,69 @@
 package lower
 
 import (
+	"regexp"
 	"testing"
-
-	"bravac/lower/ir"
 )
 
-// TestKeepRaiserFrames: a function holding a `panic` keeps a frame of its
-// own only when a raise can pass through it (finding #2330): a call of a
-// callee that may raise, or a resumed panic. Its own raise sites (which
-// record it as the chain's head) and the prologue's StackExhausted do not
-// count; a frame-guarded raiser is judged by its `.frame` body and its
-// guard is marked.
-func TestKeepRaiserFrames(t *testing.T) {
-	fn := func(sym string, blocks ...*ir.BasicBlock) *p6Def {
-		return &p6Def{sym: sym, fn: &ir.Function{Name: sym, Sig: ir.Signature{Name: sym}, Blocks: blocks}}
-	}
-	blk := func(label string, lines ...string) *ir.BasicBlock {
-		return &ir.BasicBlock{Label: label, Lines: lines}
-	}
-	ovf := blk(".stk.ovf", "  call void @brava_rt_panic(ptr @.m, i64 0) "+p6RaiseMark)
-	defs := map[string]*p6Def{
-		"@leaf": fn("@leaf", blk("entry",
-			"  call void @brava_rt_panic_head(ptr @leaf)",
-			"  %s = call i1 @brava_rt_panic_index_out_of_range() "+p6RaiseMark), ovf),
-		"@through": fn("@through", blk("entry",
-			"  %r = call i1 @callee(i64 1)",
-			"  call void @brava_rt_panic_site(ptr @.s, i64 3, ptr @through)",
-			"  %s = call i1 @brava_rt_panic_user(ptr @.s, i64 0) "+p6RaiseMark)),
-		"@resumes": fn("@resumes", blk("entry",
-			"  %s = call i1 @brava_rt_panic_resume() "+p6RaiseMark)),
-		"@quiet":         fn("@quiet", blk("entry", "  call void @quiet_callee()")),
-		"@guarded":       fn("@guarded", blk(".stk.entry", "  %r = call i1 @guarded.frame()")),
-		"@guarded.frame": fn("@guarded.frame", blk("entry", "  %r = call i1 @callee(i64 2)")),
-	}
-	l := &lowerer{raiserSyms: map[string]bool{"@leaf": true, "@through": true, "@resumes": true, "@quiet": true, "@guarded": true}}
-	mayRaise := func(c string) bool { return c == "@callee" || c == "@guarded.frame" }
-	l.keepRaiserFrames(defs, mayRaise)
-	want := map[string]bool{"@leaf": false, "@through": true, "@resumes": true, "@quiet": false, "@guarded": true, "@guarded.frame": false}
-	for sym, keep := range want {
-		if got := defs[sym].fn.Sig.HasAttr("noinline"); got != keep {
-			t.Errorf("%s: noinline %v, want %v", sym, got, keep)
+// TestRaiserInlinedWhenRaisePassesThrough: a function holding a `panic`
+// carries no noinline, also when a raise from a callee can pass through
+// it (§15, R-15-SINK-20: a folded call is not a frame of its own, and the
+// function that raised is always named; operator ruling 2026-12-22). Its
+// own raise sites record it as the chain's head.
+func TestRaiserInlinedWhenRaisePassesThrough(t *testing.T) {
+	src := `
+type Num is 0..1000
+
+function narrow(c: Num) return Num require none ensure none is
+    if c > 100
+        panic "narrow: over a hundred"
+    end if
+    return c
+end narrow
+
+function quotient(c: Num) return Num require none ensure none is
+    if c == 0
+        panic "quotient: zero"
+    end if
+    return narrow(c)
+end quotient
+
+function main() require none ensure none is
+    shown: Num = quotient(5)
+    _ = shown
+end main
+`
+	ir := compileSource(t, src)
+	for _, fn := range []string{"narrow", "quotient"} {
+		def := regexp.MustCompile(`(?m)^define [^\n]*@brava_` + fn + `(\.leaf)?\(.*$`)
+		lines := def.FindAllString(ir, -1)
+		if len(lines) == 0 {
+			t.Fatalf("no definition of %s in:\n%s", fn, ir)
+		}
+		for _, ln := range lines {
+			if irNoinline(ir, ln) {
+				t.Errorf("%s is noinline: %s", fn, ln)
+			}
+		}
+		head := regexp.MustCompile(`@brava_rt_panic_(site|head)[^\n]*@brava_` + fn + `\b`)
+		if !head.MatchString(ir) {
+			t.Errorf("no raise site of %s records it as the chain's head", fn)
 		}
 	}
+}
+
+// irNoinline reports whether the define line def carries noinline, itself
+// or through its attribute group (`#N`, whose `attributes #N = { ... }`
+// line holds the attributes).
+func irNoinline(ir, def string) bool {
+	word := regexp.MustCompile(`\bnoinline\b`)
+	if word.MatchString(def) {
+		return true
+	}
+	g := regexp.MustCompile(`\) (#\d+)`).FindStringSubmatch(def)
+	if g == nil {
+		return false
+	}
+	group := regexp.MustCompile(`(?m)^attributes ` + g[1] + ` = \{.*\}$`).FindString(ir)
+	return word.MatchString(group)
 }

@@ -98,11 +98,8 @@ consumer package and the provider unit bound to it; the empty
 default binds none.
 
 <!-- R-17-BUILDMANIFEST-3, structural -->
-v2.7 commits to the fields shown (`target_triple`,
-`panic_sink`, `providers`, `roots`, `cte_step_limit`,
-`cte_allocation_limit`, `memory_discipline`, `library_axioms`,
-`foreign_fault_exit_code`), whose one
-consolidated description is §14.3.2 (R-14-MANIFEST-17);
+The language commits to every field shown, the fields that
+R-14-MANIFEST-17 lists in §14.3.2, their one consolidated description;
 `target_triple` has no default (R-14-MANIFEST-15). Future versions may add new
 `BuildManifest` group members with defaults so conforming
 manifests stay valid without edit.

@@ -3,6 +3,7 @@ package lower
 import (
 	"bravac/lower/ir"
 	"fmt"
+	"slices"
 
 	"bravac/check"
 	"bravac/oir"
@@ -259,7 +260,15 @@ func (e *oirEmitter) framesNamed() {
 // frameBlocks allocates the blocks in the entry (emitBody).
 func (e *oirEmitter) frameBlocks() {
 	l := e.l
-	for v, fr := range e.frame {
+	// (in the order of the variables: a map's iteration order would make the emitted
+	// code differ from one run to the next)
+	ids := make([]int, 0, len(e.frame))
+	for v := range e.frame {
+		ids = append(ids, v)
+	}
+	slices.Sort(ids)
+	for _, v := range ids {
+		fr := e.frame[v]
 		fr.block = l.emitInlineHeader(l.lyAlloca(inlineBlockType(fr.c)), fr.c, listSlotTag(fr.ti))
 		e.emit("store ptr %s, ptr %s", fr.block, e.slot[v])
 		delete(e.counted, e.slot[v]) // the block owns no reference (W3)

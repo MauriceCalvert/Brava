@@ -10,3 +10,4 @@ Conformance fixtures for rule `R-17-MAP-4`, defined in [its specification chapte
 |---|---|
 | [`group_keys_by_content.brava`](group_keys_by_content.brava) | Compiles and runs to the expected output (checks R-17-MAP-4, R-17-MAP-1, R-17-SET-1). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-17-MAP-4). |
+| [`run_merge_resolve_last_use_after_loop.brava`](run_merge_resolve_last_use_after_loop.brava) | Compiles and runs to the expected output (checks R-17-MAP-4). |

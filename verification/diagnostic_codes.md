@@ -649,8 +649,10 @@ a fixture expects is catalogued.
 
 ### E_PUBLIC_VARIABLE
 
-- **Status.** Emitted in place of `E_PACKAGE_VARIABLE` for the `public` and
-  `internal` zones.
+- **Status.** The checker (`check/rule_public_variable.go`) emits this code
+  where R-12-PUBCONT-2 names `E_PACKAGE_VARIABLE`, for the `public` and
+  `internal` zones only; it checks no `private` zone member. Emitting
+  `E_PACKAGE_VARIABLE` in every zone is finding #3122.
 - **Meaning.** A package-level variable in the `public` or `internal` zone
   (R-12-PUBCONT-2); see `E_PACKAGE_VARIABLE`.
 - **Expected emission shape.** `E_PUBLIC_VARIABLE at <line>:<col>`
@@ -1854,7 +1856,9 @@ a fixture expects is catalogued.
 
 - **Originating requirement.** R-15-FLOOR-4 / §15.8
 - **Originating file.** `docs/spec/15_panic.md`; emission in `llvm_compiler/cmd/bravac/main.go`
-  (link step). The compiler also accepts a `User(class_name)` form naming a `Panic_sink` class.
+  (link step). The compiler resolves `User(class_name)`, the form the Core `BuildManifest`
+  declares, to a class that `is PanicSink`, and has no `User(function_name)` form; aligning
+  the spec and the compiler is finding #3121.
 - **Meaning.** The manifest's `User(function_name)` floor sink does not name, by its dotted
   package-qualified name, a top-level function of type
   `function(PanicRecord) return SinkResult` in the program's package graph.

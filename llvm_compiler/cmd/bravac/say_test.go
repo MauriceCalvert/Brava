@@ -39,15 +39,8 @@ end main
 `
 
 func TestSay(t *testing.T) {
-	for _, tool := range []string{optPath, llcPath, lldPath} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
-	rtObj := filepath.Join(e2eModuleRoot(t), "runtime", "runtime.obj")
-	if _, err := os.Stat(rtObj); err != nil {
-		t.Skipf("runtime.obj not found at %s", rtObj)
-	}
+	requireLLVM(t)
+	rtObj := requireRuntime(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "say.brava")
 	if err := os.WriteFile(src, []byte(sayProgram), 0o644); err != nil {

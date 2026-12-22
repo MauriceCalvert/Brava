@@ -333,15 +333,15 @@ func p6StatusCompile(t *testing.T, src string) string {
 	return out
 }
 
-// p6Opt runs opt with args on ir and gives its output ("" and a skip when
-// LLVM is not installed).
+// p6Opt runs opt with args on ir and gives its output; a missing opt fails
+// the test (LLVM is a requirement of the toolchain, BL-4).
 func p6Opt(t *testing.T, ir string, args ...string) string {
 	t.Helper()
 	opt, err := exec.LookPath("opt")
 	if err != nil {
 		opt = `C:\Program Files\LLVM\bin\opt.exe`
 		if _, err := os.Stat(opt); err != nil {
-			t.Skip("opt not installed")
+			t.Fatalf("opt not found on PATH or at %s (install LLVM)", opt)
 		}
 	}
 	dir := t.TempDir()

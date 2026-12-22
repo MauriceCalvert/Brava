@@ -60,8 +60,6 @@ end select
 
 The aggregator waits for each meter channel with a timeout (`deadline: Duration`). If a meter fails or is slow, the system continues with available data rather than blocking indefinitely.
 
-The current compiler does not implement `select` yet (`E_SELECT_UNIMPLEMENTED`). This is the example's one remaining check error; the rest of the program checks clean.
-
 ### Task.detach / Channel for concurrent meter reads (§13.2)
 
 ```brava

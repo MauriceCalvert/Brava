@@ -14,7 +14,7 @@
 - The **Html/Xml/Json** packages are specified in both §17.23–§17.25 and chapter 20 (`20_structured_text.md`); they are indexed at their §17 home.
 - Appendix A (`18_summary.md`) is a non-normative recap and is not a definition site.
 
-**Totals:** 908 language items (45 operators, 82 keywords, 270 data types, 509 functions, 1 named number, 1 former built-in) + 1813 rules. 153 items are defined in more than one section; 15 are flagged not-formally-defined.
+**Totals:** 908 language items (45 operators, 82 keywords, 270 data types, 509 functions, 1 named number, 1 former built-in) + 1815 rules. 153 items are defined in more than one section; 15 are flagged not-formally-defined.
 
 ## 1. Operators, functions, data types, and keywords
 
@@ -903,7 +903,7 @@ Items used or named in the spec with no formal definition site.
 
 ## 3. Rules
 
-Generated from 1813 rule markers by `python tools/crossref_gen.py`.
+Generated from 1815 rule markers by `python tools/crossref_gen.py`.
 Each rule links to its defining section.
 
 | Rule | Defined at |
@@ -1195,6 +1195,7 @@ Each rule links to its defining section.
 | `R-02-UNIT-1` | [02_types.md §2.14.1](02_types.md#2141-units) |
 | `R-02-UNIT-10` | [02_types.md §2.14.4](02_types.md#2144-conversion-between-units) |
 | `R-02-UNIT-11` | [02_types.md §2.14.2](02_types.md#2142-quantity-types) |
+| `R-02-UNIT-12` | [02_types.md §2.14.3](02_types.md#2143-arithmetic-on-quantities) |
 | `R-02-UNIT-2` | [02_types.md §2.14.1](02_types.md#2141-units) |
 | `R-02-UNIT-3` | [02_types.md §2.14.1](02_types.md#2141-units) |
 | `R-02-UNIT-4` | [02_types.md §2.14.2](02_types.md#2142-quantity-types) |
@@ -1595,6 +1596,7 @@ Each rule links to its defining section.
 | `R-11-NOLAMBDA-1` | [11_functions.md §11.12](11_functions.md#1112-no-lambdas) |
 | `R-11-OVERLOAD-1` | [11_functions.md §11.9](11_functions.md#119-function-overloading) |
 | `R-11-OVERLOAD-2` | [11_functions.md §11.9](11_functions.md#119-function-overloading) |
+| `R-11-OVERLOAD-3` | [11_functions.md §11.9](11_functions.md#119-function-overloading) |
 | `R-11-POSPARAM-1` | [11_functions.md §11.4](11_functions.md#114-named-arguments) |
 | `R-11-PURITY-1` | [11_functions.md §11](11_functions.md#11-functions) |
 | `R-11-PURITY-2` | [11_functions.md §11](11_functions.md#11-functions) |
@@ -2439,6 +2441,7 @@ Each rule links to its defining section.
 | `R-17-NUMBER-6` | [library/number.md §17.56](library/number.md#1756-number) |
 | `R-17-NUMBER-7` | [library/number.md §17.56](library/number.md#1756-number) |
 | `R-17-NUMBER-8` | [library/number.md §17.56](library/number.md#1756-number) |
+| `R-17-NUMBER-9` | [library/number.md §17.56](library/number.md#1756-number) |
 | `R-17-PANIC-1` | [library/panic.md §17.26](library/panic.md#1726-panic) |
 | `R-17-PANIC-2` | [library/panic.md §17.26](library/panic.md#1726-panic) |
 | `R-17-PANIC-3` | [library/panic.md §17.26](library/panic.md#1726-panic) |

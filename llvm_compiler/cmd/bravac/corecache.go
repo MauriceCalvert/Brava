@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,22 +31,78 @@ func stdlibOutDir(ctx *compileContext) string {
 }
 
 // coreCacheKey names one build configuration: the compiler binary, the
-// Core root it reads, the target, and every flag an object depends on
-// (writeObjectConfig). Two configurations never share a directory, so one
-// never overwrites the other's units.
+// content of the Core root it reads, the target, and every flag an object
+// depends on (writeObjectConfig). Two configurations never share a
+// directory, so one never overwrites the other's units.
+//
+// The Core root is keyed by what it holds, not where it is: the same
+// sources in another checkout are the same units (each unit's own freshness
+// check compares its sources' digests, needsRecompile). Only a build with
+// debug information also keys the root's absolute path, because the objects
+// then carry the source paths.
 func coreCacheKey(ctx *compileContext) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "bravac:%s\x00stdlib:", compilerBinaryHash())
-	if abs, err := filepath.Abs(ctx.flags.stdlibPath); err == nil {
-		fmt.Fprint(h, abs)
-	} else {
-		fmt.Fprint(h, ctx.flags.stdlibPath)
+	fmt.Fprintf(h, "bravac:%s\x00stdlib:%s", compilerBinaryHash(), stdlibContentDigest(ctx.flags.stdlibPath))
+	if ctx.flags.debugInfo {
+		if abs, err := filepath.Abs(ctx.flags.stdlibPath); err == nil {
+			fmt.Fprintf(h, "\x00path:%s", abs)
+		} else {
+			fmt.Fprintf(h, "\x00path:%s", ctx.flags.stdlibPath)
+		}
 	}
 	if ctx.Manifest != nil {
 		fmt.Fprintf(h, "\x00triple:%s", ctx.Manifest.TargetTriple)
 	}
 	writeObjectConfig(h, ctx)
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+var (
+	stdlibDigestMu    sync.Mutex
+	stdlibDigestCache = map[string]string{}
+)
+
+// stdlibContentDigest is the digest of the Core root's sources: every
+// .brava file under root, named by its path relative to root, in path order.
+// It is computed once per root and process. A root that cannot be read has
+// its own digest, the error's text, so it never shares a directory with a
+// root that can.
+func stdlibContentDigest(root string) string {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		abs = root
+	}
+	stdlibDigestMu.Lock()
+	defer stdlibDigestMu.Unlock()
+	if d, ok := stdlibDigestCache[abs]; ok {
+		return d
+	}
+	h := sha256.New()
+	err = filepath.WalkDir(abs, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e.IsDir() || filepath.Ext(path) != ".brava" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(abs, path)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", filepath.ToSlash(rel), len(data))
+		h.Write(data)
+		return nil
+	})
+	digest := hex.EncodeToString(h.Sum(nil))
+	if err != nil {
+		digest = "unreadable:" + err.Error()
+	}
+	stdlibDigestCache[abs] = digest
+	return digest
 }
 
 // coreCacheStale is the age past which a lock is taken to belong to a

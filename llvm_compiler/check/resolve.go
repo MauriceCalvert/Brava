@@ -270,6 +270,10 @@ type resolver struct {
 	// (R-02-UNIT-5, R-02-SCALE-2), each with its symbol; eraseUnits
 	// removes them.
 	unitRefs map[parse.Expr]*Symbol
+	// paramUnitRefs: each `U'unit` (R-02-UNIT-12), the unit operand of
+	// the type parameter U, with U's symbolic unit; eraseUnits removes it
+	// like a unit name.
+	paramUnitRefs map[parse.Expr]*Unit
 	// toInfos: each conversion `x to U` with its unit and, for a static
 	// x, its value (noteToExpr); eraseUnits rewrites them.
 	toInfos map[*parse.ToExpr]*toInfo
@@ -2798,14 +2802,20 @@ func (r *resolver) resolveExpr(e parse.Expr) {
 	case *parse.ExistenceExpr:
 		r.resolveExpr(x.X)
 	case *parse.AttrExpr:
-		// `Position(xs)'try(n)`: Position is a type form, not a
-		// function; only its list argument resolves (finding #466).
-		if pc := PositionTypeCall(x.X); pc != nil {
-			r.resolveExpr(pc.Args[0].Value)
-			return
-		}
-		r.resolveExpr(x.X)
+		r.resolveAttr(x)
 	}
+}
+
+// resolveAttr resolves an attribute expression. `Position(xs)'try(n)`:
+// Position is a type form, not a function; only its list argument
+// resolves (finding #466). `U'unit` is a unit operand (R-02-UNIT-12).
+func (r *resolver) resolveAttr(x *parse.AttrExpr) {
+	if pc := PositionTypeCall(x.X); pc != nil {
+		r.resolveExpr(pc.Args[0].Value)
+		return
+	}
+	r.resolveExpr(x.X)
+	r.noteParamUnit(x)
 }
 
 // resolveTypeExpr maps a parse.TypeExpr onto a TypeInfo. Unresolved

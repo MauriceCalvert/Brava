@@ -213,6 +213,12 @@ type Instr struct {
 	// (`new:reuse`) the field each operand after the first (the token)
 	// fills: every field of the class, once.
 	Fields []string
+	// Kept names, for a take and each of its rebuilds, the fields the
+	// rebuilds put back unchanged (take.go, keepUnchanged): on the sole
+	// holder's path the take leaves them in the cell (each such result is
+	// null, or an unread word) and the rebuild does not write them; the
+	// copy path copies them as any other field.
+	Kept []string
 }
 
 // The operations of rule T (docs/implement/ir_codegen_review.md 5.7;

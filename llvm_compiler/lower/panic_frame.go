@@ -1,8 +1,6 @@
 package lower
 
 import (
-	"os"
-	"sort"
 	"strings"
 
 	"bravac/parse"
@@ -10,10 +8,11 @@ import (
 
 // The call chain of a raise (R-15-INFO-1, R-15-SINK-20) is the stack walk's:
 // the return addresses above the raise, each named by the function table
-// (frame_table.go). A function that holds a `panic` statement (a raiser) is
-// named in every chain that passes through it, as its own frame did when
-// every raiser was kept out of line. Raisers are inlined like any other
-// function now (finding #2330), and the chain stays the same:
+// (frame_table.go). The spec fixes what it promises (§15, R-15-SINK-20):
+// a call the optimizer folded into its caller is not a frame of its own,
+// and the function that raised is always named. A function that holds a
+// `panic` statement (a raiser) is therefore inlined like any other
+// (finding #2330), and the chain still names it when it raises:
 //
 //   - Each raise site of a raiser records the raiser (raiseSiteFunction): an
 //     explicit `panic` with its site (emitPanicSite), an implicit one (a
@@ -22,17 +21,18 @@ import (
 //     first named frame when that frame is another function's, the caller
 //     it was folded into (brava_rt_panic_symbolize); out of line, the first
 //     named frame is its own and the walk is unchanged.
-//   - A raise can also pass through a raiser: raised by a callee while the
-//     raiser is on the stack. There the raiser is a middle frame, which no
-//     site record can restore, so a raiser that calls anything that may
-//     raise stays out of line (keepRaiserFrames, once p6Infer knows which
-//     callees may raise). A raiser that only raises from its own sites is
-//     inlined.
+//   - A raise that only passes through a raiser (raised by a callee while
+//     the raiser is on the stack) names the callee that raised; the raiser
+//     it passed through is a frame when it was not folded, and absent like
+//     any other folded call when it was (operator ruling, 2026-12-22: only
+//     the raiser is guaranteed). A resumed panic and a panic-word store
+//     (brava.raise, a task's boxed result) carry a panic raised and
+//     recorded elsewhere, so they too keep nothing out of line.
 //
 // A function that holds no `panic` statement records nothing: its chain is
-// the walk's, as before. The one raise left out is the prologue's
-// StackExhausted: an inlined body has no prologue of its own, and the
-// caller's check raises it a call earlier (R-15-CAT-8).
+// the walk's. The one raise left out is the prologue's StackExhausted: an
+// inlined body has no prologue of its own, and the caller's check raises
+// it a call earlier (R-15-CAT-8).
 
 // raiseSiteFunction is the symbol a raise site of fd, emitted as sym,
 // records as the head of the call chain: sym when fd's own body holds a
@@ -58,68 +58,6 @@ func (l *lowerer) emitRaiseHead(call string) {
 	}
 	l.ensureExtern("@brava_rt_panic_head")
 	l.emitRTCall("void @brava_rt_panic_head(ptr %s)", l.siteFn)
-}
-
-// keepRaiserFrames marks noinline the raisers a raise can pass through
-// (see above): a call of a callee that may raise (mayRaise, p6Infer's), a
-// call whose status the emitter handles itself (a part function, a
-// formatter or a sink), a resumed panic, or a store of the panic word.
-// A raiser whose body moved behind a frame guard (`.frame`, already
-// noinline) is judged by that body and its guard marked.
-func (l *lowerer) keepRaiserFrames(defs map[string]*p6Def, mayRaise func(string) bool) {
-	syms := make([]string, 0, len(l.raiserSyms))
-	for s := range l.raiserSyms {
-		syms = append(syms, s)
-	}
-	sort.Strings(syms)
-	for _, sym := range syms {
-		d := defs[sym]
-		if d == nil || d.fn == nil {
-			continue
-		}
-		body := d
-		if g := defs[sym+".frame"]; g != nil && g.fn != nil {
-			body = g
-		}
-		why := ""
-		for _, b := range body.fn.Blocks {
-			if b.Label == ".stk.ovf" || why != "" {
-				continue // (the prologue's StackExhausted)
-			}
-			for _, ln := range b.Lines {
-				t := strings.TrimSpace(ln)
-				if strings.HasPrefix(t, "store ") && strings.Contains(t, "ptr "+p6Word) &&
-					!strings.HasPrefix(t, "store i64 0,") && b.Label != "p6.exit" {
-					why = "sets the panic word"
-					break
-				}
-				c := p6Callee(t)
-				switch {
-				case c == "":
-				case strings.HasSuffix(t, p6RaiseMark):
-					if c == "@brava_rt_panic_resume" {
-						why = "resumes a panic"
-					}
-				case strings.HasSuffix(t, p6PartMark), strings.HasSuffix(t, p6StatusMark):
-					why = "calls " + c + " (status handled by the caller)"
-				case mayRaise(c):
-					why = "calls " + c
-				}
-				if why != "" {
-					break
-				}
-			}
-		}
-		if why != "" {
-			d.fn.Sig.AddAttr("noinline") // a frame of its own in the chains through it
-		}
-		if os.Getenv("BRAVA_RAISER_DUMP") != "" {
-			if why == "" {
-				why = "inlinable"
-			}
-			os.Stderr.WriteString("raiser " + sym + ": " + why + "\n")
-		}
-	}
 }
 
 // raisesExplicitly reports whether fd's own body holds a `panic`

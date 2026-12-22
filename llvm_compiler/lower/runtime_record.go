@@ -294,7 +294,7 @@ func (l *lowerer) runtimeFacts(plain map[string]string) {
 		if k, ok := l.p6Kinds[name]; ok {
 			return k
 		}
-		if strings.HasSuffix(strings.TrimSuffix(name, `"`), ".nr") {
+		if strings.HasSuffix(strings.TrimSuffix(name, `"`), SuffixNR) {
 			return p6KNoRaise
 		}
 		return p6KForeign // (a text definition)

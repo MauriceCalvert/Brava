@@ -21,7 +21,9 @@ func TestDeniedAccessorCall(t *testing.T) {
 		{"length", false, "  %1 = call i64 @brava_rt_seq_length(ptr %p)", true},
 		{"no-raise twin", false, "  %1 = call i64 @brava_rt_seq_length.nr(ptr %p)", true},
 		{"checked read with a status", false, "  %1 = call i64 @brava_rt_seq_at(ptr %p6.sa1, ptr %p, i64 %i)", true},
-		{"union tag", false, "  %1 = tail call i64 @brava_rt_variant_tag.nr(ptr %p)", true},
+		{"holder count", false, "  %1 = tail call i64 @brava_rt_unique.nr(ptr %p)", true},
+		// a union's tag is read inline at its own width; no runtime function
+		// of that name is left to call (value-representation step 7)
 		{"descriptor", false, "  %1 = call i64 @brava_rt_store_descriptor(ptr %p)", true},
 		{"an address", false, "  store ptr @brava_rt_seq_slot, ptr %q, align 8", true},
 		{"genuine runtime work", false, "  %1 = call ptr @brava_rt_seq_clone(ptr %p)", false},

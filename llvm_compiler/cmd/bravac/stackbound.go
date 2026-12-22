@@ -919,29 +919,36 @@ func (p *stackProfile) lookup(name string) (string, bool) {
 // fiber, every sink inside the panic reserve.
 func steadyRoots(p *stackProfile, g, direct *stackGraph, steadyFn string) ([]stackRoot, error) {
 	steady := "brava_" + steadyFn
-	// A function that takes a parameter by move is split into the owned
-	// entry <sym>$own, which holds the body and the frame, and an
-	// alwaysinline borrowed wrapper under <sym>: the wrapper is inlined into
-	// every caller (and, in the whole-program module, removed), so the call
-	// edge and the frame belong to the entry.
-	if _, ok := p.frame[steady+"$own"]; ok {
-		steady += "$own"
-	} else if _, ok := p.frame[steady]; !ok {
-		return nil, fmt.Errorf("stack bound: the steady-state function %s has no symbol %s in the program's module", steadyFn, steady)
-	}
 	main, ok := p.lookup("brava_main")
 	if !ok {
 		return nil, fmt.Errorf("stack bound: the program's module has no brava_main")
 	}
-	above, ok := g.depthAbove(main, steady)
-	if !ok {
-		// No call edge reaches it: the steady state keeps a frame of its
-		// own (noinline), but a pure one whose result the optimiser knows
-		// (a constant) has its call folded away, and its work runs in
-		// main's frame. Its own frame stacked on main's bounds that.
-		above = p.frame[main]
+	// The steady-state function is whatever of its variants the image holds
+	// (lower.SymbolTail: its own name, the owned entry `$own`, the stack-check
+	// twins, `.vp`, `.sret`, `.frame`, `$reuse`, the optimiser's numeric tails,
+	// combinations of them). Each is a root: the bound is the largest of them,
+	// and two can survive together.
+	variants, unknown := steadyVariants(p, steady)
+	if len(variants) == 0 && len(unknown) > 0 {
+		return nil, fmt.Errorf("stack bound: the steady-state function %s has no symbol %s, and the image holds %s, whose suffix the lowerer's variant table (lower.VariantSuffixes) does not know",
+			steadyFn, steady, strings.Join(unknown, ", "))
 	}
-	roots := []stackRoot{{name: steady, role: "the steady-state function", prefix: osEntryBytes + above, reserve: checkReserve, limit: threadStackBytes}}
+	var roots []stackRoot
+	for _, v := range variants {
+		above, ok := g.depthAbove(main, v)
+		if !ok {
+			// No call edge reaches it: its own frame stacked on main's bounds it.
+			above = p.frame[main]
+		}
+		roots = append(roots, stackRoot{name: v, role: "the steady-state function", prefix: osEntryBytes + above, reserve: checkReserve, limit: threadStackBytes})
+	}
+	if len(variants) == 0 {
+		// No symbol of the function is left in the image: it is noinline, so a
+		// symbol that is gone has no caller, and its call was folded into the
+		// constant the optimiser knew (a pure function of a constant). It runs
+		// nowhere, and main's frame is the whole of the path.
+		roots = append(roots, stackRoot{name: steady, role: "the steady-state function", prefix: osEntryBytes + p.frame[main], reserve: checkReserve, limit: threadStackBytes})
+	}
 
 	taskPrefix := int64(fiberEntryBytes)
 	if fiber, ok := p.lookup("brava_rt_task_fiber.nr"); ok {
@@ -967,6 +974,27 @@ func steadyRoots(p *stackProfile, g, direct *stackGraph, steadyFn string) ([]sta
 		}
 	}
 	return roots, nil
+}
+
+// steadyVariants are the symbols of the profile that are the function whose
+// symbol is steady or a variant of it, in name order, and the symbols that
+// start like it with a tail the variant table does not know.
+func steadyVariants(p *stackProfile, steady string) (variants, unknown []string) {
+	names := make([]string, 0, len(p.frame))
+	for n := range p.frame {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		ok, unk := lower.SymbolTail(n, steady)
+		switch {
+		case ok:
+			variants = append(variants, n)
+		case unk:
+			unknown = append(unknown, n)
+		}
+	}
+	return variants, unknown
 }
 
 func sortedSet(m map[string]bool) []string {

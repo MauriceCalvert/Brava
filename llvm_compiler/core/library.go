@@ -875,10 +875,17 @@ func (t *translator) listFillType(c *parse.CallExpr) *check.TypeInfo {
 	}
 	form := t.typeSymOf(receiver.Func)
 	elem := t.typeSymOf(receiver.Args[0].Value)
+	if elem == nil {
+		elem = t.instanceTypeParamSym(receiver.Args[0].Value)
+	}
 	if form == nil || form.Name != "List" || elem == nil || elem.Type == nil {
 		return nil
 	}
 	lt := t.typeOf(receiver)
+	if (lt == nil || lt.Kind != check.TkSequence) && t.subst != nil && t.instanceTypeParamSym(receiver.Args[0].Value) != nil {
+		// `List(T)` of a body translated per instance carries no type of its own
+		lt = &check.TypeInfo{Kind: check.TkSequence, Elem: elem.Type}
+	}
 	if lt == nil || lt.Kind != check.TkSequence || check.IsBounded(lt) {
 		return nil
 	}
@@ -889,6 +896,25 @@ func (t *translator) listFillType(c *parse.CallExpr) *check.TypeInfo {
 		return nil
 	}
 	return lt
+}
+
+// instanceTypeParamSym: for a type parameter named by e, in a generic instance being
+// translated, a type symbol of the concrete type argument (`List(T).fill` of a body
+// translated per instance); nil otherwise.
+func (t *translator) instanceTypeParamSym(e parse.Expr) *check.Symbol {
+	id, ok := e.(*parse.IdentExpr)
+	if !ok || t.proof || t.subst == nil {
+		return nil
+	}
+	sym := t.cr.Refs[id]
+	if sym == nil || sym.Kind != check.SymTypeParam || sym.Type == nil || sym.Type.Kind != check.TkTypeParam {
+		return nil
+	}
+	ct := check.SubstituteInstance(t.cr, sym.Type, t.subst)
+	if ct == nil || ct.Kind == check.TkTypeParam {
+		return nil
+	}
+	return &check.Symbol{Name: sym.Name, Kind: check.SymType, Type: ct}
 }
 
 // listFillFn builds a List out of n copies of its already evaluated value.

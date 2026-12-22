@@ -666,7 +666,8 @@ program's stack (R-15-CAT-7).
 
 <!-- R-13-SELECT-1, normal -->
 `select` waits on the receive ends of several channels; each
-branch receives from a `Receiver` (a `Sender` is `E_TYPE`). Whichever
+branch receives from a receive end, a Core `Receiver` or a
+`SharedReceiver` (a `Sender`, of either kind, is `E_TYPE`). Whichever
 delivers first, that branch executes. When multiple channels are
 simultaneously ready, the runtime selects one at random
 (pseudo-random uniform choice). This guarantees fairness —

@@ -22,5 +22,6 @@ Up: [`verification/tests/programs/`](../README.md) · [Repository README](../../
 | [`richards/`](richards/README.md) |  |
 | [`sieve/`](sieve/README.md) |  |
 | [`storage/`](storage/README.md) |  |
+| [`timing/`](timing/README.md) | Awfy_time.py builds the ports in .. |
 | [`towers/`](towers/README.md) |  |
 | [`SOURCE.md`](SOURCE.md) | "Cross-Language Compiler Benchmarking: Are We Fast Yet?", DLS 2016. |

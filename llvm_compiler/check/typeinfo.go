@@ -377,34 +377,59 @@ func IsExact(ti *TypeInfo) bool {
 // After brief 06f Stage 7 retires TypeInfo.Name, DisplayName is the
 // sole non-test entry point for display-name access.
 func DisplayName(cr *CheckResult, ti *TypeInfo) string {
+	name, _ := displayNameOf(cr, ti, true)
+	return name
+}
+
+// DisplayNameDeclared is DisplayName for a name that identifies the type: a
+// symbol that merely holds a value of ti (a variable, parameter, field or
+// constant declared with its TypeInfo) does not name it. bound reports that
+// such a symbol exists and DisplayName would have answered its name; name is
+// then the structural one.
+func DisplayNameDeclared(cr *CheckResult, ti *TypeInfo) (name string, bound bool) {
+	return displayNameOf(cr, ti, false)
+}
+
+// displayNameOf is DisplayName; byBinding says whether the name of a symbol that
+// only holds a value of ti may name it.
+func displayNameOf(cr *CheckResult, ti *TypeInfo, byBinding bool) (string, bool) {
 	if ti == nil {
-		return "<nil>"
+		return "<nil>", false
 	}
 	if name, ok := BuiltinTypeName(ti); ok {
-		return name
+		return name, false
 	}
 	if IsText(ti) {
 		// Core's name for List(CodePoint) (R-03-STRING-4 item 1)
 		if ti.BoundedCap > 0 {
-			return fmt.Sprintf("BoundedString(%d)", ti.BoundedCap)
+			return fmt.Sprintf("BoundedString(%d)", ti.BoundedCap), false
 		}
-		return "String"
+		return "String", false
 	}
 	if ti.Courier {
-		return "Integral"
+		return "Integral", false
 	}
+	bound := false
 	if cr != nil {
-		if sym := cr.SymbolForType(ti); sym != nil && sym.Name != "" {
-			return sym.Name
+		sym, holder := cr.symbolsForType(ti)
+		held := sym == nil
+		if held {
+			sym = holder
+		}
+		if sym != nil && sym.Name != "" {
+			if !held || byBinding {
+				return sym.Name, false
+			}
+			bound = true
 		}
 	}
 	if IsRangeValue(ti) {
-		return "Range(" + DisplayName(cr, ti.Elem) + ")"
+		return "Range(" + DisplayName(cr, ti.Elem) + ")", bound
 	}
 	if ti.HardwareName != "" {
-		return "Hardware." + ti.HardwareName
+		return "Hardware." + ti.HardwareName, bound
 	}
-	return kindDisplayName(ti)
+	return kindDisplayName(ti), bound
 }
 
 // kindDisplayName produces a structural fallback rendering for a

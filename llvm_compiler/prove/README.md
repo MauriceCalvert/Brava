@@ -12,6 +12,7 @@ Package prove is the proof layer of bravac: the path-sensitive interval analysis
 | [`combos_cache.go`](combos_cache.go) |  |
 | [`combos_cache_test.go`](combos_cache_test.go) |  |
 | [`destr_facts_test.go`](destr_facts_test.go) |  |
+| [`disj_ensure_test.go`](disj_ensure_test.go) |  |
 | [`ensure_projection_test.go`](ensure_projection_test.go) |  |
 | [`entry_cap_test.go`](entry_cap_test.go) |  |
 | [`eval.go`](eval.go) |  |

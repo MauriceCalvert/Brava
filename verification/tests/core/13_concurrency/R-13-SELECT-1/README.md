@@ -8,6 +8,7 @@ Conformance fixtures for rule `R-13-SELECT-1`, defined in [its specification cha
 
 | Name | Description |
 |---|---|
+| [`neg_select_core_sender.brava`](neg_select_core_sender.brava) | Is rejected (checks R-13-SELECT-1, R-13-CHAN-2). |
 | [`neg_select_sender.brava`](neg_select_sender.brava) | Is rejected (checks R-13-SELECT-1, R-13-CHAN-2). |
 | [`pos.brava`](pos.brava) | Compiles (checks R-13-SELECT-1). |
 | [`run_ready.brava`](run_ready.brava) | Compiles and runs to the expected output (checks R-13-SELECT-1, R-13-SELECT-6). |

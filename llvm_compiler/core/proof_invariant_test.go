@@ -477,7 +477,7 @@ function mean(xs: List(Small), field: function(Small) return N: Numeric) return 
     for x in xs
         total = total + field(x)
     end for
-    return total / N(count(xs))
+    return total / N(count(xs)) * N'unit
 end mean
 
 function main() require none ensure none is

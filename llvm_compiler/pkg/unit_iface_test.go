@@ -87,7 +87,7 @@ func TestUnitInterfaceRoundTrip(t *testing.T) {
 	if err := Write(&buf, iface); err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range []string{"\nbravai 4\n", "\nunit Metre\n", "\nscale MeanSeaLevel\n", "type Feet is range 0..60_000 unit Foot"} {
+	for _, line := range []string{"\nbravai 5\n", "\nunit Metre\n", "\nscale MeanSeaLevel\n", "type Feet is range 0..60_000 unit Foot"} {
 		if !strings.Contains("\n"+buf.String(), line) {
 			t.Errorf("interface lacks %q:\n%s", strings.TrimSpace(line), buf.String())
 		}

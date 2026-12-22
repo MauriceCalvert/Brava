@@ -121,35 +121,8 @@ func (a *AVal) join(b *AVal) *AVal {
 	case a.K == ATagged && b.K == ATags:
 		return atags(append([]AField{{a.Tag, a.Elem}}, b.Fields...))
 	}
-	// enumeration values (finding #1357): the literals of either side, so that a value known to
-	// be one of them keeps its enumeration when later compared unequal
-	if (a.K == ALit || a.K == ALits) && b.K == AOfTy {
-		a, b = b, a
-	}
-	if a.K == AOfTy && a.Ty != nil && a.Ty.K == TEnum && (b.K == ALit || b.K == ALits) {
-		// the enumeration's own type joined with literals of it is of the type (every position
-		// valid), else nothing is known
-		if a.Ty.Name == b.Tag {
-			ok := true
-			for _, o := range litOrds(b) {
-				if o < 0 || o >= len(a.Ty.Lits) || a.Ty.Win != nil && (o < a.Ty.Win[0] || o > a.Ty.Win[1]) {
-					ok = false
-				}
-			}
-			if ok {
-				return a
-			}
-		}
-		return aTop
-	}
-	if (a.K == ALit || a.K == ALits) && (b.K == ALit || b.K == ALits) {
-		if a.Tag != b.Tag {
-			return aTop
-		}
-		if a.K == ALit && b.K == ALit && a.Ord == b.Ord {
-			return a
-		}
-		return &AVal{K: ALits, Tag: a.Tag, Ords: ordsJoin(litOrds(a), litOrds(b))}
+	if j, ok := joinMixedScalars(a, b); ok {
+		return j
 	}
 	if a.K == b.K {
 		switch a.K {
@@ -207,6 +180,52 @@ func (a *AVal) join(b *AVal) *AVal {
 		return b
 	}
 	return aTop
+}
+
+// joinMixedScalars joins enumeration literals with each other or with their
+// enumeration's type, and an open whole number with an interval; ok is false
+// for any other pair, which AVal.join then handles.
+func joinMixedScalars(a, b *AVal) (*AVal, bool) {
+	// enumeration values (finding #1357): the literals of either side, so that a value known to
+	// be one of them keeps its enumeration when later compared unequal
+	if (a.K == ALit || a.K == ALits) && b.K == AOfTy {
+		a, b = b, a
+	}
+	if a.K == AOfTy && a.Ty != nil && a.Ty.K == TEnum && (b.K == ALit || b.K == ALits) {
+		// the enumeration's own type joined with literals of it is of the type (every position
+		// valid), else nothing is known
+		if a.Ty.Name == b.Tag {
+			ok := true
+			for _, o := range litOrds(b) {
+				if o < 0 || o >= len(a.Ty.Lits) || a.Ty.Win != nil && (o < a.Ty.Win[0] || o > a.Ty.Win[1]) {
+					ok = false
+				}
+			}
+			if ok {
+				return a, true
+			}
+		}
+		return aTop, true
+	}
+	if (a.K == ALit || a.K == ALits) && (b.K == ALit || b.K == ALits) {
+		if a.Tag != b.Tag {
+			return aTop, true
+		}
+		if a.K == ALit && b.K == ALit && a.Ord == b.Ord {
+			return a, true
+		}
+		return &AVal{K: ALits, Tag: a.Tag, Ords: ordsJoin(litOrds(a), litOrds(b))}, true
+	}
+	// a whole number of no known bound joined with an interval is the interval with
+	// no bounds: the branches of a disjunctive clause stay an open number that the
+	// next clause narrows (finding #2260; a top would lose it)
+	if a.K == ANum && b.K == AOfTy {
+		a, b = b, a
+	}
+	if a.K == AOfTy && b.K == ANum && a.Ty != nil && a.Ty.K == TIntegral {
+		return anum(itvTop), true
+	}
+	return nil, false
 }
 
 // opaqueUnionMembers opens one layer of a recursive union. Its opaque payloads

@@ -81,6 +81,19 @@ func symbolSuffix(sym string, tight bool) string {
 	return " " + sym
 }
 
+// TypeFormatSuffix is the text a formatted value of the type ti ends with
+// (R-17-FORMAT-6): its scale's or its unit's, "" for a plain number.
+// `U'symbol` reads it for the type argument of U (R-17-NUMBER-9).
+func TypeFormatSuffix(ti *TypeInfo) string {
+	if ti == nil || ti.Kind == TkBad || ti.Kind == TkTypeParam || ti.Kind == TkContract {
+		return ""
+	}
+	if ti.Scale != nil {
+		return ti.Scale.FormatSuffix()
+	}
+	return UnitOfType(ti).FormatSuffix()
+}
+
 // unitSuffix is the symbol text of e, a formatted value (see above).
 func (c *checker) unitSuffix(e parse.Expr) string {
 	v := c.unitOf(e) // a value that is not a number has the unit one

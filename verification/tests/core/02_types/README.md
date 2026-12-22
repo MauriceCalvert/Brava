@@ -512,6 +512,7 @@ One row per normative rule R-02-* of the specification, in document order.
 | [`R-02-SUBTYPE_ASSIGN-5/`](R-02-SUBTYPE_ASSIGN-5/README.md) | Fixtures for rule R-02-SUBTYPE_ASSIGN-5. |
 | [`R-02-UNIT-1/`](R-02-UNIT-1/README.md) | Fixtures for rule R-02-UNIT-1. |
 | [`R-02-UNIT-10/`](R-02-UNIT-10/README.md) | Fixtures for rule R-02-UNIT-10. |
+| [`R-02-UNIT-12/`](R-02-UNIT-12/README.md) | Fixtures for rule R-02-UNIT-12. |
 | [`R-02-UNIT-2/`](R-02-UNIT-2/README.md) | Fixtures for rule R-02-UNIT-2. |
 | [`R-02-UNIT-3/`](R-02-UNIT-3/README.md) | Fixtures for rule R-02-UNIT-3. |
 | [`R-02-UNIT-4/`](R-02-UNIT-4/README.md) | Fixtures for rule R-02-UNIT-4. |

@@ -733,23 +733,35 @@ func (b *fbuild) calleeType(call *parse.CallExpr) *check.TypeInfo {
 	return nil
 }
 
-func (b *fbuild) calleeSym(call *parse.CallExpr) *check.Symbol {
-	if s := b.cr.Overload[call]; s != nil {
+func (b *fbuild) calleeSym(call *parse.CallExpr) *check.Symbol { return calleeSymOf(b.cr, call) }
+
+// calleeSymOf is calleeSym over a CheckResult: the declaration a call names.
+func calleeSymOf(cr *check.CheckResult, call *parse.CallExpr) *check.Symbol {
+	if s := cr.Overload[call]; s != nil {
 		return s
 	}
-	if s := b.cr.MethodOverload[call]; s != nil {
+	if s := cr.MethodOverload[call]; s != nil {
+		return s
+	}
+	// a method-form call `v.f(args)` of a used package's function (the
+	// checker's ForeignMethods, or its Core overload by arity and types,
+	// CoreMethodOverload): that function, as the emitter calls it
+	if s := cr.ForeignMethods[call]; s != nil {
 		return s
 	}
 	switch fn := call.Func.(type) {
 	case *parse.IdentExpr:
-		return b.cr.Refs[fn]
+		return cr.Refs[fn]
 	case *parse.MemberExpr:
 		if id, ok := fn.Object.(*parse.IdentExpr); ok {
-			if ps := b.cr.Refs[id]; ps != nil && (ps.Kind == check.SymPackage || ps.Kind == check.SymGateway) && ps.Members != nil {
+			if ps := cr.Refs[id]; ps != nil && (ps.Kind == check.SymPackage || ps.Kind == check.SymGateway) && ps.Members != nil {
 				if syms := ps.Members.Symbols[fn.Member.Name]; len(syms) == 1 {
 					return syms[0]
 				}
 			}
+		}
+		if s := cr.CoreMethodOverload[call]; s != nil {
+			return s
 		}
 	}
 	return nil
@@ -3692,7 +3704,7 @@ func (b *fbuild) qualifier(e parse.Expr) bool {
 			return true
 		}
 	case *parse.CallExpr:
-		return TypeInstantiation(b.cr, x) // `List(Score).fill(n, v)`: the receiver names a type
+		return TypeInstantiationIn(b.cr, x, b.bl.Subst != nil) // `List(Score).fill(n, v)`: the receiver names a type
 	case *parse.MemberExpr:
 		if ti := b.cr.TypeOf[x]; ti != nil && ti.Kind == check.TkPackage {
 			return true
@@ -4813,6 +4825,14 @@ func QualifiedFunction(cr *check.CheckResult, x *parse.MemberExpr) *check.Symbol
 // call, `List(Score)` / `Map(K, V)` (the receiver of `.fill`), every
 // argument a type name.
 func TypeInstantiation(cr *check.CheckResult, e parse.Expr) bool {
+	return TypeInstantiationIn(cr, e, false)
+}
+
+// TypeInstantiationIn is TypeInstantiation where, in an instance of a
+// generic body (instance), a type parameter is a type name too: the
+// instance's substitution gives it its type (`List(T).fill(n, v)` in Core's
+// `repeat`).
+func TypeInstantiationIn(cr *check.CheckResult, e parse.Expr, instance bool) bool {
 	call, ok := e.(*parse.CallExpr)
 	if !ok || len(call.Args) == 0 {
 		return false
@@ -4830,11 +4850,21 @@ func TypeInstantiation(cr *check.CheckResult, e parse.Expr) bool {
 		return false
 	}
 	for _, a := range call.Args {
-		if a.Name.Name != "" || TypeNamed(cr, a.Value) == nil {
+		if a.Name.Name != "" || (TypeNamed(cr, a.Value) == nil && !(instance && typeParamNamed(cr, a.Value))) {
 			return false
 		}
 	}
 	return true
+}
+
+// typeParamNamed reports whether e names a type parameter.
+func typeParamNamed(cr *check.CheckResult, e parse.Expr) bool {
+	id, ok := e.(*parse.IdentExpr)
+	if !ok {
+		return false
+	}
+	sym := cr.Refs[id]
+	return sym != nil && sym.Kind == check.SymTypeParam && sym.Type != nil
 }
 
 // armFieldTypes maps each payload field read `s.f` inside a one-variant

@@ -974,8 +974,8 @@ func TestDriverDebugModeEditCapabilities(t *testing.T) {
 				!bytes.Contains(ll, []byte("ensure postcondition violated in halve"))) {
 				t.Fatal("the proven helper contract is not checked at run time")
 			}
-			if fixture == "live_list_first_guard" && !bytes.Contains(ll, []byte("@brava_rt_seq_first")) {
-				t.Fatal("first no longer reads through the checked runtime kernel")
+			if fixture == "live_list_first_guard" && !bytes.Contains(ll, []byte("require precondition violated in first")) {
+				t.Fatal("first no longer tests for an empty List before it reads")
 			}
 			if fixture == "live_list_insert_guard" && !bytes.Contains(ll, []byte("IndexOutOfRange")) {
 				t.Fatal("the proven insertion position is not checked at run time")
@@ -1043,20 +1043,16 @@ func TestDriverDebugModeEditCapabilities(t *testing.T) {
 // arguments could be removed). The image's DWARF is read here; LLDB itself
 // is the operator's check where it runs.
 func TestDebugRuntimeKeepsPanicMessage(t *testing.T) {
-	for _, tool := range []string{optPath, lldPath} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
+	requireLLVM(t, optPath, lldPath)
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rtObj := filepath.Join(root, "llvm_compiler", "Runtime", "runtime.obj")
 	if mods, err := runtimeModules(filepath.Join(root, "llvm_compiler", "Runtime", "dwarf", "runtime.obj")); err != nil {
-		t.Skipf("-g runtime not built: %v", err)
+		t.Fatalf("the -g runtime is not built (run llvm_compiler\\rt.bat dwarf): %v", err)
 	} else if _, err := os.Stat(mods[0]); err != nil {
-		t.Skipf("-g runtime not built: %v", err)
+		t.Fatalf("the -g runtime is not built (run llvm_compiler\\rt.bat dwarf): %v", err)
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "boom.brava")

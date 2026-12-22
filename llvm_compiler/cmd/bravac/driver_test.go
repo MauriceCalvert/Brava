@@ -65,7 +65,7 @@ end add
 	if !strings.Contains(string(bravai), "function add(") {
 		t.Errorf("bravai missing function entry:\n%s", bravai)
 	}
-	if !strings.Contains(string(bravai), "bravai 4") {
+	if !strings.Contains(string(bravai), "bravai 5") {
 		t.Errorf("bravai missing version header:\n%s", bravai)
 	}
 }
@@ -254,7 +254,8 @@ end main
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	want := []string{"opt", "lld-link"}
+	// The unit's opt, the link's multitask word module's opt, the linker.
+	want := []string{"opt", "opt", "lld-link"}
 	if len(fake.calls) != len(want) {
 		t.Fatalf("calls = %v, want %v", fake.calls, want)
 	}
@@ -442,8 +443,8 @@ func TestStdlibLoadingBindsBitsTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(absStdlib, "bits.brava")); err != nil {
-		t.Skipf("bits.brava not at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Bits", "bits.brava")); err != nil {
+		t.Fatalf("the standard library has no Bits/bits.brava at %s", absStdlib)
 	}
 	src := filepath.Join(dir, "probe.brava")
 	writeFile(t, src, `use Bits
@@ -456,7 +457,8 @@ end main
 	ctx := &compileContext{
 		stdlibPath: absStdlib,
 		flags: flags{
-			runner:  func(tool string, args ...string) error { return nil },
+			stdlibPath: absStdlib,
+			runner:     func(tool string, args ...string) error { return nil },
 			optPath: "noop",
 			llcPath: "noop",
 		},
@@ -467,11 +469,11 @@ end main
 	if err != nil {
 		t.Fatalf("compileOne: %v", err)
 	}
-	// bits.brava should appear in ctx.compiledFiles, keyed by its
-	// absolute path.
-	bitsAbs := filepath.Join(absStdlib, "bits.brava")
+	// the Bits package should appear in ctx.compiledFiles, keyed by the
+	// absolute path of its directory.
+	bitsAbs := filepath.Join(absStdlib, "Bits")
 	if _, ok := ctx.compiledFiles[bitsAbs]; !ok {
-		t.Errorf("loader did not record bits.brava in compiledFiles")
+		t.Errorf("loader did not record the Bits package in compiledFiles")
 	}
 	if user == nil || user.cr == nil {
 		t.Fatalf("user compiledFile missing CheckResult")
@@ -489,8 +491,8 @@ func TestLinkGathersStdlibObjs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(absStdlib, "bits.brava")); err != nil {
-		t.Skipf("bits.brava not present at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Bits", "bits.brava")); err != nil {
+		t.Fatalf("the standard library has no Bits/bits.brava at %s", absStdlib)
 	}
 	src := filepath.Join(dir, "uses_bits.brava")
 	writeFile(t, src, `use Bits
@@ -510,12 +512,12 @@ end main
 		out:        out,
 		stdlibPath: absStdlib,
 		link:       true,
-		runtime: "runtime.obj",
-		exe:     "prog",
-		runner:  fake.run,
-		optPath: "opt",
-		llcPath: "llc",
-		linker:  "lld-link",
+		runtime:    requireRuntime(t),
+		exe:        "prog",
+		runner:     fake.run,
+		optPath:    "opt",
+		llcPath:    "llc",
+		linker:     "lld-link",
 	})
 	if err != nil {
 		t.Fatalf("compile: %v", err)
@@ -551,14 +553,14 @@ func TestStdlibFileCompilesToObj(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	srcPath := filepath.Join(absStdlib, "bits.brava")
+	srcPath := filepath.Join(absStdlib, "Bits", "bits.brava")
 	if _, err := os.Stat(srcPath); err != nil {
-		t.Skipf("bits.brava not present at %s: %v", srcPath, err)
+		t.Fatalf("the standard library has no Bits/bits.brava at %s: %v", srcPath, err)
 	}
 	out := filepath.Join(dir, "out")
 	ctx := &compileContext{
 		stdlibPath:    absStdlib,
-		flags:         flags{out: out, runner: func(tool string, args ...string) error { return nil }},
+		flags:         flags{out: out, stdlibPath: absStdlib, runner: func(tool string, args ...string) error { return nil }},
 		compiledFiles: map[string]*compiledFile{},
 		inProgress:    map[string]bool{},
 	}
@@ -760,8 +762,8 @@ func TestDriverStdlibLowering_EmitsExternForMathSqrt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(absStdlib, "math.brava")); err != nil {
-		t.Skipf("math.brava not at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Math", "math.brava")); err != nil {
+		t.Fatalf("the standard library has no Math/math.brava at %s", absStdlib)
 	}
 	src := filepath.Join(dir, "math_sqrt.brava")
 	writeFile(t, src, `use Math
@@ -794,10 +796,11 @@ end main
 		t.Fatalf("read user .ll: %v", err)
 	}
 	body := string(ll)
-	if !strings.Contains(body, "declare double @brava_Math_sqrt(double)") {
+	// the status slot is the first parameter of every function that can fail
+	if !regexp.MustCompile(`declare double @brava_Math_sqrt\(ptr .*, double\)`).MatchString(body) {
 		t.Errorf("user IR missing extern declare for Math.sqrt:\n%s", body)
 	}
-	if !strings.Contains(body, "call double @brava_Math_sqrt(double") {
+	if !regexp.MustCompile(`call double @brava_Math_sqrt\(ptr %\S+, double `).MatchString(body) {
 		t.Errorf("user IR missing direct call to Math.sqrt:\n%s", body)
 	}
 }
@@ -812,23 +815,16 @@ end main
 //
 // Skipped on hosts without the LLVM toolchain or the runtime.obj.
 func TestDriverStdlibLowering_LinkProducesExe(t *testing.T) {
-	for _, tool := range []string{optPath, llcPath, lldPath} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
+	requireLLVM(t)
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("abs root: %v", err)
 	}
 	absStdlib := filepath.Join(root, "standard_source")
-	if _, err := os.Stat(filepath.Join(absStdlib, "math.brava")); err != nil {
-		t.Skipf("math.brava not at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Math", "math.brava")); err != nil {
+		t.Fatalf("the standard library has no Math/math.brava at %s", absStdlib)
 	}
-	rtObj := filepath.Join(root, "llvm_compiler", "runtime", "runtime.obj")
-	if _, err := os.Stat(rtObj); err != nil {
-		t.Skipf("runtime.obj not at %s", rtObj)
-	}
+	rtObj := requireRuntime(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "math_sqrt_run.brava")
 	// real_to_string is a runtime stub (TODO at convert.brava:71) that
@@ -884,37 +880,17 @@ end main
 // out the image links and runs with an empty TLS directory, so the test
 // reads the image itself: a TLS directory with raw data, an index and a
 // callback array, and a function table holding at least every entry the
-// runtime's module lists (each is in its @llvm.used).
+// link names for the functions it reaches.
 func TestLinkKeepsTLSAndTable(t *testing.T) {
 	readobj := filepath.Join(filepath.Dir(lldPath), "llvm-readobj.exe")
 	objdump := filepath.Join(filepath.Dir(lldPath), "llvm-objdump.exe")
-	for _, tool := range []string{optPath, lldPath, readobj, objdump} {
-		if _, err := os.Stat(tool); err != nil {
-			t.Skipf("LLVM tool not found: %s", tool)
-		}
-	}
+	requireLLVM(t, optPath, lldPath, readobj, objdump)
 	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("abs root: %v", err)
 	}
 	absStdlib := filepath.Join(root, "standard_source")
-	rtObj := filepath.Join(root, "llvm_compiler", "Runtime", "runtime.obj")
-	// the runtime's modules (its units): their function-table entries
-	mods, err := runtimeModules(rtObj)
-	if err != nil {
-		t.Skipf("runtime not built: %v", err)
-	}
-	var rtLL []byte
-	for _, m := range mods {
-		if _, err := os.Stat(m); err != nil {
-			t.Skipf("runtime bitcode not built: %v", err)
-		}
-		data, err := os.ReadFile(sealedModuleOf(m))
-		if err != nil {
-			t.Skipf("runtime not built: %v", err)
-		}
-		rtLL = append(rtLL, data...)
-	}
+	rtObj := requireRuntime(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "keep.brava")
 	writeFile(t, src, `use Io
@@ -959,9 +935,15 @@ end main
 		t.Fatalf("the image has no .bravaft section:\n%s", hdrs)
 	}
 	size, _ := strconv.ParseUint(string(m[1]), 16, 64)
-	entries := len(regexp.MustCompile(`(?m)^@brava_ft\.\d+ = `).FindAll(rtLL, -1))
+	// the entries the link names (reach.go): those of the functions the
+	// report reaches, each of 16 bytes
+	rsp, err := os.ReadFile(exe + ".ft.rsp")
+	if err != nil {
+		t.Fatalf("no entry list beside the image: %v", err)
+	}
+	entries := len(strings.Fields(string(rsp)))
 	if entries == 0 || size < uint64(16*entries) {
-		t.Errorf(".bravaft holds %d bytes, less than the runtime's %d entries of 16", size, entries)
+		t.Errorf(".bravaft holds %d bytes, less than the %d entries the link names, of 16", size, entries)
 	}
 }
 
@@ -978,8 +960,8 @@ func TestDriverBravaiDepsSidecar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(absStdlib, "math.brava")); err != nil {
-		t.Skipf("math.brava not at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Math", "math.brava")); err != nil {
+		t.Fatalf("the standard library has no Math/math.brava at %s", absStdlib)
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "uses_math.brava")
@@ -1182,16 +1164,18 @@ func TestDriverM3aCacheLinkModeAware(t *testing.T) {
 	// 2. --link on the same source → the cache must MISS on the mode switch,
 	// re-running opt/llc so the rebuilt .obj carries the floor fragment.
 	second := compileMode(true)
-	if callCount(second, "opt") != 1 || callCount(second, "llc") != 0 {
-		t.Errorf("link build after compile-only calls = %v, want opt to re-run "+
+	// A link also compiles the multitask word module (defineMultitask), one
+	// further opt that no cache skips.
+	if callCount(second, "opt") != 2 || callCount(second, "llc") != 0 {
+		t.Errorf("link build after compile-only calls = %v, want the unit's opt to re-run "+
 			"(mode switch must rebuild the .obj with the floor fragment)", second)
 	}
 
 	// 3. --link again, unchanged source and mode → cache HIT: opt/llc are
 	// skipped (M3a same-mode reuse preserved; only the linker re-runs).
 	third := compileMode(true)
-	if callCount(third, "opt") != 0 || callCount(third, "llc") != 0 {
-		t.Errorf("same-mode link rebuild calls = %v, want no opt/llc (cache hit must be preserved)", third)
+	if callCount(third, "opt") != 1 || callCount(third, "llc") != 0 {
+		t.Errorf("same-mode link rebuild calls = %v, want only the multitask module's opt (cache hit must be preserved)", third)
 	}
 
 	// 4. switching back to compile-only must also MISS (rebuild without the
@@ -1231,8 +1215,8 @@ func TestDriverM3aCacheMissOnDepHashDrift(t *testing.T) {
 	if err != nil {
 		t.Fatalf("abs stdlib: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(absStdlib, "math.brava")); err != nil {
-		t.Skipf("math.brava not at %s", absStdlib)
+	if _, err := os.Stat(filepath.Join(absStdlib, "Math", "math.brava")); err != nil {
+		t.Fatalf("the standard library has no Math/math.brava at %s", absStdlib)
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "uses_math.brava")
@@ -1506,14 +1490,15 @@ func m5LinkSetup(t *testing.T) (userBravai, depHash string, ctx *compileContext,
 	sealBeside(t, userBC)
 	userCf = &compiledFile{stem: "user", bravaiPath: userBravai, bcPath: userBC}
 
-	fake = &fakeRunner{succeed: map[string]bool{"lld-link": true}}
+	fake = &fakeRunner{succeed: map[string]bool{"opt": true, "lld-link": true}}
 	ctx = &compileContext{
 		compiledFiles: map[string]*compiledFile{"dep": depCf, "user": userCf},
 		flags: flags{
-			out:  out,
-			link: true,
-			runner: fake.run,
-			linker: "lld-link",
+			out:     out,
+			link:    true,
+			runner:  fake.run,
+			optPath: "opt",
+			linker:  "lld-link",
 		},
 	}
 	return userBravai, dh, ctx, fake, userCf

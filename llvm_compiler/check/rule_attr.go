@@ -21,6 +21,9 @@ var legalAttrNames = map[string]bool{
 	"digits": true, "name": true, "ordinal": true, "bits": true,
 	"try":  true, // T'try(x), R-02-ATTR-12 (rule_try_attr.go)
 	"code": true, // m'code, T'code(n), R-02-CODE-3 (rule_enum_glyph.go)
+	// U'unit is a unit operand, erased before this pass (unit_erase.go);
+	// one left over is not on a type parameter without a unit clause.
+	"symbol": true, // U'symbol, a type parameter's format suffix (R-17-NUMBER-9)
 }
 
 func (c *checker) ruleAttrExpr(e *parse.AttrExpr) {
@@ -32,8 +35,13 @@ func (c *checker) ruleAttrExpr(e *parse.AttrExpr) {
 	// family is closed — reject anything outside it.
 	if !legalAttrNames[e.Attr.Name] {
 		c.errorf(e.Span, "E_ATTR",
-			"unknown attribute '%s; the attribute set is 'first 'last 'range 'count 'digits 'name 'ordinal 'bits 'code 'try (for a runtime value's name use Discrete.image)",
+			"unknown attribute '%s; the attribute set is 'first 'last 'range 'count 'digits 'name 'ordinal 'bits 'code 'try, and 'symbol on a type parameter (for a runtime value's name use Discrete.image; 'unit is the unit operand of a type parameter without a unit clause, R-02-UNIT-12)",
 			e.Attr.Name)
+		return
+	}
+	if e.Attr.Name == "symbol" && !c.isTypeParamName(e.X) {
+		c.errorf(e.Span, "E_ATTR",
+			"'symbol is defined on a type parameter, in the body of its function (R-17-NUMBER-9): a type's own unit is written by name")
 		return
 	}
 	if id, ok := e.X.(*parse.IdentExpr); ok && id.Name.Name == "Count" {
@@ -74,6 +82,16 @@ func (c *checker) ruleAttrExpr(e *parse.AttrExpr) {
 			"'%s is only valid on a literal enum variant; for a runtime value use Discrete.%s",
 			e.Attr.Name, e.Attr.Name)
 	}
+}
+
+// isTypeParamName reports whether e names a type parameter.
+func (c *checker) isTypeParamName(e parse.Expr) bool {
+	id, ok := e.(*parse.IdentExpr)
+	if !ok {
+		return false
+	}
+	sym := c.cr.Refs[id]
+	return sym != nil && sym.Kind == SymTypeParam
 }
 
 // isIntegralTypeName reports whether e names the built-in unbounded

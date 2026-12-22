@@ -169,7 +169,7 @@ end main
 func TestTranslateRunsInLean(t *testing.T) {
 	exe := os.Getenv("FEATHERWEIGHT_EXE")
 	if exe == "" {
-		t.Skip("FEATHERWEIGHT_EXE not set")
+		t.Skip("FEATHERWEIGHT_EXE not set") // law: BL-4 opt-in: the Lean interpreter is not part of CI
 	}
 	src, _ := os.ReadFile(filepath.Join("testdata", "sample.brava"))
 	out, ds := translateSrc(t, string(src))

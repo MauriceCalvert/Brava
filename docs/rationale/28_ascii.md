@@ -128,13 +128,7 @@ sendable as a task argument and not a message type.
   operation names because they are `List`s; generic code over `List(T)`
   accepts them. A structural contract for "text" (§6) remains a question
   for generic code that wants any text but not any list.
-- **Literals as generic arguments.** `append(keyword, "/")` and
-  `includes(word, "ell")` pass a literal where the parameter is a generic
-  `T` or `List(T)`: the slot's type is known only after `T` is bound from
-  another argument, and the checker does not yet retype the literal then.
-  Bind it first (`slash: AsciiChar = "/"`). This is a known open gap.
 - **Escape characters.** Brava strings have no backslash escapes; an
   `Ascii` holding a control character is built with `append` from
   `AsciiChar` members (`AsciiChar(Tab)`), as a `String` is built from
-  `CodePoint` members. `word & member` (a list and one element) type-checks
-  but the proof layer does not model it for a subset element.
+  `CodePoint` members; `word & member` appends one element.

@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,45 +100,25 @@ func TestBuildLLVMArgsToolTimeout(t *testing.T) {
 // process is put in its job before it runs, so the assignment never races its
 // exit ("AssignProcessToJobObject: Access is denied" reported as a
 // harness_error on the quickest fixture of a parallel run).
-// starvedChildTimeout bounds one guarded run of the exiting helper while
-// the test saturates the machine: long enough that starvation is never a
-// failure, short enough that a child that is never resumed fails the test.
-const starvedChildTimeout = 10 * time.Minute
-
+//
+// The workers are the harness's own shape: many guarded runs at once. They run
+// with no busy goroutines beside them: a goroutine spinning in a loop keeps
+// its processor until the runtime preempts it, and 4 x NumCPU of them left the
+// workers runnable but not running for seconds at a time (a goroutine dump
+// shows them in os.Environ, before runGuarded is reached), so the test ran
+// out its 10 minute limit on a host with 48 cores while the guard was idle
+// (finding #3242). The race itself is pinned deterministically by
+// TestSuspendedChildDoesNotRunBeforeItsJob (Windows).
 func TestRunGuardedFastExitUnderMemoryLimit(t *testing.T) {
 	const limit = 1 << 30
-	// Parallel, as the harness runs: the race needs the machine loaded enough
-	// for a child to finish between its start and its assignment to the job.
-	// Load: more spinning goroutines than cores, so the goroutine that starts
-	// a child is often descheduled before it can assign it to its job.
-	stop := make(chan struct{})
-	defer close(stop)
-	for b := 0; b < 4*runtime.NumCPU(); b++ {
-		go func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-			}
-		}()
-	}
 	var wg sync.WaitGroup
-	errs := make(chan error, 64)
-	for w := 0; w < 64; w++ {
+	errs := make(chan error, 16)
+	for w := 0; w < 16; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 15; i++ {
-				// The spinners hold every core, so a child's wall-clock time
-				// is the host's load, not the guard's: under other work a
-				// one-instruction child took over a minute and was reported
-				// as a timeout (then "did not exit within 5s of being
-				// killed"). The bound only catches a child that never runs
-				// (left suspended, or wedged in its job); the property is
-				// that every run completes with no job-setup error.
-				timedOut, err := runGuarded(guardHelper("exit"), starvedChildTimeout, limit)
+			for i := 0; i < 10; i++ {
+				timedOut, err := runGuarded(guardHelper("exit"), time.Minute, limit)
 				if timedOut || err != nil {
 					errs <- fmt.Errorf("timedOut=%v err=%v", timedOut, err)
 					return

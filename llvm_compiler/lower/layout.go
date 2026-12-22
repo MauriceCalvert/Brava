@@ -273,6 +273,27 @@ func (l *lowerer) layoutForObject(e parse.Expr) (groupLayout, bool) {
 	return groupLayout{}, false
 }
 
+// externDeclaredName is the name of the symbol that declares ti in a package
+// this unit consumes, or in the package a generic instance being emitted
+// came from (l.cr is then that package's and the consuming unit names the
+// type argument); "" when none does.
+func (l *lowerer) externDeclaredName(ti *check.TypeInfo) string {
+	for _, ext := range l.externs {
+		if ext.CR == nil {
+			continue
+		}
+		if sym := ext.CR.DeclaringSymbolForType(ti); sym != nil && sym.Name != "" {
+			return sym.Name
+		}
+	}
+	if l.homeCR != nil && l.homeCR != l.cr {
+		if sym := l.homeCR.DeclaringSymbolForType(ti); sym != nil && sym.Name != "" {
+			return sym.Name
+		}
+	}
+	return ""
+}
+
 // baseTypeName returns the user-visible base name for ti. It first
 // consults the direct Symbol→Type binding; on a miss (because ti is
 // an instantiated parametric clone whose Symbol is bound to the base
@@ -290,20 +311,8 @@ func (l *lowerer) baseTypeName(ti *check.TypeInfo) string {
 	// field, parameter or local: SymbolForType's fallback would answer
 	// that binding's name ("origin"), so the declaring package's symbol
 	// comes first.
-	for _, ext := range l.externs {
-		if ext.CR == nil {
-			continue
-		}
-		if sym := ext.CR.DeclaringSymbolForType(ti); sym != nil && sym.Name != "" {
-			return sym.Name
-		}
-	}
-	if l.homeCR != nil && l.homeCR != l.cr {
-		// inside a consumed package's generic instance (l.cr is that
-		// package's): a type argument the consuming unit names
-		if sym := l.homeCR.DeclaringSymbolForType(ti); sym != nil && sym.Name != "" {
-			return sym.Name
-		}
+	if name := l.externDeclaredName(ti); name != "" {
+		return name
 	}
 	sym := l.cr.SymbolForType(ti)
 	if sym != nil && sym.Name != "" && sym.Kind != check.SymVariable && sym.Kind != check.SymConstant && sym.Kind != check.SymParameter {

@@ -21,7 +21,7 @@ func deadPid(t *testing.T) int {
 		t.Fatalf("the helper process: %v", err)
 	}
 	if processAlive(cmd.Process.Pid) {
-		t.Skipf("process %d is running again (its id was reused)", cmd.Process.Pid)
+		t.Skipf("process %d is running again (its id was reused)", cmd.Process.Pid) // law: BL-4 the host reused the process id
 	}
 	return cmd.Process.Pid
 }
@@ -204,7 +204,7 @@ func TestCoreCacheLockLiveHolderWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !processAlive(os.Getppid()) {
-		t.Skip("the parent process is not running")
+		t.Skip("the parent process is not running") // law: BL-4 the host has no live parent process
 	}
 	ch := startLock(dir, "unit")
 	expectWaiting(t, ch, 700*time.Millisecond, "lock of a running holder")
@@ -248,4 +248,63 @@ func TestCoreCacheLockOldLiveHolderTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectLock(t, startLock(dir, "unit"), 5*time.Second, "old lock of a running holder")()
+}
+
+// copyTree copies the directory src to dst (files only, same relative names).
+func copyTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		if e.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCoreCacheKeyedByContentNotPath — #2962. The same Core sources at another
+// path share the configuration directory, so a build from another checkout reuses
+// the units; a source that differs gets a directory of its own; the root's path
+// is part of the key only for a build with debug information (the objects carry it).
+func TestCoreCacheKeyedByContentNotPath(t *testing.T) {
+	root, _, _ := stepsSetup(t)
+	other := filepath.Join(t.TempDir(), "elsewhere")
+	copyTree(t, root, other)
+	key := func(path string, debug bool) string {
+		return coreCacheKey(&compileContext{flags: flags{stdlibPath: path, debugInfo: debug}})
+	}
+	if a, b := key(root, false), key(other, false); a != b {
+		t.Errorf("the same sources at two paths keyed %s and %s, want one key", a, b)
+	}
+	if a, b := key(root, true), key(other, true); a == b {
+		t.Errorf("a build with debug information keyed the two paths alike (%s)", a)
+	}
+	changed := filepath.Join(t.TempDir(), "changed")
+	copyTree(t, root, changed)
+	files, _ := filepath.Glob(filepath.Join(changed, "*", "*.brava"))
+	if len(files) == 0 {
+		files, _ = filepath.Glob(filepath.Join(changed, "*.brava"))
+	}
+	if len(files) == 0 {
+		t.Fatalf("no .brava file under %s", changed)
+	}
+	f, err := os.OpenFile(files[0], os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("\n# edited\n")
+	f.Close()
+	if a, b := key(root, false), key(changed, false); a == b {
+		t.Errorf("a source that differs keyed like the original (%s)", a)
+	}
 }

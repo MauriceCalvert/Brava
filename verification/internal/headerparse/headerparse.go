@@ -185,6 +185,11 @@ var KnownKeys = map[string]bool{
 	// in-place guarantee's gate (R-00-MUTABLE-18); links the guarded
 	// runtime like heap-live-max. Repeatable, one type per line.
 	"alloc-count": true,
+	// `#@expect-image-not: <symbol>` — the linked image holds no function
+	// of that name or of a variant of it (`<symbol>.leaf`, `<symbol>.nr`,
+	// a clone `<symbol>.<n>`): the reachability gate (R-14-REACH-1), read
+	// from the linker's map of the image. Repeatable.
+	"expect-image-not": true,
 	// 11.D — backend gate for tests that exercise compiler features
 	// not available in every backend (e.g. directory-form packages
 	// only land in the llvm backend).
@@ -453,6 +458,10 @@ func (h *Header) Validate() []error {
 			if _, err := ParseAllocCount(d.Value); err != nil {
 				report(d.Line, "%v", err)
 			}
+		case "expect-image-not":
+			if v := strings.TrimSpace(d.Value); !strings.HasPrefix(v, "brava_") || strings.ContainsAny(v, " \t") {
+				report(d.Line, "expect-image-not=%q is not a symbol (brava_<name>)", d.Value)
+			}
 		}
 	}
 	seenAlloc := map[string]bool{}
@@ -495,6 +504,7 @@ func (h *Header) Validate() []error {
 		"expect-ir-not":      mode == "compile-and-check-ir",
 		"expect-ir-fn-not":   mode == "compile-and-check-ir",
 		"expect-stdout":      mode == "compile-and-run",
+		"expect-image-not":   mode == "compile-and-run" && expect == "run-pass",
 		"expect-stdout-file": mode == "compile-and-run",
 		"expect-exit":        mode == "compile-and-run",
 		"expect-panic":       expect == "run-fail",

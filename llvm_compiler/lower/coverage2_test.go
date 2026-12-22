@@ -224,16 +224,19 @@ func TestAsI1AllTypes(t *testing.T) {
 	}
 }
 
-// lowerExprV — nil input returns vZero.
+// lowerExprV of an absent expression is an invariant panic: no caller has a
+// value to lower there (BL-4).
 func TestLowerExprVNil(t *testing.T) {
 	l := newBareBuilder(t)
 	l.cr = check.NewCheckResult()
 	l.localBindings = make(map[string]value)
 	l.mutSlots = make(map[string]mutSlot)
-	got := l.lowerExprV(nil)
-	if got != vZero {
-		t.Errorf("nil expr: want vZero, got %+v", got)
-	}
+	defer func() {
+		if recover() == nil {
+			t.Error("lowerExprV(nil) returned; want the invariant panic")
+		}
+	}()
+	l.lowerExprV(nil)
 }
 
 // functionSignature — fallback path when p.Typ is non-nil but sym is nil.
