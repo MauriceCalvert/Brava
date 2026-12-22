@@ -9,4 +9,10 @@ Conformance fixtures for rule `R-00-MUTABLE-4`, defined in [its specification ch
 | Name | Description |
 |---|---|
 | [`neg.brava`](neg.brava) | Is rejected (checks R-00-MUTABLE-4). |
+| [`neg_appended_to_collection.brava`](neg_appended_to_collection.brava) | Is rejected (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |
+| [`neg_assigned_to_element.brava`](neg_assigned_to_element.brava) | Is rejected (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |
+| [`neg_in_collection_literal.brava`](neg_in_collection_literal.brava) | Is rejected (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |
+| [`neg_put_into_map.brava`](neg_put_into_map.brava) | Is rejected (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |
+| [`neg_stored_in_group.brava`](neg_stored_in_group.brava) | Is rejected (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-4). |
+| [`run_stored_after_move.brava`](run_stored_after_move.brava) | Compiles and runs to the expected output (checks R-00-MUTABLE-4, R-00-MUTABLE-7). |

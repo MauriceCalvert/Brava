@@ -25,6 +25,7 @@ publish tree:
 - the single pages `docs/tldr.md`, `claims.md`, `tightness.md`,
   `style.md` and `engineering_laws.md`;
 - `docs/rationale/*.md`, `docs/spec/*.md` and `docs/spec/library/*.md`;
+- the ray tracer's browser page, `examples/raytracer/wasm/web/`, copied whole to `raytracer-wasm/` of the built site;
 - every `.md` and `.brava` under `examples/`, package folders included.
 
 A `.brava` file without a sibling `.md` gets a small wrapper page that

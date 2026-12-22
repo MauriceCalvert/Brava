@@ -38,7 +38,7 @@ end add_bonus
 ## Quick links
 
 - **The language in a few pages:** [`docs/tldr.md`](docs/tldr.md)
-- **Sample programs:** [`examples/`](examples/README.md), from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md)
+- **Sample programs:** [`examples/`](examples/README.md), from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md) (**[run native brava raytracer in this browser](https://mauricecalvert.github.io/Brava/raytracer-wasm/view.html)**), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md)
 - **Rationale, specification and rules:** [why each feature is the way it is](docs/rationale/README.md); [the normative specification](docs/spec/00_general.md), chapter by chapter; [every rule id](docs/spec/crossref.md), with the conformance fixtures under [`verification/tests/core/`](verification/tests/core/README.md)
 - **The runtime, in Brava:** [`llvm_compiler/Runtime/`](llvm_compiler/Runtime/README.md), and Core, the built-in library, in [`standard_source/`](standard_source/README.md)
 - **Verification:** [claims](docs/claims.md), each with its assumptions and the command that checks it; [tightness ledger](docs/tightness.md), how tight each guarantee is today and what closes the gap; [Featherweight Brava](lean/featherweight/README.md), the core calculus and its Lean proofs
@@ -187,7 +187,7 @@ The Lean proofs build with `lake build` in `lean/featherweight/`, using the tool
 | `verification/` | `brava-verify` and the conformance fixtures, one directory per rule |
 | `lean/featherweight/` | The core calculus, its interpreter and the theorems T1 to T7 |
 | `tree-sitter-brava/` | The authoritative grammar (EBNF) and a tree-sitter parser |
-| [`examples/`](examples/README.md) | Worked programs, from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md) |
+| [`examples/`](examples/README.md) | Worked programs, from [`basics/`](examples/basics/README.md) to a [ray tracer](examples/raytracer/README.md) (**[run native brava raytracer in this browser](https://mauricecalvert.github.io/Brava/raytracer-wasm/view.html)**), a [sounding rocket](examples/rocket/README.md), [SHA-256](examples/sha256/README.md), an [order book](examples/orderbook/README.md) and the [hardware set](examples/hardware/README.md) |
 | `vscode-brava/`, `tools/` | Editor support, syntax highlighting, the documentation-site builder |
 
 This repository is exported from a private development tree at each release; its history is one commit per release.

@@ -654,6 +654,12 @@ end route
    - copied to another variable — an assignment from it is a move
      (rule 6).
 
+   A store is any of: a group or class constructor, a collection
+   literal, an operation that adds the binding to a collection
+   (`append`, `put`, `insert`), and an assignment to a field or an
+   element. It is refused for the binding itself; the binding is moved
+   to a plain local first and that local is stored (rule 7).
+
 <!-- R-00-MUTABLE-7, robust, E_MUTABLE_ESCAPE -->
    **Returning.** `return x` of a `mutable` local `x` hands it to the
    caller: a move (rule 6), and the binding's last use, so nothing can

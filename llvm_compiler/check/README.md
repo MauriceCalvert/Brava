@@ -183,6 +183,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_mutable_discipline.go`](rule_mutable_discipline.go) |  |
 | [`rule_mutable_loans.go`](rule_mutable_loans.go) |  |
 | [`rule_mutable_loans_core_test.go`](rule_mutable_loans_core_test.go) |  |
+| [`rule_mutable_store.go`](rule_mutable_store.go) |  |
 | [`rule_named_number.go`](rule_named_number.go) |  |
 | [`rule_named_number_exact.go`](rule_named_number_exact.go) |  |
 | [`rule_nested.go`](rule_nested.go) |  |

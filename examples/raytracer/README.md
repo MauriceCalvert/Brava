@@ -11,6 +11,7 @@ A Monte Carlo path tracer of the Cornell Box, the room of red, green and white w
 | [`Cornell/`](Cornell/README.md) | Cornell: the Cornell Box, its camera, and where a ray meets it. |
 | [`PathTracer/`](PathTracer/README.md) | PathTracer: random numbers, sampling, the path-tracing integrator, and the conversion of radiance to pixel bytes. |
 | [`Vectors/`](Vectors/README.md) | Vectors: points, unit directions, rays and colours, and the arithmetic the ray tracer does on them. |
+| [`wasm/`](wasm/README.md) | The ray tracer built as wasm64. |
 | [`manifest.brava`](manifest.brava) | The test render needs no display; raytracer window opens a real window through the Windows host and its worker (§17.49.10), as the graphics demo does. |
 | [`raytracer.brava`](raytracer.brava) | A Monte Carlo path tracer of the Cornell Box. |
 | [`raytracer.md`](raytracer.md) | A Monte Carlo path tracer of the Cornell Box, the room of red, green and white walls with two white blocks and a square lamp that the Cornell graphics group first rendered in 1984 and that every global-illumination … |

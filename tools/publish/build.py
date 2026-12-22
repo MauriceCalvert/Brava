@@ -655,6 +655,9 @@ def main() -> int:
     print("Running sphinx-build ...")
     rc = run_sphinx()
     if rc == 0:
+        # The ray tracer's browser page ships whole: page, worker and wasm.
+        shutil.copytree(ROOT / "examples" / "raytracer" / "wasm" / "web",
+                        BUILD / "raytracer-wasm", dirs_exist_ok=True)
         print(f"Build OK. Open {BUILD / 'index.html'}")
     return rc
 

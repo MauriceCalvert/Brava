@@ -120,7 +120,7 @@ func (c *checker) mutWalkStmt(s parse.Stmt, moved map[*Symbol]bool) {
 	case *parse.NameBindStmt:
 		// A move: `regular = the_mutable`. Legal (R-00-MUTABLE-6); the
 		// source becomes Dead. Detect before treating the RHS as a use.
-		if src, ok := c.mutableLocalOf(st.RHS); ok {
+		if src, ok := c.mutMovedSource(st); ok {
 			c.mutCheckLiveUse(src, st.Span, moved) // dead → use-after-move
 			moved[src] = true
 			return
@@ -242,7 +242,7 @@ func (c *checker) mutWalkExpr(e parse.Expr, moved map[*Symbol]bool) {
 		return
 	}
 	if call, ok := e.(*parse.CallExpr); ok {
-		c.mutCheckCall(call, moved)
+		c.mutCheckCallAndStores(call, moved)
 		return
 	}
 	if sym, ok := c.mutableLocalOf(e); ok {
