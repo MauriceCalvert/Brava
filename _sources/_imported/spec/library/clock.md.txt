@@ -586,9 +586,8 @@ through Time's public Timestamp constructors such as
 granularity and its rate bound. A provider restates each slot's
 `ensure` (R-12-IMPL-2); within the provider, a slot's name — as in
 `timer_granularity'result` — names the provider's own function, the
-slot's realisation. They replace
-Clock's former platform operations `date()` and `time()`; `date` and
-`time` are now pure arithmetic on a Timestamp. The same provider
+slot's realisation. `date` and `time` are not slots: they are pure
+arithmetic on a Timestamp. The same provider
 supplies `local_zone` and `zone` (§17.18). Realisations
 (informative): Windows `QueryPerformanceCounter` (counts sleep states,
 never adjusted); Linux `CLOCK_BOOTTIME` (`CLOCK_MONOTONIC` plus time

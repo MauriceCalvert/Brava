@@ -338,7 +338,7 @@ end accept_all
   cannot tell a registrable domain from a public suffix, and a wildcard
   over a single label would claim every name under a suffix that no one
   certificate holder owns.
-- A TLS connection fails closed. Every failure of the handshake or of the
+- A TLS failure is final. Every failure of the handshake or of the
   record layer, a timed-out read and a task cancellation among them, ends
   the connection: the client first sends the alert RFC 8446 defines for
   the failure (the fatal alert of the protocol error, `illegal_parameter`
@@ -387,16 +387,16 @@ end accept_all
   NotBefore restriction that covers server authentication, because those
   properties record the platform owner's restriction of that root, and a
   restriction the client cannot apply exactly (a date cannot be applied to
-  a path) fails closed. As Microsoft defines the pair, a NotBefore date
+  a path) makes the root untrusted. As Microsoft defines the pair, a NotBefore date
   applies to the purposes its NotBefore purpose list names, or to every
   purpose when there is no list; so the restriction covers server
   authentication when the date has no list, when the list names server
   authentication (with or without a date), or when the date's list is
   empty. A NotBefore restriction of other purposes only leaves the root an
   anchor for server authentication, as Windows itself treats it. A
-  property that cannot be read or decoded fails closed. A root that
+  property that cannot be read or decoded makes the root untrusted. A root that
   Windows has not yet fetched through its automatic root update is absent from the store
-  and therefore not trusted; this fails closed.
+  and therefore not trusted.
 - On Linux the trust store is the first of these files that can be
   opened, in this order: `/etc/ssl/certs/ca-certificates.crt`,
   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,

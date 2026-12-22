@@ -11,7 +11,7 @@ cost is real and is accepted.
 
 ## 1. The problem
 
-IEEE 754 specifies the format and the basic operations precisely
+IEEE 754 specifies the format and the basic operations exactly
 enough that two conforming implementations agree on the result of
 any single operation. What it does *not* specify is what compilers
 are allowed to do with sequences of operations, with intermediate
@@ -58,12 +58,12 @@ sometimes on for specific architectures.
 
 **C / C++ with `-ffast-math`.** Reordering, reassociation, FMA
 insertion, denormal flush-to-zero, NaN-as-no-op, infinity-as-no-op
-all enabled. Numerical results are no longer guaranteed bit-stable
+all enabled. Numerical results are not guaranteed bit-stable
 even between compiles with the same compiler. Used heavily in
 scientific computing for the speed-up; rarely in correctness-
 sensitive code.
 
-**Java.** Originally specified strict IEEE 754 semantics. The
+**Java.** Java 1.0 specified strict IEEE 754 semantics. The
 performance cost on Pentium-era hardware was so high that Java 1.2
 introduced `strictfp` (opt-in to the original semantics) and made
 default behaviour implementation-defined. As of Java 17, `strictfp`
@@ -117,7 +117,7 @@ The strict baseline:
   conversion), alongside the range and NaN checks. The approximate
   domain is the reals (spec R-00-DOMAIN-1) and representation is
   unobservable (R-00-REPR-1), yet `-1.0 * 0.0` yields `-0.0`, which is
-  not a real and was observable through formatting, the sign of results
+  not a real and would be observable through formatting, the sign of results
   near zero, and sign-inspecting functions such as `atan2`. Intermediates
   may carry the sign as IEEE requires; the cost is one instruction on
   the binding path. The math functions are specified on the real domain
@@ -158,11 +158,11 @@ operation that could produce NaN, and every intermediate that could
 reach ±∞, is a compile error; there is no run-time NaN or ∞ check and
 no `NanProduced` panic.
 
-**Locality of blame, moved earlier.** IEEE 754 specifies NaN/∞
+**Locality of blame, moved to the operation.** IEEE 754 specifies NaN/∞
 propagation — once produced, the sentinel flows silently until
 something checks it, and the diagnostic at the check site is poor.
-The earlier Brava answer was to panic at the producer (kept in
-[chapter 15](15_what_was_rejected.md) §9.16). Proof moves the same blame to the
+Panicking at the producer is the rejected run-time answer
+([chapter 15](15_what_was_rejected.md) §9.16). Proof moves the same blame to the
 same operation, but at compile time: the error names the operation
 and the operand ranges that allow the NaN.
 
@@ -210,13 +210,13 @@ round once, so the result is bit-identical everywhere. The software
 path is slow, but it is only taken where the hardware lacks the
 instruction, and the program asked for the fused result explicitly.
 
-**The door stays shut on compiler fusion.** The question that once
-kept `fma` out — "if FMA can be a primitive, why not let the compiler
-insert it for `a*b+c`?" — has a direct answer: source order is
+**The door stays shut on compiler fusion.** The question "if FMA can
+be a primitive, why not let the compiler insert it for `a*b+c`?" has a
+direct answer: source order is
 observable order. A fused result differs from the unfused one, so a
 compiler that fused silently would change what the program computes.
 An explicit call is the programmer's decision, visible in source; a
-silent fusion is not. The superseded "FMA stays behind the gateway"
+silent fusion is not. The rejected "FMA stays behind the gateway"
 position is in [chapter 15](15_what_was_rejected.md) §9.12.
 
 
@@ -229,10 +229,8 @@ For typical application code — counting, aggregating, formatting,
 single arithmetic expressions — the cost is invisible. Modern CPUs
 execute strict FP at full speed; the strictness costs performance
 only when the *compiler* would otherwise have done something
-faster. The added NaN check per FP op is a single FP-class
-instruction on x86 (`vfpclassps`) and ARM equivalents; on
-hardware that lacks the dedicated instruction it folds into the
-range check that approximate types already require.
+faster. NaN and ±∞ add no run-time work: they are proven absent at
+compile time (§4).
 
 For numerically-intensive kernels — matrix multiplication, FFT,
 convolution, ODE solvers — the cost is real:
@@ -291,8 +289,8 @@ end FastMath
 The C library compiled with `-ffast-math` provides the fast
 implementation. Brava calls it through the gateway. The
 reproducibility of the gateway-bounded operation is the C
-compiler's problem, not Brava's. Brava's role is to be honest
-about which side of the gateway each operation lives on.
+compiler's problem, not Brava's. Brava's role is to state
+which side of the gateway each operation lives on.
 
 A user-visible benefit of this discipline: a Brava codebase has a
 clear boundary between strict-reproducible numerical code and
@@ -310,13 +308,12 @@ source.
 ## 8. Correctly rounded elementary functions
 
 **The problem.** IEEE 754 makes `+ - * /` and `sqrt` correctly
-rounded, but not `sin`, `exp` or `ln`. Brava's first answer
-(R-02-FLOAT-REPRO-2 as of 2026-06) was a hand port of FDLIBM: the same
-bits on every target, faithfully rounded (typically within 1 ulp), with
-correct rounding "a future option". Faithful rounding allows either
-neighbour of the true value, so two conforming implementations may
-legally differ in the last bit; the specification fixed reproducibility
-only by fixing one particular implementation.
+rounded, but not `sin`, `exp` or `ln`. A hand port of FDLIBM gives
+the same bits on every target, faithfully rounded (typically within 1
+ulp). Faithful rounding allows either neighbour of the true value, so
+two conforming implementations may legally differ in the last bit; a
+specification built on it fixes reproducibility only by fixing one
+particular implementation.
 
 **The chosen solution**. Every elementary function is
 correctly rounded — nearest, ties to even — for every input in its
@@ -326,8 +323,8 @@ integer arithmetic on four wide-word primitives (§17.4a) with rigorous
 error bounds and a precision fixed by published worst-case searches,
 so each function has a proven worst-case cost. Domain limits are
 `require` clauses proven at the call site; there is no run-time
-backstop (the decision's "`NanProduced` and `RangeOverflow` remain
-the runtime backstops" contradicted proven ranges and was not landed).
+backstop, since a `NanProduced` or `RangeOverflow` backstop would
+contradict proven ranges.
 
 **Why.** *Correct rounding is the only rule with a unique answer*: it
 puts the bits in the specification, where Brava puts every other
@@ -344,11 +341,11 @@ safety engineers need determinism, proof and a bounded worst case,
 not peak throughput.
 
 **The cost is accepted.** The integer method is slower than a tuned
-polynomial. A later two-phase design (a fast path with a proven
-rounding test, falling back to full precision) may cut the average
-cost; it never changes a result bit, and the published worst case
-remains the slow path. A separately named faithful variant was
-considered and not adopted: it would reintroduce two answers.
+polynomial. A two-phase design (a fast path with a proven rounding
+test, falling back to full precision) cuts the average cost; it never
+changes a result bit, and the published worst case remains the slow
+path. A separately named faithful variant is not adopted: it would
+reintroduce two answers.
 
 **The trusted base is four one-line lowerings**. The integer method needs
 double-width multiply, add with carry, subtract with borrow and
@@ -364,7 +361,7 @@ has no LLVM intrinsic; the word type is an ordinary named range
 (`Bits.Word64`), not `Hardware.Uint64`, so the primitives stay usable
 outside gateways.
 
-The superseded FDLIBM position is kept in [chapter 15](15_what_was_rejected.md)
+The rejected FDLIBM position is recorded in [chapter 15](15_what_was_rejected.md)
 §9.17.
 
 
@@ -437,7 +434,7 @@ reviewer's first questions before they are asked.
 The method is verification, not language: nothing here is a rule of
 the specification beyond R-02-FLOAT-REPRO-2's result requirement. The
 open choices (an oracle also in Go, GMP in Lean's vector generation,
-Lean or Rocq for the error-budget proofs, sweep scheduling) are still
+Lean or Rocq for the error-budget proofs, sweep scheduling) are
 open.
 
 

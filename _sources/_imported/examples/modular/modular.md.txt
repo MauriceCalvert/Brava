@@ -16,10 +16,8 @@ real: five
 questions that a ship asks of a circle, then a reading that arrives as text
 and the day circle that Core ships.
 
-The bearing and rotation program that started the design (2026-12-19) was not
-kept as a file, with its `wrap_tau` and its `wrap_pi`. The helmsman's question
-below stands for it: the hand-written version is set beside the scale version
-under "Where the wrapping went".
+The helmsman's question below also appears hand-written, beside the scale
+version, under "Where the wrapping went".
 
 ## Reading the code
 
@@ -219,8 +217,8 @@ total: Total = course + helm
 course = wrap_bearing(total)
 ```
 
-That program was compiled and run for this note: it proves and prints
-`20 10`. With the scale the same question is
+That program proves and prints `20 10`. With the scale the same question
+is
 
 ```brava
 helm: Turn = nearest(course, to = wanted)
@@ -234,7 +232,8 @@ scale version also handles a `delta` grid and a point 360° past the cut
 
 ## What the compiler refuses
 
-Each line below was compiled against the program's declarations.
+Each line below, compiled against the program's declarations, gives the
+diagnostic shown.
 
 | Line | Diagnostic |
 |---|---|
@@ -270,10 +269,10 @@ period.
 
 Neither loop body holds a panic site or a call.
 
-## Limits seen while writing it
+## Known compiler gaps
 
-Three compiler gaps came up. The program uses the supported form of each, and
-each has a finding.
+Three compiler gaps affect the program. It uses the supported form of each,
+and each has a finding.
 
 - **#2890**: `nearest` or `ahead` of two fractional literal points on a
   `delta` circle (`nearest(0.0 * Compass, to = 180.0 * Compass)`) is not
@@ -286,10 +285,10 @@ each has a finding.
   (`is_news(0 * Serial, 32_768 * Serial)`) is accepted by the checker and stops
   in lowering. The program binds `zero` and `opposite` to `Sequence` first.
 
-## How the output was checked
+## How the output is checked
 
-Every line was derived by hand from the rules, then compared with the
-program's output.
+Every line follows by hand from the rules and matches the program's
+output.
 
 - helmsman: 10 − 350 = −340, plus 360 is **+20**; 350 − 10 gives −20 the other
   way; 180 − 0 is exactly half a circle, which `nearest` reads as +180; 350 +

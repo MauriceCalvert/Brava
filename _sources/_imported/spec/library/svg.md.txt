@@ -459,8 +459,8 @@ rasterizes the same.
 
 *Realisation.* The document is parsed by `Xml` (§17.24). The value
 grammars of R-17-SVG-7 and -9 are hand-written scanners, not `Parse`
-grammar constants as the design sketched. They make one pass with no
-backtracking and keep each number exact.
+grammar constants. They make one pass with no backtracking and keep
+each number exact.
 
 Decimal conversion is exact. A fast path covers up to 15 significant
 digits with |exponent| ≤ 22. Otherwise a big-integer quotient keeps the

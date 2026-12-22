@@ -84,9 +84,11 @@ brava has the following concepts:
     constant, MixedCase type.
 24. **Comments** — `--` to end of line, no block comments.
 25. **Mutable locals** — the `mutable` qualifier on local collection variables
-    guarantees in-place mutation. Mutable variables cannot escape the
-    function: they cannot be returned, passed as arguments, sent through
-    channels, or stored in groups. Purity is unaffected — mutable locals
+    guarantees in-place mutation. A mutable variable is never shared: it
+    is lent to `mutable` parameters, borrowed by ordinary ones, and leaves
+    the function only by a move — assigned to a plain local or returned
+    (R-00-MUTABLE-6/7); it is never stored in a group, sent through a
+    channel or captured. Purity is unaffected — mutable locals
     are private scratch work. Required for algorithms that update hash maps,
     priority queues, or large arrays in a loop (A*, Dijkstra, sorting).
 
@@ -94,8 +96,8 @@ brava has the following concepts:
 
 - All shared state is immutable; local variables may be reassigned. The
   `mutable` qualifier on local collections guarantees in-place mutation
-  without breaking immutability of shared state — mutable locals cannot
-  escape the function.
+  without breaking immutability of shared state — a mutable local is
+  never shared, and leaves the function only by a move.
 - Every operation produces a valid value or panics — no undefined behaviour.
 - Real arithmetic is exact decimal by default. The `approximate` qualifier
   permits IEEE binary float for performance-critical work. `==` and `<>` are

@@ -1,8 +1,8 @@
 ## 17.28 Crypto
 
 <!-- R-17-CRYPTO-1, robust -->
-The first release of the `Crypto` package provides constant-time,
-pure-software cryptographic primitives. All primitives have
+The `Crypto` package provides constant-time, pure-software
+cryptographic primitives. All primitives have
 `panics none` per §16.8.
 Secret values must not determine control flow, memory addresses,
 variable-latency operations or panics. This applies to the emitted
@@ -54,8 +54,8 @@ key, nonce, seed or signature length is validated or proven before the
 call (the fixed lengths of the declarations).
 
 <!-- R-17-CRYPTO-3, normal -->
-**Software baseline.** Every primitive in the first release uses a
-pure-software implementation on each supported target. Hardware
+**Software baseline.** Every primitive uses a pure-software
+implementation on each supported target. Hardware
 acceleration is deferred. A future accelerated implementation must
 meet the same behavior and timing requirements. Target-feature
 selection and qualification of any accelerated paths belong to that

@@ -503,7 +503,7 @@ linear facts for the loop's counter and for each such accumulator, at
 the head of every iteration. Each is derived from the facts known before
 the loop, and each is kept only where every iteration (including one left
 by `next`) re-establishes it; an iteration that does not re-establish a
-fact drops them all and the loop is analysed as before. Where the loop
+fact drops them all and the loop is analysed without them. Where the loop
 ends by running out of elements the facts give `acc <= init + k * count(c)`,
 with `count(c)` read from what is known of `c` at that point: a
 `require` on a parameter, the length of a literal or a copy. The length of a

@@ -137,8 +137,8 @@ end Db.Transaction
 **Why.** Internal zones with transitive descendant visibility replace
 the "friend" mechanism in C++, the `internal` modifier in C#, and
 package-level access in Java. A hierarchical package name encodes the
-intended relationship, and the compiler enforces it. Since the
-namespace became the source tree (§13), the relationship is also a
+intended relationship, and the compiler enforces it. Because the
+namespace is the source tree (§13), the relationship is also a
 fixed place: a descendant must come from the same root as its
 ancestor, so `internal` reaches exactly one subtree on disk and no one
 can gain access by creating a child directory on another root.
@@ -149,7 +149,7 @@ can gain access by creating a child directory on another root.
 **The problem.** Ada requires a separate `package` spec file (with
 signatures) and `package body` file (with implementations). Every
 public function appears in both. Changing a signature means editing two
-files. The split served separate compilation from the spec file alone.
+files. The split serves separate compilation from the spec file alone.
 
 **The chosen solution.** A function is declared once, with
 its body, in the zone that controls its visibility.
@@ -178,8 +178,8 @@ Separate compilation works through `.bravai` interface files, which the
 compiler generates automatically (§12.11.6). No manual spec/body split
 is required.
 
-**Why.** The split was a solution to a problem that no longer exists.
-Modern compilers see multiple files. Brava's two-pass compilation
+**Why.** The split solves a problem that modern compilers do not have:
+they see multiple files. Brava's two-pass compilation
 (§12.7 resolves every package-level name before checking bodies)
 visits the whole package, generates an interface artefact, and uses
 that artefact for downstream packages that `use` this one. The
@@ -217,13 +217,13 @@ end Telemetry
 ```
 
 `use` brings in the whole public zone in one form; collisions are
-handled by aliasing (§5 below) or by qualified access. Selective
-imports (`use Math (sqrt, pi)`) were considered and rejected — the
-public zone is already the package's contract, and re-curating at
-every import site duplicates the decision.
+handled by qualified access (§5 below). Selective imports
+(`use Math (sqrt, pi)`) are not adopted — the public zone is already
+the package's contract, and re-curating at every import site
+duplicates the decision.
 
-**Why `use` imports the whole public zone.** The public zone was
-already curated at the package-author end. Re-curating at every import
+**Why `use` imports the whole public zone.** The public zone is
+curated at the package-author end. Re-curating at every import
 site duplicates the decision. Qualified access preserves unambiguous
 origin.
 
@@ -254,7 +254,7 @@ on collision, and a collision between two deep hierarchies is a hint
 that the importing package is reaching too far down.
 
 **The rejected alternative.** `use Math.Trig as Trig` — the rename
-syntax of Python and Haskell — was considered and rejected. An alias
+syntax of Python and Haskell — is not adopted. An alias
 makes the same package appear under a different name in every file
 that imports it: `grep` for `Math.Trig` no longer finds its uses, two
 files reading identically may mean different packages, and reviewers
@@ -292,8 +292,8 @@ A and B depend on — is a design improvement, not a workaround.
 **The problem.** Every program needs an entry point. Ada uses a main
 procedure designated by the linker; C uses the function literally named
 `main`; Go uses a `main` function in a `main` package. Package-level
-`begin … end` blocks (as in Pascal) were considered; they required the
-`begin` keyword, which is absent from Brava (Chapter 07).
+`begin … end` blocks (as in Pascal) are not adopted; they would need a
+`begin` keyword, which is not a Brava word (Chapter 07).
 
 **The chosen solution.** A Brava program's entry point is a function
 named `main` in an entry-point source file. Entry-point files are not
@@ -329,8 +329,8 @@ end main
   package functions with no special status.
 
 **Why.** `main` is an ordinary lowercase function using the standard
-function form. No new keyword, no package-level construct other than
-what already existed. The build designates one entry-point file; the
+function form. No new keyword, and no package-level construct beyond
+the existing ones. The build designates one entry-point file; the
 compiler expects `function main()` there and links it.
 
 
@@ -382,15 +382,15 @@ zone, each evaluated at compile time (§12.3, §12.9). Long-lived mutable state
 lives in a task's locals and is reached through channels — the
 resource-actor pattern (§13.2.2, §16.10).
 
-**Why.** The rule used to forbid variables only in the `public` and
-`internal` zones, so by omission a `private` zone could hold global
-mutable state. A function using it touched neither a gateway nor an
-`is separate` slot and was classified pure while depending on hidden
+**Why.** A rule that forbade variables only in the `public` and
+`internal` zones would let a `private` zone hold global mutable state
+by omission. A function using it would touch neither a gateway nor an
+`is separate` slot and be classified pure while depending on hidden
 state — undermining compile-time evaluation, parallel queries and
-mock-free testing. The state was shared across tasks, contradicting
-the immutability of shared state (§0.3), and it was exactly the
-process-global mutable cell that §16.10 forbids gateways to launder
-through C — achieved without C. With constants only, the impure leaves
+mock-free testing. The state would be shared across tasks,
+contradicting the immutability of shared state (§0.3), and it would be
+exactly the process-global mutable cell that §16.10 forbids gateways
+to launder through C — achieved without C. With constants only, the impure leaves
 of the purity analysis (gateways and `is separate` slots) are complete
 by construction (§0.2).
 
@@ -403,11 +403,11 @@ gateway (R-12-PRELUDE-5).
 **The problem.** Package constants are evaluated at compile time
 (spec §12.9), and with no package-level variables every package-level
 declaration is a constant, so compile-time evaluation carries real
-weight. The specification did not say what happens when an initialiser
-panics; the step limit was implementation-defined, with an undefined
-"operation" and a compiler flag to raise it, so the same source could
-build under one compiler or setting and fail under another; and nothing
-forbade a `Releasable` constant, which no `with` can consume.
+weight. A specification must say what happens when an initialiser
+panics. A step limit that is implementation-defined, with an undefined
+"operation" and a compiler flag to raise it, lets the same source
+build under one compiler or setting and fail under another. A
+`Releasable` constant is a resource no `with` can consume.
 
 **The chosen solution**. Compile-time evaluation uses the run-time
 core semantics — exact integers, the same range checks, soft-float IEEE
@@ -430,11 +430,11 @@ limit read from the file it governs.
 ## 11. Multi-file packages: file order is unobservable
 
 **The problem.** A package may span several files in its directory
-(§12.11). The specification read them in alphabetical order and called
-any program whose meaning depended on that order "ill-formed", with no
-diagnostic — a miniature of C's "undefined, no diagnostic required".
-Same-named `private` declarations in two sibling files were left
-unspecified: the zones were a union (R-12-MULTIFILE-4) yet `private` was
+(§12.11). Reading them in alphabetical order and calling any program
+whose meaning depends on that order "ill-formed", with no diagnostic,
+would be a miniature of C's "undefined, no diagnostic required".
+Same-named `private` declarations in two sibling files need a rule of
+their own: the zones are a union (R-12-MULTIFILE-4) yet `private` is
 file-local (R-12-VIS-PRIVATE-CROSS-FILE).
 
 **The chosen solution**.
@@ -445,9 +445,10 @@ may not reuse the spelling of a `public` or `internal` name of the same
 package (R-12-MULTIFILE-12, `E_SHADOW`).
 
 **Why.** With pure constants evaluated in dependency order and no
-package-level variables (§9), there is nothing left whose value could
-depend on file order: the "ill-formed" clause described a program that
-can no longer be written, so it is deleted rather than diagnosed.
+package-level variables (§9), there is nothing whose value could
+depend on file order: a program whose meaning depends on it cannot be
+written, so there is nothing to call "ill-formed" and nothing to
+diagnose.
 File-scoped privates let two files keep their own helpers without
 coordinating names; forbidding a private from reusing a package-wide
 name keeps one spelling meaning one thing across the files of a package,
@@ -483,18 +484,17 @@ collection": nothing runs at run time.
 
 ## 13. The namespace is the source tree
 
-**The problem.** Chapter 12 half-trusted the folder structure. It
-offered two disk forms (`Name.brava` or `Name/`), which needed an
+**The problem.** A namespace that half-trusts the folder structure
+collects faults. Two disk forms (`Name.brava` or `Name/`) need an
 ambiguity rule and a precedence rule — Rust's `foo.rs` versus
-`foo/mod.rs` mistake. Roots were searched in order and the first hit
-won, which is Python's shadowing: a user `Math/` on an earlier root
-silently replaced the standard library's. Directory names matched
-package names case-insensitively, so the same tree meant different
-things on NTFS and ext4. The dot was called "organisational, not
-semantic" while children got `internal` access — access open to anyone
-able to create a child directory on any root. Import cycles were
-rejected only by this chapter (§6), and a package's own declaration
-against an imported name was unspecified.
+`foo/mod.rs` mistake. Roots searched in order, the first hit winning,
+are Python's shadowing: a user `Math/` on an earlier root silently
+replaces the standard library's. Directory names matched to package
+names case-insensitively make the same tree mean different things on
+NTFS and ext4. A dot called "organisational, not semantic" while
+children get `internal` access opens that access to anyone able to
+create a child directory on any root. Import cycles and a package's
+own declaration against an imported name each need a rule.
 
 **The chosen solution**. A package is a directory, always; its name is its path
 from its root and the header is a check (R-12-HIER-4). Names match
@@ -516,7 +516,7 @@ exists, the root. Renames and re-exports (Ada, Rust) give one entity
 several names, so a reviewer cannot trace a use to its definition by
 name alone. With one flat resolution set, adding a declaration anywhere
 never changes the meaning of existing code; at worst it stops that code
-compiling. The namespace becomes a pure function of the directory
+compiling. The namespace is a pure function of the directory
 listing, the package headers, the `use` clauses and the manifest:
 computable before any body is parsed, checkable by a small tool, and
 hashable into the build record. Flat names suit a community that

@@ -9,7 +9,7 @@ A complete JSON parser with two layers: a tokeniser built on brava's `Parse` pat
 
 JSON parsing exercises several brava features in combination: union types for the value model, pattern matching with `case`, mutable locals for building sequences, string manipulation, and the `Parse` combinator library for tokenising. The parser is pure — no I/O, no gateway calls — and demonstrates how a real-world parser is structured in brava.
 
-The standard library has its own `Json` package (§20.6, `standard_source/Json/json.brava`), which grew out of this one. This example builds the same thing by hand, so its package is called `MiniJson` and does not clash with the library name.
+The standard library has its own `Json` package (§20.6, `standard_source/Json/json.brava`). This example builds the same thing by hand, so its package is called `MiniJson` and does not clash with the library name.
 
 
 ## Layout

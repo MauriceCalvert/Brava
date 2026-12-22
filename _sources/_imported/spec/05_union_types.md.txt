@@ -20,8 +20,8 @@ union (R-05-DISJOINT-1, R-05-INJECT-1, R-05-COMPOSE-3).
 **Union of existing types.** `type X is A | B | ...` combines types
 already declared: every name around `|` must be a visible type (an
 unknown name is `E_UNRESOLVED_IDENTIFIER`, never a new variant), and
-there are at least two (one name alone is R-05-SYNTAX-2). Composition
-(R-05-COMPOSE-1) is unchanged.
+there are at least two (one name alone is R-05-SYNTAX-2). A member may
+itself be a union (composition, R-05-COMPOSE-1).
 
 ```brava
 type Tally      is 0..1_000

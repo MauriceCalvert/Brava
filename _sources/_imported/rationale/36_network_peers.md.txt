@@ -48,10 +48,10 @@ a child process gets for free: to know who is on the other end.
    run to completion and return a value, as `Process.run` does; a
    program that only asks questions uses no channel.
 
-## 3. What was rejected
+## 3. Rejected alternatives
 
-- **`TcpConnection` as `ByteReader`/`ByteWriter`** (R-17-STREAM-6,
-  retired). It put the socket's mechanics in every program.
+- **`TcpConnection` as `ByteReader`/`ByteWriter`.** It puts the
+  socket's mechanics in every program.
 - **A bounded output channel.** It restores backpressure on the program
   but brings back the single-task deadlock with a peer that also
   writes before it reads.

@@ -6,33 +6,35 @@ verification record, **not** specification — the normative library
 surface in [spec chapter 17](../spec/17_library.md) makes no promise about the
 algorithm, its stability, or its complexity, deliberately, so the
 implementation stays free to change. What follows is the reasoning
-behind the implementation that exists today.
+behind the implementation.
 
 ## The problem
 
-`order_by` originally lowered to an **inline bubble sort** emitted as raw
-LLVM IR by the Go lowerer (`query.go`). It was O(n²) in comparisons,
-re-extracted the key twice per inner iteration (O(n²) key calls), and the
-scalar key path mis-ordered `Real64`/`delta` keys by truncating them
-through `widenToI64`. The job was to replace a bad implementation behind a
-good API — not to add a missing feature.
+`sort` and `order_by` need a sort that is O(n log n) in comparisons,
+extracts each element's key once, and orders every key type exactly.
+An **inline bubble sort** emitted as raw LLVM IR by the Go lowerer
+(`query.go`) meets none of these: it is O(n²) in comparisons,
+re-extracts the key twice per inner iteration (O(n²) key calls), and a
+scalar key path through `widenToI64` mis-orders `Real64`/`delta` keys
+by truncating them. The API is good; the sort behind it has to be.
 
-Two false starts are worth recording because they bound the design (see
-also chapter 15, *What was rejected*):
+Two alternatives bound the design (see also chapter 15, *What was
+rejected*):
 
 - **Hand-emitting the sort as LLVM IR strings in Go.** A correct adaptive
-  merge sort came to ~290 lines of `l.b.Emit(...)` with manual SSA register
-  numbering and basic-block labels. It worked, but it is the highest-risk
+  merge sort takes ~290 lines of `l.b.Emit(...)` with manual SSA register
+  numbering and basic-block labels. It works, but it is the highest-risk
   way to ship a sort: sorts are notoriously easy to get subtly wrong, and
-  the IR is unreadable and untestable. Rejected once the equivalent Brava
-  kernel was shown to compile to the same machine code (see *Codegen*).
+  the IR is unreadable and untestable. It is not adopted because the
+  equivalent Brava kernel compiles to the same machine code (see
+  *Codegen*).
 - **Timsort's run-length stack.** The classic three-run invariant shipped
   *broken* in Java and Python for years (de Gouw et al., 2015, found the
   stack invariant was violated). We do not reproduce it.
 
 ## Cost model
 
-On Brava's substrate the two classic sort costs are lopsided:
+On Brava's runtime the two classic sort costs are lopsided:
 
 - A **move** is a single i64 slot copy — nearly free.
 - A **comparison** is, for a callback key (String/List), an indirect call;
@@ -42,7 +44,7 @@ So the regime is **minimise comparisons**, and cycle-shaving the move loop
 buys little. This is the same split Java draws — primitives (cheap inlined
 compare) → quicksort; object references (`compareTo` callback) → Timsort.
 
-## The substrate
+## The runtime representation
 
 One `List` representation: a contiguous growable array. Header
 `[length@0, capacity@8, data_ptr@16]`; `data_ptr` → `capacity * 8` bytes,
@@ -66,7 +68,7 @@ workaround.
 
 ## The design
 
-A single adaptive **stable merge sort** behind the unchanged
+A single adaptive **stable merge sort** behind the
 `order_by`/`sort` surface, specialised by the *compile-time* element type
 and adaptive to the *run-time* element count.
 
@@ -93,7 +95,7 @@ the length; each run shorter than `minrun` is built by a stable insertion
 sort (the base case — a short list is one insertion pass with zero merges),
 then a bottom-up merge combines runs. We use **plain bottom-up merge over
 fixed-width runs**, *not* a run-length stack: there is no fragile invariant
-to get wrong, which is the whole point after the Timsort history above.
+to get wrong, which is the reason for avoiding Timsort's stack.
 
 **Stability** is held by the `≤`-takes-left discipline: insertion shifts
 only strictly-greater elements, and the merge emits the right run only when
@@ -174,13 +176,10 @@ buffer and permutes `payload` in lockstep (decorate–sort–undecorate); the
 order falls out without reversing the output. `lowerOrderBy`
 (`lower/query.go`) does a single O(n) pre-pass — `copySeqToFresh` copies
 the payload, `sortLevel` extracts each element's key *once* into a
-parallel keys list — then calls the kernel, replacing the former inline
-O(n²) bubble sort that re-extracted the key twice per inner-loop
-iteration. The `key_kind` comes from `seqOrderComparator` via
-`orderByKeyKind`. The key representation is no longer lossy: a `Real64`
-key is stored as the double's bit pattern and ordered under kind 5 /
-`fcmp` (an earlier `fptosi` truncation of such keys is gone),
-a `delta` (i128) key is boxed and ordered under kind 6 (`raw_delta_lt`;
+parallel keys list — then calls the kernel. The `key_kind` comes from
+`seqOrderComparator` via `orderByKeyKind`. The key representation is
+exact: a `Real64` key is stored as the double's bit pattern and ordered
+under kind 5 / `fcmp`, a `delta` (i128) key is boxed and ordered under kind 6 (`raw_delta_lt`;
 full-i128-correct for a key read from a group/class field, bounded
 by the i64 element slot for a bare `List(delta)` key), and a
 group/class key goes through the function-pointer kernel
@@ -191,10 +190,19 @@ first — because the keyed kernel is stable, sorting by k1 then k0 yields
 lexicographic (k0, k1) order with source order as the final tiebreak,
 reusing the single-level kernel with no multi-key machinery.
 
+**Sort anything by anything.** The kernel has a **general
+comparator**: it resolves the key type's `"<"` and calls it through a
+function pointer, with the inlined comparators as the fast path. It
+covers `sort(List(group))`; `Real64` `order_by` keys, exact (kind 5);
+group and class `order_by` keys via `seq_sort_keyed_cmp`; `then_by`
+composite keys as least-significant-level-first stable passes; `delta`
+i128 keys, boxed (kind 6); a stable `order_by_descending`; and the Core
+`Comparable` types as keys.
+
 ## Codegen: the Brava kernel *is* the IR
 
-The reason the readable Brava kernel was chosen over hand-emitted IR is that
-they compile to the same thing. The `is intrinsic` helpers lower 1:1 to one
+The readable Brava kernel is preferred to hand-emitted IR because they
+compile to the same thing. The `is intrinsic` helpers lower 1:1 to one
 LLVM instruction with no call, even at `-O0`:
 
 ```
@@ -234,19 +242,19 @@ In x64, the insertion inner loop is:
     decq    %rbp
 ```
 
-Two honest caveats about codegen:
+Two caveats about codegen:
 
-1. `-O2` did **not** unswitch the `key_kind` dispatch out of the loop. The
+1. `-O2` does **not** unswitch the `key_kind` dispatch out of the loop. The
    scalar path is call-free, but two loop-invariant compares
    (`cmpq $5` / `testq`) remain per element. They are perfectly predicted
    (the value never changes during a sort), so on real hardware they are
    effectively free — but they are in the instruction stream, not gone. To
    erase them one would monomorphise per element type at the lowerer
    (`kind` becomes a constant); that trebles the kernel for an unmeasured
-   gain, so it is deferred. The genuinely unpredictable branch is the
+   gain, so it is deferred. The unpredictable branch is the
    *data-dependent* compare, not the dispatch — that is where a branchless
    merge would help if a profile ever justified it.
-2. `llc` auto-vectorised the copy-left-run-into-scratch step (an SSE
+2. `llc` auto-vectorises the copy-left-run-into-scratch step (an SSE
    `vector.body`) — a bonus from staying in normal LLVM.
 
 ## Correctness argument
@@ -312,35 +320,14 @@ through `bravac`/`opt`/`llc` — that would mean verifying the toolchain,
 which is disproportionate. The credible meaning of "defect-free" here is
 bounded-exhaustive + differential + the structural argument above.
 
-A real bug *was* caught while writing the harness — in the harness, not the
-kernel: a non-`mutable` accumulator makes `append` resolve to the persistent
-form (returns a new list, silently discarded), so the builder returned an
-empty list. Accumulators must be `mutable`, and a `mutable` local cannot be
-returned directly (bind an immutable alias first). A useful reminder that
-the test apparatus needs the same scrutiny as the code.
+The test apparatus needs the same scrutiny as the code. A
+non-`mutable` accumulator makes `append` resolve to the persistent form
+(it returns a new list, silently discarded), so a harness builder
+written that way returns an empty list. Accumulators must be `mutable`,
+and a `mutable` local cannot be returned directly (bind an immutable
+alias first).
 
 ## Future work
-
-**Correctness — "sort anything by anything" — landed.**
-When this chapter was first written, the kernel dispatched only to a *fixed*
-comparator set (`icmp`/`fcmp`/`string_lt`/`seq_lt*`): `delta` (i128) keys
-were truncated, `Real64` in the `order_by` *key* path was
-`fptosi`-truncated, `List(Comparable group).sort` failed loudly, and
-`then_by(field)` was a compile error (`E_UNRESOLVED_IDENTIFIER`). The fix
-proposed here — a **general comparator**: resolve the key type's `"<"` and
-pass it as a function pointer the kernel calls, the inlined comparators
-staying as the fast path, plus untruncated key representation and composite
-keys for `then_by` — was implemented in full: a function-pointer
-comparator for `sort(List(group))`; `Real64` `order_by` keys
-un-truncated (kind 5); group and class `order_by` keys via
-`seq_sort_keyed_cmp`; `then_by` composite keys as
-least-significant-level-first stable passes; `delta` i128 keys boxed
-(kind 6), with the underlying storage truncation fixed; a stable
-`order_by_descending`; and the Core `Comparable` types verified as
-keys. A separate basic-access defect that surfaced while probing —
-`list[i].field` on a list of records panicking `IndexOutOfRange` — was
-fixed first, because the verification depended on it. The design
-sections above describe the post-fix state.
 
 **Performance** — none needed for correctness; each waits for a benchmark:
 
@@ -356,6 +343,6 @@ sections above describe the post-fix state.
 ## See also
 
 - [spec chapter 17](../spec/17_library.md) — the normative (promise-free) library surface.
-- [Chapter 15, *What was rejected*](15_what_was_rejected.md) — bubble sort, Timsort run-stack, hand-IR.
+- [Chapter 15, *Rejected alternatives*](15_what_was_rejected.md) — bubble sort, Timsort run-stack, hand-IR.
 - [Chapter 16, *Safety by construction*](16_safety_by_construction.md) — why the runtime may shed the checks.
 - [Chapter 21, *Floating point*](21_floating_point.md) — the `Real64` / NaN semantics.

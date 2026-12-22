@@ -241,10 +241,10 @@ The reference scenarios use an outer watchdog. The lifecycle cases also
 check an expired startup, a blocked pipe read, a partial frame over a
 live socket, and shutdown after a worker receives EOF. The SQLite runner
 supplies an extra handle to the Brava process and the worker verifies
-that it did not inherit the handle. The four scenarios passed with
-proof checking enabled on Windows and Linux. The Linux run rebuilt the
-runtime in an isolated checkout and retained that checkout's TLS error
-handling for its existing HTTP dependencies. The bounded process and
+that it did not inherit the handle. The four scenarios pass with
+proof checking enabled on Windows and Linux. The Linux qualification
+uses a runtime built in an isolated checkout, with that checkout's TLS
+error handling for its existing HTTP dependencies. The bounded process and
 connection operations are recorded in §17.33.1 and §17.35. `Sql` is the
 first adapter over the common API. It exchanges an atomic batch with a
 database worker so the connection and transaction have one owner and

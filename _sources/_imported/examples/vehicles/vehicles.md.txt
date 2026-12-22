@@ -41,9 +41,9 @@ car with 4 wheels and 150 hp
 
 ## Status
 
-Builds and runs; the output is the three lines above. Imported classes,
-composed contracts and class arguments are all supported, so `main` calls the
-generics directly and `Car` lists only `MotorVehicle`.
+Builds and runs; the output is the three lines above. `main` calls the
+generics directly, and `Car` lists only `MotorVehicle`: composing
+`MotorVehicle is Vehicle` makes every `Car` a `Vehicle` as well.
 
 ## Which tool for which job
 

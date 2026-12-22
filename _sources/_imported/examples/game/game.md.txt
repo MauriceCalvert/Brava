@@ -94,7 +94,7 @@ Adding a new `CommandKind` without handling it is a compile error.
 | Gateway (escape hatch) | Sub-microsecond concurrent access required | Gateway call overhead; purity lost |
 
 
-## The honest limitation
+## The limitation
 
 If you need multiple writers with sub-millisecond concurrent access and read-your-own-writes semantics on the same data structure — a lock-free concurrent hash map, for example — brava cannot express this. The solution is a gateway wrapping a C implementation. For game engines, this case rarely arises.
 

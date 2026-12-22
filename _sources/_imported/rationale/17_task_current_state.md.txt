@@ -3,7 +3,7 @@
 A handful of cross-cutting concerns — the panic sink stack, the
 active locale, the per-task default random generator, log routing,
 trace spans — are readable from anywhere in a task without being
-threaded through every signature. Brava names this mechanism
+passed through every signature. Brava names this mechanism
 **task-current state**: a per-task slot table owned by a closed
 family of privileged packages.
 
@@ -195,7 +195,7 @@ right and stays.
 - It is a per-task slot table with named API surfaces. The
   privileged packages and their entry points are visible at the
   call site: `Panic.register` is a function call, `Locale.current()`
-  is a function call. The slot itself is not threaded through every
+  is a function call. The slot itself is not passed through every
   signature; the call into the package is.
 
 - It is a property of the per-task runtime structure. The scheduler
