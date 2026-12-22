@@ -432,8 +432,8 @@ func (l *lowerer) registerBuiltinResultLayout() {
 // 51 / finding #42 gap A — used by lowerConstructor to apply declared
 // defaults to omitted slots.
 //
-// Brief 53: parametric groups (len(d.Params) > 0) are no longer
-// skipped — TkTypeParam-typed fields lower to i64 (the uniform
+// Brief 53: parametric groups (len(d.Params) > 0) are
+// included — TkTypeParam-typed fields lower to i64 (the uniform
 // parametric slot width) and a single layout entry serves every
 // instantiation. See LLVMType in lower/ir/types.go for the rationale.
 // constInits maps a package's constant names to their initialiser
@@ -530,8 +530,8 @@ func packageConstInits(pkg *parse.Package) map[string]parse.Expr {
 // omit a defaulted field write the declared initialiser into the
 // slot rather than leaving garbage memory.
 //
-// Brief 53: parametric classes (len(d.Params) > 0) are no longer
-// skipped — TkTypeParam-typed fields lower to ptr (matching
+// Brief 53: parametric classes (len(d.Params) > 0) are
+// included — TkTypeParam-typed fields lower to ptr (matching
 // LLVMType's default for the parametric kind). One layout entry
 // serves every instantiation; receivers of all instantiated forms
 // share the same struct shape, and the boundaries between concrete

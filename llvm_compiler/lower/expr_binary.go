@@ -65,7 +65,7 @@ func (l *lowerer) lowerBinary(x *parse.BinaryExpr) value {
 	// tests its operands directly (finding #47 M1); any other range value
 	// — a `T'range`, a Range(T) binding, parameter, field or call result
 	// — tests the bounds the value carries (finding #1075; the bounds
-	// used to be folded from a binding's initialiser, finding #242).
+	// are not folded from a binding's initialiser, finding #242).
 	if x.Op == scan.KW_IN {
 		if rng, ok := x.Right.(*parse.RangeExpr); ok && !l.isWideRangeExpr(rng) {
 			return l.lowerInLiteralRange(x.Left, rng)
@@ -607,8 +607,7 @@ func (l *lowerer) emitInI128(v, lo, hi string) value {
 //     ±∞ (R-02-FLOAT-CEILING); both are compile-time obligations with no
 //     run-time backstop (R-02-FLOAT-REPRO-1, R-02-FLOAT-REPRO-2 item 6).
 //
-// Finding #62 introduced the IEEE-only form; finding #67 M2 broadened it to
-// the declared range.
+// The check covers the IEEE form and the declared range (findings #62, #67 M2).
 func (l *lowerer) emitApproxResultChecks(resultReg string, approxTy *check.TypeInfo) {
 	if approxTy != nil && approxTy.HasRealBounds {
 		lowBits := math.Float64bits(approxTy.RealLow)
@@ -1849,8 +1848,8 @@ func (l *lowerer) collCompareV(op scan.TokenKind, st, stc *check.TypeInfo, lhs, 
 					eqFn = "@brava_rt_coll_eq_seq"
 				}
 				// Finding #407: List VALUES (Strings among them) compare
-				// by content via the kind-aware runtime walk — the legacy
-				// pair compared value slots raw (pointer identity).
+				// by content via the kind-aware runtime walk, not by
+				// value-slot pointer identity.
 				valTy := st.Value
 				if valTy == nil && len(st.Params) > 1 {
 					valTy = st.Params[1]

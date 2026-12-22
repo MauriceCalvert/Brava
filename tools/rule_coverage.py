@@ -6,7 +6,7 @@ the path given as the first argument (default: stdout). Exits 1 when the uncover
 exceeds the recorded ceiling. Read-only; no compiler is run.
 """
 import re, sys, pathlib
-# Lower this ceiling when previously uncovered rules gain fixture directories.
+# Lower this ceiling when uncovered rules gain fixture directories.
 MAX_UNCOVERED = 173
 
 root = pathlib.Path(__file__).resolve().parent.parent

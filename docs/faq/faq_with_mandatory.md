@@ -106,7 +106,7 @@ production, under load, and are difficult to diagnose.
 ### 2. Ownership is confined to resources, and lifetime is visible
 
 Rust applies ownership to every value. Brava applies it to one
-contract: `Releasable` is the only genuine state in sequential Brava,
+contract: `Releasable` is the only mutable state in sequential Brava,
 since every other value is immutable and freely copyable. Confining
 single ownership to that contract keeps the analysis small — a
 per-path count of owners, much like definite-assignment checking —

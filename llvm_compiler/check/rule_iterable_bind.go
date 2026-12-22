@@ -54,8 +54,7 @@ func (c *checker) typeRangeIterableBinds(e parse.Expr, to *TypeInfo) (ok, handle
 // (R-06-ITER-1), a Map (its KeyValue(K, V) entries, R-17-MAP-9). A
 // channel end is not Iterable (finding #1026). A value of any other type — a scalar, an enumeration
 // value, a Boolean, a group, a union, an optional, a function — is not
-// Iterable and is rejected (E_TYPE at the binding): it used to be
-// accepted and fault when the callee walked it as a List.
+// Iterable and is rejected (E_TYPE at the binding).
 func (c *checker) iterableBinds(e parse.Expr, from, to *TypeInfo) (ok, handled bool) {
 	if !IsIterableContract(c.cr, to) || from.Kind == TkContract || from.Kind == TkTypeParam {
 		return false, false

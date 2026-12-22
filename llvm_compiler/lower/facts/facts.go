@@ -391,11 +391,11 @@ func Unreachable(why Fact, at Provenance) Promise {
 // stack's bound word (R-15-CAT-8; gs:[0x1478] on Windows, the thread
 // control block's word on Linux): plain, resting on S1, so that LLVM may
 // merge it with another read of the word or move it where no write it can
-// see intervenes, and the prologue no longer makes every function opaque to
+// see intervenes, and the prologue does not make every function opaque to
 // attribute inference. A plain read promises that no write LLVM cannot see
 // races with it and that its value does not change between writes LLVM
 // sees: S1 holds both (derivations.md). Reduced (mode `none`, which keeps
-// no reducible promise) the read is volatile, as before S1.
+// no reducible promise) the read is volatile.
 func StackBoundVolatile(reduced bool) bool {
 	return reduced
 }

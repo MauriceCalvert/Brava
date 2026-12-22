@@ -215,8 +215,8 @@ a return type is synchronous request-response, answered with the
 default), `drop`, or `overwrite` — fixes the full-buffer policy at
 compile time.
 
-The foreign library's mental model is unchanged: register a function
-pointer, call it when events happen. The Brava programmer's mental
+The foreign library's model is unchanged: register a function
+pointer, call it when events happen. The Brava programmer's
 model is unchanged: receive from a typed channel. The compiler-built
 trampoline bridges the two.
 
@@ -229,7 +229,7 @@ no impedance mismatch in between.
 
 ## 5. `use Hardware` confinement
 
-**The chosen solution.** Hardware-shaped types — `Int8` through
+**The chosen solution.** Hardware types — `Int8` through
 `Int64`, `Uint8` through `Uint64`, `Float32`, `Float64`, the `Vec*`
 SIMD family, `Pointer` — live in `Hardware`, usable only inside
 gateways. `use Hardware` is valid in a gateway and a compile error in a
@@ -389,7 +389,7 @@ call and the runtime's thread pool coordinate directly.
 A real-time concern that affects every language with concurrent tasks:
 when a high-priority task's gateway call queues behind a low-priority
 task's gateway call, the high-priority task waits. Brava's position
-(Chapter 10 §12): be honest about it. The gateway's own scheduler
+(Chapter 10 §12): state it plainly. The gateway's own scheduler
 (typically the OS) determines the queue order. Brava does not wrap
 gateway calls in priority-inheritance locks because it does not know
 which gateway calls are coarse-grained blockers (a `read` on a stream

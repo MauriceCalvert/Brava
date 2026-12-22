@@ -4,8 +4,8 @@
 
 Up: [`standard_source/`](../README.md) · [Repository README](../../README.md)
 
-TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and fail-closed rules apply with the roles swapped (R-17-NET-4).
+TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and refusal rules apply with the roles swapped (R-17-NET-4).
 
 | Name | Description |
 |---|---|
-| [`net_tls_server.brava`](net_tls_server.brava) | TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and fail-closed rules apply with the roles swapped (R-17-NET-4). |
+| [`net_tls_server.brava`](net_tls_server.brava) | TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and refusal rules apply with the roles swapped (R-17-NET-4). |

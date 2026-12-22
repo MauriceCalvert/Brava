@@ -20,11 +20,9 @@
 // Finding #61: classes do reach the binary-op dispatch site, but
 // the binary-op site has no overload-resolution machinery —
 // `cr.Overload` is keyed by `*parse.CallExpr`, not `*parse.BinaryExpr`.
-// So a class with a user-supplied `function "=="` lowered to the
-// default ptr-compare until dispatchUserBinop was added as a second-
-// chance lookup against `funcByDecl`. The original "out of scope"
-// note above was an under-checked assumption (no chapter-6 fixture
-// invoked a class `==` at runtime, so the gap stayed silent).
+// So a class with a user-supplied `function "=="` reaches
+// dispatchUserBinop, a second-chance lookup against `funcByDecl`; without
+// it the operator would lower to the default ptr-compare.
 
 package lower
 
@@ -626,8 +624,7 @@ func (l *lowerer) dispatchUserBinop(lhs, rhs value, ti *check.TypeInfo, opName s
 	}
 	// Finding #414: direct ==/<>/< on CONSUMED stdlib class values
 	// (e.g. Duration) — the operator body lives in the extern package;
-	// resolve it there. Previously these fell through to the pointer
-	// icmp and compared identity silently.
+	// resolve it there (a pointer icmp would compare identity silently).
 	if m, ok := l.externClassOpMangled(ti, opName); ok {
 		la := coerce(l.b, lhs, "ptr")
 		rb := coerce(l.b, rhs, "ptr")

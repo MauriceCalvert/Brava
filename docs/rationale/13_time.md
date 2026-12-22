@@ -76,7 +76,7 @@ spent:   Duration = elapsed(started)
 on a monotonic clock never is: the type states it. The cost is that
 subtraction is not total, so the library offers the total forms
 instead — `elapsed(since)` and `remaining(until)` — and there is no
-`Instant - Instant`. The one place a signed difference is genuinely
+`Instant - Instant`. The one place a signed difference is
 needed, the distance between two recorded Timestamps, gets its own
 type, so the sign cannot leak into waits.
 
@@ -157,7 +157,7 @@ not rely on that.)
 `sleep(d)`, `sleep_until(i)` and `select … timeout(d)` all measure
 Instant time. They never wake early and may wake arbitrarily late:
 Brava's tasks are soft real-time (spec §13.10), so lateness cannot be
-bounded, and the only fact a provider can honestly state is its timer
+bounded, and the only fact a provider can state is its timer
 granularity. Waiting for a wall-clock time is a library function,
 `sleep_until_timestamp(t)`, which waits on Instant time in halving
 steps and re-reads the Timestamp clock, so it never returns before `t`
@@ -253,7 +253,7 @@ checked, one built from literals is proven.
 `DailyTime` convert without rounding in either direction.
 
 **Why `@Timestamp`, and why `Timestamp`.** An occurrence may lie beyond the
-civil range, which ends in 9999: the honest result is "none", and a
+civil range, which ends in 9999: the correct result is "none", and a
 saturated value would make a loop that waits for it spin. An `Instant` has
 no epoch, no date and no zone (R-17-CLOCK-12), so it cannot say when a
 time of day next occurs; the argument is a `Timestamp`, which a program

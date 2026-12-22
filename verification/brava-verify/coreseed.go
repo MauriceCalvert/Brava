@@ -17,9 +17,9 @@ import (
 
 // The Core seed.
 //
-// Every fixture build used to compile, lower and optimise the Core units it
-// loads into its own scratch directory: about half of a six-second build for
-// a small program. bravac already knows how to reuse a unit it finds in the
+// A fixture build that compiled, lowered and optimised the Core units it
+// loads into its own scratch directory would spend about half of a six-second
+// build on them for a small program. bravac already knows how to reuse a unit it finds in the
 // output directory (tryCacheHitSkip: the same sources, dependency
 // interfaces, compiler binary and build configuration, checked against the
 // unit's recorded hashes), so the verifier starts each build with the Core

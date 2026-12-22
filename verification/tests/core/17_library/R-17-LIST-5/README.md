@@ -9,7 +9,21 @@ Conformance fixtures for rule `R-17-LIST-5`, defined in [its specification chapt
 | Name | Description |
 |---|---|
 | [`aggregate_element_equality.brava`](aggregate_element_equality.brava) | Compiles and runs to the expected output (checks R-17-LIST-5). |
+| [`neg_approx_list.brava`](neg_approx_list.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_approx_list_unequal.brava`](neg_approx_list_unequal.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_approx_set.brava`](neg_approx_set.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_group_float_field.brava`](neg_group_float_field.brava) | Is rejected (checks R-17-LIST-5, R-06-BUILTIN-1, R-04-CONTRACT-10, R-05-CONTRACT-3). |
+| [`neg_group_not_equatable.brava`](neg_group_not_equatable.brava) | Is rejected (checks R-17-LIST-5, R-06-BUILTIN-1, R-04-CONTRACT-10, R-05-CONTRACT-3). |
+| [`neg_map_key_optional.brava`](neg_map_key_optional.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_map_of_list_of_group.brava`](neg_map_of_list_of_group.brava) | Is rejected (checks R-17-LIST-5, R-06-BUILTIN-1, R-04-CONTRACT-10, R-05-CONTRACT-3). |
+| [`neg_map_value.brava`](neg_map_value.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_nested_list.brava`](neg_nested_list.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_nested_optional.brava`](neg_nested_optional.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_optional_list.brava`](neg_optional_list.brava) | Is rejected (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6, R-06-BUILTIN-2, R-00-SEM_EQ-2). |
+| [`neg_union_payload.brava`](neg_union_payload.brava) | Is rejected (checks R-17-LIST-5, R-06-BUILTIN-1, R-04-CONTRACT-10, R-05-CONTRACT-3). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-17-LIST-5). |
+| [`pos_declared_equatable.brava`](pos_declared_equatable.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-06-BUILTIN-1, R-05-CONTRACT-3). |
+| [`pos_nested_equatable.brava`](pos_nested_equatable.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6). |
 | [`run_equality_every_position.brava`](run_equality_every_position.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-HASH-5). |
 | [`run_nested_collection_equality.brava`](run_nested_collection_equality.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-SET-5, R-17-MAP-6). |
 | [`run_reference_agreement.brava`](run_reference_agreement.brava) | Compiles and runs to the expected output (checks R-17-LIST-5, R-17-LIST-9, R-17-SET-5, R-17-MAP-6, R-06-HASH-5). |

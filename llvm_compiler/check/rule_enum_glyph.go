@@ -299,8 +299,7 @@ func (c *checker) ruleRangeExcept(n parse.Node) {
 // enumeration (`"B"`, `Base("B")`), or the static `T'code(n)` of a code
 // enumeration (R-02-CODE-3, E_GLYPH_NOT_MEMBER when n numbers no member).
 // Anything else — a bare number, a run-time expression — is no member and
-// is rejected with E_EXCEPT; such operands used to be skipped silently,
-// leaving the member in the subset.
+// is rejected with E_EXCEPT.
 func (c *checker) exceptMemberOrdinal(e parse.Expr, ti *TypeInfo) (int64, bool) {
 	byName := func(name string) (int64, bool) {
 		for i, n := range ti.EnumNames {

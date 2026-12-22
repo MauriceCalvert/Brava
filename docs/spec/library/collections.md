@@ -237,7 +237,12 @@ type's own `==`, and unequal otherwise. Two empty Lists are equal, and
 an empty List is unequal to every non-empty one. A List of Lists is
 equal by this rule applied at each level, so the inner Lists are
 compared by count and then by element. `<>` is `not (a == b)`
-(R-00-SEM_EQ-2). Requires `T: Equatable`. The compiler provides `==` and
+(R-00-SEM_EQ-2). Requires `T: Equatable`: `==` and `<>` on a List, Set or Map are
+accepted when the element, member, key and value types, at every level of
+nesting through Lists, Sets, Maps and union payloads, satisfy Equatable
+(R-06-BUILTIN-1), and refused otherwise (`E_CONTRACT_MISSING`): an
+optional `@T`, an approximate real (R-06-BUILTIN-2, R-00-SEM_EQ-2), and a
+group or class that does not list Equatable are not Equatable. The compiler provides `==` and
 `<>`; no Brava body is written for them (R-06-HASH-5). For Lists of
 scalar elements and Lists of those Lists, comparison reads every pair
 at each level of equal length. The position of a differing element does

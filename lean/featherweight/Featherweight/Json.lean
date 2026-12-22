@@ -38,7 +38,7 @@ deriving instance ToJson, FromJson for Fn
 deriving instance ToJson, FromJson for Gateway
 deriving instance ToJson, FromJson for Program
 
-/-- Earlier programs omit the optional panic site. Keep their encoding valid. -/
+/-- A program may omit the optional panic site; its encoding stays valid. -/
 private partial def withSiteDefaults : Json → Json
   | .arr xs => .arr (xs.map withSiteDefaults)
   | .obj fields =>

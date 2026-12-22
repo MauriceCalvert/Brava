@@ -214,7 +214,7 @@ type flags struct {
 	capture func(tool string, args ...string) (string, error)
 	// fakeTools: runner is a test's fake, which runs no tool and prints
 	// nothing, so the link's frame remarks are absent by construction
-	// (checkFrames fails closed on their absence otherwise).
+	// (checkFrames refuses a link without them otherwise).
 	fakeTools bool
 	// toolTimeout bounds each external tool run (opt, llc, lld-link,
 	// llvm-dlltool) when runner is the default. On expiry the tool's
@@ -304,9 +304,9 @@ func lowerWarningLines(modPath string, diags []string) []string {
 }
 
 // lowerErrorLines formats the lowerer's accumulated diagnostics as hard
-// E_LOWER error lines — the finding #289 flip's default surfacing. A
-// lowering fold (unknown call/ident, missing layout, …) is no longer a
-// silent zero/null placeholder but an honest compile failure (§0
+// E_LOWER error lines — the finding #289 default surfacing. A
+// lowering fold (unknown call/ident, missing layout, …) is not a
+// silent zero/null placeholder but a compile failure (§0
 // verifiability). Path-only, like the warning shape.
 func lowerErrorLines(modPath string, diags []string) []string {
 	if len(diags) == 0 {
@@ -550,6 +550,11 @@ type compiledFile struct {
 	// (R-12-MULTIFILE-13); a unit compiled from source has it from its
 	// CheckResult (referenceList)
 	refs []pkgiface.RefDef
+	// storeT is when the unit was stored in compiledFiles and lowerT when it
+	// finished its checks and proofs, on the compile's clock (compileContext.clock):
+	// a unit is lowered against the units stored before lowerT
+	// (collectStdlibExterns)
+	storeT, lowerT int
 }
 
 // compileContext is the per-invocation cache + flags shared by the
@@ -628,6 +633,55 @@ type compileContext struct {
 	// position in a generic body read from an interface names the line of
 	// the unit's source (interfaceUnit, compileContext.place).
 	interfaceTexts map[string]interfaceText
+	// deferCodegen: while the program's units are being checked (and proven),
+	// a unit that passed does not go on to lowering and optimisation: it joins
+	// pending, and runPending lowers them in the order they were checked once
+	// every unit has passed, so a build that fails in one stage does no work of
+	// a later stage for any unit (BL-2)
+	deferCodegen bool
+	pending      []*compiledFile
+	// clock orders the units' stores and completions; ordered is set once
+	// the pending units are being lowered
+	clock   int
+	ordered bool
+}
+
+// store records a checked unit in compiledFiles under key.
+func (ctx *compileContext) store(key string, cf *compiledFile) {
+	ctx.clock++
+	cf.storeT = ctx.clock
+	ctx.compiledFiles[key] = cf
+}
+
+// runPending lowers, optimises and writes every unit that passed the checks
+// and proofs, in the order they were checked.
+func (ctx *compileContext) runPending() error {
+	ctx.deferCodegen = false
+	ctx.ordered = true
+	pending := ctx.pending
+	ctx.pending = nil
+	for _, cf := range pending {
+		if err := ctx.codegenLocked(cf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// codegenLocked is codegenUnit for a unit whose checks ended earlier: a Core
+// unit in the shared cache is built by one compile at a time, and what
+// another compile made meanwhile is reused (reuseCachedObject).
+func (ctx *compileContext) codegenLocked(cf *compiledFile) error {
+	f := ctx.flags
+	if cf.isStdlib && f.coreCache != "" && f.out != "" && !f.checkOnly && !f.emitCore && !f.stopAfterIR {
+		unlock, err := coreCacheLock(stdlibOutDir(ctx), cf.stem)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	_, err := codegenUnit(cf, ctx)
+	return err
 }
 
 // interfaceText is the Brava text interfaceUnit checked a unit from.
@@ -811,16 +865,7 @@ func compile(srcPath string, f flags) error {
 		inProgress:    make(map[string]bool),
 		Manifest:      manifest,
 	}
-	info, statErr := os.Stat(srcPath)
-	if statErr != nil {
-		return statErr
-	}
-	var user *compiledFile
-	if info.IsDir() {
-		user, err = compilePackageDir(srcPath, ctx, false)
-	} else {
-		user, err = compileOne(srcPath, ctx, false)
-	}
+	user, err := compileProgram(srcPath, ctx)
 	if err != nil {
 		return err
 	}
@@ -860,6 +905,31 @@ func compile(srcPath string, f flags) error {
 		return err
 	}
 	return linkAll(user, ctx, f)
+}
+
+// compileProgram checks and proves the program's units, the entry unit and
+// those it uses, then lowers and optimises them: a failure of one stage stops
+// the build before any unit reaches the next, the costlier one (BL-2).
+func compileProgram(srcPath string, ctx *compileContext) (*compiledFile, error) {
+	f := ctx.flags
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	var user *compiledFile
+	ctx.deferCodegen = !f.checkOnly && !f.emitCore && !f.oirSpike && !f.oirCoverage && !f.runtimeUnit && ctx.runtimeDir == ""
+	if info.IsDir() {
+		user, err = compilePackageDir(srcPath, ctx, false)
+	} else {
+		user, err = compileOne(srcPath, ctx, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.runPending(); err != nil {
+		return nil, err
+	}
+	return user, nil
 }
 
 // enumerateBravaSources lists every `.brava` file directly in dirPath
@@ -1097,7 +1167,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 			return nil, err
 		}
 		if cf != nil && (!ctx.runtimeUnitAt(cacheKey) || ctx.reuseUnitFacts(stdlibOutDir(ctx), stem)) {
-			ctx.compiledFiles[cacheKey] = cf
+			ctx.store(cacheKey, cf)
 			return cf, nil
 		}
 	}
@@ -1165,7 +1235,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 		isStdlib:      isStdlib,
 		publicSymbols: extractPublicSymbols(pkgScope, cr),
 	}
-	ctx.compiledFiles[cacheKey] = cf
+	ctx.store(cacheKey, cf)
 
 	// A Core unit compiled into the shared cache is proven there, once
 	// (R-00-VERIFY-9): every program reusing it reads its record.
@@ -1212,6 +1282,37 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	if f.checkOnly {
 		return cf, nil
 	}
+	if ctx.deferCodegen {
+		// a unit that uses this one hashes its interface into the record that
+		// lets it be read from its interface (collectDeps), so the interface
+		// is written now; lowering waits for every unit's checks (runPending)
+		if isStdlib && f.out != "" && !f.stopAfterIR {
+			outDir := stdlibOutDir(ctx)
+			if err := os.MkdirAll(outDir, 0o755); err != nil {
+				return nil, err
+			}
+			if _, _, _, err := writeUnitInterface(cf, ctx, outDir); err != nil {
+				return nil, err
+			}
+		}
+		// the typed collections the lowering instantiates are checked with
+		// the rest, in the place they were loaded when lowering followed each
+		// unit's checks
+		loadTypedCollections(pkg, ctx)
+		ctx.clock++
+		cf.lowerT = ctx.clock
+		ctx.pending = append(ctx.pending, cf)
+		return cf, nil
+	}
+	return codegenUnit(cf, ctx)
+}
+
+// codegenUnit lowers the checked and proven unit cf, optimises it and writes
+// its artefacts: the stages that cost most, run only once the program's
+// units have passed the cheaper ones.
+func codegenUnit(cf *compiledFile, ctx *compileContext) (*compiledFile, error) {
+	f := ctx.flags
+	cacheKey, stem, pkg, isStdlib := cf.srcPath, cf.stem, cf.pkg, cf.isStdlib
 
 	// Brief 45: link the user program against every stdlib that has
 	// already been compiled in this invocation.
@@ -1234,11 +1335,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	// lowerer instantiates RuntimeCollections' generic operations per
 	// element type, so every unit that lowers loads the package. A build
 	// whose roots lack it keeps the untyped runtime calls.
-	if pkg.Name != lower.TypedCollPackage {
-		if _, lerr := (&driverLoader{ctx: ctx}).LoadPackage([]string{lower.TypedCollPackage}); lerr != nil && os.Getenv("BRAVA_DEBUG_RC") != "" {
-			fmt.Fprintln(os.Stderr, "RuntimeCollections:", lerr)
-		}
-	}
+	loadTypedCollections(pkg, ctx)
 	// A used package whose cached object is current is not lowered again:
 	// its .obj, .bc and .ll were built from the same sources, dependency
 	// interfaces and compiler (needsRecompile, the finding #80 M3a check),
@@ -1256,7 +1353,31 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 			return cf, nil
 		}
 	}
-	externs := collectStdlibExterns(ctx, cacheKey)
+	ll, lopts, err := lowerUnit(cf, ctx)
+	if err != nil {
+		return nil, err
+	}
+	return writeUnit(cf, ctx, ll, lopts)
+}
+
+// loadTypedCollections loads the typed collection operations the lowerer
+// instantiates (docs/notes/collections_monomorphisation.md): every unit that
+// lowers loads the package. A build whose roots lack it keeps the untyped
+// runtime calls.
+func loadTypedCollections(pkg *parse.Package, ctx *compileContext) {
+	if pkg.Name != lower.TypedCollPackage {
+		if _, lerr := (&driverLoader{ctx: ctx}).LoadPackage([]string{lower.TypedCollPackage}); lerr != nil && os.Getenv("BRAVA_DEBUG_RC") != "" {
+			fmt.Fprintln(os.Stderr, "RuntimeCollections:", lerr)
+		}
+	}
+}
+
+// lowerUnit lowers the unit cf to its module text, against the units
+// compiled before it, and checks the text (W1/W2).
+func lowerUnit(cf *compiledFile, ctx *compileContext) (string, lower.Options, error) {
+	f := ctx.flags
+	cacheKey, pkg, cr, isStdlib := cf.srcPath, cf.pkg, cf.cr, cf.isStdlib
+	externs := collectStdlibExterns(ctx, cacheKey, cf)
 	// Finding #123 M1: thread the resolved target triple so the
 	// Platform package's compile-time constants fold to literals.
 	triple := ""
@@ -1287,11 +1408,11 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	lopts.Core = isStdlib
 	mode, err := ir.ParseMode(f.promises)
 	if err != nil {
-		return nil, fmt.Errorf("bravac: %v", err)
+		return "", lopts, fmt.Errorf("bravac: %v", err)
 	}
 	lopts.Promises = mode
 	if err := loopOptions(f, &lopts); err != nil {
-		return nil, err
+		return "", lopts, err
 	}
 	lopts.InstructionSet = f.targetRecord().Set
 	if lopts.Runtime {
@@ -1301,7 +1422,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	} else {
 		rec, err := ctx.runtimeRecord()
 		if err != nil {
-			return nil, err
+			return "", lopts, err
 		}
 		lopts.RuntimeFacts = rec
 	}
@@ -1310,15 +1431,23 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	case "counted":
 		lopts.KeepWideBoxes = true
 	default:
-		return nil, fmt.Errorf("bravac: -rc-free=%q: the settings are \"counted,wide\" and \"counted\"", f.rcFree)
+		return "", lopts, fmt.Errorf("bravac: -rc-free=%q: the settings are \"counted,wide\" and \"counted\"", f.rcFree)
 	}
 	ll, lowerDiags := lower.LowerWithOptions(pkg, cr, externs, triple, lopts)
-	// Finding #265 phase 1 plumbed the lowerer's diagnostics (l.errors)
-	// through to the driver; the finding #289 flip lands phase 2 — they are
-	// now a **hard E_LOWER by default**. A lowering fold (unknown call/ident,
-	// missing variant layout/field, …) used to fold to a zero/null
-	// placeholder and compile silently, going wrong at runtime; it is now an
-	// honest compile failure (§0 verifiability). --warn-lowering is the
+	ll, err = checkLowered(cf, ctx, ll, lowerDiags, lopts)
+	return ll, lopts, err
+}
+
+// checkLowered turns the lowerer's diagnostics into the build's failure (or,
+// under --warn-lowering, its warnings), appends the floor-sink fragment to
+// the program and checks the module against the Store principle.
+func checkLowered(cf *compiledFile, ctx *compileContext, ll string, lowerDiags []string, lopts lower.Options) (string, error) {
+	f := ctx.flags
+	pkg, isStdlib := cf.pkg, cf.isStdlib
+	// The lowerer's diagnostics (l.errors, findings #265 and #289) are a
+	// **hard E_LOWER by default**. A lowering fold (unknown call/ident,
+	// missing variant layout/field, …) is a compile failure, not a
+	// zero/null placeholder that goes wrong at runtime (§0 verifiability). --warn-lowering is the
 	// opt-out: it downgrades to non-fatal W_LOWER warnings, the shape the
 	// fold-enumeration sweep consumes. The lowerer carries no source
 	// positions, so both shapes print path-only.
@@ -1337,7 +1466,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 			for _, line := range lowerErrorLines(modPath, lowerDiags) {
 				fmt.Fprintln(os.Stderr, line)
 			}
-			return nil, fmt.Errorf("%s: lowering produced %d unlowered construct(s) [E_LOWER]",
+			return "", fmt.Errorf("%s: lowering produced %d unlowered construct(s) [E_LOWER]",
 				modPath, len(lowerDiags))
 		}
 	}
@@ -1346,7 +1475,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	// panic_walk calls @brava_floor_deliver through its Program gateway
 	// binding (Runtime/panic.brava); every linked user program supplies a
 	// definition that tail-calls the catalogue variant chosen by
-	// ctx.Manifest.PanicSink. Gating on f.link skips emission for
+	// ctx.Manifest.PanicSink. Testing f.link skips emission for
 	// the runtime build (rt.bat: --stop-after-ir, no link), for
 	// stdlib sub-compiles (linkAll never invokes them on their own),
 	// and for check-only / IR-only test runs that never reach the
@@ -1355,7 +1484,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	if !isStdlib && f.link {
 		frag, err := emitFloorDeliverFragment(ctx)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		ll += frag
 		ll = defineProven(ll)
@@ -1366,7 +1495,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 		// surfaces in compile-only builds (the fragment itself is only
 		// emitted on the link path above).
 		if _, err := resolveUserFloorSink(ctx, ctx.Manifest.PanicSink.UserClass); err != nil {
-			return nil, err
+			return "", err
 		}
 	}
 
@@ -1382,9 +1511,17 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 		for _, m := range v {
 			fmt.Fprintf(os.Stderr, "%s: internal error E_STORE: %s\n", modPath, m)
 		}
-		return nil, fmt.Errorf("%s: %d violation(s) of the Store principle (W1/W2, docs/spec/design/rc_reliability.md section 3) [E_STORE]", modPath, len(v))
+		return "", fmt.Errorf("%s: %d violation(s) of the Store principle (W1/W2, docs/spec/design/rc_reliability.md section 3) [E_STORE]", modPath, len(v))
 	}
 
+	return ll, nil
+}
+
+// writeUnit writes the lowered module ll of cf and its interface, optimises
+// it to its bitcode and records the hashes later builds reuse it by.
+func writeUnit(cf *compiledFile, ctx *compileContext, ll string, lopts lower.Options) (*compiledFile, error) {
+	f := ctx.flags
+	stem, pkg, isStdlib := cf.stem, cf.pkg, cf.isStdlib
 	if f.out == "" {
 		if isStdlib {
 			return cf, nil
@@ -1421,22 +1558,7 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 	// objects never carry the fragment, so their hash — and the M3a/M3b
 	// stdlib cache path — is left untouched.
 	if !isStdlib {
-		srcSetHash = linkModeSourceHash(srcSetHash, f.link)
-		// the callback table the fragment defines is as long as the build
-		// declares (R-16-CB-18)
-		if n := callbackValues(ctx); f.link && n > 0 {
-			sum := sha256.Sum256([]byte(srcSetHash + "|callback-values:" + strconv.Itoa(n)))
-			srcSetHash = hex.EncodeToString(sum[:])
-		}
-		// and the memory region the program's object defines the size of
-		if n, fixed := memoryRegion(ctx), memoryRegionFixed(ctx); f.link && (n > 0 || fixed) {
-			srcSetHash = memoryRegionCacheKey(srcSetHash, n, fixed)
-		}
-		// so does keeping the 128-bit element boxes (-rc-free=counted)
-		if f.rcFree == "counted" {
-			sum := sha256.Sum256([]byte(srcSetHash + "|rc-free:counted"))
-			srcSetHash = hex.EncodeToString(sum[:])
-		}
+		srcSetHash = programObjectHash(srcSetHash, ctx)
 	}
 	sidecarPath := bravai + ".deps"
 
@@ -1502,6 +1624,29 @@ func compileParsed(cacheKey, stem string, pkg *parse.Package, ctx *compileContex
 		return nil, err
 	}
 	return cf, nil
+}
+
+// programObjectHash is the effective source-set hash of the entry unit's
+// object: the hash of its sources with what else its object depends on.
+func programObjectHash(srcSetHash string, ctx *compileContext) string {
+	f := ctx.flags
+	srcSetHash = linkModeSourceHash(srcSetHash, f.link)
+	// the callback table the fragment defines is as long as the build
+	// declares (R-16-CB-18)
+	if n := callbackValues(ctx); f.link && n > 0 {
+		sum := sha256.Sum256([]byte(srcSetHash + "|callback-values:" + strconv.Itoa(n)))
+		srcSetHash = hex.EncodeToString(sum[:])
+	}
+	// and the memory region the program's object defines the size of
+	if n, fixed := memoryRegion(ctx), memoryRegionFixed(ctx); f.link && (n > 0 || fixed) {
+		srcSetHash = memoryRegionCacheKey(srcSetHash, n, fixed)
+	}
+	// so does keeping the 128-bit element boxes (-rc-free=counted)
+	if f.rcFree == "counted" {
+		sum := sha256.Sum256([]byte(srcSetHash + "|rc-free:counted"))
+		srcSetHash = hex.EncodeToString(sum[:])
+	}
+	return srcSetHash
 }
 
 // writeUnitInterface writes the .bravai of the checked unit cf into outDir
@@ -1570,7 +1715,7 @@ func reuseCachedObject(cf *compiledFile, ctx *compileContext) (bool, error) {
 // its interface (interfaceUnit, R-12-MULTIFILE-9) — skipping the source's
 // resolve / check / lower.
 // Returns nil to signal "fall through to the full pipeline" for every
-// uncertain case. The caller has already gated on isStdlib && f.out != ""
+// uncertain case. The caller has already checked isStdlib && f.out != ""
 // && !checkOnly && !stopAfterIR, so the output lives in the stdlib
 // sub-directory.
 func tryCacheHitSkip(cacheKey, stem string, pkg *parse.Package, ctx *compileContext) (*compiledFile, error) {
@@ -1661,7 +1806,7 @@ func tryCacheHitSkip(cacheKey, stem string, pkg *parse.Package, ctx *compileCont
 // pipeline for one source file and returns its compiledFile record.
 // isStdlib selects the output sub-directory (outDir/stdlib for stdlib
 // packages, outDir for the user program) and suppresses link-driven
-// errors. compileOne handles file-form callers (legacy single-file
+// errors. compileOne handles file-form callers (single-file
 // packages and program-unit files); compilePackageDir handles
 // directory-form callers and shares the post-parse pipeline through
 // compileParsed.
@@ -1805,13 +1950,13 @@ func filePackageDecl(f *parse.File) *parse.PackageDecl {
 // Brief 45: the lowerer uses each ExternPkg's CR to read parameter
 // and return types from the stdlib's per-package Symbols table —
 // the user's CR does not carry that information, so threading the
-// stdlib CR through is the load-bearing detail of this helper.
+// stdlib CR through is what this helper is for.
 // The `exclude` cache key is omitted from the result so a package
 // being compiled does not register its own public symbols as externs
 // (which would both declare and define them in one module). Pass "" to
-// exclude nothing (the original user-program behaviour, since the user
-// program unit is not isStdlib and so was never in the set anyway).
-func collectStdlibExterns(ctx *compileContext, exclude string) []lower.ExternPkg {
+// exclude nothing (the user-program case, since the user
+// program unit is not isStdlib and so is never in the set).
+func collectStdlibExterns(ctx *compileContext, exclude string, self *compiledFile) []lower.ExternPkg {
 	if ctx == nil || len(ctx.compiledFiles) == 0 {
 		return nil
 	}
@@ -1844,6 +1989,9 @@ func collectStdlibExterns(ctx *compileContext, exclude string) []lower.ExternPkg
 		if cf == nil || !cf.isStdlib || cf.pkg == nil || cf.cr == nil || k == exclude {
 			continue
 		}
+		if !ctx.visibleTo(cf, self) {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -1854,6 +2002,17 @@ func collectStdlibExterns(ctx *compileContext, exclude string) []lower.ExternPkg
 			IsLibrary: underRoot(cf.srcPath, ctx.stdlibPath), IsRuntime: ctx.runtimeUnitAt(cf.srcPath)})
 	}
 	return out
+}
+
+// visibleTo reports whether the unit other is among the units self is lowered
+// against: those stored by the time self finished its checks. Units are
+// lowered after all are checked (runPending); the clock restores what each
+// saw when lowering followed its own checks.
+func (ctx *compileContext) visibleTo(other, self *compiledFile) bool {
+	if !ctx.ordered || self == nil || self.lowerT == 0 {
+		return true
+	}
+	return other.storeT < self.lowerT
 }
 
 // linkAll invokes lld-link to produce an executable from the user
@@ -2106,7 +2265,7 @@ func (f flags) ltoLevel() string {
 // code folding off (measured: folding gives two frame-table names one
 // address and changes behaviour), dead stripping (with the keep list),
 // and the code generator's options and target features, which a per-unit
-// llc used to take. elf selects ld.lld's spelling over lld-link's.
+// llc takes. elf selects ld.lld's spelling over lld-link's.
 func (f flags) ltoLinkFlags(elf bool) []string {
 	cg := append([]string{f.targetRecord().Mattr()}, llcCodegenFlags...)
 	var out []string
@@ -2217,7 +2376,7 @@ func checkFrames(frames map[string]int64, inputs []string) error {
 		}
 	}
 	if len(reserved)+len(limit) > 0 && len(frames) == 0 {
-		// fail closed: the modules name checked functions and the link
+		// refuse: the modules name checked functions and the link
 		// reported no frame (the remarks were not read)
 		return fmt.Errorf("link: E_FRAME: the link reported no function frames, so the %d checked functions' frames cannot be held to their stack checks (R-15-CAT-8)", len(reserved)+len(limit))
 	}
@@ -2478,7 +2637,7 @@ func gatewayImportLibs(user *compiledFile, ctx *compileContext, f flags, linker 
 // invocations (M3a/M3b reuse) and could otherwise drift undetected on the
 // link side. The compile side already recompiles on drift via
 // needsRecompile (M3a); refusing here is the terminal verification when a
-// stale input reaches the linker anyway. It fails closed
+// stale input reaches the linker anyway. It refuses
 // (docs/spec/design/llvm_facts_design.md 6.5): a missing or unreadable sidecar, an empty
 // recorded hash, or a dependency whose current .bravai cannot be located
 // refuses the link, since the promises of the whole-program link rest on
@@ -2724,7 +2883,7 @@ func underscoreFlatten(path []string) string {
 // capital of a run that a lowercase letter follows — `StringOps` →
 // `string_ops`, `HTTPServer` → `http_server`, `D435Camera` →
 // `d435_camera`, `Utf8` → `utf8`. Existing underscores are kept, so a
-// lowercase or legacy stem maps to itself lowercased.
+// lowercase stem maps to itself lowercased.
 func snakeSegment(seg string) string {
 	var b strings.Builder
 	for i := 0; i < len(seg); i++ {

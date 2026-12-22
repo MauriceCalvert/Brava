@@ -1747,7 +1747,7 @@ The compiler cannot in general inspect the C side of an
 `is external` binding, so this rule is normative on the
 gateway author, not statically enforced. A code review or
 audit that finds such a pattern shall reject the gateway.
-Programmes that genuinely need task-current state of a kind
+Programmes that need task-current state of a kind
 not covered by the §13.2.3 closed family use the
 resource-actor pattern (§13.2.2).
 

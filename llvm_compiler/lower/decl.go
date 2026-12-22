@@ -198,7 +198,7 @@ func (l *lowerer) lowerFunctionNamed(fd *parse.FunctionDecl, pkg string, instanc
 		return
 	}
 
-	// If this function was previously added as a declare (forward reference
+	// If this function was already added as a declare (forward reference
 	// or interface stub), remove the declare before emitting the define.
 	l.removeDeclare(name)
 

@@ -105,8 +105,8 @@ end everything
 }
 
 func TestResolveEveryTypeExpr(t *testing.T) {
-	// Drive every parse.TypeExpr branch in resolveTypeExpr. The legacy
-	// forms `subtype X is ...` and `is range L..H` are F.b-removed; the
+	// Drive every parse.TypeExpr branch in resolveTypeExpr. The
+	// forms `subtype X is ...` and `is range L..H` are rejected; the
 	// parser still recovers into a SubtypeDecl / RangeType so the
 	// resolver still has the branches to exercise.
 	assertChecksFiltered(t, `use Memory

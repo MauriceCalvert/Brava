@@ -5,9 +5,9 @@ import "bravac/parse"
 // materialiserResult types `to_list(s)` / `s.to_list()` and `to_set` of
 // a Core collection, a String, a range or a yield stream by its source:
 // the List (the Set) of the source's elements (finding #1215). The call
-// used to carry no type of its own — materialisation is directed by the
-// target (§9.6) — so a binding of any type accepted it (`flag: Boolean =
-// to_list(xs)`); typed, ordinary assignability applies (R-02-CONV-1),
+// carries no type of its own — materialisation is directed by the
+// target (§9.6) — and a binding of the wrong type (`flag: Boolean =
+// to_list(xs)`) is rejected; typed, ordinary assignability applies (R-02-CONV-1),
 // and a List(CodePoint) is a String (R-02-SUBSET-3). A bounded operand's
 // to_list / to_set / to_map is its counterpart (R-17-BOUNDED-2). A
 // user's function of the name is untouched. Returns nil when the call

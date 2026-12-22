@@ -1092,7 +1092,7 @@ Build-varying generic behaviour is a generic consumer function
 calling monomorphic slots.
 
 <!-- R-12-IMPL-3, robust, E_SEPARATE_MISMATCH -->
-The extra-function half of R-12-IMPL-2 keeps a provider honest: it
+The extra-function half of R-12-IMPL-2 constrains a provider: it
 cannot quietly export platform entry points the consumer never
 declared. A public provider function that fills no `is separate`
 slot is `E_SEPARATE_MISMATCH`.

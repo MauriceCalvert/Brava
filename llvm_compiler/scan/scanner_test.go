@@ -290,7 +290,7 @@ func TestFormatTripleQuoted(t *testing.T) {
 }
 
 func TestTripleQuotedNonWSAfterOpening(t *testing.T) {
-	// `"""` followed by content on the same line is no longer treated
+	// `"""` followed by content on the same line is not treated
 	// as a triple-quoted string (per the spec, the opener must be the
 	// last non-whitespace on its line). Instead the scanner falls back
 	// to ordinary string scanning, where `""""` is the doubled-quote

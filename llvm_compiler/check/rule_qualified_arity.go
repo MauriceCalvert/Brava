@@ -305,9 +305,9 @@ func (c *checker) mathScalarAbsMinMax(call *parse.CallExpr) *TypeInfo {
 // receiver included (R-11-ARITY-1), and names the overload the bare
 // call would: the one whose parameters accept the receiver and the
 // arguments (R-02-CONV-1), scored as checkCallArity scores a bare call.
-// `xs.single_or(d)` and `xs.last_or(a, b)` used to pass the checker and
-// fail in lowering, and `xs.first_or(d)` beside `first_or(s, predicate)`
-// was left to the lowerer's first overload of the arity. The pick is
+// `xs.single_or(d)` and `xs.last_or(a, b)` are rejected here, not in
+// lowering, and `xs.first_or(d)` beside `first_or(s, predicate)` is not
+// left to the lowerer's first overload of the arity. The pick is
 // recorded in cr.CoreMethodOverload.
 func (c *checker) checkCoreMethodCall(call *parse.CallExpr, mem *parse.MemberExpr, visible []*Symbol) {
 	name := mem.Member.Name

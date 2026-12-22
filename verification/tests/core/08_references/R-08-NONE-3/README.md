@@ -8,7 +8,8 @@ Conformance fixtures for rule `R-08-NONE-3`, defined in [its specification chapt
 
 | Name | Description |
 |---|---|
+| [`neg_list_optional_scalar_equality.brava`](neg_list_optional_scalar_equality.brava) | Is rejected (checks R-17-LIST-5, R-00-SEM_EQ-2). |
 | [`pos.brava`](pos.brava) | Compiles and runs to the expected output (checks R-08-NONE-3). |
-| [`run_list_optional_scalar_equality.brava`](run_list_optional_scalar_equality.brava) | Compiles and runs to the expected output (checks R-08-NONE-3, R-08-PROMOTE-1). |
+| [`run_list_optional_contains.brava`](run_list_optional_contains.brava) | Compiles and runs to the expected output (checks R-08-NONE-3, R-08-PROMOTE-1). |
 | [`run_list_optional_scalar_operations.brava`](run_list_optional_scalar_operations.brava) | Compiles and runs to the expected output (checks R-08-NONE-3, R-08-PROMOTE-1). |
 | [`run_list_optional_scalar_streams.brava`](run_list_optional_scalar_streams.brava) | Compiles and runs to the expected output (checks R-08-NONE-3, R-11-YIELD-1). |

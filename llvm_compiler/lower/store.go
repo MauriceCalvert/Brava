@@ -877,7 +877,7 @@ func (l *lowerer) litElemType(e parse.Expr) *check.TypeInfo {
 // element or key argument (contains, get, index_of, remove by value or
 // key, a Map subscript read): it stores none of the 128-bit boxes its own
 // encoding of the argument makes (coerce), so they are freed after it
-// (phase P3; they used to stay live for the program). Boxes made before,
+// (phase P3). Boxes made before,
 // while the arguments were lowered, are the arguments' own.
 func (l *lowerer) probing(op func() (value, bool)) (value, bool) {
 	mark := len(l.b.Boxes)

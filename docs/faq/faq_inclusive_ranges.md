@@ -30,7 +30,7 @@ extracts characters at positions 2, 3, 4. The consistency between
 
 `0..100` is a half-open range (0 to 99). `0..=99` is an inclusive
 range (0 to 99). Rust provides both forms, with half-open as the
-default. The `..=` syntax for inclusive ranges was added because some
+default. The `..=` syntax for inclusive ranges exists because some
 algorithms (particularly those involving the maximum value of a type)
 need inclusive upper bounds.
 
@@ -127,14 +127,14 @@ the range is inclusive. The same holds for any declared type:
 `Temperature'range` is `-40..150`, its first and last values included.
 
 
-## The honest trade-off
+## The trade-off
 
 ### Composability
 
 Half-open ranges compose neatly: `[0, n)` followed by `[n, m)` covers
 `[0, m)` with no gap and no overlap. Inclusive ranges do not have this
 property: `1..4` followed by `5..9` works, but the programmer must
-compute the boundary manually. This is a genuine advantage of half-open
+compute the boundary manually. This is an advantage of half-open
 ranges, and it is the reason Dijkstra and the C tradition prefer them.
 
 Brava accepts this trade-off because range composition (splitting a range

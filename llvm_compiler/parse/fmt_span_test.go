@@ -3,8 +3,8 @@ package parse
 import "testing"
 
 // Finding #607: an f-string interpolation's sub-expression carries file
-// offsets, so a diagnostic on it points inside the literal (it used to
-// carry offsets relative to the re-parse wrapper, i.e. near line 1).
+// offsets, so a diagnostic on it points inside the literal, not near line 1 of
+// the re-parse wrapper.
 func TestFmtInterpolationSpansAreFileOffsets(t *testing.T) {
 	src := "Pad: Integer = 1\nX: String = f\"ab{zz + yy}cd{q}\"\n"
 	f, _ := Parse([]byte(src), "x.brava")

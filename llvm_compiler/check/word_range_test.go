@@ -27,7 +27,7 @@ func resolveWordSrc(t *testing.T, src, name string) ([]diag.Diagnostic, *TypeInf
 
 // TestWordRangeBounds covers finding #506: range bounds past int64 are
 // evaluated exactly, and a range inside the unsigned 64-bit word is a word
-// type with its declared bounds (they used to wrap or fold to 0).
+// type with its declared bounds (they never wrap or fold to 0).
 func TestWordRangeBounds(t *testing.T) {
 	cases := []struct {
 		decl   string

@@ -898,8 +898,8 @@ func Read(r io.Reader) (*Interface, error) {
 			continue
 		}
 		if strings.HasPrefix(trim, "#") {
-			// Spec §2 says .bravai has no comments, but the legacy
-			// reader skipped `#`-prefixed lines and one in-tree test
+			// Spec §2 says .bravai has no comments, but the
+			// reader skips `#`-prefixed lines and one in-tree test
 			// asserts that tolerance. Preserve it: a generator that
 			// inserts a banner comment is harmless.
 			i++

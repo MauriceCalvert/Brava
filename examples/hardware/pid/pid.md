@@ -110,7 +110,7 @@ Anti-windup clamping prevents the integral term from growing unbounded when the 
 
 ### Functional state threading
 
-Controller state (integral sum, previous error) is passed in and returned from each `compute` call (the `Pid` value itself holds only the immutable gains and the anti-windup limit) — the same pattern as the audio oscillator phase. No mutable global. No closure capture.
+Controller state (integral sum, previous error) is passed in and returned from each `compute` call (the `Pid` value itself holds only the immutable gains and the anti-windup limit) — the same pattern as the audio oscillator phase. There is no mutable global and no closure capture.
 
 ### Releasable for hardware cleanup (S10.5)
 

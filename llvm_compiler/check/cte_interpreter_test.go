@@ -782,8 +782,8 @@ end main
 	}
 }
 
-// TestCTEStepLimitAbortsInfiniteRecursion is the load-bearing M4
-// case: a pure recursive function that never terminates must hit
+// TestCTEStepLimitAbortsInfiniteRecursion is the M4
+// case the step limit depends on: a pure recursive function that never terminates must hit
 // the step limit and surface cteStepLimit (rather than spinning or
 // exhausting the Go stack). This is the abort R-12-CONST-5 will
 // rely on once M5 wires the neg fixture.

@@ -231,7 +231,7 @@ distinction between "nullable value type" and "nullable reference type."
 A common concern is that `@T` will lead to null checks everywhere. In
 practice, the opposite tends to happen. Because most function parameters
 and locals are plain `T`, they need no checking at all. The `@` appears
-only where absence is a genuine possibility — an optional configuration
+only where absence is a possibility — an optional configuration
 field, a tree node's child, a lookup that might not find anything. The
 number of places where you write `?` is typically smaller than the number
 of places where you would write null checks in Java, because you only

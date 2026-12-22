@@ -68,7 +68,7 @@ type jobExtendedLimit struct {
 // procJob is a kill-on-close Windows job object holding one spawned
 // process and everything it starts: when its last handle closes —
 // close() here, or the OS closing it because the harness died — every
-// process still in it is terminated, so a wedged lld-link under a killed
+// process still in it is terminated, so a hung lld-link under a killed
 // bravac is never orphaned.
 type procJob struct{ h syscall.Handle }
 

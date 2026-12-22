@@ -1,4 +1,4 @@
-// Package census is the ownership-only census (formerly package oir), the vertical-slice SPIKE of the ownership IR (docs/spec/design/rc_decisions.md
+// Package census is the ownership-only census, the vertical-slice SPIKE of the ownership IR (docs/spec/design/rc_decisions.md
 // D-RC-5, docs/implement/rc_migration_plan.md section 5.2, full-ANF granularity). It builds a
 // typed A-normal-form IR for a subset of Brava functions, inserts dup / drop
 // by the all-borrowed convention (D-RC-7: parameters borrowed, results owned,

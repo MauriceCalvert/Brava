@@ -54,9 +54,8 @@ func (p *Parser) parseUseDecl() *UseDecl {
 //	    | Origin
 //	end Cell
 //
-// The 2026-05 spec sweep replaced the `range` and `subtype` keywords
-// with the bare forms; the corpus uses both. The legacy `range`
-// keyword continues to parse during the staged migration. The
+// The bare forms replace the `range` and `subtype` keywords; the corpus
+// uses both. The `range` keyword still parses. The
 // decimal/i128-representation M0 (2026-05) shifted the surface to
 // Ada style: `delta D a..b` is the fixed-point form (was `digits N
 // a..b`); `digits N a..b` is the IEEE-float form (was `approximate
@@ -528,7 +527,7 @@ func (p *Parser) parseRangeBody() *RangeType {
 // `10^-K` for a non-negative integer K (the spec's power-of-10
 // restriction — arbitrary-D Ada-style fixed-point is parked as a
 // v2.7+ extension). The range clause is optional at parse, mirroring
-// the legacy `digits N` form; M5 will tighten range narrowing on
+// the `digits N` form; M5 will tighten range narrowing on
 // arithmetic results.
 //
 // Semantically, `delta D` produces an ExactType (TypeInfo.Exact = true)
@@ -543,7 +542,7 @@ func (p *Parser) parseDeltaBody() *ExactType {
 }
 
 // parseFloatBody parses the post-2026-05 IEEE-float surface
-// `digits N LOW..HIGH` (with the legacy `range` keyword between
+// `digits N LOW..HIGH` (with the `range` keyword between
 // N and LOW optionally tolerated by parseOptionalRange). The range
 // clause is mandatory per R-02-FLOAT-RANGE: a bare `digits N` is a
 // compile error because every float type must declare a finite
@@ -582,7 +581,7 @@ func (p *Parser) parseDigitsCount() Expr {
 // i.e. `1.0`, `0.1`, `0.01`, `0.001`, … or the scientific equivalents
 // (`1e0`, `1e-1`, `1.0e-2`, …). The K so derived becomes the type's
 // digits-of-precision count. Returns an IntLiteral carrying the K
-// value so downstream passes can treat delta types and the legacy
+// value so downstream passes can treat delta types and the
 // `digits N` exact-decimal types uniformly via ExactType.Digits.
 //
 // Anything else is rejected at parse time with
@@ -598,7 +597,7 @@ func (p *Parser) parseDeltaConstant() Expr {
 	}
 	// Produce a synthetic IntLiteral carrying K so that ExactType.Digits
 	// continues to be an integer-literal-shaped AST node, the same shape
-	// the legacy `digits N` form produced. K=0 corresponds to delta 1.0
+	// the `digits N` form produces. K=0 corresponds to delta 1.0
 	// (no fractional digits).
 	return &IntLiteral{Span: tok.Span, Text: itoa(k)}
 }
@@ -742,7 +741,7 @@ func itoa(n int) string {
 }
 
 // parseOptionalRange parses an optional range clause and updates *end
-// with the span of the consumed range. Accepts both the legacy
+// with the span of the consumed range. Accepts both the
 // `range LOW..HIGH` form and the bare `LOW..HIGH` form. Returns nil
 // bounds if no range is present.
 func (p *Parser) parseOptionalRange(end *Span) (low, high Expr) {
@@ -1410,9 +1409,8 @@ func (p *Parser) parseGatewayDecl() *GatewayDecl {
 		case scan.KW_USE:
 			// Preserve the gateway's use-clauses in Decls so a provider
 			// gateway's bodied functions can resolve an imported consumer's
-			// types (e.g. `use Sysclock` for a Stamp return). Previously
-			// parsed and discarded; harmless for external-only gateways
-			// (consumers filter Decls for FunctionDecls). Finding #210.
+			// types (e.g. `use Sysclock` for a Stamp return). Harmless for
+			// external-only gateways (consumers filter Decls for FunctionDecls). Finding #210.
 			decls = append(decls, p.parseUseDecl())
 		case scan.KW_TYPE:
 			// Finding #421: keep gateway-local types so external

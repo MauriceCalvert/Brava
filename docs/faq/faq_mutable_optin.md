@@ -156,7 +156,7 @@ the binding is the sole holder of its value.
 
 Instead of thinking "modify this list", think "produce a new list
 bound to the same name". The generated code is usually the same, but
-the mental model is different. Coming from Python or Java, this is a
+the model is different. Coming from Python or Java, this is a
 shift. Coming from Rust or Clojure, it will feel familiar.
 
 ### Parameters are immutable unless lent

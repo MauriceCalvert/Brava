@@ -4,7 +4,7 @@ import "testing"
 
 // TestHasUnhandledMarker exercises the finding-#222 guard both ways:
 // clean IR passes, IR carrying the fabricated-no-op marker fails. The
-// marker can no longer be produced by any real source (the lowerer
+// marker cannot be produced by any real source (the lowerer
 // defaults now panic), so the check is tested directly against synthetic
 // IR strings rather than via a compiled fixture.
 func TestHasUnhandledMarker(t *testing.T) {

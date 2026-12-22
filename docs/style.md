@@ -124,7 +124,7 @@ also the clearest — reach for them before writing the long form by hand.
   no Bag — `Map(T, Tally)`, `Tally` a range type of your own); index or `case` to dispatch; replace a value→value
   `if`-chain with a lookup table (`List`/`Map` keyed by the type). One loop over
   the collection then replaces the unrolled copies. (This governs branching over a
-  type's *values*; `case` over union *variants* with genuinely distinct logic is
+  type's *values*; `case` over union *variants* with distinct logic is
   the right tool and is unaffected.) A `for i in 1 .. N` loop whose body only uses
   `i` to index parallel collections is the same smell reversed — iterate the
   collection directly rather than walking an index range.
@@ -164,7 +164,7 @@ also the clearest — reach for them before writing the long form by hand.
   single-line, no terminator.
 - **Line length.** Wrap comment prose near column 72. Code has no hard limit;
   let an `assert` or expression run long rather than wrapping it awkwardly, but
-  break a genuinely long expression across lines aligned to its operands.
+  break a long expression across lines aligned to its operands.
 - **Blank lines.** Use them inside a body to separate logical groups of
   statements. (This is a deliberate divergence from no-blank-line house styles
   elsewhere — Brava bodies read better grouped.)

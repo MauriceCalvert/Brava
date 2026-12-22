@@ -162,7 +162,7 @@ func (l *lowerer) lowerConstructor(x *parse.CallExpr, name string, ti *check.Typ
 			}
 			// Finding #423 (R-07-LIT-12): computed duplicates in a Set
 			// literal of scalar or String elements collapse too — the
-			// literal used to append blindly, so Set(x, x) had count 2.
+			// literal does not append blindly, so Set(x, x) has count 1.
 			setAdd := ""
 			if ti.Kind == check.TkSet && setEq == "" {
 				var elem *check.TypeInfo
@@ -745,9 +745,8 @@ func (l *lowerer) lowerDeltaConversion(arg value, srcTI, dstTI *check.TypeInfo) 
 			return value{reg: r, ty: "i128"}, true
 		}
 		// Source is integer-range / countable / Byte. Lift to i128,
-		// multiply by 10^K. (TkByte added for finding #425 — a Byte
-		// source previously fell through unscaled; Byte is unsigned, so
-		// the widening is zext, not sext.)
+		// multiply by 10^K. (TkByte, finding #425: a Byte source is
+		// scaled too; Byte is unsigned, so the widening is zext, not sext.)
 		if srcTI.Kind == check.TkRange || srcTI.Kind == check.TkCountable ||
 			srcTI.Kind == check.TkIntegral || srcTI.Kind == check.TkByte {
 			extended := l.b.FreshReg()
@@ -1126,9 +1125,9 @@ func (l *lowerer) mapLiteralEntry(x *parse.CallExpr, a parse.Argument, obj strin
 		// lookup does (expr.go TkCollection): a String key as
 		// its Brava String ptr, any other key as
 		// i64 -> inttoptr, so stored and looked-up keys
-		// compare equal. Previously expression keys fell to
-		// the "_0" interned-global collision path and lookups
-		// panicked IndexOutOfRange.
+		// compare equal (expression keys do not go
+		// through the "_0" interned-global path, whose collisions
+		// panic IndexOutOfRange).
 		kv := *keyV
 		var keyPtr string
 		if keyIsString {
@@ -1171,9 +1170,9 @@ func (l *lowerer) mapLiteralEntry(x *parse.CallExpr, a parse.Argument, obj strin
 	// so the stored key has the same layout as the
 	// String pointer the get-site uses. When the parser
 	// captures an expression key (a.Name.Name empty,
-	// e.g. `Map(a.id = a)` from R-08-CYCLE-2), preserve
-	// the pre-M6 behaviour of routing through a single
-	// interned "_0" global — this keeps the legacy
+	// e.g. `Map(a.id = a)` from R-08-CYCLE-2),
+	// route through a single
+	// interned "_0" global — this keeps the
 	// fluke-pass (every entry collides on the "_0"
 	// pointer and last-write-wins consolidates the map)
 	// intact pending the broader Map-literal grammar

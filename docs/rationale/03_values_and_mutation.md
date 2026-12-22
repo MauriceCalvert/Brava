@@ -5,7 +5,7 @@ local to the function that declares them. This chapter covers why
 immutability is the default, how rebinding and the `mutable` loan
 scope in-place mutation, how task ownership concentrates mutability,
 and how dead-value optimisation and move semantics make persistent
-data structures practical. One goal underpins every decision: the
+data structures practical. One goal governs every decision: the
 programmer writes correct, verifiable code; the compiler decides how
 to make it fast.
 
@@ -204,7 +204,7 @@ mutable references passed between tasks.
   causes deadlocks. Decades of experience show even expert programmers
   get this wrong regularly.
 - **Software transactional memory** (Haskell STM, Clojure refs).
-  Composable atomic updates. Elegant, but retry-based STM has
+  Composable atomic updates. Retry-based STM has
   unpredictable performance under contention.
 - **Actor model** (Erlang, Akka). Each actor owns its state privately;
   actors communicate by message. Avoids shared state entirely but
@@ -260,7 +260,7 @@ prices = put(prices, product_id, 12.95)   # old prices dead → in-place
 inventory = remove(inventory, 1)     # old inventory dead → in-place
 ```
 
-When a genuine share exists, the copy is preserved:
+When a real share exists, the copy is preserved:
 
 ```brava
 snapshot = prices                    # snapshot holds a reference
@@ -274,7 +274,7 @@ compiler converts the O(n) copy to an O(1) in-place mutation automatically.
 The programmer writes clean code; the compiler generates the same machine
 code as explicit mutation.
 
-The genuine-share case (Pattern C) is preserved correctly. When two
+The real-share case (Pattern C) is preserved correctly. When two
 variables reference the same collection, the copy is necessary for
 correctness and the optimiser does not touch it. This is the snapshot
 pattern used in game state management and undo stacks, and it works
@@ -285,7 +285,7 @@ move semantics and GHC's update-in-place for unique references — but
 Brava makes it systematic by combining it with the `mutable` loan.
 Pattern A (the explicit loan) makes the in-place update visible at the
 call site; Pattern B (dead-value rebinding) gives the same performance
-silently; Pattern C (genuine share) preserves correctness.
+silently; Pattern C (real share) preserves correctness.
 
 
 ## 5. Mutable move semantics
@@ -326,9 +326,9 @@ guarantees no alias exists. The runtime transfers the pointer; no bytes
 are copied. Same mechanism as Rust's move semantics, restricted to
 `mutable`-to-immutable transfers within a single function.
 
-The programmer's mental model is "copy the finished result out". The
+The programmer's model is "copy the finished result out". The
 implementation is a zero-cost move. The compiler bridges the gap between
-the simple mental model and the efficient implementation.
+the simple model and the efficient implementation.
 
 
 ## 6. Persistent data structures as the default
@@ -381,7 +381,7 @@ buffer-filling in an I/O read path — visible at the call site.
 
 The result is that persistent semantics provide safety and simplicity as
 the default, and the programmer pays no performance penalty in practice.
-The rare case where a genuine copy occurs (the snapshot pattern) is
+The rare case where a real copy occurs (the snapshot pattern) is
 exactly the case where the programmer wanted a copy. The language does
 the right thing by default and provides an explicit escape hatch.
 

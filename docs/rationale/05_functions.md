@@ -26,7 +26,7 @@ predict, capturing variables the reader must mentally trace.
   the closure. Escaped closures create lifetime hazards.
 - **Capture-list closures** (C++, Rust). Explicit capture syntax reduces
   surprise but adds complexity. Rust's three closure traits (`Fn`,
-  `FnMut`, `FnOnce`) and lifetime annotations are powerful but impose a
+  `FnMut`, `FnOnce`) and lifetime annotations are expressive but impose a
   learning curve that conflicts with Brava's readability goal.
 - **Restricted lambdas** (expression-only, no capture). Too limited to
   be useful beyond trivial cases.
@@ -182,8 +182,8 @@ a state machine, tracking where execution left off across calls.
 
 - **Iterator interface** (Java, C++). The programmer implements a class
   with explicit state. Boilerplate-heavy and inverts the natural flow.
-- **Lazy lists** (Haskell). Elegant but requires garbage collection and
-  a fundamentally different evaluation model.
+- **Lazy lists** (Haskell). Requires garbage collection and
+  a different evaluation model.
 - **Ranges / views** (C++20). Composable but complex type system and
   difficult to write correctly.
 

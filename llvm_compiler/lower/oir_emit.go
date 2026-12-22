@@ -663,8 +663,8 @@ func (e *oirEmitter) llOf(ti *check.TypeInfo) string {
 		return "ptr"
 	case check.TkRef:
 		// `@T` (§8): an inline option `{i1, T}` of a scalar T, the pointer
-		// itself (NONE = null) of a pointer-shaped one, as the old path
-		// represents it (ir.LLVMType)
+		// itself (NONE = null) of a pointer-shaped one, as ir.LLVMType
+		// represents it
 		el := ti.Elem
 		if el == nil {
 			return ""
@@ -691,7 +691,7 @@ func (e *oirEmitter) llOf(ti *check.TypeInfo) string {
 		if len(ti.Params) == 0 && e.l.ordinalUnion(ti) {
 			// a union of nullary variants with no layout (the universe's
 			// SinkOutcome): its variant's ordinal in a pointer word, as
-			// the old path carries it (lowerIdent's legacy ordinal), no
+			// lowerIdent carries it (the ordinal), no
 			// object and no count
 			return "ptr"
 		}
@@ -5322,7 +5322,7 @@ func (e *oirEmitter) constructVariant(in *oir.Instr, call *parse.CallExpr, ti *c
 func (e *oirEmitter) nullaryVariant(in *oir.Instr, name string, ti *check.TypeInfo) {
 	if e.l.ordinalUnion(ti) {
 		// an ordinal union's variant (SinkOutcome's `Continue`): its
-		// ordinal in a pointer word (lowerIdent's legacy ordinal)
+		// ordinal in a pointer word (lowerIdent's ordinal)
 		for i, c := range ti.Cases {
 			if c.Name == name && e.ll[in.T[0]] == "ptr" {
 				e.store(in.T[0], value{reg: coerce(e.l.b, value{reg: strconv.Itoa(i), ty: "i64"}, "ptr"), ty: "ptr"})

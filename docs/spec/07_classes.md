@@ -309,7 +309,7 @@ The rule is structural: there is no annotation, no qualifier,
 no escape.
 
 <!-- R-07-IMMUT-3, normal -->
-A class that needs to wrap genuinely mutable state
+A class that needs to wrap mutable state
 — a file handle, a socket, a hardware register — does so
 through a `Releasable` field whose mutation is hidden inside
 the gateway boundary (§16, §13.2.2).
@@ -859,7 +859,7 @@ severity_label: Map(Priority, String) = Map(Priority, String).fill("unknown")
 `Map.fill(value)` requires the key type to be discrete with a
 statically known range (an enumeration, `Byte`, or an integer
 range type). Every key in the range is mapped to `value`. This
-is efficient precisely because such collections use a dense
+is efficient because such collections use a dense
 array backing store — initialising all slots is O(key space).
 
 <!-- R-07-FILL-3, robust, E_TYPE -->

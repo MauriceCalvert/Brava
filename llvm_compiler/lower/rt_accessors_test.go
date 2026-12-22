@@ -84,5 +84,5 @@ func TestMustNotCallAccessor(t *testing.T) {
 	if !strings.Contains(got, "brava_rt_seq_at") {
 		t.Errorf("want a panic naming brava_rt_seq_at, got %q", got)
 	}
-	mustNotCallAccessor("ptr @brava_rt_seq_clone(ptr %x)") // genuine runtime work: no panic
+	mustNotCallAccessor("ptr @brava_rt_seq_clone(ptr %x)") // runtime work: no panic
 }

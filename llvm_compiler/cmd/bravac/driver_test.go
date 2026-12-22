@@ -34,10 +34,8 @@ end add
 `)
 	out := filepath.Join(dir, "out")
 	// stopAfterIR is the supported way to harvest .ll/.bravai without
-	// LLVM tools. (This test formerly passed fake opt/llc paths and
-	// relied on the driver swallowing their failure — the finding #413
-	// masking bug, fixed 2026-06-10: an opt/llc failure now fails the
-	// compile, asserted below.)
+	// LLVM tools. (An opt/llc failure fails the compile, finding #413,
+	// asserted below.)
 	if err := compile(src, flags{
 		out:         out,
 		stopAfterIR: true,
@@ -1472,7 +1470,7 @@ func m5LinkSetup(t *testing.T) (userBravai, depHash string, ctx *compileContext,
 		t.Fatalf("hash dep: %v", err)
 	}
 	// the dependency's own record, with nothing it depends on (the check
-	// fails closed: a unit without a record is refused)
+	// refuses a unit without a record)
 	sf, err := os.Create(depBravai + ".deps")
 	if err != nil {
 		t.Fatal(err)
@@ -1504,7 +1502,7 @@ func m5LinkSetup(t *testing.T) (userBravai, depHash string, ctx *compileContext,
 	return userBravai, dh, ctx, fake, userCf
 }
 
-// TestDriverM5RefusesUnverifiableLink — the check fails closed
+// TestDriverM5RefusesUnverifiableLink — the check refuses
 // (docs/spec/design/llvm_facts_design.md 6.5): a unit without its dependency record, or
 // whose record names an interface outside the link, is not linked.
 func TestDriverM5RefusesUnverifiableLink(t *testing.T) {

@@ -341,9 +341,8 @@ func WordBounds(ti *TypeInfo) (lo, hi uint64) {
 // is excluded by pointer equality so untyped float literals and
 // generic real-typed parameters keep flowing across the FP rules
 // (rule_approx_equality, rule_range_discrete, rule_approx_conversion,
-// ...) without firing them. Post-2026-05 TkExact→TkDecimal coherence
-// sweep (finding #68): the kind plus typeReal-pointer exclusion
-// replaces the legacy Approximate bool flag.
+// ...) without firing them. The kind plus typeReal-pointer exclusion
+// decide it (finding #68).
 func IsApproximate(ti *TypeInfo) bool {
 	return ti != nil && ti != typeReal && ti.Kind == TkReal
 }
@@ -358,9 +357,8 @@ func IsSingle(ti *TypeInfo) bool {
 }
 
 // IsExact reports whether ti is an Ada-style fixed-point exact-decimal
-// type (TkDecimal — `delta D a..b`). Post-2026-05 TkExact→TkDecimal
-// coherence sweep (finding #68): the kind is the source of truth; the
-// legacy `TypeInfo.Exact` bool is gone.
+// type (TkDecimal — `delta D a..b`). The kind is the source of
+// truth (finding #68).
 func IsExact(ti *TypeInfo) bool {
 	return ti != nil && ti.Kind == TkDecimal
 }
@@ -921,7 +919,7 @@ func IsList(ti *TypeInfo) bool {
 
 // BoundsUnresolved reports a TkRange whose bounds the checker could not
 // fold: Low and High both read 0 and BoundsExact is unset. A declared
-// `0..0` has BoundsExact set and is a genuine singleton (finding #1292).
+// `0..0` has BoundsExact set and is a singleton (finding #1292).
 func (ti *TypeInfo) BoundsUnresolved() bool {
 	return ti.Low == 0 && ti.High == 0 && !ti.BoundsExact
 }

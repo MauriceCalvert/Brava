@@ -91,7 +91,7 @@ theorem readStoredLimb (limb : BitVec 16) :
   rw [e, Nat.and_two_pow_sub_one_eq_mod]
   omega
 
-/-- An AEAD result fits precisely on the accepted plaintext range if
+/-- An AEAD result fits exactly on the accepted plaintext range if
 the list can hold the tag. -/
 theorem aeadOutputFits (capacity plaintext : Nat) (tagFits : 16 ≤ capacity) :
     plaintext + 16 ≤ capacity ↔ plaintext ≤ capacity - 16 := by

@@ -571,7 +571,7 @@ func (l *lowerer) unionSubjectCases(subject parse.Expr) []check.UnionCase {
 		return nil
 	}
 	// Any type that carries variant Cases dispatches by tag. This covers
-	// genuine TkUnion types and the built-in Result, which is modelled as
+	// TkUnion types and the built-in Result, which is modelled as
 	// a TkContract whose TypeInfo nonetheless carries the Ok/Err Cases
 	// (finding #229) so its `case` lowers via brava_rt_variant_tag rather
 	// than the null-pointer value-compare that always picked Ok.

@@ -54,7 +54,7 @@ child relationships; when a parent ends, children end. The cleanup
 mechanism beneath is still some form of cancellation (usually
 cooperative), but the *surface* is a syntactic scope that owns its
 children. This makes lifetime reasoning local — you don't need to
-trace `CancelToken` plumbing through a programme; the scope
+trace `CancelToken` passing through a programme; the scope
 encloses everything that lives no longer than it does.
 
 **Signal-based async preemption.** Go's runtime since 1.14. The
@@ -71,8 +71,7 @@ intact at that point and where the live values are. Stack maps are
 heavy machinery to introduce *just* for cancellation; they pay for
 themselves only when also used for GC, RC, or other runtime tasks.
 
-**OS thread kill.** `pthread_cancel`, `TerminateThread`. Genuinely
-unsafe in any language with a managed runtime — the thread might be
+**OS thread kill.** `pthread_cancel`, `TerminateThread`. Unsafe in any language with a managed runtime — the thread might be
 inside `malloc`, inside the allocator's bookkeeping, inside a libc
 function holding a lock. Documented as a last resort across every
 platform. Off the table for a high-integrity language.
@@ -107,7 +106,7 @@ decision delivered at the next safe point; nothing appears in
 ordinary function signatures. Authoring a cancellable function is
 the same as authoring any other function.
 
-Cooperative polling — a `CancelToken` threaded through every
+Cooperative polling — a `CancelToken` passed through every
 signature, `.check()` called periodically, taking a token treated
 as a contract to honour it — is the alternative the runtimes
 without §C-7 reach for. Chapter 15 §7.2 describes that design for
@@ -230,7 +229,7 @@ Windows: `SuspendThread` + `GetThreadContext` + edit `CONTEXT.Rip`
 to what the 370 supervisor used; it is documented standard OS
 material.
 
-The only piece that is genuinely modern is the *stack map* — a
+The only piece that is modern is the *stack map* — a
 compiler-generated table saying "if PC is here, runtime invariants
 are intact". The 370 supervisor didn't need this because user code
 wasn't running an RC or GC discipline that could be mid-update.

@@ -23,8 +23,8 @@ change between program runs (you set a different env var) and in
 some cases during a run. Reading `Environment.env("HOME")` is a
 real call into the operating system through a gateway.
 
-Both look like "platform-ish" names. The split is intentional and
-load-bearing.
+Both look like "platform-ish" names. The split is intentional, and
+the rules depend on it.
 
 
 ## 2. Why `Platform` is compile-time, not a runtime call
@@ -65,7 +65,7 @@ disappears, ambiguity disappears, runtime cost disappears.
 
 The same questions, the other way around:
 
-1. **The values genuinely vary at run.** `HOME`, `PATH`, custom
+1. **The values vary at run.** `HOME`, `PATH`, custom
    configuration variables — these are decided by whoever launched
    the process, not by whoever compiled it. A constant would lie.
 2. **They are a side-channel into the program.** Reading them is
@@ -121,7 +121,7 @@ Lots of bugs in cross-platform code come from confusing these two:
   to use Windows-style or POSIX-style paths. Works for the author;
   fails for any user with a different env. The right fix is to
   use `Platform.PATH_SEPARATOR` for path construction (it's known
-  at build time) and reserve `Environment` for genuinely-runtime
+  at build time) and reserve `Environment` for runtime
   things.
 - **The "my CI is broken" failure.** A program does
   `if env_or("OS", "linux") == "windows"` and the CI rig sets

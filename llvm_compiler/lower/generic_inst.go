@@ -16,9 +16,9 @@ import (
 // instantiation").
 //
 // A user function whose parameters mention a type parameter (`a: T:
-// Comparable`) used to lower to one type-erased body: every T value was a
-// boxed i64 bit pattern, and an operator on two T operands compared the
-// patterns — wrong for two negative reals, allocation order for String.
+// Comparable`) does not lower to one type-erased body (every T value a
+// boxed i64 bit pattern, an operator on two T operands comparing the
+// patterns: wrong for two negative reals, allocation order for String).
 //
 // Each call whose type arguments are all concrete now calls an instance
 // of the function specialised to those arguments. The instance is lowered

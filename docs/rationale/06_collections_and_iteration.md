@@ -169,7 +169,7 @@ names = remove(names, 1)
 The compiler emits in-place mutation wherever the dead-value liveness
 pass proves the source value dead and unaliased after the call
 (Chapter 03, §0.3.1), and a persistent copy otherwise. The common
-rebinding pattern above is therefore zero-cost; only when a genuine
+rebinding pattern above is therefore zero-cost; only when a real
 share exists does a copy actually happen — and in that case, the copy
 is correct and necessary.
 
@@ -389,7 +389,7 @@ error, a wrong variable name, or an accidental mutation.
   optimiser (the intent is hidden inside an arbitrary loop body).
 - **Comprehensions** (Python, Haskell). Compact for simple cases, nest
   poorly for multi-step filter-project-sort.
-- **Method chaining with lambdas** (Rust, Kotlin, Swift). Powerful and
+- **Method chaining with lambdas** (Rust, Kotlin, Swift). Expressive and
   composable, but each step introduces an anonymous closure with a
   parameter name the reader must track. Ruled out by Brava's no-lambda
   design.
@@ -414,7 +414,7 @@ high_value_customers: List(String) = orders
 **Why.** LINQ chains compose (each step returns an `Iterable`), read
 declaratively (the intent is visible without loop mechanics), and are
 amenable to compiler optimisation — lazy evaluation, fusion, and even
-SQL translation for database-backed sequences. Crucially they do not
+SQL translation for database-backed sequences. They do not
 require lambdas.
 
 

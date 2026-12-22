@@ -225,8 +225,8 @@ func (c *checker) classDeclForType(t *TypeInfo) (*parse.ClassDecl, bool) {
 // markGatewayReassignedLocals records the reassigned locals of an
 // ordinary gateway's bodied functions (which skip the per-function rule
 // pass) so the lowerer gives them the slot a reassignment stores into:
-// without it `n = n + 1` in a gateway body was dropped (finding #241's
-// shape) and a counting loop never ended.
+// without it `n = n + 1` in a gateway body would be dropped (finding #241's
+// shape) and a counting loop would never end.
 func (c *checker) markGatewayReassignedLocals(d *parse.GatewayDecl) {
 	mark := func(lhs parse.Expr) {
 		for {

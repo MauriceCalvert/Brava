@@ -18,11 +18,6 @@ import "bravac/parse"
 // out of scope. Program-unit inputs (no PackageDecl wrapper) are also
 // out of scope: §12.3 R-12-PUBCONT-2 is scoped to packages, and the
 // top-level slots of a program-unit file play a different role.
-//
-// Brief 54 sub-task: closes the second Stage 4 dormant-diagnostic
-// activation of the v2.5 drain (brief 52 activated E_RECURSION). The
-// diagnostic surfaces R-12-PUBCONT-2 from `surface-only` (gated on
-// E_PUBLIC_VARIABLE) to `tested`.
 func (c *checker) checkPublicVariable() {
 	for _, d := range c.file.Decls {
 		pd, ok := d.(*parse.PackageDecl)

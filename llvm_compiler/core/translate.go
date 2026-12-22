@@ -739,7 +739,7 @@ func (t *translator) ty0(ti *check.TypeInfo, at parse.Node) T {
 			return t.wordRangeTy(ti)
 		}
 		if t.countableBounded() && ti.Kind == check.TkCountable && !check.IsWide(ti) {
-			// `Countable`, the legacy `Count`: 0 .. 2**63 - 1, so a binding
+			// `Countable`, spelled `Count`: 0 .. 2**63 - 1, so a binding
 			// of a negative value is an obligation (finding #2380 ruling 3)
 			return tyRange("", big.NewInt(0), countableMax)
 		}
@@ -9099,7 +9099,7 @@ func (t *translator) discreteVal(c *parse.CallExpr, op string) (T, bool) {
 			return nil, false
 		}
 		if t.proof {
-			// On a contiguous range, binding low + n - 1 checks precisely
+			// On a contiguous range, binding low + n - 1 checks exactly
 			// that the one-based ordinal is between 1 and the cardinality.
 			offset := ePrim("sub", t.expr(c.Args[1].Value), one)
 			return eConv(t.ty(at, c), ePrim("add", eVal(valInt(lo)), offset), 0), true

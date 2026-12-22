@@ -12,11 +12,11 @@ import (
 
 // defaultToolTimeout bounds one external tool run. A fixture links in
 // milliseconds and the largest example program in seconds; ten minutes
-// only ever fires on a wedged tool.
+// only ever fires on a hung tool.
 const defaultToolTimeout = 10 * time.Minute
 
 // killGrace is how long a killed tool may take to exit before the
-// driver stops waiting for it. A process wedged mid-termination (the
+// driver stops waiting for it. A process hung mid-termination (the
 // 2026-11-18 lld-link spin) can never be reaped; the driver must not
 // hang on it.
 const killGrace = 5 * time.Second

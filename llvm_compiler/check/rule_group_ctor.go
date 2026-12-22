@@ -2,8 +2,8 @@ package check
 
 import "bravac/parse"
 
-// ruleGroupCtor enforces the group construction rules of §4.1 (findings
-// #433 and earlier):
+// ruleGroupCtor enforces the group construction rules of §4.1 (finding
+// #433):
 //
 //   - R-04-NAMED-1 (E_FUNCTION_FORM): construction names every member it
 //     supplies; a positional argument is rejected (ruling R7).

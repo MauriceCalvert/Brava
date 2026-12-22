@@ -8,7 +8,7 @@ reads as MS-DOS and whose normative text is written in Windows terms
 
 ## 1. The problem
 
-Starting a program is the most platform-shaped operation a library
+Starting a program is the most platform-dependent operation a library
 offers. Windows hands a child one command line that the child parses;
 Linux hands it an argument vector. Windows ends a process with an exit
 code; Linux also ends one by a signal. Windows contains a process tree

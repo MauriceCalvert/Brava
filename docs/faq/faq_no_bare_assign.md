@@ -140,7 +140,7 @@ uses `:=` for the same reason; Brava uses `: Type =`.
 
 ### More keystrokes, fewer surprises
 
-The most honest trade-off: you type more. `total: Score = 0` is longer
+The trade-off: you type more. `total: Score = 0` is longer
 than `total = 0`. In exchange, you never silently create a variable by accident,
 and you always know the type of every local.
 

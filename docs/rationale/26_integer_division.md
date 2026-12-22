@@ -26,7 +26,7 @@ symbol looks like school division; the type checker decides whether
 it is. `(a + b) / 2` on integers is fine; `count / total * 100` is
 zero for every `count < total`, and nothing at the call site warns
 the reader. The bug class is old, well documented, and still
-routinely shipped, because the hazard is invisible precisely where
+routinely shipped, because the hazard is invisible where
 it occurs.
 
 **Hazard two: the industry disagrees about negative operands.** When
@@ -208,7 +208,7 @@ quotient, remainder = divide_exact(17, 5)
 ```
 
 
-## 5. The cost, honestly
+## 5. The cost
 
 The price is call-site verbosity, and it concentrates in
 modular-arithmetic-dense code: clocks and calendars, hashing, base
@@ -232,7 +232,7 @@ should be written in any language, and the naming, not the function
 calls, accounts for most of the length. Second, the C one-liner is
 only correct for non-negative `t`; the Brava version is correct for
 every `t`, because the remainder is non-negative by contract. Code
-that is honest about negative inputs in C grows the repair idiom and
+that handles negative inputs in C grows the repair idiom and
 converges on the same length.
 
 Domain-specific helpers (a `divmod`-shaped multi-return function, a
@@ -257,7 +257,7 @@ The boundaries of the rule, for completeness:
 truncation, negative remainders, and a symbol (`%`) whose school
 meaning is percentage, not remainder. Rejecting `%` also keeps `#`
 and `%` out of the operator namespace entirely (`#` is the comment
-introducer precisely because it has no arithmetic parse — §1.2).
+introducer because it has no arithmetic parse — §1.2).
 
 **`div` / `mod` keywords (Pascal, Ada lineage).** Two reserved words;
 still forces a choice of convention; and `mod` arrives pre-loaded

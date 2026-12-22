@@ -379,8 +379,8 @@ func (l *lowerer) baseTypeName(ti *check.TypeInfo) string {
 //
 // Type matching is by simple identifier comparison — generic /
 // parameterised release functions (e.g. `release(c: List(T))`) are
-// not supported at this stage and fall through to the legacy
-// brava_rt_with_release path. Successor briefs widen this.
+// not supported at this stage and fall through to the
+// brava_rt_with_release path.
 func (l *lowerer) findReleaseFunc(typeName string) (funcEntry, bool) {
 	if typeName == "" {
 		return funcEntry{}, false

@@ -17,7 +17,7 @@ const panicInfoHeader = 16
 
 // handlerInfo binds a handler's `info`: a copy of the caught panic's info,
 // never the task's reserved block, which every later raise of the task
-// reuses (a kept info used to change under its holder). A handler that only
+// reuses (a kept info would change under its holder). A handler that only
 // reads it in place (check.HandlerKeepsInfo) copies it into its own frame,
 // allocating nothing; one that may keep it copies it onto the heap.
 func (l *lowerer) handlerInfo(st *parse.TryStmt) string {

@@ -24,9 +24,8 @@ var queryOnlySteps = map[string]bool{
 // Iterable source (`xs.take(3)`, `xs.min()`, `xs.to_set()`; a Set is an
 // Iterable); Collections' `take` of a Map, `difference` / `intersect` of
 // a Set, the two-value `min(a, b)` and a bounded collection's `to_list`
-// (its unbounded counterpart, R-17-BOUNDED-2) are not Query's. This
-// supersedes FX6's reading (#1161) that the aggregate `max(xs)` needs no
-// `use Query`: it is Query's `max` (§17.2), R-12-PRELUDE-3.
+// (its unbounded counterpart, R-17-BOUNDED-2) are not Query's. The aggregate `max(xs)` needs
+// `use Query` (#1161): it is Query's `max` (§17.2), R-12-PRELUDE-3.
 var querySourceSteps = map[string]bool{
 	"take": true, "min": true, "max": true, "difference": true, "intersect": true,
 	"to_list": true, "to_set": true,

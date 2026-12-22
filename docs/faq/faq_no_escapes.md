@@ -177,7 +177,7 @@ points become natural.
 
 If you work with file paths on Windows, you will appreciate that
 `"C:\Users\Alice"` is a valid string with no doubling required. This
-is a genuine quality-of-life improvement over C-family languages.
+is a quality-of-life improvement over C-family languages.
 
 ### Triple-quoted strings for blocks of text
 

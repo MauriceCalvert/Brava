@@ -85,7 +85,7 @@ func (c *checker) checkUnionInjection(e parse.Expr, to *TypeInfo, what string) b
 	return true
 }
 
-// injectionKnown reports whether from is typed precisely enough to judge
+// injectionKnown reports whether from is typed exactly enough to judge
 // which members it fits; other values are left to the rules that model
 // them.
 func (c *checker) injectionKnown(e parse.Expr, from *TypeInfo) bool {

@@ -14,7 +14,7 @@ explains why Brava requires them.
 Function signatures require explicit types, but local variables use
 inference extensively: `let x = 42;` infers `i32`. `let results:
 Vec<String> = ...` is needed only when the type is ambiguous. Rust's
-inference is powerful and well regarded — it reduces clutter in function
+inference is well regarded — it reduces clutter in function
 bodies while keeping signatures explicit.
 
 ### Kotlin and TypeScript
@@ -113,7 +113,7 @@ annotated like any other. The programmer never wonders whether an
 annotation is needed — it always is.
 
 
-## The honest trade-off
+## The trade-off
 
 Brava's approach is more verbose than Rust's or Kotlin's for simple
 cases:

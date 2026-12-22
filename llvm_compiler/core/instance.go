@@ -41,7 +41,7 @@ func (t *translator) typeWitness(fd *parse.FunctionDecl, i int) string {
 	if cr == nil {
 		return ""
 	}
-	// Legacy form: `T: Equatable` introduces T as a type parameter.
+	// Constraint form: `T: Equatable` introduces T as a type parameter.
 	if scope := cr.Scopes[fd]; scope != nil {
 		if s := scope.Lookup(p.Name.Name); s != nil && s.Kind == check.SymTypeParam {
 			return p.Name.Name

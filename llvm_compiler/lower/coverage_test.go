@@ -895,10 +895,9 @@ end origin
 }
 
 // Finding #53: compound `/=` (and `+= -= *=`) on Real / digits
-// operands previously fell through to the integer `compoundOp`
-// helper and emitted `sdiv double` / `add double` — invalid IR.
-// Stage 2 of brief 65 added FP dispatch in stmt.go's fall-through
-// arm via the new compoundFloatOp helper.
+// operands dispatch to FP code in stmt.go's fall-through
+// arm via the compoundFloatOp helper, not to the integer `compoundOp`
+// helper (which would emit `sdiv double` / `add double` — invalid IR).
 
 // `/=` is E_NEQ_OPERATOR (R-01-OP_COMPOUND-6): there is no divide-assign.
 
@@ -1023,9 +1022,8 @@ end main
 }
 
 // Finding #51: type attributes T'first / T'last / T'count /
-// T'ordinal / T'name / T'digits previously lowered to vZero
-// regardless of the attribute. Brief 66 added lowerAttrExpr in
-// expr.go that emits the compile-time constant for each form.
+// T'ordinal / T'name / T'digits lower through lowerAttrExpr in
+// expr.go, which emits the compile-time constant for each form.
 
 func TestLowerAttrFirstLast(t *testing.T) {
 	out := compileSource(t, `use Io

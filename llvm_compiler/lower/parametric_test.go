@@ -1,7 +1,7 @@
 // Tests for brief 53 / finding #50 — parametric class field read.
 //
 // Stage 2 covers the parametric-layout extension: preregisterClass
-// no longer skips classes with type parameters; instead it builds a
+// handles classes with type parameters: it builds a
 // single layout whose TkTypeParam-shaped fields use the uniform-ptr
 // parametric slot width. Stage 3 covers the field read/write
 // coercion: lowerMember's fast path coerces a ptr-shaped load to

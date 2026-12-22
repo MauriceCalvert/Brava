@@ -253,7 +253,7 @@ func (l *lowerer) formatValue(expr parse.Expr, ti *check.TypeInfo, v value) valu
 	// A Formattable class or group that declares its own
 	// `to_string(x: T) return String` prints through it (R-03-FSTR-2:
 	// "to_string is inserted"), local or consumed (`Clock.Duration`,
-	// finding #521: the handle used to be passed on as if it were a String).
+	// finding #521: the handle is not passed on as if it were a String).
 	if ti != nil && (ti.Kind == check.TkClass || ti.Kind == check.TkGroup) && v.ty == "ptr" {
 		if e, ok := l.declaredToString(ti); ok {
 			r := l.b.FreshReg()
@@ -474,8 +474,7 @@ func (l *lowerer) declaredToString(ti *check.TypeInfo) (funcEntry, bool) {
 }
 
 // isExactReal reports whether ti is a `delta D` Ada-style fixed-point
-// type. Post-2026-05 finding #68 (TkExact→TkDecimal sweep): the kind
-// alone is the source of truth; the legacy Exact bool flag is gone.
+// type. The kind alone (TkDecimal) decides; there is no separate Exact flag.
 func isExactReal(ti *check.TypeInfo) bool {
 	return ti != nil && ti.Kind == check.TkDecimal
 }
@@ -690,7 +689,7 @@ func (l *lowerer) lowerIdentStorage(x *parse.IdentExpr) value {
 			// Type field on the SymConstant (resolve.go:234-242).
 			// Without a parsed layout (universe-bound
 			// Panic.SinkOutcome — Continue / Stop /
-			// StopSuppressPropagation), fall back to the legacy i64
+			// StopSuppressPropagation), fall back to the i64
 			// ordinal, which `brava_rt_panic_register` consumes
 			// directly.
 			if _, ok := l.variantLayouts[sym.Name]; ok {

@@ -13,7 +13,7 @@ a by-value copy cannot do.
   this copy.
 * Every function also gets a **loan copy** `#f`: ordinary parameters too, and a
   result that is a record `#L` of the original result (`#v`; `TRUE` when there is
-  none) and the final values of the formerly `mutable` parameters (`#f`, a chain of
+  none) and the final values of the `mutable` parameters (`#f`, a chain of
   `#C` records). Its `return e` returns that record; a fall-off end returns it with
   `#v = TRUE`; its `ensure` reads the original result as `result.#v`.
 * A **loan call** `call f(a₁, …, mutable x, …)` becomes: evaluate the value

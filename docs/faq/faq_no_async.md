@@ -41,7 +41,7 @@ split pragmatically, but it is a recurring source of friction.
 ### Rust
 
 Rust's `async`/`await` generates zero-cost state machines. The model
-is powerful and efficient, but it adds complexity: futures must be
+is efficient, but it adds complexity: futures must be
 polled, async functions return opaque types, and the interaction
 between `async`, lifetimes, and the borrow checker can be challenging.
 Rust's async ecosystem (Tokio, async-std) is mature and performant.

@@ -11,6 +11,7 @@ Up: [`llvm_compiler/cmd/`](../README.md) · [Repository README](../../../README.
 | [`agreement_test.go`](agreement_test.go) |  |
 | [`callback_table.go`](callback_table.go) |  |
 | [`callback_table_test.go`](callback_table_test.go) |  |
+| [`compile_stages_test.go`](compile_stages_test.go) |  |
 | [`conformance.go`](conformance.go) |  |
 | [`conformance_contract.go`](conformance_contract.go) |  |
 | [`const_source.go`](const_source.go) |  |

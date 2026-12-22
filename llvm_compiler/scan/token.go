@@ -262,18 +262,17 @@ var removedKeywords = map[string]string{
 	"subtype": "type X is ...",
 	"range":   "named subtype declaration",
 	"derives": "is base + override",
-	// `implements` was removed with the old contract-conformance syntax
-	// (R-01-REMOVED-1). Brief 80 had re-used it for the provider-unit
-	// header; the spec spells that clause with the contextual `provides`
+	// `implements` is a removed keyword (R-01-REMOVED-1). The provider-unit
+	// header spells its clause with the contextual `provides`
 	// (`package X provides P` / `gateway X provides P`, §12.14,
-	// R-01-CONTEXTUAL-1), so `implements` is removed again (#438 sweep).
+	// R-01-CONTEXTUAL-1).
 	"implements": "`is <contract>` for contract satisfaction, or `provides P` in a provider unit's header (§12.14)",
 	// Ada-style decimal-syntax shift (decimal/i128-representation M0,
 	// 2026-05): `digits N a..b` now means the IEEE-float surface (was
 	// `approximate digits N a..b`); the fixed-point surface is
 	// `delta D a..b` where D = 10^-K.
 	"approximate": "`digits N a..b` (the `approximate` qualifier is dropped; the fixed-point form is now `delta D a..b`)",
-	// Function-section / loop legacy separators.
+	// Function-section / loop separators.
 	"begin": "function body starts after is",
 	"loop":  "while or for",
 	"do":    "while or for",

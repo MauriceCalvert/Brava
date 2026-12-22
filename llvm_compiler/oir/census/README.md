@@ -4,7 +4,7 @@
 
 Up: [`llvm_compiler/oir/`](../README.md) · [Repository README](../../../README.md)
 
-Package census is the ownership-only census (formerly package oir), the vertical-slice SPIKE of the ownership IR.
+Package census is the ownership-only census, the vertical-slice SPIKE of the ownership IR.
 
 | Name | Description |
 |---|---|

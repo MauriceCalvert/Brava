@@ -138,7 +138,7 @@ state with operations. Groups expose their members directly and are
 not writable through methods; `mutable` locals are scratch within a
 single function (Chapter 03 §2) and never escape.
 
-A class that needs to wrap genuinely mutable state — a file handle, a
+A class that needs to wrap mutable state — a file handle, a
 socket, a hardware register — does so through a `Releasable` field.
 The mutation lives behind the gateway boundary (Chapter 12); the
 Brava-side class merely names the resource. §6 explains why this is
@@ -258,7 +258,7 @@ this and emits in-place field update. The same machinery that turns
 assignment. The functional spelling reads as a copy; the generated
 code is a single-field write. No new optimiser pass is required.
 
-Where the source is genuinely shared — `snapshot = account` before
+Where the source is shared — `snapshot = account` before
 the update — the copy is preserved, because a copy is what the
 programmer wanted (Chapter 03 §7).
 
@@ -312,7 +312,7 @@ removes the alternatives and leaves only this one.
 Java/C++/Python style "object with mutable state, methods that
 mutate it" learn the functional-update idiom. Copy with
 changes (`from`) keeps the call site terse, but it is
-still a different mental model.
+still a different model.
 
 **Hot-loop performance depends on dead-value optimisation.** When a
 loop updates a class instance every iteration, the optimiser
@@ -320,7 +320,7 @@ recognises the dead-source pattern and emits in-place writes. The
 optimisation is well-understood and in place for collections
 (Chapter 03 §4); extending it to class fields is mechanical, but the
 programmer pays attention to it in the same way they pay attention
-to it for collections. For genuinely performance-critical inner
+to it for collections. For performance-critical inner
 loops, the idiomatic pattern uses a `mutable` local of a group type,
 then constructs the immutable class once at the end. Position C
 makes that pattern the only option.
@@ -367,7 +367,7 @@ structural impossibility rather than a coding rule. Tools that
 analyse Brava code do not need to chase aliasing through @T to
 class instances; the structure rules it out.
 
-**The marketing line is honest.** "Brava prevents shared mutable
+**The marketing line is accurate.** "Brava prevents shared mutable
 state by construction" is a sentence that can be defended in front
 of the safety community without footnotes. Position C, rather than
 Position A or B, is what makes that sentence defensible.

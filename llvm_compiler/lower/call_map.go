@@ -364,10 +364,7 @@ func (l *lowerer) lowerListPrepend(x *parse.CallExpr, calleeName string, args []
 // `insert(mutable s, i, e)` calls seq_insert_inplace(s, i, e). Persistent
 // vs mutable is decided by whether args[0] is a mutable variable, the
 // same discriminator lowerListPrepend / lowerSeqAppendPersistent use.
-// This supersedes the older retInfo-gated insert arm of
-// lowerPersistentCollDispatch, which had no mutable path and folded the
-// stub-typed (TkBad return) call to a null pointer. Returns
-// (value, true) on match; (zero, false) otherwise.
+// Returns (value, true) on match; (zero, false) otherwise.
 func (l *lowerer) lowerListInsert(x *parse.CallExpr, calleeName string, args []value) (value, bool) {
 	if calleeName != "insert" {
 		return value{}, false
@@ -860,10 +857,10 @@ func (l *lowerer) lowerSetAdd(x *parse.CallExpr, calleeName string, args []value
 // brava_rt_coll_put (void, mutable) path continues to serve the
 // mutable overload. Finding #143.
 //
-// The lowerer previously routed both overloads through the void
-// mutable helper. The persistent caller's `result = put(m, k, v)`
-// then assigned a void register / fall-through zero into the Map
-// variable, segfaulting on the next access.
+// Routing both overloads through the void mutable helper would make
+// the persistent caller's `result = put(m, k, v)` assign a void
+// register / fall-through zero into the Map variable, segfaulting on
+// the next access.
 //
 // Disambiguating persistent vs mutable here mirrors lowerSetAdd
 // (finding #138): the type checker resolves `put` to the universe

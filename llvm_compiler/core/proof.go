@@ -622,7 +622,7 @@ func (t *translator) expr(e parse.Expr) T {
 }
 
 // countableResult (proof mode): the result of `+`, `-` or `*` typed
-// `Countable`, the legacy `Count`, is checked non-negative where it is
+// `Countable`, spelled `Count`, is checked non-negative where it is
 // computed, as the lowerer checks it (emitOverflowArith): an obligation, the
 // conversion of the result to 0 .. 2**63 - 1 (finding #2380 ruling 3).
 func (t *translator) countableResult(e parse.Expr, r T) T {
@@ -5236,7 +5236,7 @@ func (t *translator) conversion(c *parse.CallExpr, target *check.TypeInfo) (T, b
 	// in range and raised no obligation)
 	wide := (target.Kind == check.TkIntegral || target.Kind == check.TkCountable) &&
 		(target.WideLow != nil && target.WideHigh != nil || check.IsWord(target))
-	// `Count(x)`, the legacy `Count` read as 0 .. 2**63 - 1 (finding #2380
+	// `Count(x)`, `Count` read as 0 .. 2**63 - 1 (finding #2380
 	// ruling 3): the binding of x
 	countable := target.Kind == check.TkCountable && t.countableBounded() && !check.IsWide(target)
 	if wide || countable || target.Kind == check.TkRange || target.Kind == check.TkByte {

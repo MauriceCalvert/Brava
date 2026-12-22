@@ -13,9 +13,9 @@ import (
 // range is not empty. lo / hi are the bounds resolveRangeBoundBig
 // folded (lok / hok false when it could not).
 //
-// Finding #2255: a bound the folder could not evaluate used to leave the
-// field at 0 silently — `type Total is 1..240 / 2` declared the empty
-// range 1..0 and surfaced only as an E_UNPROVEN far from the cause.
+// Finding #2255: a bound the folder cannot evaluate is reported, never left
+// at 0 — `type Total is 1..240 / 2` would declare the empty range 1..0
+// and surface only as an E_UNPROVEN far from the cause.
 //
 // It reports at most once per range (rangeDeclReported) and returns
 // false when the declaration is rejected.

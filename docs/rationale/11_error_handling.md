@@ -520,7 +520,7 @@ that stores it, without being killed at the source (it is released
 twice); `s.left` still reachable after `release(s.left)` inside a
 class's `release`; a template constructor that copies unchanged fields,
 duplicating any `Releasable` among them; and `panic handle` with a
-`Releasable` `handle`. `Releasable` is the only genuine state in sequential
+`Releasable` `handle`. `Releasable` is the only state in sequential
 Brava — everything else is an immutable value — so it is the one place
 an ownership discipline is needed. Confining linearity to one contract
 keeps the proof small: a per-path count of owners, much like
@@ -591,7 +591,7 @@ fails the read-any-line-in-isolation test. More substantively, the
 sugar pays off only when the callee's `Err` type matches the
 enclosing function's, which in practice demands either a conversion
 contract between error types (Rust's `From` plumbing) or constant
-wrap-call noise — and the wrap call is precisely where the chaining
+wrap-call noise — and the wrap call is where the chaining
 information (`"parse failed"`) belongs. The explicit case keeps the
 error path as visible as the success path, which is the point of
 Tier 2.
@@ -622,7 +622,7 @@ model: the panic mechanism is unwind-only.
 
 A post-unwind sink saying "I handled it, please continue" is
 meaningless. Continue what? The frames are gone. The naming
-`Stop` keeps this honest: the sink has dealt with delivery (logged,
+`Stop` states it plainly: the sink has dealt with delivery (logged,
 mailed, dumped), no further sink need run, but the program is still
 about to exit — it always was, from the moment the panic escaped
 the last `try`.

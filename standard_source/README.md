@@ -128,7 +128,7 @@ Core, Brava's built-in library, as Brava source, one folder per package. The ref
 | [`NetTlsKeys/`](NetTlsKeys/README.md) | SHA-256 HKDF and the TLS 1.3 key schedule for the Net profile. |
 | [`NetTlsProtection/`](NetTlsProtection/README.md) | TLS 1.3 AEAD record protection for both negotiated cipher suites. |
 | [`NetTlsRecord/`](NetTlsRecord/README.md) | TLS 1.3 record framing, inner plaintext and implicit sequence nonces. |
-| [`NetTlsServer/`](NetTlsServer/README.md) | TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and fail-closed rules apply with the roles swapped (R-17-NET-4). |
+| [`NetTlsServer/`](NetTlsServer/README.md) | TLS 1.3 server handshake (R-17-NET-16, R-17-NET-17) over the record layer the client uses (NetTlsSocket): the same record limits, alerts and refusal rules apply with the roles swapped (R-17-NET-4). |
 | [`NetTlsServerHello/`](NetTlsServerHello/README.md) | TLS 1.3 server role: the ClientHello codec and the server's choices (R-17-NET-17). |
 | [`NetTlsSocket/`](NetTlsSocket/README.md) | TLS 1.3 record transport over a borrowed connected socket. |
 | [`NetWindows/`](NetWindows/README.md) | Bind NetSystem to the native Windows socket gateway. |

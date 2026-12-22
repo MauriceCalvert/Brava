@@ -80,7 +80,7 @@ func (s *scanner) emit(kind TokenKind, start, end int) {
 // attribute access apostrophe (TICK). Heuristically, any token that ends an
 // expression value qualifies: identifiers, close brackets, end-keyword,
 // literals other than CHAR/STRING/TRISTR (those are rare LHS for TICK but
-// harmless to allow). Notably: arithmetic operators, opening brackets,
+// harmless to allow). Arithmetic operators, opening brackets,
 // commas, etc. do NOT precede TICK.
 func canPrecedeTick(k TokenKind) bool {
 	switch k {
@@ -882,7 +882,7 @@ func (s *scanner) scanPunct() bool {
 		return true
 	case '?':
 		if peek(1) == '.' {
-			// `?.` (safe navigation) was removed with value_or
+			// `?.` (safe navigation) does not exist, nor does value_or
 			// (R-08-ONE-1, R-01-REMOVED-1): the `?` guard is the only
 			// mechanism for absent values. Still tokenised so the
 			// parser continues; the lexical rejection is the signal.

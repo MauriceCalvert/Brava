@@ -402,7 +402,7 @@ func (w *w3) joinIn(ti int, label string) *w3State {
 				// every edge holds the one reference v.ver: a register
 				// every edge has as an alias of it aliases the slot's
 				// reference under the join's version (finding #1070: the
-				// slot was renamed and its aliases were not)
+				// aliases are renamed with the slot)
 				for r, a := range out.regs {
 					if !a.owned && a.slot == k && a.ver == v.ver {
 						out.regs[r] = &w3Reg{slot: k, ver: m}

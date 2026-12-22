@@ -19,10 +19,6 @@ import (
 // equality and is rejected. A member whose own equality the lowerer
 // does not compose (a class, a nested List, a Map or Set, a reference)
 // is rejected rather than miscompiled — narrow first.
-//
-// Before #277 this rule gated on isComparisonOp and only checked the
-// approximate-variant case. Until 2026-11-18 equality was limited to
-// integer-scalar payloads (the tag + one i64 slot compare).
 func (c *checker) ruleUnionOp(bin *parse.BinaryExpr) {
 	if bin == nil {
 		return

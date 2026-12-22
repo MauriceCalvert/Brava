@@ -17,9 +17,9 @@
 // holding brava-verify, brava-bravafmt, brava-directive_lint,
 // brava-lsp, and the tracking DB.
 //
-// The legacy ToolingDir / SentinelFile names are retained as aliases
-// so consumers compile unchanged; both now resolve to VerificationDir
-// and verification/go.mod respectively.
+// The ToolingDir / SentinelFile names are aliases for consumers that
+// use them; both resolve to VerificationDir and verification/go.mod
+// respectively.
 package rootfind
 
 import (
@@ -68,8 +68,7 @@ func VerificationDir() (string, error) {
 	return p, nil
 }
 
-// ToolingDir is a legacy alias for VerificationDir retained for callers
-// that have not yet been renamed.
+// ToolingDir is an alias for VerificationDir.
 func ToolingDir() (string, error) {
 	return VerificationDir()
 }

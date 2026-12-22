@@ -126,7 +126,7 @@ are SHOUTED.
 
 If you have spent years writing `myVariable`, `firstName`, or
 `getScore`, the transition to `my_variable`, `first_name`, `score`
-requires retraining muscle memory. This is a genuine adjustment. Type
+requires retraining muscle memory. This is an adjustment. Type
 names carry over unchanged from Java, C#, Rust and Python, which
 already write them in MixedCase (`HttpServer`, `Student`). Python and
 Rust programmers, who already write `snake_case` values, face the

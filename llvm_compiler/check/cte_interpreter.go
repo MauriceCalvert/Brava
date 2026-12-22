@@ -883,7 +883,7 @@ func cteInterpretAttr(env *cteEnv, x *parse.AttrExpr) (cteValue, *cteError) {
 }
 
 // cteInterpretCall evaluates a CallExpr by resolving its target
-// to a *parse.FunctionDecl via cr.Overload / cr.Refs, gating on
+// to a *parse.FunctionDecl via cr.Overload / cr.Refs, checking
 // cr.PurityOf, lowering the argument expressions to cteValues,
 // pushing a fresh function-scope env with the parameter bindings,
 // and interpreting the body. Returns the first ReturnStmt's value

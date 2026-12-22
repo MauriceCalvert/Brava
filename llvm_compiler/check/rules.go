@@ -110,7 +110,7 @@ func (c *checker) ruleDecl(n parse.Node) {
 		}
 		// The rule pass above already records reassigned locals; the
 		// gateway walk (callback branch, #600) is idempotent and kept as a
-		// belt-and-braces guard for finding #241's shape in gateway bodies.
+		// second guard for finding #241's shape in gateway bodies.
 		c.markGatewayReassignedLocals(d)
 	case *parse.FunctionDecl:
 		if d.Ctor == nil { // a constructor's internal name is not a user name

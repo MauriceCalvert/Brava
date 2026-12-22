@@ -188,7 +188,7 @@ func isQueryAggregateLower(name string) bool {
 
 // isQueryPassthroughOp covers Query method names that take no
 // element-bound argument and lower to either an identity on the
-// eager List substrate or a direct runtime call. Distinguished from
+// eager List or a direct runtime call. Distinguished from
 // isQueryDSLMethodLower because they need no DSL element-binding
 // context push — only a receiver value.
 //
@@ -207,7 +207,7 @@ func isQueryPassthroughOp(name string) bool {
 // sequenceElemType returns the element type of a sequence / iterable
 // TypeInfo. Handles TkSequence (List(T)) and TkSet (Set(T)) by
 // returning Params[0] for instantiated forms; falls back to Elem for
-// the legacy base-type slot. Returns nil for non-sequence shapes or
+// the base-type slot. Returns nil for non-sequence shapes or
 // uninstantiated bare base types.
 func sequenceElemType(ti *check.TypeInfo) *check.TypeInfo {
 	if ti == nil {
@@ -314,7 +314,7 @@ func (l *lowerer) receiverElemInfo(e parse.Expr) (string, *check.TypeInfo) {
 		// Fallback: walk the bound declaration's AST type annotation.
 		// Mirrors layoutForObject's NameBindStmt fallback (lower.go:900)
 		// — the checker's TypeInfo population is patchy for several
-		// declaration shapes (notably TypedVarDecl when the element
+		// declaration shapes (such as TypedVarDecl when the element
 		// type is in scope as a user group, and function parameters
 		// whose container type fails to resolve to a usable TkSequence
 		// — sym.Type stays BadType), so the AST is the authoritative

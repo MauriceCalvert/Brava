@@ -15,7 +15,7 @@ Lambdas are central to the collection pipeline style. C#'s
 `.Where(s => s.Score >= 90)` and Kotlin's `.filter { it.score >= 90 }`
 are concise, expressive, and well integrated with their type systems.
 LINQ and Kotlin's standard library are built around lambdas, and both
-languages would feel fundamentally different without them. The
+languages would feel different without them. The
 productivity benefits are widely appreciated.
 
 ### Rust
@@ -37,7 +37,7 @@ for simple cases, but the language discourages complex anonymous code.
 
 ### Swift
 
-Swift's closures are powerful and flexible, with trailing closure syntax
+Swift's closures are flexible, with trailing closure syntax
 and shorthand argument names (`$0`, `$1`). They are essential to
 SwiftUI's declarative style. Swift's approach shows how closures can
 become a central organising principle for an entire framework ecosystem.
@@ -165,7 +165,7 @@ the reader must read the body inline to understand what it does. For
 simple predicates this is fine; for complex logic, a name helps.
 
 
-## The honest trade-off
+## The trade-off
 
 A computed sort key needs no lambda: names in a query expression fall
 back to the enclosing scope, so Kotlin's

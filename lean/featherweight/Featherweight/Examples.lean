@@ -2578,7 +2578,7 @@ def literalTally : Program where
 #guard match (run literalTally).outcome with
   | .returned (some (.int 3)) => true | _ => false
 -- the same tally through a copy of the parameter (a `mutable` one, say): the trip-count rule's
--- `require` no longer names the iterated collection, but the copy has the parameter's length, and
+-- `require` does not name the iterated collection, but the copy has the parameter's length, and
 -- `n` is at most that length, which `require count(xs) <= 100` bounds
 def copiedTally : Program :=
   let p := tallyProg [reqLo, reqHi] kSmall

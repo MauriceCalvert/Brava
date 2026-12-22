@@ -19,7 +19,7 @@ Each layer is a concept the programmer must learn and get right.
 
 **Alternatives considered.** Ada-style named access types (verbose,
 accessibility-level anomalies). Rust-style ownership-qualified pointers
-(powerful but a steep learning curve). C#-style implicit reference
+(expressive but a steep learning curve). C#-style implicit reference
 semantics for classes (conflates reference semantics with class identity).
 
 **The chosen solution.** A single prefix operator `@` applied to any type.

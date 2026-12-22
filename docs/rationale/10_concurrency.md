@@ -1,6 +1,6 @@
 # 10. Concurrency
 
-Brava's concurrency model is built on three load-bearing ideas from
+Brava's concurrency model is built on three ideas from
 Chapter 03: all shared state is immutable, mutable scratch work is
 confined to a single function, and values sent between tasks are plain
 immutable values. What remains is choosing *how* tasks start, stop,
@@ -124,7 +124,7 @@ arguments makes the task's starting behaviour visible at the launch
 site, and each argument is checked for sendability (§13.1.1) like any
 other function argument.
 
-**Why.** The call-shaped launch makes two things visible that a block
+**Why.** The launch written as a call makes two things visible that a block
 form would hide: the exact function that will run, and the exact
 values it will receive as arguments. This is the same logic that
 produced named functions everywhere (Chapter 05 §1) — when control
@@ -201,7 +201,7 @@ A mandatory timeout parameter on every `join` is not adopted: the
 deadlock damage a forgotten timeout would guard against is bounded by
 the scope (a hung child is killed when the scope exits), and the
 select-with-timeout form expresses the bounded wait where one is
-genuinely wanted, with the timeout policy next to the recovery code.
+wanted, with the timeout policy next to the recovery code.
 
 **Task(T) semantics.** A task that completes normally delivers its
 return value through `join`; a task that panicked has the panic
@@ -306,7 +306,7 @@ rationale is in Chapter 20.
 ## 6. select is receive-only
 
 **The problem.** Go's `select` handles both sends and receives on
-channels with arbitrary multiplexing. This is powerful but complicates
+channels with arbitrary multiplexing. This is expressive but complicates
 the semantics: what happens when several sends are ready simultaneously?
 What about when send-on-full and receive-on-empty cases appear
 together? Programmers regularly report subtle bugs in Go select
@@ -347,8 +347,8 @@ There is no `default` clause; a non-blocking poll is `try_receive`
 
 **Why receive-only.** A send targets one specific destination;
 wanting to "send on one of several" is almost always a design smell —
-the real question is which destination applies, which is a
-conditional, not a multiplex. The rare genuine case (a load-balancer
+the question is which destination applies, which is a
+conditional, not a multiplex. The rare real case (a load-balancer
 choosing among worker channels) uses `try_send` in a loop. Leaving
 out send cases eliminates a family of subtle bugs and simplifies the
 grammar.

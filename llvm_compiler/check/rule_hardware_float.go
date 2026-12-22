@@ -46,7 +46,7 @@ func (c *checker) ruleHardwareFloatBitwise(call *parse.CallExpr) {
 		// is the user's function; the body-less stdlib Bits decl (or
 		// an unbound name) is the builtin and is checked (finding #329
 		// — `use Bits` binds the bare name to the stdlib decl, whose
-		// non-nil Decl used to skip the rule entirely).
+		// non-nil Decl does not skip the rule).
 		if sym, ok := c.cr.Refs[f]; ok && sym != nil {
 			if fd, ok2 := sym.Decl.(*parse.FunctionDecl); ok2 && fd != nil && fd.Body != nil {
 				return

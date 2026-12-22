@@ -126,7 +126,7 @@ type checker struct {
 	inClass bool
 	// localTypes remembers the declared type of each local variable
 	// declaration as the main pass resolves it, for the rule walk, whose
-	// scope no longer holds the function's locals (finding #536).
+	// scope does not hold the function's locals (finding #536).
 	localTypes map[parse.Node]*TypeInfo
 	// pqScan is the BoundedPriorityQueue analysis of the function whose
 	// allocation sites are being scanned (bounded_pq.go, finding #1530).
@@ -1470,11 +1470,9 @@ func (c *checker) typeExpr0(e parse.Expr) *TypeInfo {
 			return ctx
 		}
 		// `&` is type-polymorphic (§17.1): List(E) & List(E) yields a
-		// List(E); String & String yields String. Finding #152 — the
-		// result was previously always String, so a List concat bound
-		// to a List variable type-checked only by coincidence (both
-		// lower to ptr) and downstream List ops on the result would
-		// have been rejected as String operations. Parser/class
+		// List(E); String & String yields String. Finding #152 — a
+		// List concat has the List type, so it binds to a List variable
+		// and downstream List ops accept the result. Parser/class
 		// operands keep the String fallback; the per-class operator
 		// surface is enforced elsewhere.
 		if lt != nil && lt.Kind == TkSequence {
@@ -2214,7 +2212,7 @@ func (c *checker) typeExpr0(e parse.Expr) *TypeInfo {
 		// HwBits to pick its native width and declines — falling through
 		// to a path that emits 0 — when the operand types as BadType. So
 		// `wrap_add(s[i], …)` over a List(Uint32) silently computed 0,
-		// which is precisely what made random.brava's ChaCha8 unusable at
+		// which made random.brava's ChaCha8 unusable at
 		// runtime. Returning the element's TypeInfo (which carries HwBits)
 		// for these two scalar element kinds keeps the common (ptr- and
 		// plain-integer-element) subscript forms BadType-tolerated and
@@ -2505,7 +2503,7 @@ func (c *checker) resultAttrType(x *parse.CallExpr) *TypeInfo {
 	return sym.Type.Returns[n-1]
 }
 
-// exprType looks up a previously-typed expression.
+// exprType looks up an already-typed expression.
 func exprType(cr *CheckResult, e parse.Expr) (*TypeInfo, bool) {
 	t, ok := cr.TypeOf[e]
 	return t, ok
@@ -2513,7 +2511,7 @@ func exprType(cr *CheckResult, e parse.Expr) (*TypeInfo, bool) {
 
 // checkReturnAgainstSignature reports if a return statement's value
 // count disagrees with the enclosing function's declared return list.
-// The strict per-value type check was removed because the current
+// There is no strict per-value type check because the
 // resolver produces many false positives (implicit T↔@T promotion,
 // enum-int conversions, unnamed-kind placeholders); the lowering pass
 // tolerates the resulting IR. Arity checking remains: it catches the
@@ -2689,7 +2687,7 @@ func (c *checker) checkCallArity(call *parse.CallExpr) {
 	// *parse.FunctionDecl wrapped by distinct Symbols. Counting those
 	// duplicates as competing overloads makes a single-declaration
 	// function (e.g. `sort_minrun`) report "N overloads match equally"
-	// and inflates a genuine pair into a larger spurious tie. Collapse
+	// and inflates a real pair into a larger spurious tie. Collapse
 	// candidates that wrap the same Decl before scoring; nil-Decl stubs
 	// (universe built-ins) are left intact since they auto-fit anyway.
 	candidates = dedupByDecl(candidates)
@@ -3694,8 +3692,8 @@ var compilerMethods = map[string]bool{
 // unresolvedMethod reports (E_UNRESOLVED_IDENTIFIER) a method-form call
 // `v.f(args)` whose f names nothing: no function, field or compiler
 // operation of that name is visible (R-12-RESOLVE-IDENT-1; the method
-// form is `f(v, args)`, R-11-ARITY-1). Such a call used to pass the checker
-// and be rejected by the old lowering (E_LOWER "unknown function").
+// form is `f(v, args)`, R-11-ARITY-1). Such a call is rejected here,
+// not by the lowerer (E_LOWER "unknown function").
 func (c *checker) unresolvedMethod(call *parse.CallExpr) bool {
 	m, ok := call.Func.(*parse.MemberExpr)
 	if !ok || c.scope == nil || compilerMethods[m.Member.Name] {

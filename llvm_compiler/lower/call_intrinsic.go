@@ -305,7 +305,7 @@ func (l *lowerer) ensureLLVMDecl(name, decl string) {
 //     element's HwBits so the op computes at its true width.
 //
 // Returns nil when no Hardware type can be determined, so the caller
-// declines and a genuinely non-Hardware bare bit_*/shift_* still routes
+// declines and a non-Hardware bare bit_*/shift_* still routes
 // to its own lowering.
 func (l *lowerer) hwOperandType(e parse.Expr) *check.TypeInfo {
 	if ti := l.cr.TypeOf[e]; ti != nil && ti.HwBits != 0 {
@@ -715,9 +715,8 @@ func (l *lowerer) lowerReadChar(x *parse.CallExpr) value {
 // makes the one-code-point String of the codepoint, panicking
 // `RangeOverflow` when N > 0x10FFFF.
 //
-// Finding #54 closure (brief 68 round 10): prior to this dispatch
-// the call site folded to a constant null pointer because no
-// lowering existed.
+// Finding #54: the call site lowers here, not to a constant null
+// pointer.
 func (l *lowerer) lowerStringFromCodePoint(x *parse.CallExpr) (value, bool) {
 	if !isStringFromCodePoint(x) {
 		return value{}, false
@@ -816,7 +815,7 @@ func (l *lowerer) lowerImageCall(x *parse.CallExpr) (value, bool) {
 // method form `x.image()` of a scalar, else nil.
 func (l *lowerer) imageArg(x *parse.CallExpr) parse.Expr {
 	// Finding #315: both spellings lower identically — the qualified
-	// `Discrete.image(x)` used to E_LOWER while bare `image(x)` worked.
+	// `Discrete.image(x)` and bare `image(x)` both lower.
 	// Finding #858: the method form `x.image()` is `image(x)` (UFCS).
 	var arg parse.Expr
 	switch f := x.Func.(type) {
@@ -947,8 +946,8 @@ func (l *lowerer) emitEnumImageSwitch(v value, variants []string) value {
 
 // lowerOrdinalCall lowers bare `ordinal(v)` and qualified
 // `Discrete.ordinal(v)` to an inline 1-based-ordinal computation.
-// Finding #107 — both call forms previously routed to the body-less
-// `Discrete.ordinal` decl and returned 0 at runtime.
+// Finding #107 — both call forms are lowered inline; the body-less
+// `Discrete.ordinal` decl would return 0 at runtime.
 //
 // §17.6 spec: ordinal(v) returns the 1-based position of v among the
 // values of its discrete type. For enum types (storage i8 starting at
@@ -1319,7 +1318,7 @@ func (l *lowerer) succPredV(v value, ti *check.TypeInfo, isSucc bool) value {
 // String. Like succ/pred/val/image these are body-less stdlib decls
 // that need the concrete type at compile time, so they are lowered
 // inline rather than as a generic stdlib body (finding #289 cluster
-// A4; previously folded to the unknown-call placeholder). Only the
+// A4: not the unknown-call placeholder). Only the
 // qualified `Discrete.` form is intercepted — a bare `parse`/`try_parse`
 // is left for any user function of that name.
 //
@@ -1585,8 +1584,8 @@ func (l *lowerer) buildResult(rt *check.TypeInfo, tag int, payload value) value 
 
 // lowerValCall lowers bare `val(T, n)` and qualified
 // `Discrete.val(T, n)` to an inline 1-based-ordinal-to-value
-// conversion. Finding #107 — both forms previously routed to the
-// body-less `Discrete.val` decl and returned 0 / first-variant
+// conversion. Finding #107 — both forms are lowered inline; the
+// body-less `Discrete.val` decl would return 0 / first-variant
 // regardless of n.
 //
 // §17.6 spec: `val(T, n)` returns the value at 1-based ordinal n.
@@ -2073,7 +2072,7 @@ func (l *lowerer) genericBitOpStub(name string) value {
 }
 
 // lowerIntrinsicCallTI is lowerIntrinsicCall with the call-site result
-// TypeInfo threaded through so the Bits arms (finding #46) can compute
+// TypeInfo passed in so the Bits arms (finding #46) can compute
 // T'bits = bit_length('last). retTI may be nil, in which case the bit
 // arms fall back to the storage width (the i8 / full-word case).
 func (l *lowerer) lowerIntrinsicCallTI(name, retType string, retTI *check.TypeInfo, args []value) value {
@@ -2485,8 +2484,8 @@ func (l *lowerer) lowerIntrinsicCallTI(name, retType string, retTI *check.TypeIn
 	// ── Bits package intrinsics (brief 47 + finding #46) ─────────────
 	// Single-instruction lowerings for the six Bits operations, emitted
 	// at the call's storage width `retType` (i8 for Byte, up to i64 for
-	// Count and ranged Discrete subtypes). Brief 47 landed the i8 path;
-	// finding #46 widens the arms past i8 so that e.g.
+	// Count and ranged Discrete subtypes); finding #46: the arms widen
+	// past i8 so that e.g.
 	// `Bits.bit_and(cp, 0xFFFF)` over a CodePoint emits a real `and`
 	// instead of folding to vZero. `coerce` truncates or zero-extends
 	// each operand to `retType`, so and/or/xor are width-generic and
@@ -2715,8 +2714,8 @@ func (l *lowerer) toStringOverrides(x *parse.CallExpr) bool {
 	// Only dispatch when the callee resolves to the universe stub
 	// (no user override). The universe SymFunction has Decl == nil.
 	// Finding #418: importing a package that declares ANY to_string
-	// (StringOps' StringBuilder overload) rebinds the bare name; the
-	// old name-only decline then routed `to_string(<integer>)` into
+	// (StringOps' StringBuilder overload) rebinds the bare name; a name-only
+	// decline would route `to_string(<integer>)` into
 	// that override with a wrong receiver — segfault. Decline only
 	// when the override's first parameter matches the argument's type
 	// (the #419 type-aware-decline discipline).

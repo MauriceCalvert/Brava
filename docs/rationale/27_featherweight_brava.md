@@ -686,7 +686,7 @@ at every head (`loopHead0`, `AVal.grow`), so `cs[k]` after a loop that
 appends to `cs` under an `if` is in range when `k <= count(cs)` held on
 entry. Soundness is the grow-only frame (`FrameGrow.lean`: `GrowAt`,
 every statement keeps such a list as it was, dead, or a list at least
-as long; `covers_growHead`), threaded through `loopOK_succ` beside
+as long; `covers_growHead`), carried through `loopOK_succ` beside
 `Frame`. A declaration or assignment
 `x = f(y1, …, yn)` of a call whose result type is numeric adds the
 callee's `ensure` facts (`callFacts`, R-11-ENSURE-1): the

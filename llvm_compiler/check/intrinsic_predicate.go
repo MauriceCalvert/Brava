@@ -15,7 +15,7 @@ import "bravac/parse"
 // (`lowerMathIntegerCall` for Math.{quotient,remainder}).
 //
 // The intent is conservative: a name appears here only if the lowerer
-// genuinely synthesises code for it without consulting a Symbol. Bare
+// synthesises code for it without consulting a Symbol. Bare
 // universe-bound names (e.g. Memory.alloc, Panic.register) do not
 // appear because the resolver finds them via the SymPackage.Members
 // path and the predicate is never consulted.

@@ -8,9 +8,8 @@ package lower
 // conventions, and the build-baseline CPU-feature flags (§17.27). The
 // stdlib declares each member without an initialiser (`OS:
 // OperatingSystem`), so a bare member read `Platform.OS` has no value
-// to fold and previously fell through to the runtime
-// `field_get(null, "OS")` path, returning zero or segfaulting on the
-// String members.
+// to fold; the runtime `field_get(null, "OS")` path would return zero
+// or segfault on the String members, so the lowerer folds it.
 //
 // This file folds every Platform member to a literal derived from the
 // driver's resolved target triple (ctx.Manifest.TargetTriple, threaded

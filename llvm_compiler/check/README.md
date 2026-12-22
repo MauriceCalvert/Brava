@@ -123,6 +123,7 @@ Package check implements Pass 5 (type checking, purity, panic inference) of the 
 | [`rule_class_ctor.go`](rule_class_ctor.go) |  |
 | [`rule_class_immut.go`](rule_class_immut.go) |  |
 | [`rule_class_inheritance.go`](rule_class_inheritance.go) |  |
+| [`rule_collection_equality.go`](rule_collection_equality.go) |  |
 | [`rule_compare_chain.go`](rule_compare_chain.go) |  |
 | [`rule_compose_collision.go`](rule_compose_collision.go) |  |
 | [`rule_compound_divide.go`](rule_compound_divide.go) |  |

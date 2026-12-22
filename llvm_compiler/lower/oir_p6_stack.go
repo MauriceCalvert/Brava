@@ -84,7 +84,7 @@ func p6RaiseFixedPoint(order []*p6Def, raises map[string]bool, mayRaise func(str
 	}
 }
 
-// The stack check a call needs no longer (R-15-CAT-8, finding #1165).
+// The stack check a call does not need (R-15-CAT-8, finding #1165).
 //
 // Every Brava function body checks the stack in its prologue
 // (stack_check.go), and that check's StackExhausted is a raise: so every

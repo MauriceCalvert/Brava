@@ -503,8 +503,8 @@ func (l *lowerer) lowerCallIdentCallee(x *parse.CallExpr) (value, bool) {
 	// monomorphisation, which does not exist. Operator decision
 	// (finding #289 A2): defer the generic aggregation surface as
 	// unimplemented rather than monomorphise or scalar-erase. Emit an
-	// honest unimplemented panic instead of the silent zero-fold the
-	// unknown-function arm produced. Crucially this appends nothing to
+	// unimplemented panic, not the silent zero-fold of the
+	// unknown-function arm. This appends nothing to
 	// l.errors, so the body lowers clean (no W_LOWER/E_LOWER) for the
 	// import-only consumers that never call sum/average; the one caller
 	// (R-17-QUERY-5) hits the panic at run time.
@@ -537,7 +537,7 @@ func (l *lowerer) lowerCallIdentCallee(x *parse.CallExpr) (value, bool) {
 	// populated by preregisterUnion is the authoritative shape
 	// guard. SinkOutcome variants (Continue / Stop /
 	// StopSuppressPropagation) are universe-bound and have no
-	// parsed UnionTypeBody, so the lookup misses and the legacy
+	// parsed UnionTypeBody, so the lookup misses and the
 	// i64-ordinal fall-through in lowerIdent stays intact for the
 	// panic register path.
 	if hasSym && sym != nil && sym.Kind == check.SymConstant {
@@ -567,7 +567,7 @@ func (l *lowerer) lowerCallIdentCallee(x *parse.CallExpr) (value, bool) {
 	// names (List / Set / Map) by name when the ident is unresolved and
 	// dispatch via the constructor path. A user function shadowing the
 	// name resolves to a SymFunction (hasSym true), so this only fires
-	// for the genuine universe constructor.
+	// for the universe constructor.
 	if !hasSym || sym == nil {
 		if bt, found := check.BuiltinTypes()[id.Name.Name]; found {
 			switch bt.Kind {
@@ -823,16 +823,16 @@ func (l *lowerer) lowerCallOverload(x *parse.CallExpr) (value, bool) {
 	// because it's TkTypeParam, but the actual arg
 	// is i64 / i8 / double from a concrete
 	// instantiation). The cr.Overload path
-	// previously emitted call sites without coercion,
-	// which broke parametric receivers (a Score (i64)
+	// emits call sites with coercion;
+	// without it parametric receivers break (a Score (i64)
 	// passed to a `v: T` param typed as ptr triggered
 	// an ABI mismatch on x86_64 calling convention).
 	// Brief 55 extends the coercion to TkRef
 	// parameters: the implicit T → @T promotion at a
 	// call site needs to wrap the scalar in
 	// `{i1, T}` so the callee sees a well-formed
-	// optional. Previously this mismatch silently
-	// passed `i64 v` to a `{i1, i64} %p` parameter,
+	// optional. Without it the call would
+	// pass `i64 v` to a `{i1, i64} %p` parameter,
 	// leaving the present-flag undefined.
 	sym := l.cr.Symbols[fd]
 	if sym == nil && instSubst != nil {
@@ -928,7 +928,7 @@ func (l *lowerer) lowerCallOverload(x *parse.CallExpr) (value, bool) {
 	// right LLVM type. Without this, `v: Score =
 	// value_of(h)` would assign a ptr-shaped value to
 	// an i64 slot. Scoped to TkTypeParam-returning
-	// callees to avoid retypifying genuine ptr
+	// callees to avoid retypifying ptr
 	// returns whose cr.TypeOf is BadType.
 	if retTy == "ptr" {
 		calleeIsParam := false
@@ -1203,9 +1203,9 @@ func (l *lowerer) lowerCallOrdinary(x *parse.CallExpr) value {
 	if v, ok := l.lowerListPrepend(x, calleeName, args); ok {
 		return v
 	}
-	// Finding #238 — List.insert (persistent + mutable). Supersedes the
-	// retInfo-gated insert arm of lowerPersistentCollDispatch (which had
-	// no mutable path); discriminates by mutability like prepend/append.
+	// Finding #238 — List.insert (persistent + mutable). lowerPersistentCollDispatch
+	// has no insert arm (it has no mutable path); this discriminates by
+	// mutability like prepend/append.
 	if v, ok := l.lowerListInsert(x, calleeName, args); ok {
 		return v
 	}
@@ -1216,11 +1216,9 @@ func (l *lowerer) lowerCallOrdinary(x *parse.CallExpr) value {
 	}
 	// Finding #104 sibling — Map.get function-call form. The
 	// subscript form already routes correctly via expr.go's
-	// TkCollection arm; the function-call form previously fell into
-	// runtimeCalls["get"] = coll_get with no string-key dispatch.
-	// Finding #103 (superseded by #104): r_d0a1c4's inline calleeName
-	// rewrite for the same dispatch is dropped — #104's helper-pattern
-	// form is the canonical implementation.
+	// TkCollection arm; the function-call form routes the same way
+	// (not into runtimeCalls["get"] = coll_get, which has no string-key dispatch).
+	// The helper-pattern form of finding #104 is the canonical implementation.
 	if v, ok := l.probing(func() (value, bool) { return l.lowerMapGet(x, calleeName, args) }); ok {
 		return v
 	}
@@ -1664,8 +1662,7 @@ func (l *lowerer) argSlotAddr(e parse.Expr) (value, bool) {
 // when the persistent form fires; (_, _, false) when the call should
 // fall through to the standard runtimeCalls / knownFuncs dispatch.
 //
-// Finding #142 owns the `insert` arm. Sibling persistent ops landed
-// independently: #141 (append) via lowerSeqAppendPersistent and #143
+// Finding #142 owns the `insert` arm. Sibling persistent ops are separate: #141 (append) via lowerSeqAppendPersistent and #143
 // (put) via lowerCollPutPersistent, both as standalone pre-dispatch
 // helpers earlier in lowerCallOrdinary rather than additional arms
 // of this switch.
@@ -1691,7 +1688,7 @@ func (l *lowerer) lowerPersistentCollDispatch(x *parse.CallExpr, calleeName stri
 	default:
 		return "", "", false
 	}
-	// insert is now handled earlier by lowerListInsert (finding #238),
+	// insert is handled earlier by lowerListInsert (finding #238),
 	// which also covers the mutable in-place form and does not depend on
 	// the call's resolved return type (a universe-bound stub leaves it
 	// TkBad). No persistent collection op is dispatched here at present.
@@ -1724,7 +1721,7 @@ var runtimeCalls = map[string]struct{ name, ret string }{
 	// Finding #159 — mutable clear() on List / Set / Map (all seq-backed)
 	// resets the element count to 0 in place.
 	"clear": {name: "@brava_rt_seq_clear", ret: "void"},
-	// Map primitives (legacy names)
+	// Map primitives (alternate names)
 	"append":   {name: "@brava_rt_seq_append", ret: "void"},
 	"length":   {name: "@brava_rt_seq_length", ret: "i64"},
 	"count":    {name: "@brava_rt_seq_length", ret: "i64"},

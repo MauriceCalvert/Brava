@@ -111,7 +111,7 @@ func Sort(diags []Diagnostic) {
 // the diagnostics span multiple files or no file is available. With nil
 // src each diagnostic's File is read from disk so it still reports the
 // canonical file:line:col form (finding #607: the resolver's and the
-// checker's diagnostics used to print bare byte offsets); a File that
+// checker's diagnostics never print bare byte offsets); a File that
 // cannot be read keeps the offset form.
 func Report(diags []Diagnostic, src []byte) string {
 	Sort(diags)

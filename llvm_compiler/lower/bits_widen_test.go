@@ -1,7 +1,7 @@
 package lower
 
 // Finding #46: the six Bits intrinsics must lower at the call's storage
-// width `retType`, not only i8. Brief 47 landed the i8 path; these tests
+// width `retType`, not only i8. These tests
 // guard the widening to i64 (Count / ranged Discrete subtypes such as
 // Utf8's CodePoint) and a non-i8 bit_not mask.
 

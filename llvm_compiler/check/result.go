@@ -7,7 +7,7 @@ import "bravac/parse"
 // the result of prior passes through this struct and writes its own
 // contribution. The AST itself is never mutated.
 //
-// Pointer keys are used throughout so each field is essentially a
+// Pointer keys are used throughout so each field is a
 // side-table keyed by node identity.
 // NarrowRegion is one narrowing a `x?` guard makes: the variable, the T it
 // is narrowed to, and the source range where that holds. When ToBlockEnd is
@@ -338,7 +338,7 @@ type CheckResult struct {
 	RuntimeUnit bool
 
 	// MutableLoanRulesChecked records that this unit passed the mutable loan
-	// rules used to justify aliasing promises in the lowerer.
+	// rules that justify aliasing promises in the lowerer.
 	MutableLoanRulesChecked bool
 
 	// ListOps is the scope of List's operations (Collections' `class
@@ -544,9 +544,8 @@ func (cr *CheckResult) DeclaringSymbolForType(ti *TypeInfo) *Symbol {
 
 // DeclForType returns the declaration AST node that produced ti, or
 // nil if ti is not associated with a Symbol. After stage 7 of brief
-// 06f, TypeInfo no longer carries its Decl directly; this helper
-// preserves the previous reader pattern by routing through the
-// owning Symbol.
+// 06f, TypeInfo does not carry its Decl directly; this helper
+// routes through the owning Symbol.
 func (cr *CheckResult) DeclForType(ti *TypeInfo) parse.Node {
 	sym := cr.SymbolForType(ti)
 	if sym == nil {

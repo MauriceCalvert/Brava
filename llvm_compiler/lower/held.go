@@ -1011,8 +1011,8 @@ func (l *lowerer) countedUnion(ti *check.TypeInfo) *check.TypeInfo {
 		// A type-parameter node a generic instance rebound to a union
 		// (lowerGenericInstance copies the union's TypeInfo into it): the
 		// copy shares the union's cases (FX9: Query's flat_map instance
-		// over a union R built its stream with no element walk, and
-		// lost its elements when the projection was dropped).
+		// over a union R needs the shared cases to walk its elements
+		// when the projection is dropped).
 		for k, counted := range l.unionCounted {
 			if counted && len(k.Params) == 0 && len(k.Cases) == len(ti.Cases) && &k.Cases[0] == &ti.Cases[0] {
 				return k

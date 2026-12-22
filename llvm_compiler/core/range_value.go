@@ -425,12 +425,12 @@ func (t *translator) rangeCollectionBody(rt *check.TypeInfo, resultTy, empty T, 
 	return append(body, sRet(out))
 }
 
-// countableMax is the upper bound of `Countable`, the legacy `Count`: the
+// countableMax is the upper bound of `Countable`, spelled `Count`: the
 // signed 64-bit word (finding #2380 ruling 3).
 var countableMax = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 63), big.NewInt(1))
 
 // countableBounded: proof mode reads `Countable` as 0 .. 2**63 - 1 (finding
-// #2380 ruling 3). A runtime unit is the exception: there the legacy `Count`
+// #2380 ruling 3). A runtime unit is the exception: there `Count`
 // is the bare signed word (the inRuntimeUnit carve-out of the checker), whose
 // functions return -1 as a sentinel.
 func (t *translator) countableBounded() bool {

@@ -27,7 +27,7 @@ It also covers language features that no other example demonstrates: union types
 
 ## How it handles messy HTML
 
-The formatter itself is simple — the heavy lifting is done by `Html.parse()` (§20.4), which already handles common problems in the input:
+The formatter itself is simple — the main work is done by `Html.parse()` (§20.4), which already handles common problems in the input:
 
 | Problem | What the parser does |
 |---------|---------------------|

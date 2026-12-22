@@ -11,7 +11,7 @@ cost is real and is accepted.
 
 ## 1. The problem
 
-IEEE 754 specifies the format and the basic operations precisely
+IEEE 754 specifies the format and the basic operations exactly
 enough that two conforming implementations agree on the result of
 any single operation. What it does *not* specify is what compilers
 are allowed to do with sequences of operations, with intermediate
@@ -58,12 +58,12 @@ sometimes on for specific architectures.
 
 **C / C++ with `-ffast-math`.** Reordering, reassociation, FMA
 insertion, denormal flush-to-zero, NaN-as-no-op, infinity-as-no-op
-all enabled. Numerical results are no longer guaranteed bit-stable
+all enabled. Numerical results are not guaranteed bit-stable
 even between compiles with the same compiler. Used heavily in
 scientific computing for the speed-up; rarely in correctness-
 sensitive code.
 
-**Java.** Originally specified strict IEEE 754 semantics. The
+**Java.** Java 1.0 specified strict IEEE 754 semantics. The
 performance cost on Pentium-era hardware was so high that Java 1.2
 introduced `strictfp` (opt-in to the original semantics) and made
 default behaviour implementation-defined. As of Java 17, `strictfp`
@@ -158,7 +158,7 @@ operation that could produce NaN, and every intermediate that could
 reach ±∞, is a compile error; there is no run-time NaN or ∞ check and
 no `NanProduced` panic.
 
-**Locality of blame, moved earlier.** IEEE 754 specifies NaN/∞
+**Locality of blame, moved to the operation.** IEEE 754 specifies NaN/∞
 propagation — once produced, the sentinel flows silently until
 something checks it, and the diagnostic at the check site is poor.
 Panicking at the producer is the rejected run-time answer
@@ -289,8 +289,8 @@ end FastMath
 The C library compiled with `-ffast-math` provides the fast
 implementation. Brava calls it through the gateway. The
 reproducibility of the gateway-bounded operation is the C
-compiler's problem, not Brava's. Brava's role is to be honest
-about which side of the gateway each operation lives on.
+compiler's problem, not Brava's. Brava's role is to state
+which side of the gateway each operation lives on.
 
 A user-visible benefit of this discipline: a Brava codebase has a
 clear boundary between strict-reproducible numerical code and

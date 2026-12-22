@@ -41,7 +41,7 @@ the 7 ports whose smallest size is short; the other seven keep their heap counts
 
 Notes: the instruction count is exact over the inner loop alone (3 full runs, 2 checkouts). Counted from process
 start, the same benchmarks read exactly 11 instructions high in 2 of 8 full runs; the cause was not found (it is in
-the start-up part, which is no longer stepped). A change to a port's own sources moves its counts for reasons that
+the start-up part, which is not stepped). A change to a port's own sources moves its counts for reasons that
 are not the compiler's: `ratchet.py rebase --bench X --reason "..."` takes new counts for X alone and records the
 old counts, the new ones, the reason and the commit in the baseline; it refuses while X's sources are those of the
 last baseline. Concurrent runs share one work directory (its path is in the program, so a count is exact for one

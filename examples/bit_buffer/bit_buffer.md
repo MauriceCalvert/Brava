@@ -100,7 +100,7 @@ group GpsPosition is packed
 end GpsPosition
 ```
 
-The compiler would generate the bit extraction automatically. This package would become the implementation substrate for packed groups. The decision depends on whether enough real brava code uses `BitBuffer` to justify a language feature.
+The compiler would generate the bit extraction automatically. This package would become the implementation base for packed groups. The decision depends on whether enough real brava code uses `BitBuffer` to justify a language feature.
 
 ## Expected output
 

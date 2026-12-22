@@ -59,13 +59,11 @@ func BuildUniverse() *Scope {
 		})
 	}
 
-	// Result(T, E) — the built-in fallible-result type. It was previously
-	// bound as a bare TkContract with no structure, so `Result(Score,
-	// String)` instantiated to an empty contract: member access typed
-	// `.value` / `.error` as <bad>, and the lowerer had no variant layout,
-	// so construction emitted `ret ptr null` and the accessor read a null
-	// receiver and segfaulted (finding #229, falsifying C-9-1). Model it
-	// as a generic union here: two type parameters, the flattened payload
+	// Result(T, E) — the built-in fallible-result type. A bare TkContract with
+	// no structure would make `Result(Score, String)` an empty contract:
+	// member access would type `.value` / `.error` as <bad>, and the lowerer
+	// would have no variant layout (finding #229, falsifying C-9-1). It is
+	// modelled as a generic union here: two type parameters, the flattened payload
 	// Fields (so `r.value` / `r.error` type-check via check.go's member
 	// arm), and the Ok / Err Cases (so case dispatch and the lowerer's
 	// variant machinery recognise it). The Kind stays TkContract — Result
@@ -814,7 +812,7 @@ var builtinContracts = []string{
 	"Equatable", "Comparable", "Formattable",
 	"Releasable", "Iterable", "Iterator",
 	"Numeric",
-	// "Result" is no longer bound here as a bare contract — it is defined
+	// "Result" is not bound here as a bare contract — it is defined
 	// above (in BuildUniverse) as a generic union-shaped type so its
 	// Ok/Err variants and value/error payloads model correctly (#229).
 }

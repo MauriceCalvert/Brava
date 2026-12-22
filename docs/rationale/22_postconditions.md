@@ -38,7 +38,7 @@ Three observable consequences in real codebases:
 
 **Drift.** Comments accumulate inaccuracies as code evolves. A
 review of any old codebase finds comments that contradict the
-code they describe. The author who introduced the discrepancy is
+code they describe. The author who wrote the discrepancy is
 usually long gone; the comment looks authoritative; the next
 reader trusts it and is misled.
 
@@ -151,7 +151,7 @@ historical background, comparative notes ("use `fast_X` for the
 hot path"), regulatory references ("rounds half-to-even per Swiss
 banking convention") — none of this fits at a function declaration.
 It fits in `docs/rationale/` chapters, where prose is appropriate
-because the topic is genuinely prose-shaped: explanation rather
+because the topic is prose: explanation rather
 than specification.
 
 A function whose contract is too subtle for `require`/`ensure`/
@@ -165,7 +165,7 @@ the package it lives in.
 Three properties of the surface above make it the right place for
 documentation.
 
-**The compiler keeps it honest.** Types, ranges, `require`, and
+**The compiler keeps it accurate.** Types, ranges, `require`, and
 `ensure` are checked at every call. A signature that drifts from
 its body fails to compile; so does one whose `ensure` cannot be
 proven. The
@@ -287,7 +287,7 @@ Examples are pure Boolean expressions over the function's API.
 Compiler runs them at compile time using the existing CTE engine;
 a failed example is a compile error. They are simultaneously
 documentation, regression test, and existence proof that the
-function works for *some* inputs. Doctest in essence; bolted into
+function works for *some* inputs. A doctest; bolted into
 the language rather than parasitic on comment syntax.
 
 This is deferred. The use case is clear in principle but

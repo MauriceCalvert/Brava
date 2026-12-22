@@ -37,8 +37,7 @@ func Resolve(pkg *parse.Package, universe *Scope, cr *CheckResult) (*Scope, []di
 // the user's package scope. Pass nil loader to disable stdlib loading
 // (the single-file behaviour Resolve provides).
 //
-// Brief 08 stage 2 introduced the loader; brief-17 stage 2 threaded
-// *parse.Package through the entry signature.
+// The entry signature takes the *parse.Package.
 func ResolveWithLoader(pkg *parse.Package, universe *Scope, cr *CheckResult, loader PackageLoader) (*Scope, []diag.Diagnostic) {
 	f := pkg.Synthesize()
 	pkgScope := NewScope(ScopePackage, universe, f)
@@ -914,7 +913,7 @@ func (r *resolver) collect(n parse.Node, scope *Scope) {
 	switch d := n.(type) {
 	case *parse.UseDecl:
 		// Use declarations bind a name-alias but create no new symbols
-		// at this pass; the real work happens in resolve().
+		// at this pass; resolve() does the work.
 	case *parse.TypeDecl:
 		r.collectNamed(scope, d.Name.Name, SymType, d)
 		// Register enum variant names as constants so case-pattern
@@ -1033,9 +1032,8 @@ func (r *resolver) collect(n parse.Node, scope *Scope) {
 		// (types, callbacks, constants, bodied and external functions),
 		// exposed as the gateway symbol's Members so `Gw.T`, `Gw.on_x`,
 		// `Gw.CONST` and `Gw.f` resolve qualified whatever the gateway
-		// holds (§16, R-12-GATEWAY-1). It used to exist only for a gateway
-		// with a bodied function or a constant, so a qualified callback
-		// type of an external-only gateway silently became BadType.
+		// holds (§16, R-12-GATEWAY-1). It exists for every gateway, so a
+		// qualified callback type of an external-only gateway resolves.
 		if r.cr.Scopes[d] == nil {
 			r.cr.Scopes[d] = NewScope(ScopePackage, scope, d)
 		}
@@ -1141,7 +1139,7 @@ func parseToCheckVisibility(v parse.Visibility) Visibility {
 // top-level symbol with the given Visibility and then recursing through
 // any nested decls the member exposes (enum variants, package mates).
 // Used by the *parse.PackageDecl branch of collect to honour the
-// zone-tagging contract introduced by BRIEF 2026-10.
+// zone-tagging contract.
 func (r *resolver) collectWithVisibility(n parse.Node, scope *Scope, vis Visibility) {
 	r.collect(n, scope)
 	// collect() funnels every named decl through collectNamed which
@@ -2644,7 +2642,7 @@ func (r *resolver) resolveExpr(e parse.Expr) {
 			// §9.6.3 query element binder. Its arguments are binding
 			// occurrences (fresh element names), not value expressions,
 			// so they are NOT resolved as identifiers — that would emit
-			// E_UNRESOLVED_IDENTIFIER on the freshly-introduced name. The
+			// E_UNRESOLVED_IDENTIFIER on the fresh name. The
 			// downstream chain resolves element references through the
 			// dslPermissive path (and the lowerer binds them against the
 			// element). Source-shape arity and chain position are checked
@@ -2750,7 +2748,7 @@ func (r *resolver) resolveExpr(e parse.Expr) {
 					// (BRIEF 11.B.1). Same-file packages route their
 					// hidden checks through checkCrossFilePrivate;
 					// loader-bound packages need this explicit check
-					// because the resolver no longer falls into the
+					// because the resolver does not fall into the
 					// Imports-flattening path for these names.
 					switch mem.Visibility {
 					case Internal:
@@ -2975,7 +2973,7 @@ func (r *resolver) resolveTypeExpr(te parse.TypeExpr) *TypeInfo {
 			return sub
 		}
 		// Bounds are evaluated exactly (finding #506): a bound past int64
-		// used to wrap or fold to 0 silently.
+		// is evaluated, never wrapped or folded to 0.
 		blo, lok := r.resolveRangeBoundBig(t.Low)
 		bhi, hok := r.resolveRangeBoundBig(t.High)
 		if !r.checkIntRangeBounds(t.Low, t.High, blo, bhi, lok, hok) {
@@ -3418,14 +3416,9 @@ func parseIntLit(text string) int64 {
 // (0, false) when the bound is not a statically-foldable integer, so
 // callers leave the field at its current value.
 //
-// Finding #230: previously the type assertion `bound.(*parse.IntLiteral)`
-// silently failed on a negative bound and left ti.Low at 0, so
-// `Signed(-5)` for `type Signed is -100..100` range-checked against 0..100
-// and panicked ConversionOverflow on an in-range value.
-//
-// Finding #254: the literal-only form left a named-number- or
-// attribute-bounded subtype's extent degenerate (`'last` read as 0), so
-// `T(NUM)` panicked ConversionOverflow and `T'range` was empty.
+// Findings #230, #254: a negative bound (`type Signed is -100..100`) and
+// a named-number- or attribute-bounded subtype both fold to their true
+// extent, so `Signed(-5)` and `T(NUM)` range-check against it.
 // Resolution is against r.scope, which the collect pass populates and the
 // resolve pass fills in declaration order; a named number or a type named
 // in a bound must precede that bound's type (declare-before-use), so it is
@@ -3535,8 +3528,8 @@ func (r *resolver) resolveRangeBoundBig(e parse.Expr) (*big.Int, bool) {
 		}
 	case *parse.MemberExpr:
 		// A qualified named number, `Image.MAX_SIDE`: the constant's
-		// initialiser, folded in its own package's scope. (It used to
-		// fold to an unexact 0, so `1..Image.MAX_SIDE` read as 1..0.)
+		// initialiser, folded in its own package's scope. (`1..Image.MAX_SIDE`
+		// reads as 1..MAX_SIDE, never 1..0.)
 		obj, ok := b.Object.(*parse.IdentExpr)
 		if !ok || r.scope == nil {
 			return nil, false
@@ -3575,8 +3568,8 @@ func (r *resolver) resolveRangeBoundBig(e parse.Expr) (*big.Int, bool) {
 				case ti == typeCountable || ti == typeIntegral:
 					// Finding #827 (R-02-COUNT-9): Count / Integral has no
 					// bounds, so `0..Count'last` is the same compile error
-					// as `Count'last` in an expression. It used to fold to
-					// 0 silently (`'bits` 1 for Math's BitPattern).
+					// as `Count'last` in an expression; it does not fold
+					// to 0.
 					if r.countAttrBounds == nil {
 						r.countAttrBounds = map[*parse.AttrExpr]bool{}
 					}

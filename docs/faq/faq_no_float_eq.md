@@ -94,7 +94,7 @@ catches the common mistake at the earliest possible moment.
 
 Most languages have one real number type (or two: `float` and `double`).
 They cannot ban `==` on all of them because exact decimal values — money,
-scores, quantities — genuinely need equality. Brava's type system
+scores, quantities — need equality. Brava's type system
 separates the two cases: exact types guarantee decimal equality;
 approximate types do not. This separation makes it possible to forbid
 `==` only where it is unreliable, without affecting the types where it
@@ -163,7 +163,7 @@ measurement — uses exact types and never encounters the restriction.
 Other languages allow float equality because they have no way to
 distinguish exact from approximate at the type level — banning `==` on
 all real types would be impractical. Brava's type system makes the
-distinction, which allows the compiler to forbid `==` precisely where it
+distinction, which allows the compiler to forbid `==` where it
 is unreliable and permit it where it is correct.
 
 The reasoning behind Brava's floating-point model as a whole is in

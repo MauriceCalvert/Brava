@@ -1,6 +1,6 @@
 # 01. Philosophy
 
-Brava has a handful of load-bearing principles that determine every other
+Brava has a handful of principles that determine every other
 decision. None of them are original. All of them have been compromised by
 mainstream languages in ways that produced the bugs Brava exists to prevent.
 

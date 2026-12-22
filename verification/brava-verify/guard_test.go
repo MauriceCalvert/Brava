@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// guardHelper lets the test binary play a wedged child when
+// guardHelper lets the test binary play a hung child when
 // BRAVA_VERIFY_GUARD_HELPER is set (see init): "sleep" sleeps a minute;
 // "spawn <file>" starts a sleeping grandchild, writes its pid to <file>
 // and sleeps — a bravac whose lld-link outlives it.

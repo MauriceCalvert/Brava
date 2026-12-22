@@ -135,7 +135,7 @@ func isNamedType(t parse.TypeExpr, name string) bool {
 	return nt.Name[0].Name == name
 }
 
-// ruleIntegralStorage rejects `Integral` (and its legacy alias
+// ruleIntegralStorage rejects `Integral` (and its alias
 // `Integer`) as the type of a variable, constant, field or collection
 // element per R-02-COUNT-4 (finding #840). Parameter and return types
 // may name Integral and are not routed here; neither are the parameter

@@ -37,7 +37,7 @@ type ExpectedDiagnostic struct {
 
 // expectDiagnosticValue is the complete value syntax of
 // `#@expect-diagnostic:`: a code, optionally followed by a position
-// introduced by `@` (the corpus form) or `at` (the older spelling):
+// introduced by `@` (the corpus form) or `at` (the word spelling):
 //
 //	E_CODE
 //	E_CODE @ L:C

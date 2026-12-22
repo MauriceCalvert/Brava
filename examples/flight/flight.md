@@ -4,7 +4,7 @@
 
 A simplified flight data recorder that reads ARINC 429 words from an avionics data bus, decodes them into flight parameters (altitude, airspeed, heading, etc.), and drives a pure state machine that tracks seven flight phases from gate to gate.
 
-The example is realistic enough to illustrate genuine avionics concerns — bit-reversed labels, BNR scaling, odd parity, SSM validation — while remaining small enough to read in one sitting.
+The example is realistic enough to illustrate avionics concerns — bit-reversed labels, BNR scaling, odd parity, SSM validation — while remaining small enough to read in one sitting.
 
 > The recorder reads from an ARINC 429 receive channel whose driver operations are `is separate` slots (§12.14). `manifest.brava` binds `ArincBusMocked`, a deterministic simulated channel that replays a short recorded flight, so the program builds and runs without avionics hardware. The vendor's ARINC 429 driver is an application-supplied native library, which a gateway may not load into the program (R-16-CIF-1); a build for real hardware binds instead a provider that talks to the driver running in a separate process. The application source is the same in both builds.
 

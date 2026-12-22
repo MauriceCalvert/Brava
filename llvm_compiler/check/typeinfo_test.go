@@ -85,8 +85,7 @@ func TestSubstituteFieldsWithCases(t *testing.T) {
 
 // Post-2026-05 finding #68: a `digits N a..b` declaration resolves to
 // a TkReal TypeInfo; IsApproximate reports true and IsExact reports
-// false. (Renamed from TestApproximateFlagSetOnApproxDecl when the
-// Approximate bool was dropped in favour of the Kind switch.)
+// false.
 func TestApproxDeclResolvesToTkReal(t *testing.T) {
 	f, cr, diags := parseAndResolve(t, "type Coord is digits 6 -1e9..1e9\n")
 	if len(diags) != 0 {
@@ -106,8 +105,7 @@ func TestApproxDeclResolvesToTkReal(t *testing.T) {
 
 // Post-2026-05 finding #68: a `delta D a..b` declaration resolves to
 // a TkDecimal TypeInfo; IsExact reports true and IsApproximate reports
-// false. (Renamed from TestExactFlagSetOnDigitsDecl when the Exact
-// bool was dropped in favour of the Kind switch.)
+// false.
 func TestDeltaDeclResolvesToTkDecimal(t *testing.T) {
 	f, cr, diags := parseAndResolve(t, "type Currency is delta 0.01 0.0..1_000_000.0\n")
 	if len(diags) != 0 {
@@ -126,8 +124,7 @@ func TestDeltaDeclResolvesToTkDecimal(t *testing.T) {
 }
 
 // 06f stage 2 — TkTypeParam carries a ParamName structural field
-// alongside the legacy Name. Stage 7 will retire Name; ParamName is
-// the carrier going forward.
+// alongside Name; ParamName is the carrier.
 func TestParamNameSetOnTypeParam(t *testing.T) {
 	src := `group Box(T) is
     value: T

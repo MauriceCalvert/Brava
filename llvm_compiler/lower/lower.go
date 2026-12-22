@@ -208,7 +208,7 @@ func LowerWithOptions(pkg *parse.Package, cr *check.CheckResult, externs []Exter
 		moduleName = pkg.Files[0].Name
 	}
 	// Carry the build-target triple onto the emitted module so a
-	// --target build is genuinely target-tagged (finding #189: the
+	// --target build is target-tagged (finding #189: the
 	// multi-target float bit-identity harness diffs the float-computation
 	// IR across two --target builds). The datalayout stays the default —
 	// strict-FP f64 lowering is datalayout-independent, and the harness

@@ -2392,7 +2392,7 @@ def proveRequiresAt (fc : PCx) (st : AState) (σ : List (String × String × Ty)
   for r in f.require do
     unless reqAt fc st σ frame r do unproven s!"AssertError: require {repr r} of {f.name} at this call"
 
-/-- An argument formerly read from the overwritten binding cannot name its old value. -/
+/-- An argument read from the overwritten binding cannot name its old value. -/
 def retainedArgName (x : String) (e : Expr) : Option String :=
   match Proof.exprVar e with
   | some y => if y = x then none else some y

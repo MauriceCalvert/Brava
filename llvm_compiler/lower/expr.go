@@ -162,7 +162,7 @@ var vTrue = value{reg: "1", ty: "i1"}
 
 // lowerExprV emits IR for an expression and returns the SSA value + IR
 // type holding its result. Callers that only want the register name
-// can use the legacy lowerExpr wrapper below.
+// can use the lowerExpr wrapper below.
 func (l *lowerer) lowerExprV(e parse.Expr) value {
 	// A subexpression a subscript-store chain has already evaluated
 	// (lowerIndexStore) is not evaluated twice.
@@ -1024,9 +1024,8 @@ func coerce(b *ir.Builder, v value, target string) string {
 		b.Emit("%s = sitofp %s %s to double", r, v.ty, v.reg)
 		return r
 	case isIntType(v.ty) && isIntType(target) && intWidth(v.ty) > intWidth(target):
-		// Finding #426: the old `target == "i8" ||` special case made a
-		// WIDENING Boolean→Byte coerce emit `trunc i1 to i8` — invalid
-		// IR. Genuine narrowing keeps the trunc; widening (i1→i8) falls
+		// Finding #426: a WIDENING Boolean→Byte coerce must not emit
+		// `trunc i1 to i8` (invalid IR). A narrowing keeps the trunc; widening (i1→i8) falls
 		// through to the zext default below.
 		r := b.FreshReg()
 		b.Emit("%s = trunc %s %s to %s", r, v.ty, v.reg, target)
@@ -1112,8 +1111,7 @@ func normaliseIntLiteral(text string) string {
 	if err != nil {
 		// A decimal literal past int64 but inside the unsigned 64-bit
 		// word (`18_446_744_073_709_551_615`, a Bits.Word64 value —
-		// finding #506) is that word's bit pattern, like a hex literal;
-		// it used to fold to 0.
+		// finding #506) is that word's bit pattern, like a hex literal.
 		if u, uerr := strconv.ParseUint(clean, base, 64); uerr == nil {
 			return fmt.Sprintf("%d", int64(u))
 		}

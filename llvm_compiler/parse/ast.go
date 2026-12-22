@@ -79,7 +79,7 @@ type TypeExpr interface {
 // Marker structs. Each concrete node embeds the appropriate marker so that
 // the unexported marker method is provided in one place rather than
 // duplicated on every node. This keeps the interface-disjointness check
-// (see ast_test.go) honest while concentrating coverage in a single
+// (see ast_test.go) meaningful while concentrating coverage in a single
 // callable method per category.
 type declMark struct{}
 type stmtMark struct{}

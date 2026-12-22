@@ -460,7 +460,7 @@ end sum_back
 // TestProveGenericConversion (findings #830, #831): `N(x)` converts to the
 // type parameter N, a binding to N (R-02-CONV-2), and `field(e)` calls the
 // function-valued parameter: neither is a call of the enclosing function,
-// whose own require used to be reported as unmapped. Every instance
+// whose own require is not reported as unmapped. Every instance
 // range-checks a binding to N, so the binding needs a value already of N:
 // `N(0)` is out of an instance like 5..10 and stays unproven (#831). A generic
 // is proven per instance (R-00-VERIFY-6): main creates the instance N = Score.

@@ -231,7 +231,7 @@ func TestParseTypeFloat(t *testing.T) {
 }
 
 func TestParseTypeFloatWithRangeKw(t *testing.T) {
-	// Legacy `range` keyword between N and LOW is still tolerated by
+	// The `range` keyword between N and LOW is still tolerated by
 	// parseOptionalRange (it surfaces E_LEX_REMOVED_KEYWORD on the
 	// removed `range` standalone-keyword path but the parse continues).
 	f := mustParseAllowRemovedKW(t, "type Real is digits 15 range -1.0e10..1.0e10\n")

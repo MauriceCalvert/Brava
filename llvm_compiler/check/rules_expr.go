@@ -83,7 +83,7 @@ func (c *checker) ruleExpr(e parse.Expr) {
 		c.ruleCompareChain(bin)
 		c.ruleUnionOp(bin)
 		c.ruleIntLitInBinaryOp(bin)
-		c.ruleSeqOrderComparable(bin)
+		c.ruleCollectionOperators(bin) // R-17-LIST-5, R-17-LIST-9 (#3632)
 		c.ruleEnumArithmetic(bin)    // R-02-CODE-4 (#431)
 		c.ruleEnumOrder(bin)         // R-02-ENUM-5 (#431)
 		c.ruleGroupEquality(bin)     // R-04-CONTRACT-10 (#579)

@@ -758,8 +758,7 @@ end main
 	}
 	runLean(t, out, "check: accepted")
 	// the Lean prover reads the literal's three elements as the trip count, so 0 + 3 stays in
-	// Small (the earlier expectation, "not proven", predates that reading and was never run
-	// without FEATHERWEIGHT_EXE, which skips every runLean check)
+	// Small (without FEATHERWEIGHT_EXE every runLean check is skipped)
 	runLean(t, out, "proof: proven (T7 applies)")
 	runLean(t, out, "returned some (Core.Val.int 3)")
 }

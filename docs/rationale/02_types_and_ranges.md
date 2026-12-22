@@ -565,7 +565,7 @@ sr: SafeSensor = ...
 shown: DisplayValue = DisplayValue(sr)   # provably safe, no runtime check
 ```
 
-**Why.** Static range analysis sits in a sweet spot between "no checking"
+**Why.** Static range analysis sits between "no checking"
 and dependent types. It catches the common numeric bugs — overflow,
 truncation, out-of-range assignment — without requiring the programmer to
 write proofs. The cost is zero at runtime for operations the compiler

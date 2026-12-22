@@ -8,7 +8,7 @@ A typed A-normal form of each Brava function over numbered variables and basic b
 
 | Name | Description |
 |---|---|
-| [`census/`](census/README.md) | Package census is the ownership-only census (formerly package oir), the vertical-slice SPIKE of the ownership IR. |
+| [`census/`](census/README.md) | Package census is the ownership-only census, the vertical-slice SPIKE of the ownership IR. |
 | [`build.go`](build.go) |  |
 | [`export.go`](export.go) |  |
 | [`export_test.go`](export_test.go) |  |

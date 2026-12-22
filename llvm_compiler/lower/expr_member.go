@@ -100,8 +100,7 @@ func (l *lowerer) lowerMember(x *parse.MemberExpr) value {
 		}
 	}
 	// `CodePoint.LineFeed` (R-02-CODE-2): a named member of CodePoint is
-	// its scalar. It used to fall through to the run-time field_get on a
-	// null object and crash.
+	// its scalar, with no run-time field_get on an object.
 	if objId, ok := x.Object.(*parse.IdentExpr); ok {
 		if sym, ok := l.cr.Refs[objId]; ok && sym != nil && sym.Kind == check.SymType && sym.Members != nil {
 			if ms := sym.Members.Symbols[x.Member.Name]; len(ms) > 0 && check.IsCodePointMember(ms[0]) {
@@ -207,7 +206,7 @@ func (l *lowerer) lowerMember(x *parse.MemberExpr) value {
 						// An inline payload field (finding #852).
 						return value{reg: l.variantInlineRead(nv.vl, i, r, x), ty: fieldTy}
 					}
-					// A uniform-slot variant payload (notably Result's
+					// A uniform-slot variant payload (such as Result's
 					// single i64 slot, #229) is stored coerced to the slot
 					// type; coerce the load back to the field's resolved
 					// type so a ptr-shaped payload (String, reference) is
@@ -498,7 +497,7 @@ func (l *lowerer) lowerCrossPackageConst(pkgMembers *check.Scope, memberName str
 			return vFalse, true
 		}
 	default:
-		// Integer / integral / range subtypes and the legacy
+		// Integer / integral / range subtypes and the
 		// unknown-type path keep the finding-#99 integer fold.
 		if n, ok := evalCrossPkgConstInt(pkgMembers, cd.Init, 0); ok {
 			return value{reg: strconv.FormatInt(n, 10), ty: "i64"}, true

@@ -544,7 +544,7 @@ func gatherTests(repo, layer string) []string {
 // like `R-01-BITS_PKG-1/adjacent_shift_functions.brava` alongside
 // `pos.brava` that are not package siblings).
 //
-// The opt-in is required because the legacy harness contract was "one
+// The opt-in is required because the harness contract is "one
 // test per .brava". Multi-file package tests must explicitly declare
 // their multi-file shape so the harness can fold sibling files away
 // from the test enumeration. The lead file must be named `pos.brava`
@@ -1232,7 +1232,7 @@ func runBuilt(r *testResult, h *headerparse.Header, expect, bravac, backend, src
 			}
 		}
 		// Output produced before the failure is checked exactly as
-		// for run-pass (finding #607: it was previously ignored).
+		// for run-pass (finding #607).
 		if msg := stdoutMismatch(h, srcPath, r.Stdout); msg != "" {
 			r.Outcome = OutcomeRanOKStdoutDiff
 			r.Message = msg
@@ -1560,10 +1560,10 @@ const (
 	compileTimeout = 60 * time.Second // bravac front end (diagnostics / IR)
 	// A program that uses Net (TLS, PKIX, links) takes 25-90 s to build on a
 	// busy host, most of it opt and llc over Core: the bound catches a
-	// wedged build, not a slow one.
+	// hung build, not a slow one.
 	buildTimeout = 180 * time.Second // bravac --link, go build
 	// The three Display fixtures link in 32 s alone (one thread, 227 inputs)
-	// and in 42 s at 12 workers: the bound catches a wedged tool, so it
+	// and in 42 s at 12 workers: the bound catches a hung tool, so it
 	// leaves twice the slowest link's time.
 	toolTimeout = 90 * time.Second // each opt/llc/lld-link inside bravac --link
 	runTimeout  = 15 * time.Second // the built test program
@@ -1579,7 +1579,7 @@ func buildLLVMArgs(dir, runtimeObj, exeName, stdlibPath, srcPath string) []strin
 		"--llc", llvmTool("llc"),
 		"--link",
 		"--linker", llvmTool(linkerName()),
-		// bravac kills a wedged opt/llc/lld-link itself and reports
+		// bravac kills a hung opt/llc/lld-link itself and reports
 		// which one, inside the harness's own buildTimeout.
 		"--tool-timeout", toolTimeout.String(),
 		"--runtime", runtimeObj,

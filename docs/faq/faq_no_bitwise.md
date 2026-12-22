@@ -205,4 +205,4 @@ Brava treats "operate on the bits of this value" as a deliberate act:
 a `use Bits`, a named function, and a shift that is checked like any
 other arithmetic. Machine words that wrap live in gateways, where the
 platform is. When you are thinking about temperatures, scores, or
-counts, there is nothing bit-shaped in the way.
+counts, there are no bit patterns in the way.

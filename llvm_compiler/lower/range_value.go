@@ -20,10 +20,10 @@ import (
 // (boxed, like any value wider than the pointer word) a collection
 // element or an erased generic slot. Every consumer reads the bounds from
 // the value: `'first`, `'last`, `'count`, `count(r)`, `in`, `for`, a
-// query source, a slice. The lowering used to fold the bounds of a
-// binding from its declaration's initialiser instead (rangeValueBounds),
-// and everything it could not fold — a parameter, a result, a field, a
-// reassigned local — read as 0..0.
+// query source, a slice. Folding the bounds of a
+// binding from its declaration's initialiser (rangeValueBounds) would
+// read everything it could not fold — a parameter, a result, a field, a
+// reassigned local — as 0..0.
 
 // rangeElemOf returns the element type of the range value e denotes, or
 // nil when e is not a range value.

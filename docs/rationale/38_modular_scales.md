@@ -17,7 +17,7 @@ circle in it writes a `wrap_tau` and a `wrap_pi`, a clamp at each end where
 result is in range, and each gets the edges wrong in its own way.
 
 On a circle two more things stop being true. The difference of two points has
-two honest answers: from 350° to 10° is +20°, and also −340°. And `350° < 10°`
+two valid answers: from 350° to 10° is +20°, and also −340°. And `350° < 10°`
 is a statement about where the cut lies, not about the headings.
 
 ## What others did

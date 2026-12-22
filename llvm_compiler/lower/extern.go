@@ -585,18 +585,18 @@ func (l *lowerer) registerExternDecl(n parse.Node, pkgName string, cr *check.Che
 	// to `ptr` because generic resolution defaults the unresolved
 	// TypeInfo to BadType. Declaring those in the user module forces
 	// a type-mismatched call (i64 vs ptr) at every user call site that
-	// previously fell through to the legacy elision path. Finding #46
+	// takes the elision path. Finding #46
 	// owned the `is external` → `is intrinsic` promotion for Bits;
 	// finding #48 §a owns the residual StringOps body-less subset.
 	// Until each surface is promoted (intrinsic / is external / real
-	// body), the legacy silent-elision path stays in effect.
+	// body), the silent-elision path stays in effect.
 	// A separate slot (`is separate`, brief 80, §12.14) has no body here
 	// but DOES have a real definition supplied by the bound provider at
 	// link, under this same consumer-mangled name. Register it as a
 	// callable extern (the path below) so a user call lowers to a direct
 	// `call @brava_<consumer>_<name>` rather than the silent-elision
 	// vZero. Other bodyless decls (bare signatures awaiting promotion)
-	// keep the legacy elision.
+	// keep the elision.
 	// A declaration read from an interface file (fd.Interface) is a bodied
 	// Brava function whose body is in its unit's object.
 	if fd.Body == nil && !fd.IsSeparate && !fd.Interface && !runtimeForwarded(fd) {
@@ -838,8 +838,7 @@ var runtimeExterns = map[string]string{
 	// elements followed by b's. Both operands and the result are ptr.
 	"@brava_rt_seq_concat": `ptr @brava_rt_seq_concat(ptr, ptr)`,
 	// Finding #269 — §14.2 / §17.13 Args. The runtime parses the process
-	// command line (GetCommandLineW) on each call; argv is no longer
-	// faked. arg_count returns the user-argument count (programme name
+	// command line (GetCommandLineW) on each call; argv is real. arg_count returns the user-argument count (programme name
 	// excluded); arg(i) returns the i-th user argument as an OsName,
 	// panicking IndexOutOfRange past the end; program_name returns
 	// token 0; os_args returns a List(OsName) of every user argument.

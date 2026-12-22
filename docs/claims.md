@@ -6,7 +6,7 @@ The [tightness ledger](tightness.md) records the coverage audit, current assuran
 
 ## 0. What "absolute" means here
 
-The aim is an absolute guarantee: a statement that holds without exception, proven, with nothing left to chance. Three things bound what that can honestly mean, and the documents state them so that no claim reaches past them.
+The aim is an absolute guarantee: a statement that holds without exception, proven, with nothing left to chance. Three things bound what that can mean, and the documents state them so that no claim reaches past them.
 
 1. **Absolute relative to a stated model.** A theorem is certain about its model: the core semantics, the instruction-set model, the oracle contract. The gap between a model and the physical machine (a flipped bit, a faulty part, a power glitch) cannot be closed by proof. Brava drives that gap to a minimum, states it per target, and never leaves it implicit. Every claim is of the form "if the model holds, then ...", and the list of what the model assumes is complete and short.
 2. **Soundness is absolute; completeness is not** (rationale 31). No procedure decides every property of every program (Rice's theorem). Brava takes the safe side: a program is accepted only when the proof succeeds, so an accepted program is guaranteed, and a correct program the prover cannot yet prove is rejected (`E_UNPROVEN`) with the unproven site named. Guarantees never weaken; the set of provable programs grows.

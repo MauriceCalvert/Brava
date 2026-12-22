@@ -331,7 +331,7 @@ func (m *Module) HasExtern(name string) bool {
 	return false
 }
 
-// RemoveExtern removes a previously added declaration of the symbol (with
+// RemoveExtern removes an added declaration of the symbol (with
 // its `@`): a function forward-declared and later defined, which LLVM
 // would refuse as a redefinition.
 func (m *Module) RemoveExtern(name string) {

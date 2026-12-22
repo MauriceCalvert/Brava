@@ -104,7 +104,7 @@ same for `if`, `case`, `try`, `while`, `for`, `with`, `select`, and
 function bodies.
 
 Brava has conditional exits and continues (`exit when c`,
-`next when c`) because they are genuine conditional dispatchers, parallel to
+`next when c`) because they are conditional dispatchers, parallel to
 `case when` and `try when panic`. Brava uses the `when` keyword for every
 conditional dispatch, which gives the reader one place to look when
 reading any selection construct.
@@ -165,7 +165,7 @@ for an expression form, and it is exactly the case both candidates
 handle badly. A `choose` function evaluates both arguments eagerly —
 `choose(n <> 0, total / n, 0.0)` panics on the very division the
 guard was meant to prevent. An if-expression evaluates lazily but
-hides a genuine safety decision inside pretty syntax, in a language
+hides a safety decision inside pretty syntax, in a language
 whose discipline is that guards are visible control flow. For the
 safe cases that remain, the saving over a statement is two lines.
 
@@ -187,7 +187,7 @@ end if
 
 **The problem.** A language that does not state its precedence
 explicitly forces every reader to guess. Inherited precedence from C
-carries fifty years of foot-guns: `a & b == c` parses as `a & (b == c)`,
+carries fifty years of traps: `a & b == c` parses as `a & (b == c)`,
 `! a == b` parses as `(!a) == b`, `a >> 1 + 2` parses as
 `a >> (1 + 2)`. The defaults are wrong often enough that experienced
 programmers parenthesise everything and the precedence rules become
@@ -215,7 +215,7 @@ The table is short because two whole operator families are not in it.
 Integer division and remainder are functions —
 `Math.quotient` / `Math.remainder` (§17.4, Chapter 26) — and bit
 operations are functions in package `Bits` (§1.5.7, §17.4a). Both
-families have semantics the industry genuinely disagrees about, and
+families have semantics the industry disagrees about, and
 Brava's rule is that contested semantics get a name, not a symbol.
 
 Parentheses always override.
@@ -290,7 +290,7 @@ unambiguous at every level. Adding parens is always valid.
 
 | Operator | Governing |
 |---|---|
-| `+`, `-`, `*`, `/`, `**` | by convention, no gating contract |
+| `+`, `-`, `*`, `/`, `**` | by convention, no contract |
 | `==`, `<>` | `Equatable` (`<>` derived from `==`) |
 | `<`, `>`, `<=`, `>=` | `Comparable` (`>`, `<=`, `>=` derived from `<`) |
 | `&` | by convention (concatenation of ordered sequences) |

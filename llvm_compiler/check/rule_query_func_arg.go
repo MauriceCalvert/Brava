@@ -16,7 +16,7 @@ import (
 // and the lowerer emits the function's *address* as each element rather than
 // applying it — a silent defined-behaviour breach (finding #295). The arg
 // types `TkFunc` only for a bare function reference (Brava has no
-// higher-order expressions), so that is the exact discriminator; a genuine
+// higher-order expressions), so that is the exact discriminator; an actual
 // application `select(doubled(g))` types as the function's return type and is
 // untouched.
 func (c *checker) ruleQueryFuncProjection(call *parse.CallExpr) {
@@ -102,7 +102,7 @@ func (c *checker) preferElementFields(call *parse.CallExpr) {
 // element `it` (R-09-QUERY-4): in a Query combinator's argument, `it.f`
 // names a field of the receiver's element type — a group's declared
 // field, or `key` / `value` of a Map's KeyValue(K, V) (R-17-MAP-9). A
-// field the element does not declare used to compile and crash at run
+// field the element does not declare is rejected, not a crash at run
 // time (finding #625). Arguments of a nested combinator bind their own
 // `it` and are checked at that call.
 func (c *checker) ruleQueryItField(call *parse.CallExpr) {

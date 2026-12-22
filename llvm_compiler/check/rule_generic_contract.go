@@ -10,8 +10,8 @@ import (
 // R-07-PARAM-3 (E_CONTRACT_MISSING): at a call, the type a placeholder
 // stands for — the type of the arguments it types, inferred from the
 // arguments only (R9) — must satisfy the placeholder's contract.
-// `add("x", "y")` against `a: T: Numeric` is rejected; it used to compile
-// an instance that segfaulted.
+// `add("x", "y")` against `a: T: Numeric` is rejected; compiling it
+// would give an instance that segfaults.
 //
 // R-07-PARAM-5 (E_TYPE): arguments typed by one placeholder must have one
 // type (`atan2(y, x)` with y: Length, x: Pixel is rejected).

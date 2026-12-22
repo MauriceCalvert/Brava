@@ -168,7 +168,7 @@ func (l *lowerer) lowerQueryDSLCall(x *parse.CallExpr) (value, bool) {
 		// combinators already produce a real List(T); the
 		// `to_list()` terminator was authored against a lazy
 		// Iterable surface (Query.to_list materialises). On the
-		// eager substrate it is a no-op — return the receiver as
+		// eager List it is a no-op — return the receiver as
 		// ptr.
 		return value{reg: l.lowerQuerySource(mem.Object), ty: "ptr"}, true
 	case "from":
@@ -537,7 +537,7 @@ func (l *lowerer) lowerSelectMap(x *parse.CallExpr, mem *parse.MemberExpr, keyTI
 // elements are the projection's value for each input element.
 // Element-binding context is pushed before the projection is
 // lowered so bare identifiers resolve to element field loads
-// (M8a substrate).
+// (M8a).
 //
 // Projection result type is read from the lowered value's `ty`
 // field, not from cr.TypeOf — the DSL fallback path leaves the
@@ -621,7 +621,7 @@ func (l *lowerer) lowerSelect(x *parse.CallExpr, mem *parse.MemberExpr, elemName
 // Stable: bubble sort with strict-greater comparison preserves the
 // source order of equal-key elements.
 //
-// Key extraction reuses the DSL element-binding substrate: the key
+// Key extraction reuses the DSL element-binding context: the key
 // expression is lowered against a pushed dslContext carrying the
 // per-iteration element. Both the j-side and j+1-side compares
 // extract independently — there is no key cache (a follow-on
@@ -1485,7 +1485,7 @@ func (l *lowerer) minMaxV(seqReg string, elemType *check.TypeInfo, isMax bool) v
 
 // lowerAnyAll emits the inline short-circuit scan for `xs.any(p)` /
 // `xs.all(p)`. The predicate is lowered against a pushed DSL element
-// context (M8a substrate). `any` returns TRUE on the first match (or
+// context (M8a). `any` returns TRUE on the first match (or
 // FALSE after walking the whole sequence); `all` returns FALSE on
 // the first miss (or TRUE if every element matches — including the
 // vacuous truth on an empty sequence). The result is a phi over two
@@ -1609,7 +1609,7 @@ func (l *lowerer) emitProjectionSeqNew(reg string, x *parse.CallExpr) {
 }
 
 // freeSortKeys frees the key scratch of an order_by step (raw slots: the
-// keys it read borrow from the elements), which used to stay live.
+// keys it read borrow from the elements).
 func (l *lowerer) freeSortKeys(keys string) {
 	l.ensureExtern("@brava_rt_seq_free")
 	l.emitRTCall("void @brava_rt_seq_free(ptr %s)", keys)

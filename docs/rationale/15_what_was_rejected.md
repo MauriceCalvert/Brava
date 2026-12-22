@@ -236,7 +236,7 @@ introduces runtime type failures.
 
 **What Brava does instead.** Union types handle the closed-set case
 (Chapter 02 §9). Adding a new variant forces every dispatch site to be
-updated — the compiler enforces this. For genuinely open plugin
+updated — the compiler enforces this. For open plugin
 architectures, a gateway (Chapter 12) exposes the extension point over
 a stable ABI.
 
@@ -450,7 +450,7 @@ modes through.
 packages (Chapter 12). The gateway uses `Hardware.Uint8`,
 `Hardware.Pointer`, and explicit length fields. At the boundary, the
 gateway translates to pure Brava types (`Byte`, `String`, `List`). No
-pure-side Brava code ever sees a C-shaped type.
+pure-side Brava code ever sees a C type.
 
 
 ## 3. Syntactic rejections
@@ -871,7 +871,7 @@ unwind, so no task can outlive its `with` block regardless of what the
 parent joined. Meanwhile the timeout-result union forces every caller
 — including the overwhelming majority that just want the result — to
 dispatch on a case that cannot occur in their design, and the "rare
-genuinely infinite wait" needs a magic forever constant.
+infinite wait" needs a magic forever constant.
 
 **What Brava does instead.** `Task.join(t)` blocks until the task
 completes, returning its result or re-raising its panic (spec
@@ -1349,7 +1349,7 @@ automatically, without annotation (R-16-CEXP-3).
 **Why Brava does not adopt it.** The panicking semantics cannot hold
 where `Hardware` arithmetic lives: C-export code has no Brava range
 checks and is `panics none`, so overflow would be LLVM poison. Defined
-modular arithmetic is the honest semantics for fixed-width machine
+modular arithmetic is the correct semantics for fixed-width machine
 types, and since `Hardware` types are confined to gateways the wrap
 never reaches ordinary code, whose integers are exact. Export by
 signature exports helpers by accident and makes them clash at link.
@@ -1557,7 +1557,7 @@ R-02-FLOAT-REPRO-2, §17.4 R-17-MATH-12; chapter 21 §8).
 from FDLIBM, faithfully rounded at FDLIBM accuracy (typically within
 1 ulp), not correctly rounded in the IEEE 754-2008 §9 sense; CORE-MATH
 or CR-libm is an option for later, because the performance cost is
-substantial and almost no production code is gated on 0.5-ulp
+substantial and almost no production code depends on 0.5-ulp
 transcendentals.
 
 **Why Brava does not adopt it.** Faithful rounding admits two answers,
@@ -1998,7 +1998,7 @@ ranges, `digits` and `delta` types, every one of which has a zero, so
 the argument's premise does not hold; and the obligation forces a
 non-emptiness proof on every total, where the empty total is 0 by the
 usual convention of mathematics. `sum` of empty is the additive
-identity; `average`, which genuinely has no answer, keeps the
+identity; `average`, which has no answer, keeps the
 obligation.
 
 ### 9.40 Optional annotation on `with` and `select` bindings

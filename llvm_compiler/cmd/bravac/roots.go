@@ -72,7 +72,7 @@ var packageIdent = regexp.MustCompile(`^[A-Z][A-Za-z0-9]*$`)
 // inside a package directory.
 var sourceFileName = regexp.MustCompile(`^[a-z][a-z0-9_]*\.brava$`)
 
-// stdlibHeader finds a legacy stdlib file's package header.
+// stdlibHeader finds a stdlib file's package header.
 var stdlibHeader = regexp.MustCompile(`(?m)^[ \t]*package[ \t]+([A-Z][A-Za-z0-9]*)`)
 
 func sameDir(a, b string) bool {
@@ -94,7 +94,7 @@ func buildRootSet(ctx *compileContext, programRoot, entryFile string) *rootSet {
 		for _, r := range rs.roots {
 			if sameDir(r.path, p) {
 				// One directory named twice is one root. The stdlib
-				// keeps its legacy kind; a program root also listed
+				// keeps its kind; a program root also listed
 				// as a library root stays the program root.
 				if k == rootStdlib {
 					r.kind = rootStdlib

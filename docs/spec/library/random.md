@@ -16,7 +16,7 @@ functions (the generator state is threaded explicitly, not hidden).
 <!-- R-17-RANDOM-2, normal -->
 Brava conforms to the **c2sp.org/chacha8rand** specification: a fast
 key-erasure CSPRNG built on ChaCha8. Sequences are bit-identical with
-any conforming implementation (notably Go's `math/rand/v2`).
+any conforming implementation (for example Go's `math/rand/v2`).
 
 <!-- R-17-RANDOM-3, normal -->
 Creating a generator from system entropy (`Random.entropy_generator`) is

@@ -9,7 +9,7 @@ The example reads the centre pixel depth, unprojects it to 3D coordinates, and p
 
 ## Why this example exists
 
-This example is honest about a scenario where most of the heavy lifting happens inside a vendor SDK. Unlike the GPS example (where parsing is pure arithmetic), the depth camera's processing pipeline lives entirely inside Intel's RealSense library. The gateway is fat. The purity boundary is thin.
+This example shows a scenario where most of the work happens inside a vendor SDK. Unlike the GPS example (where parsing is pure arithmetic), the depth camera's processing pipeline lives entirely inside Intel's RealSense library. The gateway is fat. The purity boundary is thin.
 
 What brava gives you in this scenario:
 
@@ -168,7 +168,7 @@ The inner `with` guarantees that `release(cam)` is called, which cancels the fra
 
 ## What brava does NOT improve
 
-The filter pipeline (decimation, spatial, temporal, hole-fill) runs inside the SDK. Each filter call is a gateway invocation on an opaque handle. Reimplementing image processing filters in brava would be pointless — Intel's code is hand-optimised for their hardware. The gateway is fat. That's honest.
+The filter pipeline (decimation, spatial, temporal, hole-fill) runs inside the SDK. Each filter call is a gateway invocation on an opaque handle. Reimplementing image processing filters in brava would be pointless — Intel's code is hand-optimised for their hardware. The gateway is fat.
 
 
 ## Expected output

@@ -54,7 +54,7 @@ func (c *checker) ruleAttrExpr(e *parse.AttrExpr) {
 		}
 	}
 	// R-02-COUNT-9 / R-02-ATTR-6: Integral has no bounds, so its scalar
-	// attributes do not exist. The legacy alias `Integer` and the library
+	// attributes do not exist. The alias `Integer` and the library
 	// spelling `UniversalInteger` name the same type. Without this the
 	// lowerer folded `Integral'first` to 0 while the prover (correctly)
 	// models Integral as unbounded.

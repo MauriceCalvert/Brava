@@ -8,7 +8,7 @@ import (
 )
 
 // killGrace is how long a killed process may take to exit before the
-// harness stops waiting. A process wedged mid-termination (the 2026-11-18
+// harness stops waiting. A process stuck mid-termination (the 2026-11-18
 // lld-link rpmalloc spin, which even TerminateProcess cannot end) must not
 // hang the harness.
 const killGrace = 5 * time.Second

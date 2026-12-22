@@ -16,7 +16,7 @@ This example demonstrates the full layered architecture of a real brava applicat
 - Pure mathematics above that (coordinate conversion and distance)
 - Impure glue at the top (reads from serial, calls pure functions)
 
-The key insight: the serial port reader is impure, but the parser, validator, and navigator are all pure and fully testable without hardware.
+The serial port reader is impure, but the parser, validator, and navigator are all pure and fully testable without hardware.
 
 
 ## Structure

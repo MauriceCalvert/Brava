@@ -22,7 +22,7 @@ import (
 // isBareIntLit reports whether e is an integer literal expression at
 // its leaf: a direct IntLiteral, or unary `+`/`-` over one. Anything
 // compound — identifier, call, member access — returns false because
-// the value flowing in is no longer a raw literal that the programmer
+// the value flowing in is not a raw literal that the programmer
 // could trivially have written with a decimal point.
 func isBareIntLit(e parse.Expr) bool {
 	switch x := e.(type) {

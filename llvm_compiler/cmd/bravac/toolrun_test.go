@@ -12,7 +12,7 @@ import (
 )
 
 // The test binary doubles as the tool under test: with
-// BRAVAC_TOOLRUN_HELPER set it plays a wedged tool instead of running
+// BRAVAC_TOOLRUN_HELPER set it plays a hung tool instead of running
 // the tests.
 //
 //	bravac       run the driver on the arguments (runtime_unit_failure_test.go)

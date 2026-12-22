@@ -1,7 +1,7 @@
 # 14. Structured text
 
 Brava provides a uniform approach to parsing structured text: a
-value-oriented typed-combinator library called `Parse` at its core,
+value-oriented typed-combinator library called `Parse`,
 with domain-specific packages (`Json`, `Xml`, `Html`) layered on top.
 This chapter explains the design, why it rejects string-based regular
 expressions and backtracking engines, and why one unified model
@@ -333,7 +333,7 @@ collecting diagnostics.
 violation is a meaningful error, so Xml reports it as one. HTML's
 *grammar* legitimately includes omitted close tags and bare
 attributes, so Html accepts those by rule while still reporting
-genuine malformations. Both return the same shape: a `ParseResult`
+actual malformations. Both return the same shape: a `ParseResult`
 carrying the (possibly partial) document and the full error list.
 
 

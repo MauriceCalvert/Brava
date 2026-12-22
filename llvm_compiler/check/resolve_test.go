@@ -335,7 +335,7 @@ CONST_C: Cost = 42
 
 // TestResolveSymbolFileMultiFilePackage verifies brief-17 stage 3:
 // in a multi-file package, each Symbol's File matches the source file
-// that originally declared it.
+// that declared it.
 func TestResolveSymbolFileMultiFilePackage(t *testing.T) {
 	srcA := `package Math is
 public

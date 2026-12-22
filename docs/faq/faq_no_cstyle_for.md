@@ -21,7 +21,7 @@ Both retain the C-style `for` and add a `for-each` (`for (var x : list)`
 or `foreach (var x in list)`). In practice, `for-each` and stream/LINQ
 pipelines have largely replaced index-based loops in idiomatic code.
 The C-style `for` remains available for cases where an index is
-genuinely needed.
+needed.
 
 ### Python
 
@@ -106,8 +106,8 @@ range itself always ascends.
 ### 2. The three-part form invites complexity
 
 The C-style `for` permits arbitrary expressions in each position:
-`for (a = x, b = y; a < b && !done; a++, b--)`. This flexibility is
-powerful but produces loops that are hard to read at a glance. By
+`for (a = x, b = y; a < b && !done; a++, b--)`. This flexibility
+produces loops that are hard to read at a glance. By
 limiting `for` to iterating over a range or iterable, Brava ensures that
 every `for` loop has a clear, predictable structure: one variable, one
 source, one traversal.
@@ -167,7 +167,7 @@ end reverse_in_place
 ```
 
 This is more explicit than a three-part `for`, which is appropriate for
-a loop that is genuinely complex. Every index is a value of a declared
+a loop that is complex. Every index is a value of a declared
 range type, so its bounds are stated rather than implied.
 
 

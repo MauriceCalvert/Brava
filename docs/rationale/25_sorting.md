@@ -34,7 +34,7 @@ rejected*):
 
 ## Cost model
 
-On Brava's substrate the two classic sort costs are lopsided:
+On Brava's runtime the two classic sort costs are lopsided:
 
 - A **move** is a single i64 slot copy — nearly free.
 - A **comparison** is, for a callback key (String/List), an indirect call;
@@ -44,7 +44,7 @@ So the regime is **minimise comparisons**, and cycle-shaving the move loop
 buys little. This is the same split Java draws — primitives (cheap inlined
 compare) → quicksort; object references (`compareTo` callback) → Timsort.
 
-## The substrate
+## The runtime representation
 
 One `List` representation: a contiguous growable array. Header
 `[length@0, capacity@8, data_ptr@16]`; `data_ptr` → `capacity * 8` bytes,
@@ -95,7 +95,7 @@ the length; each run shorter than `minrun` is built by a stable insertion
 sort (the base case — a short list is one insertion pass with zero merges),
 then a bottom-up merge combines runs. We use **plain bottom-up merge over
 fixed-width runs**, *not* a run-length stack: there is no fragile invariant
-to get wrong, which is the whole point of avoiding Timsort's stack.
+to get wrong, which is the reason for avoiding Timsort's stack.
 
 **Stability** is held by the `≤`-takes-left discipline: insertion shifts
 only strictly-greater elements, and the merge emits the right run only when
@@ -242,7 +242,7 @@ In x64, the insertion inner loop is:
     decq    %rbp
 ```
 
-Two honest caveats about codegen:
+Two caveats about codegen:
 
 1. `-O2` does **not** unswitch the `key_kind` dispatch out of the loop. The
    scalar path is call-free, but two loop-invariant compares
@@ -251,7 +251,7 @@ Two honest caveats about codegen:
    effectively free — but they are in the instruction stream, not gone. To
    erase them one would monomorphise per element type at the lowerer
    (`kind` becomes a constant); that trebles the kernel for an unmeasured
-   gain, so it is deferred. The genuinely unpredictable branch is the
+   gain, so it is deferred. The unpredictable branch is the
    *data-dependent* compare, not the dispatch — that is where a branchless
    merge would help if a profile ever justified it.
 2. `llc` auto-vectorises the copy-left-run-into-scratch step (an SSE

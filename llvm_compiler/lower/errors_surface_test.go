@@ -9,10 +9,9 @@ import (
 )
 
 // Finding #265: LowerWithTargetErrors exposes the lowerer's accumulated
-// diagnostics (l.errors) to the driver, which previously had no path to read
-// them — every l.errorf fold compiled silently to zero/null. This test pins
-// the new entry point's contract: it returns the SAME IR as the historical
-// string-only Lower (the wrapper must drop nothing) and surfaces a
+// diagnostics (l.errors) to the driver, so that an l.errorf fold does not
+// compile silently to zero/null. This test pins
+// the entry point's contract: it returns the SAME IR as the string-only Lower (the wrapper must drop nothing) and surfaces a
 // diagnostics slice (empty for a clean program). The non-empty side of the
 // accumulator is covered by TestLowerCallUnknown (errorf -> l.errors) and the
 // driver's TestLowerWarningLinesFormat (l.errors -> W_LOWER stderr); a test

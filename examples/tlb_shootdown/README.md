@@ -9,5 +9,5 @@ This is a complete, production-quality SMP TLB shootdown implementation in Brava
 | Name | Description |
 |---|---|
 | [`manifest.brava`](manifest.brava) |  |
-| [`tlb_shootdown.brava`](tlb_shootdown.brava) | (revised — four faults corrected) |
+| [`tlb_shootdown.brava`](tlb_shootdown.brava) | (four hazards handled) |
 | [`tlb_shootdown.md`](tlb_shootdown.md) | This is a complete, production-quality SMP TLB shootdown implementation in Brava. |
